@@ -314,6 +314,7 @@ fn open_state() -> Result<Arc<SharedState>, ModuleError> {
 }
 
 fn open_state_at_store(store_path: &str) -> Result<Arc<SharedState>, ModuleError> {
+    let restore = copy_restore::Restore::read(Path::new(store_path))?;
     let descriptor = storage_descriptor_at_store(store_path);
     let store = open_sqlite(&descriptor)
         .map_err(|error| ModuleError::Message(format!("open store: {error:?}")))?;
@@ -333,11 +334,18 @@ fn open_state_at_store(store_path: &str) -> Result<Arc<SharedState>, ModuleError
         "store ready"
     );
     refuse_store_ahead_of_binary(&outcome)?;
-    copy_restore::prepare_store(&store, Path::new(store_path))?;
+    if let Some(restore) = &restore {
+        restore.retire_cards(&store)?;
+    }
+    store
+        .with_conn(|conn| astrocyte_core::issued_numbers::lift_to_clock(conn, now_ms()))
+        .map_err(|error| ModuleError::Message(format!("prepare cursors: {error}")))?;
+    let state = SharedState::from_store(store).map_err(ModuleError::Message)?;
     astrocyte_module::backup_list::write_beside(Path::new(store_path));
-    SharedState::from_store(store)
-        .map(Arc::new)
-        .map_err(ModuleError::Message)
+    if let Some(restore) = restore {
+        restore.acknowledge()?;
+    }
+    Ok(Arc::new(state))
 }
 
 /// The shared migrator deliberately skips every migration at or below the

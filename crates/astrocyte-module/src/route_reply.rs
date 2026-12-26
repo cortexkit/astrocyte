@@ -10,10 +10,6 @@ const BODY_LIMIT: usize = subc_protocol::MAX_DELIVERED_FRAME_LEN - subc_protocol
 
 pub fn from_dispatch(method: &str, outcome: ops::OpResult) -> HandlerOutcome {
     match outcome {
-        // The restore command expects the reply object without a result wrapper.
-        Ok(result) if method == ops::OP_RESTORE_HERE => {
-            HandlerOutcome::Response(result.to_string().into_bytes())
-        }
         Ok(result) => match encode(&result) {
             Ok(body) => HandlerOutcome::Response(body),
             Err(error) => {

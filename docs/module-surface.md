@@ -31,8 +31,7 @@ client opens a route with target `{"kind": "management_surface", "module_id":
 <object>}` on that route. `spend_drive` is a client that does exactly this;
 see [operations](operations.md).
 
-- A success is a Response frame whose body is `{"result": <reply>}`, except
-  for `restore.here`, which returns the reply itself.
+- A success is a Response frame whose body is `{"result": <reply>}`.
 - A refusal is an Error frame whose body is `{"code": <code>, "message":
   <text>}`. `code` is a closed string from this document; `message` is for
   people and is not a stable interface except for the `share_part_unsupported`

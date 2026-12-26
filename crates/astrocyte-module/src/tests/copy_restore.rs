@@ -185,6 +185,35 @@ fn copy_restore_consumes_marker_and_quiets_cards_on_a_new_home() {
 }
 
 #[test]
+fn copy_restore_does_not_acknowledge_a_missing_or_unusable_ledger() {
+    let home = tempfile::tempdir().unwrap();
+    let store = home.path().join("store.db");
+    let instruction = home.path().join("restored.json");
+    write_marker(&instruction, &marker());
+    assert_start_refused(&store);
+    assert!(!store.exists());
+    assert!(instruction.exists());
+    fs::write(&store, []).unwrap();
+    assert_start_refused(&store);
+    assert_eq!(fs::metadata(&store).unwrap().len(), 0);
+    assert!(instruction.exists());
+
+    fs::remove_file(&instruction).unwrap();
+    let state = start_source(&store);
+    state
+        .with_conn(|db| {
+            db.execute("DROP TABLE ledger_computer", []).unwrap();
+            Ok(())
+        })
+        .unwrap();
+    drop(state);
+    write_marker(&instruction, &marker());
+    let err = open_state_at_store(store.to_str().unwrap()).err().unwrap();
+    assert!(err.to_string().contains("load saved fleet totals"), "{err}");
+    assert!(instruction.exists());
+}
+
+#[test]
 fn copy_restore_invalid_markers_survive_and_do_not_change_cards() {
     let home = tempfile::tempdir().unwrap();
     let store = home.path().join("store.db");
@@ -200,6 +229,7 @@ fn copy_restore_invalid_markers_survive_and_do_not_change_cards() {
         ),
         ("restored_at_ms", Value::Null),
         ("restored_at_ms", json!(-1)),
+        ("future", json!(" ".repeat(1024 * 1024))),
     ] {
         let mut contents = marker();
         contents[field] = invalid;

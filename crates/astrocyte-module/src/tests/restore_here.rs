@@ -36,7 +36,7 @@ async fn restore_here_requires_a_local_direct_caller() {
             assert_eq!(reply.header.ty, FrameType::Response);
             assert_eq!(
                 serde_json::from_slice::<Value>(&reply.body).unwrap(),
-                json!({"here_now":[]})
+                json!({"result":{"here_now":[]}})
             );
         } else {
             assert_eq!(refusal_code_of(&reply), "not_permitted");

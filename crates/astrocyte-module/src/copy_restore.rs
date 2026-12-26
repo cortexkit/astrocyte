@@ -1,13 +1,15 @@
 //! Apply a copy-restore instruction before any shared state reads the ledger.
 
 use std::fs::{self, File, Metadata, OpenOptions};
-use std::io::{self, BufReader};
-use std::path::Path;
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
 
 use cortexkit_store::SqliteStore;
 use serde::Deserialize;
 
-use crate::{now_ms, ModuleError, DEFAULT_MODULE_ID};
+use crate::{ModuleError, DEFAULT_MODULE_ID};
+
+const MAX_BYTES: u64 = 1024 * 1024;
 
 #[derive(Deserialize)]
 struct Marker {
@@ -23,32 +25,52 @@ struct Entry {
     id: String,
 }
 
-pub(super) fn prepare_store(store: &SqliteStore, store_path: &Path) -> Result<(), ModuleError> {
-    let path = store_path.with_file_name("restored.json");
-    let context = |action: &str, error: &dyn std::fmt::Display| {
+pub(super) struct Restore(PathBuf);
+
+impl Restore {
+    fn error(&self, action: &str, error: &dyn std::fmt::Display) -> ModuleError {
         ModuleError::Message(format!(
             "{action} restore marker {}: {error}",
-            path.display()
+            self.0.display()
         ))
-    };
-    let marker = open_marker(&path).map_err(|error| context("read", &error))?;
-    if let Some(file) = marker.as_ref() {
-        let marker: Marker = serde_json::from_reader(BufReader::new(file))
-            .map_err(|error| context("decode", &error))?;
+    }
+
+    pub(super) fn read(store_path: &Path) -> Result<Option<Self>, ModuleError> {
+        let restore = Self(store_path.with_file_name("restored.json"));
+        let Some(file) = open_marker(&restore.0).map_err(|e| restore.error("read", &e))? else {
+            return Ok(None);
+        };
+        let mut bytes = Vec::new();
+        file.take(MAX_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| restore.error("read", &e))?;
+        if bytes.len() > 1024 * 1024 {
+            return Err(restore.error("validate", &"more than 1 MiB"));
+        }
+        let marker: Marker =
+            serde_json::from_slice(&bytes).map_err(|error| restore.error("decode", &error))?;
         if marker.format != "engram-restore/v1"
             || marker.module != DEFAULT_MODULE_ID
-            || marker
-                .entries
-                .iter()
-                .filter(|entry| entry.id == "astrocyte/store")
-                .count()
-                != 1
+            || marker.entries.len() != 1
+            || marker.entries[0].id != "astrocyte/store"
         {
-            return Err(context(
+            return Err(restore.error(
                 "validate",
                 &"expected engram-restore/v1 for astrocyte with exactly one astrocyte/store entry",
             ));
         }
+        // A normal start can create an empty store. A restore must never do so
+        // in place of a missing copy and then tell the service it succeeded.
+        let meta =
+            fs::symlink_metadata(store_path).map_err(|e| restore.error("check store for", &e))?;
+        require_regular_file(&meta).map_err(|e| restore.error("check store for", &e))?;
+        if meta.len() == 0 {
+            return Err(restore.error("check store for", &"empty ledger file"));
+        }
+        Ok(Some(restore))
+    }
+
+    pub(super) fn retire_cards(&self, store: &SqliteStore) -> Result<(), ModuleError> {
         // Elicitation IDs belong to the old runtime. Do not invent an answer or
         // touch holds and matches that are still needed to count late charges.
         store.with_conn(|conn| {
@@ -60,18 +82,14 @@ pub(super) fn prepare_store(store: &SqliteStore, store_path: &Path) -> Result<()
                 [],
             )?;
             tx.commit()
-        }).map_err(|error| context("apply", &error))?;
+        }).map_err(|error| self.error("apply", &error))
     }
-    store
-        .with_conn(|conn| astrocyte_core::issued_numbers::lift_to_clock(conn, now_ms()))
-        .map_err(|error| ModuleError::Message(format!("prepare cursors: {error}")))?;
-    if marker.is_some() {
-        drop(marker);
-        // Only remove the instruction after the writes commit. Reapplying it
-        // after a crash between these two steps changes no further cards.
-        fs::remove_file(&path).map_err(|error| context("remove", &error))?;
+
+    /// Removal acknowledges success. Wait until both the write and the initial
+    /// reads have succeeded, including opening the separate report readers.
+    pub(super) fn acknowledge(self) -> Result<(), ModuleError> {
+        fs::remove_file(&self.0).map_err(|error| self.error("remove", &error))
     }
-    Ok(())
 }
 
 fn open_marker(path: &Path) -> io::Result<Option<File>> {
