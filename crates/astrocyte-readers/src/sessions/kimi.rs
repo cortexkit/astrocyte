@@ -12,14 +12,15 @@
 // and the `message_id` de-duplication. It adds: counters that stay absent
 // instead of decoding as zero, a refusal (not a max-total pick) of a
 // `message_id` repeated with different usage, and a resumable byte-offset
-// read. Dropped: the kimi-code layout under `~/.kimi-code` (a different root
-// this reader does not scan), the `config.json` model lookup and the
+// read. Dropped: the kimi-code layout under `~/.kimi-code` (`kimi_code.rs`
+// reads it), the `config.json` model lookup and the
 // hard-coded default model and provider (a current setting or a constant,
 // not something the record states), the file-mtime stand-in for a missing
 // timestamp, and the skip of all-zero usage (a reported zero is a
 // measurement). Divergences inside retained code are marked inline.
 
-//! Kimi CLI session reader.
+//! Kimi CLI session reader. The program was archived in September 2026; its
+//! successor, Kimi Code, writes another layout, which `kimi_code.rs` reads.
 //!
 //! Reads `~/.kimi/sessions/<GROUP>/<SESSION_UUID>/wire.jsonl`. The first line
 //! is `{"type":"metadata",...}`; every later line is

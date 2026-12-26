@@ -155,7 +155,8 @@ fn display_name(source_key: &str) -> &str {
         "colliculus" => "Voice and Media",
         "gemini" => "Gemini CLI",
         "goose" => "Goose",
-        "kimi" => "Kimi CLI",
+        // Kimi CLI and its successor, Kimi Code.
+        "kimi" => "Kimi",
         "omp" => "Oh My Pi",
         "opencode" => "OpenCode",
         "opencode-thalamus" => "OpenCode in Third-Party Harnesses",

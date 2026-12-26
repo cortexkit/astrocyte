@@ -412,6 +412,10 @@ impl EventPayload {
     /// `google-platform`, is restated by the same call under the vendor's name,
     /// which is how the readers map it now. See [`crate::opencode_provider`].
     ///
+    /// The project of a Kimi Code call comes from a file of its session that can
+    /// change or be missing, not from the call's own line. The recorded project
+    /// stands, whatever that file says when the call is read again.
+    ///
     /// One more exception: a BROCA output stored with reasoning included is
     /// restated by the same output re-sent with reasoning subtracted, which is
     /// how the current wire mapping represents it. See
@@ -424,7 +428,7 @@ impl EventPayload {
         if self.media.as_ref() != media
             || self.prior_event_ref != incoming.prior_event_ref
             || self.harness != incoming.harness
-            || self.project_root != incoming.project_root
+            || (self.project_root != incoming.project_root && incoming.producer != "kimi")
             || self.session != incoming.session
             || self.run_ref != incoming.run_ref
             || self.flow_ref != incoming.flow_ref

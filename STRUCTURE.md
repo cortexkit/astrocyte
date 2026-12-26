@@ -97,7 +97,8 @@ A library shared by two binaries: `main.rs` (`ck-astrocyte`) and the tool
 
 - `sessions/`: one parser per harness: `claudecode.rs`, `codex.rs` (with
   `codex_archive.rs` for compressed rollouts), `opencode.rs`, `opencode_v2.rs`,
-  `opencode_schema.rs`, `pi.rs`, `gemini.rs`, `goose.rs`, `omp.rs`, `kimi.rs`.
+  `opencode_schema.rs`, `pi.rs`, `gemini.rs`, `goose.rs`, `omp.rs`, `kimi.rs`,
+  `kimi_code.rs`.
 - Shared reader parts: `sessions/jsonl_resume.rs` (resumable JSONL reads),
   `sessions/sqlite_read.rs` (read-only snapshot opens), `sessions/roles.rs`
   (token roles), `sessions/lenient.rs` (diagnostic-only fields),

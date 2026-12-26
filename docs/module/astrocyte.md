@@ -5,7 +5,7 @@ Spending Tracker records what every AI call on your computers used and what it c
 ## What it does
 
 - **Records every call once.** Calls that CortexKit makes itself, media calls (images, voice, transcription), web searches and embeddings are recorded with their model, tokens or units, sign-in, time and the Fonso and project they were for. A Fonso is a long-lived AI partner you work with.
-- **Reads the AI apps you already use.** It reads the session files of Claude Code, Codex, OpenCode, Pi, Oh My Pi, Gemini CLI, Goose and Kimi CLI, so Analytics shows your use before CortexKit, too, as far as the app still has it: Claude Code and Gemini CLI delete session files after 30 days, unless you set another time there. The files are only read, never changed.
+- **Reads the AI apps you already use.** It reads the session files of Claude Code, Codex, OpenCode, Pi, Oh My Pi, Gemini CLI, Goose, Kimi CLI and Kimi Code, so Analytics shows your use before CortexKit, too, as far as the app still has it: Claude Code and Gemini CLI delete session files after 30 days, unless you set another time there. The files are only read, never changed.
 - **Prices each call.** Prices come from the Model Catalog with the date on which they applied, including higher prices for very long chats, faster modes and time of day. A call without a published price stays marked as such; it is never counted as free.
 - **Tells paid from covered.** A call that CortexKit makes through a pay-per-use key counts as money spent. A call that your subscription covers costs nothing extra, and its value at the provider's list price is shown beside it.
 - **Shows what a subscription is worth.** It compares the quota a plan used with the list price of the same calls. AI Model Routing uses that figure to decide between a subscription and a paid key.
@@ -37,7 +37,7 @@ Everything works the same on macOS, Linux and Windows.
 
 | App | What is read |
 | --- | --- |
-| Claude Code, Codex, Pi, Oh My Pi, Gemini CLI, Kimi CLI | every model call in its session files |
+| Claude Code, Codex, Pi, Oh My Pi, Gemini CLI, Kimi CLI, Kimi Code | every model call in its session files |
 | OpenCode 1 and 2 | every finished message in its database |
 | Goose | every model request in its database; for chats from before Goose 1.45, the total of each chat |
 

@@ -129,7 +129,8 @@ To recognise copies, Pi keeps two short digests and a shared session rank for
 every call, less than 200 bytes per call. The digest covers exactly the fields
 that must agree between copies; a copy that differs in one of them reaches
 quarantine. The other readers' resume points also keep something for every call:
-Claude Code 80 bytes, Gemini JSONL two digests, Kimi each message's counts, and
+Claude Code 80 bytes, Gemini JSONL two digests, Kimi CLI each message's counts,
+Kimi Code how many calls started at each time, and
 Codex up to 512 recent responses per file.
 
 A Claude Code transcript never says that a call is finished: lines of a call
@@ -195,8 +196,8 @@ that disappears between the listing and the read is not an error. Pi, Claude
 Code and Codex keep the bad file's resume point and its last full-check time, so
 the next full drain resumes it, or runs its overdue daily check, once it can be
 read. A store root, or a directory below it, that cannot be listed still fails
-the whole drain, apart from the folders that Pi and Oh My Pi have beside their usual
-one (below), and so does any unreadable file in a Claude Code session folder
+the whole drain, apart from the folders that Pi, Oh My Pi and Kimi have beside their
+usual one (below), and so does any unreadable file in a Claude Code session folder
 that thalamus-harness declared. Tests:
 `unreadable_codex_file_is_reported_and_retried_while_others_record`,
 `unreadable_codex_file_stays_due_for_its_daily_full_check`,
@@ -538,6 +539,7 @@ The `thalamus-payer` source records row-less calls as producer `thalamus-harness
 | `goose` | Goose | `GOOSE_PATH_ROOT/data/`, else the platform data directory, `sessions/sessions.db`, tables `usage_ledger` and `sessions` |
 | `omp` | Oh My Pi | `sessions/**/*.jsonl` in `~/.omp/agent`, each `~/.omp/profiles/*/agent` and, on macOS and Linux, `$XDG_DATA_HOME/omp` and each `$XDG_DATA_HOME/omp/profiles/*` |
 | `kimi` | Kimi CLI | `<KIMI_SHARE_DIR or ~/.kimi>/sessions/<group>/<session>/wire.jsonl` |
+| `kimi` | Kimi Code | `<KIMI_CODE_HOME or ~/.kimi-code>/sessions/<project>/<session>/agents/<agent>/wire.jsonl` |
 | `broca` | broca | `<data home>/cortexkit/broca/run-index.db`, table `export_facts` |
 
 Each source resolves its store path by these rules, implemented in
@@ -581,7 +583,16 @@ Each source resolves its store path by these rules, implemented in
 - A folder that lies in another one of the same source, or is a link to it, is read
   once. A session copied from one folder to another is counted once, because its
   calls keep their identity.
-- Only the usual folder of Pi and Oh My Pi can fail the drain. If another one, or a
+- Kimi CLI was archived in September 2026, and its last version installs its
+  successor, Kimi Code. Both are the source `kimi`, and both folders are read. One of
+  them missing is no fault; the source is absent when both are. A relative
+  `KIMI_SHARE_DIR` or `KIMI_CODE_HOME` is refused for the whole source. Kimi CLI's
+  folder counts as the usual one in the next point. Tests:
+  `kimi_code_is_read_beside_kimi_cli_under_one_source`,
+  `a_missing_folder_of_one_program_is_no_fault`,
+  `a_kimi_code_folder_that_cannot_be_listed_costs_only_its_own_sessions`,
+  `a_relative_kimi_code_home_is_refused_by_name`.
+- Only the usual folder of Pi, Oh My Pi and Kimi can fail the drain. If another one, or a
   folder inside it, can't be listed, everything that can be listed is still read.
   The log names the folder once, health shows it like a file that can't be read, and
   the files read there before are gone on with once it can be listed again. Tests:
@@ -643,7 +654,8 @@ Each source resolves its store path by these rules, implemented in
 | `goose` | One model request: a `usage_ledger` row, except those with `cost_source='carried_forward'` | `<session_id>:<created_timestamp>:<id>` | `session_id` |
 | `goose` | One chat's accumulated usage without its `usage_ledger` rows, not one call | `sessions.id` | `sessions.id` |
 | `omp` | One assistant message with usage | entry `id` | session header `id` |
-| `kimi` | One `StatusUpdate` record | `payload.message_id` | session directory name |
+| `kimi` | Kimi CLI: one `StatusUpdate` record | `payload.message_id` | session directory name |
+| `kimi` | Kimi Code: one `usage.record` line with tokens | `<agent>:<time>:<n>`, with `kimi:operation:` before it if `usageScope` is `session` | session directory name |
 | `broca` | One unmarked session or `system_one` spend fact | `fact_id` | none |
 | `broca` | One share of a model attempt, or one unmeasured call if the attempt contains no shares | `model_attempt:<fact_id>:<zero-based share position>` (position 0 for an unmeasured call) | none |
 
@@ -806,12 +818,45 @@ Rules that affect what is recorded:
   OpenCode. Tests: `a_forked_omp_session_counts_each_response_once`,
   `omp_calls_at_the_same_time_with_different_ids_are_both_counted`,
   `omp_copies_already_recorded_stay_exact_redeliveries`.
-- Forking a Kimi session copies `wire.jsonl` lines unchanged into a new session
+- Forking a Kimi CLI session copies `wire.jsonl` lines unchanged into a new session
   directory. A call is skipped if this producer already recorded the same
   `message_id` at the same time under another session, whichever directory is
   read first. Tests: `a_forked_kimi_session_counts_each_response_once`,
   `kimi_calls_with_different_message_ids_are_both_counted`,
   `kimi_copies_already_recorded_stay_exact_redeliveries`.
+- Kimi Code writes a `usage.record` line after each model request, in the file of the
+  agent that made it. The line has no id. Its reference is the agent folder's name, the
+  line's `time` and `n`, which counts from 1 the usage lines with that time in the
+  file. A line number would change when Kimi Code repairs a damaged file, because it
+  cuts the file back to its valid beginning. A line without a time, or with a count
+  that can't be read, is set aside with its place in the file. A line whose counts are
+  all zero is a request that failed: it records nothing, and the log says how many
+  there were. Tests: `lines_with_one_time_are_numbered_across_parts_and_scopes`,
+  `a_file_cut_back_to_its_valid_beginning_keeps_the_references`,
+  `an_undated_line_is_set_aside_and_an_empty_one_skipped`.
+- `usageScope` is `turn` for a step of the chat and `session` for Kimi Code's other
+  calls, such as summaries and titles. Those are recorded, but they are no steps: the
+  step feed, the cache reads and the speed figure leave them out, as they do
+  OpenCode's compactions. A line without a scope is a step. Test:
+  `a_kimi_code_call_outside_a_turn_is_no_step_of_the_chat`.
+- A Kimi Code call's project is the `cwd` in its session's `state.json`. While that
+  file is missing or can't be read, calls wait up to ten minutes from their time, as
+  others wait for a payer record, and are then recorded without a project. A
+  session can change its folder later. The recorded project stands, and the call read
+  again is an exact redelivery (`EventPayload::restated_by`). Tests:
+  `a_call_waits_for_its_project_only_for_a_while`,
+  `the_recorded_project_of_a_kimi_code_call_stands`.
+- Kimi Code says of some counts that they are its own `estimated` ones, or `partial`
+  because the request ended early. They are billed like others and marked in
+  `measurement_estimate`, as those of THALAMUS's stopped steps are. Test:
+  `estimated_counts_are_billed_and_marked`.
+- Forking a Kimi Code session copies some or all lines into the new session's file. A
+  copy can have another reference, so a call is skipped if this producer already
+  recorded one with the same time, provider, model and token counts under another
+  session. If the original is gone, the copy is recorded. Chats that Kimi Code takes
+  over from Kimi CLI have no usage lines there, so they count once. Tests:
+  `a_forked_kimi_code_session_counts_each_call_once`,
+  `kimi_code_calls_with_different_counts_are_both_counted`.
 - A Codex subagent fork replays its parent's turns; replayed turns are
   skipped, and a moved rollout re-reads as exact redeliveries.
 - A Codex archive uses the same parser and event identities as its plain twin;
@@ -1140,7 +1185,8 @@ names the harness field it came from, and `kind` is `billed`. Test:
 | `goose`, a request | `input_tokens - cache_read_tokens - cache_write_tokens`; an absent cache counter takes nothing out | `cache_read_tokens` | `cache_write_tokens` | `output_tokens` | not reported |
 | `goose`, a chat's total | `accumulated_input_tokens`; underivable beside a non-zero cache counter | `accumulated_cache_read_tokens` | `accumulated_cache_write_tokens` | `accumulated_output_tokens` | not reported |
 | `omp` | `input`; underivable beside a non-zero `cacheWrite` the total does not place | `cacheRead` | `cacheWrite` | `output - reasoningTokens`, or gross `output` when `reasoningTokens` is absent | `reasoningTokens` |
-| `kimi` | `input_other`; underivable beside a non-zero `input_cache_creation` | `input_cache_read` | `input_cache_creation` | `output`, including reasoning | not reported |
+| `kimi`, Kimi CLI | `input_other`; underivable beside a non-zero `input_cache_creation` | `input_cache_read` | `input_cache_creation` | `output`, including reasoning | not reported |
+| `kimi`, Kimi Code | `inputOther`, which its source says excludes both cache counts | `inputCacheRead` | `inputCacheCreation` | `output`, including reasoning | not reported |
 
 Tests: `disjoint_roles_subtract_cached_input_and_reasoning_output`,
 `a_non_zero_cache_write_leaves_input_underivable`,
@@ -1148,7 +1194,8 @@ Tests: `disjoint_roles_subtract_cached_input_and_reasoning_output`,
 `reasoning_measurement_is_stored_as_given_not_subtracted`,
 `cached_input_is_subtracted_and_thoughts_kept_apart`,
 `reasoning_is_subtracted_from_output_and_cache_read_kept_apart`,
-`a_status_update_is_one_call_in_disjoint_roles`.
+`a_status_update_is_one_call_in_disjoint_roles`,
+`a_usage_record_is_one_call_with_what_the_line_says`.
 
 ## 5. Provider, model and charge basis
 
@@ -1166,6 +1213,13 @@ record none, so it is inferred from the model name by
 `inferred_provider_from_model`; Pi assistant messages do the same when the record
 has no provider. This includes Codestral and Devstral in the Mistral family.
 Pi operations and Kimi CLI keep missing model and provider fields absent.
+Kimi Code names the model by the alias in the user's configuration. In
+`kimi-code/<model>` the first part stands for Kimi Code's own login, so the model is
+the rest and the provider `kimi-code-plan-global`, which is the Model Catalog's name
+for that plan. Any other alias is the model as it stands, with a provider inferred
+from it or none. The configuration isn't read: it can change, and then an old call
+would contradict its record. Test:
+`an_alias_of_another_login_is_the_model_as_it_stands`.
 
 When a subscription of a vendor is configured beside a paid key of the same vendor,
 OpenCode and Pi send the paid key's calls as `anthropic-platform`, `google-platform`

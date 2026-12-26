@@ -980,7 +980,8 @@ The harnesses are `antigravity` and the producers whose events are one
 model step each: `claude-code`, `codex`, `gemini`, `kimi`, `omp`, `opencode` and
 `pi`. `usage.cache.steps` also serves `broca`, the chats on Model Runner. The
 summaries OpenCode 2 asks a model for are recorded under `opencode` too, but they
-are no steps: neither operation serves them, nor do they count in a verdict.
+are no steps: neither operation serves them, nor do they count in a verdict. The
+same holds for the calls Kimi Code makes outside a turn, such as summaries and titles.
 
 Antigravity keeps no transcript. Its steps are the `main` requests recorded from
 the [payer records](thalamus-payer-records-contract.md) of third-party harnesses,
@@ -1406,7 +1407,7 @@ events remain valid.
   message's `id`; Pi uses the assistant entry's `id`; Claude Code uses
   `message.id`; Gemini CLI uses the message's `id`; Kimi CLI uses
   `StatusUpdate.payload.message_id`. Codex has turn and response ids, Oh My Pi
-  has entry and response ids, and Goose is not on the feed, so none supplies a
+  has entry and response ids, Kimi Code's lines have no id, and Goose is not on the feed, so none supplies a
   message id here. Pi operation entries are not messages and omit it too.
   A runner row carries the step event's `message_id` when the runner sends
   one: the id the runner serves for the assistant message the step's reply
@@ -1772,7 +1773,8 @@ measurements}`, sorted oldest first, with undated (`occurred_at_ms: null`) items
 first and stable ledger order for ties. Missing provider or model identity is
 `null`. `step_ref` is the verbatim producer reference also used by the feed for
 step-based harnesses. The `step_ref` of a summary that OpenCode 2 asked a model
-for starts with `compaction:` and is in no feed. A BROCA attempt's
+for starts with `compaction:` and is in no feed; neither is that of a call Kimi Code
+made outside a turn, which starts with `kimi:operation:`. A BROCA attempt's
 `step_ref` identifies the attempt share in the ledger, not its live feed step id.
 Other BROCA items carry `segment_ref`, the fact id, instead: they cover a part of
 the run, so clients must not divide their cost over feed calls.

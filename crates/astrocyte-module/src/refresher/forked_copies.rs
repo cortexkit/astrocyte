@@ -1,8 +1,8 @@
 //! Recognise a call that a harness copied into another session, so that one
 //! provider response is recorded once.
 //!
-//! When a user forks a session, OpenCode, Oh My Pi and Kimi CLI write the earlier
-//! calls again under a new session, with their original times and token counts. Each copy has its own
+//! When a user forks a session, OpenCode, Oh My Pi, Kimi CLI and Kimi Code write the
+//! earlier calls again under a new session, with their original times and token counts. Each copy has its own
 //! ledger identity, so the ordinary redelivery check cannot match it. Whichever
 //! copy is read first is recorded; the later ones are skipped before they
 //! become events, so they leave no measurement, step detail or live-feed step.
@@ -140,7 +140,8 @@ pub(crate) enum CopyRule {
     /// entry id and every token count must be equal; forks keep entry ids.
     ResponseId,
     /// Kimi CLI: the message id, which is the provider's completion id and the
-    /// call's own reference.
+    /// call's own reference. The lines of its successor, Kimi Code, have no id, and
+    /// a fork can leave some out, so there every token count must be equal.
     MessageId,
 }
 
@@ -155,7 +156,10 @@ impl CopyRule {
         for recorded in recorded_at_same_start(tx, request)? {
             let same_reference = recorded.producer_ref == request.producer_ref;
             let same_response = match self {
-                Self::MessageId => same_reference,
+                Self::MessageId => match known_id(&request.step_detail.message_id) {
+                    Some(_) => same_reference,
+                    None => same_token_counts(tx, &recorded, request)?,
+                },
                 Self::ResponseId => match (
                     known_id(&recorded.vendor_request_id),
                     known_id(&request.vendor_request_id),

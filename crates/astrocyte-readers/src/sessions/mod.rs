@@ -4,7 +4,8 @@
 // See ../../LICENSE-tokscale for the full upstream license text.
 // ASTROCYTE DIVERGENCE: this reader crate retains the unified record, workspace
 // helpers, and only the SQLite-backed OpenCode and Goose and the JSONL Pi,
-// Claude Code, Codex, Gemini CLI, Oh My Pi and Kimi CLI source paths.
+// Claude Code, Codex, Gemini CLI, Oh My Pi and Kimi CLI source paths. The Kimi
+// Code reader beside them is Astrocyte's own.
 
 pub mod claudecode;
 pub mod codex;
@@ -12,6 +13,7 @@ pub mod gemini;
 pub mod goose;
 pub mod jsonl_resume;
 pub mod kimi;
+pub mod kimi_code;
 mod lenient;
 pub mod omp;
 pub mod opencode;

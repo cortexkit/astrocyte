@@ -20,7 +20,8 @@ use crate::step_tier::MODEL_RUNNER;
 /// The harnesses whose live steps the ledger's rows are: the feed, the steps
 /// in memory and the session list are built from their recorded events. Each
 /// one but [`ANTIGRAVITY`] is also the producer of its events, which are one
-/// model step each, except for OpenCode's compactions (see [`OPENCODE_SQL`]).
+/// model step each, except for OpenCode's compactions and the calls Kimi Code makes
+/// outside a turn (see [`OPENCODE_SQL`]).
 /// Goose isn't one of them: the event of a chat from before its usage ledger is
 /// the total of many steps.
 pub const CACHE_HARNESSES: [&str; 8] = [
@@ -46,6 +47,7 @@ pub const HISTORY_ONLY_HARNESSES: [&str; 1] = [MODEL_RUNNER];
 /// that module as the producer (see `payer_step_sql!`).
 const ANTIGRAVITY: &str = "antigravity";
 const OPENCODE: &str = "opencode";
+const KIMI: &str = "kimi";
 const PAYER_PRODUCER: &str = "thalamus-harness";
 
 /// The producer whose events are the steps of `harness`.
@@ -818,6 +820,7 @@ const PRODUCER_SQL: SessionSql = session_sql!(producer, step_row);
 /// OpenCode 2 asks a model itself to shorten a long chat. Such a compaction is
 /// spending of the session but no step of the chat: it reads another prompt, so
 /// it would look like a lost cache, and the next reply would be judged against it.
+/// Kimi Code's calls outside a turn are treated the same way.
 const OPENCODE_SQL: SessionSql = session_sql!(opencode, step_row);
 const PAYER_SQL: SessionSql = session_sql!(payer, step_row);
 const ATTEMPT_SQL: SessionSql = session_sql!(attempt, attempt_row);
@@ -830,14 +833,14 @@ fn session_sql(harness: &str) -> &'static SessionSql {
     #[cfg(test)]
     if tests::LEDGER_WALK.with(std::cell::Cell::get) {
         return match harness {
-            OPENCODE => &tests::OPENCODE_WALK_SQL,
+            OPENCODE | KIMI => &tests::OPENCODE_WALK_SQL,
             ANTIGRAVITY => &tests::PAYER_WALK_SQL,
             MODEL_RUNNER => &tests::ATTEMPT_WALK_SQL,
             _ => &tests::PRODUCER_WALK_SQL,
         };
     }
     match harness {
-        OPENCODE => &OPENCODE_SQL,
+        OPENCODE | KIMI => &OPENCODE_SQL,
         ANTIGRAVITY => &PAYER_SQL,
         MODEL_RUNNER => &ATTEMPT_SQL,
         _ => &PRODUCER_SQL,

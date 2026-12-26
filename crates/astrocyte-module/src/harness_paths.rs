@@ -486,6 +486,17 @@ pub(crate) fn kimi(env: &impl EnvSource) -> Result<PathBuf, PathsError> {
     Ok(share.join("sessions"))
 }
 
+// Kimi Code, the successor of Kimi CLI, keeps its sessions in `sessions` inside its
+// home, which is `KIMI_CODE_HOME` or `<home>/.kimi-code` on every OS. Source:
+// https://github.com/MoonshotAI/kimi-code at commit b097f5b.
+pub(crate) fn kimi_code(env: &impl EnvSource) -> Result<PathBuf, PathsError> {
+    let home = match env_absolute_path(env, "KIMI_CODE_HOME")? {
+        Some(path) => path,
+        None => with_env(env).home()?.join(".kimi-code"),
+    };
+    Ok(home.join("sessions"))
+}
+
 #[cfg(test)]
 #[derive(Default)]
 pub(crate) struct TestEnv(std::collections::BTreeMap<&'static str, std::ffi::OsString>);
@@ -565,6 +576,11 @@ mod tests {
     default_tests!(gemini_home_default, gemini, [".gemini", "tmp"]);
     default_tests!(omp_home_default, omp, [".omp", "agent", "sessions"]);
     default_tests!(kimi_home_default, kimi, [".kimi", "sessions"]);
+    default_tests!(
+        kimi_code_home_default,
+        kimi_code,
+        [".kimi-code", "sessions"]
+    );
     #[cfg(not(windows))]
     default_tests!(
         goose_home_default,
@@ -587,6 +603,11 @@ mod tests {
     windows_default_tests!(gemini_windows_default, gemini, [".gemini", "tmp"]);
     windows_default_tests!(omp_windows_default, omp, [".omp", "agent", "sessions"]);
     windows_default_tests!(kimi_windows_default, kimi, [".kimi", "sessions"]);
+    windows_default_tests!(
+        kimi_code_windows_default,
+        kimi_code,
+        [".kimi-code", "sessions"]
+    );
 
     #[cfg(windows)]
     #[test]
@@ -665,6 +686,12 @@ mod tests {
         kimi_override_is_absolute,
         kimi,
         "KIMI_SHARE_DIR",
+        ["sessions"]
+    );
+    override_tests!(
+        kimi_code_override_is_absolute,
+        kimi_code,
+        "KIMI_CODE_HOME",
         ["sessions"]
     );
 
@@ -917,7 +944,7 @@ mod tests {
     #[test]
     fn empty_overrides_fall_back_and_missing_homes_refuse() {
         type Resolver = fn(&TestEnv) -> Result<PathBuf, PathsError>;
-        let resolvers: [(Resolver, &[&'static str]); 8] = [
+        let resolvers: [(Resolver, &[&'static str]); 9] = [
             (opencode, &["OPENCODE_DB"]),
             (pi, &["PI_CODING_AGENT_SESSION_DIR", "PI_CODING_AGENT_DIR"]),
             (claude_code, &["CLAUDE_CONFIG_DIR"]),
@@ -926,6 +953,7 @@ mod tests {
             (goose, &["GOOSE_PATH_ROOT"]),
             (omp, &[]),
             (kimi, &["KIMI_SHARE_DIR"]),
+            (kimi_code, &["KIMI_CODE_HOME"]),
         ];
         let root = absolute_root();
         for (resolve, variables) in resolvers {

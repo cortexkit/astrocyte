@@ -1,8 +1,15 @@
-//! Kimi CLI's on-disk session producer and ledger ingest mapping.
+//! The on-disk session producer and ledger ingest mapping of Kimi CLI and of its
+//! successor, Kimi Code. Both are one source with one producer, `kimi`.
 //!
-//! Reads every `wire.jsonl` below `~/.kimi/sessions/` (one per session, at
-//! `<GROUP>/<SESSION_UUID>/wire.jsonl`). Each `StatusUpdate` is one
-//! response; the reader is `astrocyte_readers::sessions::kimi`.
+//! Reads every `wire.jsonl` below two folders:
+//! - Kimi CLI's `~/.kimi/sessions/`, one file per session at
+//!   `<GROUP>/<SESSION_UUID>/wire.jsonl`. Each `StatusUpdate` is one response; the
+//!   reader is `astrocyte_readers::sessions::kimi`.
+//! - Kimi Code's `~/.kimi-code/sessions/`, one file per agent at
+//!   `<PROJECT>/<SESSION>/agents/<AGENT>/wire.jsonl`. Each `usage.record` is one
+//!   model request; the reader is `astrocyte_readers::sessions::kimi_code`.
+//!
+//! The folders above a file say which layout it has.
 
 use super::forked_copies::CopyRule;
 use super::harness_drain::DrainMode;
@@ -14,7 +21,6 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 #[cfg(any(test, feature = "test-support"))]
 use std::path::Path;
-#[cfg(any(test, feature = "test-support"))]
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 
@@ -25,23 +31,85 @@ use astrocyte_core::ingest::EventRecordRequest;
 use astrocyte_readers::sessions::kimi::{
     try_parse_kimi_wire_resumable, KimiCall, KimiParseCounts, KimiResumePoint,
 };
+use astrocyte_readers::sessions::kimi_code::{
+    is_kimi_code_wire, try_parse_kimi_code_wire_resumable, KimiCodeCall, KimiCodeParseCounts,
+    KimiCodeRecord, KimiCodeResumePoint,
+};
 
+use super::thalamus_payer_join::PAYER_WAIT_MS;
+use crate::harness_paths::OtherFolders;
 use crate::refresher::harness_drain::read_batches::ReadPass;
 use crate::refresher::harness_drain::{
-    derived_measurement, drain_jsonl, health_reason, verbatim_measurement, HarnessSource,
-    JsonlDrainOutcome, JsonlRead, ResumeCache, SourceRoot as KimiRoot,
+    derived_measurement, drain_jsonl, health_reason, measurement, unlisted_reason,
+    verbatim_measurement, DrainHealth, HarnessSource, JsonlDrainOutcome, JsonlRead, LastingProblem,
+    ResumeCache, SourceRoot as KimiRoot,
 };
 use crate::refresher::SourceDrainError;
 use crate::state::SharedState;
 
 pub(crate) const KIMI_SOURCE_KEY: &str = "kimi";
 
-pub(crate) type KimiDrainOutcome = JsonlDrainOutcome<KimiParseCounts>;
+pub(crate) type KimiDrainOutcome = JsonlDrainOutcome<KimiCounts>;
 
-/// A process-local incremental view over Kimi CLI's `wire.jsonl` files.
+/// The parse counts of the two layouts.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct KimiCounts {
+    pub(crate) cli: KimiParseCounts,
+    pub(crate) code: KimiCodeParseCounts,
+}
+
+impl KimiCounts {
+    fn add(&mut self, other: &Self) {
+        self.cli.add(&other.cli);
+        self.code.add(&other.code);
+    }
+
+    fn skipped_lines(&self) -> u64 {
+        self.cli.skipped_lines + self.code.skipped_lines
+    }
+}
+
+/// Where the last read of a file of either layout stopped.
+#[derive(Debug)]
+enum KimiPoint {
+    Cli(KimiResumePoint),
+    Code(KimiCodeResumePoint),
+}
+
+impl KimiPoint {
+    fn offset(&self) -> u64 {
+        match self {
+            Self::Cli(point) => point.offset(),
+            Self::Code(point) => point.offset(),
+        }
+    }
+}
+
+/// What one line of a file of either layout reports.
+enum KimiLine {
+    Cli(KimiCall),
+    Code(KimiCodeRecord),
+}
+
+impl KimiLine {
+    fn reference(&self) -> &str {
+        match self {
+            Self::Cli(call) => &call.message_id,
+            Self::Code(record) => &record.reference,
+        }
+    }
+}
+
+/// A process-local incremental view over the `wire.jsonl` files of Kimi CLI and
+/// Kimi Code.
 pub(crate) struct KimiSource {
+    /// Kimi CLI's sessions.
     root: KimiRoot,
-    cache: Mutex<ResumeCache<KimiResumePoint>>,
+    /// Kimi Code's sessions; `None` in fixtures of one folder, and when a path
+    /// can't be resolved.
+    code: Option<PathBuf>,
+    unlisted: LastingProblem,
+    cache: Mutex<ResumeCache<KimiPoint>>,
     pub(crate) pass: ReadPass<KimiDrainOutcome>,
 }
 
@@ -58,12 +126,18 @@ impl KimiSource {
     }
 
     pub(crate) fn from_env(env: &impl cortexkit_paths::EnvSource) -> Self {
-        let root = match crate::harness_paths::kimi(env) {
-            Ok(path) => KimiRoot::Path(path),
-            Err(error) => KimiRoot::Unresolved(error.to_string()),
+        let paths = (
+            crate::harness_paths::kimi(env),
+            crate::harness_paths::kimi_code(env),
+        );
+        let (root, code) = match paths {
+            (Ok(cli), Ok(code)) => (KimiRoot::Path(cli), Some(code)),
+            (Err(error), _) | (_, Err(error)) => (KimiRoot::Unresolved(error.to_string()), None),
         };
         Self {
             root,
+            code,
+            unlisted: LastingProblem::default(),
             cache: Mutex::new(ResumeCache::default()),
             pass: ReadPass::default(),
         }
@@ -78,24 +152,29 @@ impl KimiSource {
                 KimiRoot::Path(PathBuf::from(home).join(".kimi").join("sessions"))
             }
             Some(home) => KimiRoot::Unresolved(format!(
-                "HOME is relative ({home:?}); refusing to resolve the Kimi CLI sessions root"
+                "HOME is relative ({home:?}); refusing to resolve the Kimi sessions root"
             )),
             None => KimiRoot::Unresolved(
-                "HOME is unset; cannot resolve the Kimi CLI sessions root".to_string(),
+                "HOME is unset; cannot resolve the Kimi sessions root".to_string(),
             ),
         };
         Self {
             root,
+            code: None,
+            unlisted: LastingProblem::default(),
             cache: Mutex::new(ResumeCache::default()),
             pass: ReadPass::default(),
         }
     }
 
-    /// A source over `sessions_root` (the directory holding session groups).
+    /// A source over `sessions_root` (the directory holding session groups, or the
+    /// project folders of Kimi Code).
     #[cfg(test)]
     pub(crate) fn at(sessions_root: impl Into<PathBuf>) -> Self {
         Self {
             root: KimiRoot::Path(sessions_root.into()),
+            code: None,
+            unlisted: LastingProblem::default(),
             cache: Mutex::new(ResumeCache::default()),
             pass: ReadPass::default(),
         }
@@ -119,38 +198,94 @@ impl KimiSource {
         stop: &AtomicBool,
         mode: DrainMode,
     ) -> Result<KimiDrainOutcome, SourceDrainError> {
-        drain_jsonl(
+        let others = OtherFolders {
+            folders: self.code.iter().cloned().collect(),
+            unlisted: Vec::new(),
+        };
+        let wait_for_project = recorded_at_ms
+            .saturating_sub(PAYER_WAIT_MS)
+            .saturating_add(1)..=recorded_at_ms;
+        let outcome = drain_jsonl(
             state,
             KIMI_SOURCE_KEY,
-            "Kimi CLI",
+            "Kimi",
             &self.root,
-            crate::harness_paths::OtherFolders::default(),
+            others,
             &self.cache,
             &self.pass,
             recorded_at_ms,
             stop,
             &|path| path.file_name().is_some_and(|name| name == "wire.jsonl"),
             |path, previous, check, part| {
+                if is_kimi_code_wire(path) {
+                    let previous = match previous {
+                        Some(KimiPoint::Code(point)) => Some(point),
+                        _ => None,
+                    };
+                    let parse = try_parse_kimi_code_wire_resumable(
+                        path,
+                        previous,
+                        check,
+                        stop,
+                        part,
+                        &wait_for_project,
+                    )?;
+                    return Ok(JsonlRead {
+                        resumed: parse.resumed,
+                        hashed_bytes: parse.hashed_bytes,
+                        counts: KimiCounts {
+                            code: parse.counts,
+                            ..KimiCounts::default()
+                        },
+                        calls: parse.records.into_iter().map(KimiLine::Code).collect(),
+                        resume: Some(KimiPoint::Code(parse.resume)),
+                        more: parse.more,
+                    });
+                }
+                let previous = match previous {
+                    Some(KimiPoint::Cli(point)) => Some(point),
+                    _ => None,
+                };
                 let parse = try_parse_kimi_wire_resumable(path, previous, check, stop, part)?;
                 Ok(JsonlRead {
                     resumed: parse.resumed,
                     hashed_bytes: parse.hashed_bytes,
-                    counts: parse.counts,
-                    calls: parse.calls,
-                    resume: parse.resume,
+                    counts: KimiCounts {
+                        cli: parse.counts,
+                        ..KimiCounts::default()
+                    },
+                    calls: parse.calls.into_iter().map(KimiLine::Cli).collect(),
+                    resume: parse.resume.map(KimiPoint::Cli),
                     more: parse.more,
                 })
             },
-            |call| call.message_id.as_str(),
-            map_call,
+            KimiLine::reference,
+            map_line,
             |total, counts| {
                 total.add(counts);
-                counts.skipped_lines
+                counts.skipped_lines()
             },
-            astrocyte_readers::sessions::kimi::KimiResumePoint::offset,
+            KimiPoint::offset,
             Some(CopyRule::MessageId),
             mode,
-        )
+        )?;
+        let empty = outcome.counts.code.empty_usage_records;
+        if empty > 0 {
+            tracing::info!(
+                target: "drain",
+                source = KIMI_SOURCE_KEY,
+                empty,
+                "skipped Kimi Code requests that failed without using a token"
+            );
+        }
+        if mode.is_full() {
+            self.unlisted.note(
+                KIMI_SOURCE_KEY,
+                unlisted_reason(&outcome.unlisted),
+                "some of Kimi Code's session folders can't be listed",
+            );
+        }
+        Ok(outcome)
     }
 }
 
@@ -179,15 +314,99 @@ impl HarnessSource for KimiSource {
         recorded_at_ms: i64,
         stop: &AtomicBool,
     ) -> Result<Option<String>, SourceDrainError> {
-        let outcome = self.drain(state, recorded_at_ms, stop)?;
-        Ok(outcome.read_errors.into_iter().next().or_else(|| {
-            health_reason(
-                "Kimi CLI",
-                outcome.quarantined_redeliveries,
-                outcome.counts.usage_not_ingested() + outcome.calls_set_aside,
-            )
-        }))
+        self.drain_health_report(state, recorded_at_ms, stop)
+            .map(DrainHealth::into_reason)
     }
+
+    fn drain_health_report(
+        &self,
+        state: &SharedState,
+        recorded_at_ms: i64,
+        stop: &AtomicBool,
+    ) -> Result<DrainHealth, SourceDrainError> {
+        let outcome = self.drain(state, recorded_at_ms, stop)?;
+        Ok(DrainHealth {
+            // The drain itself logged these, once.
+            reported: unlisted_reason(&outcome.unlisted),
+            unreported: outcome.read_errors.into_iter().next().or_else(|| {
+                health_reason(
+                    "Kimi",
+                    outcome.quarantined_redeliveries,
+                    outcome.counts.cli.usage_not_ingested() + outcome.calls_set_aside,
+                )
+            }),
+        })
+    }
+}
+
+fn map_line(line: KimiLine) -> Result<EventRecordRequest, String> {
+    match line {
+        KimiLine::Cli(call) => map_call(call),
+        KimiLine::Code(record) => map_code_call(record.reference, record.call?),
+    }
+}
+
+/// A Kimi Code call. Its reference is unique only within the session, which is
+/// therefore its lineage.
+fn map_code_call(reference: String, call: KimiCodeCall) -> Result<EventRecordRequest, String> {
+    let usage = call.usage;
+    let mut measurements = vec![
+        measurement("input", "usage.inputOther", Some(usage.input))?,
+        measurement(
+            "cache_write",
+            "usage.inputCacheCreation",
+            Some(usage.cache_write),
+        )?,
+        // No reasoning count is reported; any reasoning is inside the output.
+        measurement("output", "usage.output", Some(usage.output))?,
+    ];
+    measurements.extend(verbatim_measurement(
+        "cache_read",
+        "usage.inputCacheRead",
+        usage.cache_read,
+    )?);
+    let estimated_measurements = measurements
+        .iter()
+        .filter(|_| usage.estimated)
+        .map(|measurement| (measurement.role.clone(), measurement.unit.clone()))
+        .collect();
+    Ok(EventRecordRequest {
+        producer: KIMI_SOURCE_KEY.to_string(),
+        producer_lineage: Some(call.session_id.clone()),
+        producer_ref: reference,
+        prior_event_ref: None,
+        harness: None,
+        project_root: call.project_root,
+        session: Some(call.session_id),
+        run_ref: None,
+        flow_ref: None,
+        runner: None,
+        work_class: None,
+        occurred_at_ms: Some(call.occurred_at_ms),
+        emitted_at_ms: None,
+        terminal_status: None,
+        attempt_ordinal: None,
+        vendor_request_id: None,
+        provider: call.provider,
+        model: call.model,
+        account_ref: None,
+        auth_selection: None,
+        resolved_credential: None,
+        budget_request_id: None,
+        owner: None,
+        charge_basis_mapping_version: None,
+        charge_basis_overrides: None,
+        // The line names a login at most, not whether a plan or a key paid.
+        charge_basis: ChargeBasis::Unknown,
+        measurements,
+        step_detail: astrocyte_core::ingest::StepDetail {
+            // The line has no message id. `CopyRule::MessageId` therefore compares
+            // the counts of these calls.
+            message_id: None,
+            estimated_measurements,
+            ..Default::default()
+        },
+    })
 }
 
 fn map_call(call: KimiCall) -> Result<EventRecordRequest, String> {
@@ -260,6 +479,10 @@ fn map_call(call: KimiCall) -> Result<EventRecordRequest, String> {
         },
     })
 }
+
+#[cfg(test)]
+#[path = "kimi_code_source_tests.rs"]
+mod kimi_code_tests;
 
 // Test fixtures use fixed prefix windows, small line counts and nonnegative ledger totals.
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -579,7 +802,7 @@ mod tests {
         drain(&source, &state, 2);
         append(&path, &status("chatcmpl-c", [1, 2, 3, 0]));
         let grown = drain(&source, &state, 3);
-        assert_eq!((grown.files_resumed, grown.counts.lines), (1, 1));
+        assert_eq!((grown.files_resumed, grown.counts.cli.lines), (1, 1));
         assert_eq!(grown.rows_recorded, 1);
         assert_eq!(count(&state, "SELECT COUNT(*) FROM usage_event"), 3);
     }
@@ -653,7 +876,7 @@ mod tests {
             .drain(&state, 1, &NEVER_STOP)
             .unwrap_err()
             .to_string();
-        assert!(error.contains("read Kimi CLI sessions root"), "{error}");
+        assert!(error.contains("read Kimi sessions root"), "{error}");
         let cold: (i64, Option<i64>, i64) = state
             .with_conn(|conn| {
                 conn.query_row(
@@ -784,7 +1007,7 @@ mod tests {
             cache_read: ledger_role("cache_read"),
             cache_creation: ledger_role("cache_write"),
             output: ledger_role("output"),
-            unparseable_lines: outcome.counts.skipped_lines,
+            unparseable_lines: outcome.counts.cli.skipped_lines,
         };
         eprintln!("files: {}", files.len());
         eprintln!("raw: {raw:?}");
