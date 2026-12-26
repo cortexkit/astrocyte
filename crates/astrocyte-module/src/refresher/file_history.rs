@@ -231,3 +231,52 @@ fn write(tx: &Transaction<'_>, source: &str, updates: &Updates) -> Result<(), St
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A folder that can't be listed says nothing about its files, so their
+    /// marks stay. A folder beside it whose name only begins the same is another.
+    #[test]
+    fn read_history_once_files_of_an_unlisted_folder_keep_their_marks() {
+        let state = crate::state::test_state();
+        let folder = PathBuf::from("chats/work");
+        let names = ["chats/work/a", "chats/works/b", "chats/c"].map(PathBuf::from);
+        let mark = |path: &Path| {
+            let stamp = Fingerprint {
+                size_bytes: 1,
+                modified_ns: 1,
+                identity: "1".into(),
+            };
+            (key(path).to_vec(), Some((stamp, 1)))
+        };
+        state
+            .ordered_write(|tx| {
+                write(tx, "omp", &names.iter().map(|name| mark(name)).collect())?;
+                Ok(((), true))
+            })
+            .unwrap();
+        let mut history = FileHistory::default();
+        let unlisted = [Unlisted {
+            folder,
+            reason: "permission denied".into(),
+        }];
+        let stop = AtomicBool::new(false);
+        history
+            .retain_unread(&state, "omp", 1, 0, &mut vec![], &unlisted, &stop)
+            .unwrap();
+        history.flush(&state, "omp").unwrap();
+        let kept = state
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT group_concat(CAST(path AS TEXT)) FROM harness_file",
+                    [],
+                    |row| row.get::<_, String>(0),
+                )
+                .map_err(|error| error.to_string())
+            })
+            .unwrap();
+        assert_eq!(kept, "chats/work/a");
+    }
+}

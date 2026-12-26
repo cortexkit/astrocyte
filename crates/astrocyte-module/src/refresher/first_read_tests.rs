@@ -43,6 +43,7 @@ struct Paged {
     fails_from: usize,
     stops_in: Option<usize>,
     calls: AtomicUsize,
+    flushes: AtomicUsize,
 }
 
 impl Paged {
@@ -57,11 +58,17 @@ impl Paged {
             fails_from: usize::MAX,
             stops_in: None,
             calls: AtomicUsize::new(0),
+            flushes: AtomicUsize::new(0),
         }
     }
 }
 
 impl HarnessSource for Paged {
+    fn flush_history(&self, _: &SharedState) -> Result<(), String> {
+        self.flushes.fetch_add(1, Ordering::SeqCst);
+        Err("a source that can't save doesn't keep the next one from it".into())
+    }
+
     fn source_key(&self) -> &'static str {
         self.key
     }
@@ -237,6 +244,10 @@ fn a_stop_during_a_piece_ends_the_loop_and_leaves_health_alone() {
     assert_eq!(order, ["gemini", "goose", "gemini"]);
     assert!(clock.ms() < 30 * SECOND, "the stop came in a piece");
     assert_eq!(state.producer_degraded_reason("gemini"), None);
+    for source in [&source, &other] {
+        let saved = source.flushes.load(Ordering::SeqCst);
+        assert_eq!(saved, 1, "{} saves its place at the end", source.key);
+    }
 }
 
 #[test]

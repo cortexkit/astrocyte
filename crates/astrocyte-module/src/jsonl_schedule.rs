@@ -437,6 +437,18 @@ mod tests {
     }
 
     impl Reader {
+        fn flush(&self, state: &SharedState) {
+            let source: &dyn HarnessSource = match self {
+                Self::Pi(source) => &**source,
+                Self::Claude(source) => source,
+                Self::Codex(source) => source,
+                Self::Omp(source) => source,
+                Self::Kimi(source) => source,
+                Self::Gemini(source) => source,
+            };
+            source.flush_history(state).unwrap();
+        }
+
         fn restart(&self, root: &Path) -> Self {
             match self {
                 Self::Pi(_) => Self::Pi(Box::new(PiSource::at(root.join("pi")))),
@@ -645,6 +657,22 @@ mod tests {
                 "{key}"
             );
             assert_eq!(count(&state, "usage_event"), 2, "{key}");
+
+            // The mark of an older version says nothing about what this one reads.
+            state
+                .with_conn(|conn| {
+                    conn.execute("UPDATE harness_file SET reader_version=0", [])
+                        .map_err(|error| error.to_string())
+                })
+                .unwrap();
+            for opens in [true, false] {
+                let updated = reader.restart(temp.path());
+                astrocyte_readers::read_io::reset_counts();
+                assert_eq!(updated.drain(&state, at + 3, &stop).unwrap().recorded, 0);
+                let opened = astrocyte_readers::read_io::counts().file_opens > 0;
+                assert_eq!(opened, opens, "{key}");
+                updated.flush(&state);
+            }
         }
     }
 
