@@ -19,6 +19,10 @@ pub struct MediaFacts {
     pub failure: Option<Value>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub incomplete: bool,
+    /// Only failed or cancelled jobs can gain an incomplete flag on replay.
+    /// Earlier readers kept the work ID but not whether it named a job.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job: Option<bool>,
 }
 
 /// Media facts compared on every redelivery. Caller evidence lives outside the
@@ -27,6 +31,29 @@ pub struct MediaFacts {
 pub struct MediaEvidence {
     pub facts: MediaFacts,
     pub caller: Option<UsageCaller>,
+}
+
+/// Voice and Media omits a job's incomplete flag for older readers. Normalize
+/// only the comparison copy, and return whether the replay supplies new evidence.
+/// The caller may append that evidence only after every other field agrees.
+pub(crate) fn compare_job_flag(
+    stored: Option<&mut MediaEvidence>,
+    incoming: Option<&MediaEvidence>,
+) -> bool {
+    let (Some(stored), Some(incoming)) = (stored, incoming) else {
+        return false;
+    };
+    let old = &mut stored.facts;
+    let new = &incoming.facts;
+    if old.job.is_none() {
+        old.job = new.job;
+    }
+    if old.job != Some(true) || new.job != Some(true) {
+        return false;
+    }
+    let learned = !old.incomplete && new.incomplete;
+    old.incomplete = new.incomplete;
+    learned
 }
 
 pub fn charge_basis_sign_in_method(record: &UsageRecord) -> Option<&'static str> {
@@ -166,6 +193,11 @@ pub fn map_record(
                 selectors: record.selectors.clone(),
                 failure: record.failure.as_ref().map(|failure| json!(failure)),
                 incomplete: record.incomplete,
+                job: matches!(
+                    record.status,
+                    usage::UsageStatus::Failed | usage::UsageStatus::Cancelled
+                )
+                .then_some(record.job_id.is_some()),
             },
             // The wire check already bounds each string. Keep the exact IDs so
             // attribution and replay checks cannot confuse two truncated IDs.
@@ -347,6 +379,73 @@ mod tests {
         assert!(conn
             .execute("DELETE FROM usage_event WHERE event_id='old'", [])
             .is_err());
+    }
+
+    #[test]
+    fn media_incomplete_job_replay_keeps_true_only_for_the_same_job() {
+        use crate::report::{explain_charge, ChargeExplainRequest};
+
+        for (marked_first, legacy) in [(true, false), (false, false), (false, true)] {
+            let mut conn = crate::test_support::conn();
+            let tx = conn.transaction().unwrap();
+            let job = |marked: bool| {
+                let mut wire = json!({
+                    "record_id":"job-attempt", "principal":"p", "job_id":"j",
+                    "provider":"example", "model":"video", "charge_basis":"vendor",
+                    "auth_method":"api_key", "started_at_ms":1, "finished_at_ms":2,
+                    "status":"cancelled", "selectors":{}, "measurements":[{
+                        "role":"input_audio", "unit":"second", "quantity":"3",
+                        "measure":"billed", "source":"vendor_reply"
+                    }]
+                });
+                if marked {
+                    wire["incomplete"] = json!(true);
+                }
+                map_record(&record(wire)).unwrap().unwrap()
+            };
+            let (event, mut first) = job(marked_first);
+            if legacy {
+                first.facts.job = None;
+            }
+            let outcome = record_media_event_in_tx(&tx, &event, &first, 3).unwrap();
+            let explain = ChargeExplainRequest {
+                event_id: outcome.event_id,
+            };
+            let incomplete = || explain_charge(&tx, &explain).unwrap().event.incomplete;
+            assert_eq!(incomplete(), marked_first);
+            let (mut changed, next) = job(!marked_first);
+            changed.measurements[0].quantity_units = Some(4);
+            assert_eq!(
+                record_media_event_in_tx(&tx, &changed, &next, 4)
+                    .unwrap()
+                    .disposition,
+                RecordDisposition::QuarantinedRedelivery
+            );
+            assert_eq!(incomplete(), marked_first, "a conflict cannot add evidence");
+            for marked in [!marked_first, true, false] {
+                let (_, replay) = job(marked);
+                let already_known = incomplete();
+                let before = tx.total_changes();
+                assert_eq!(
+                    record_media_event_in_tx(&tx, &event, &replay, 5)
+                        .unwrap()
+                        .disposition,
+                    RecordDisposition::ExactRedelivery
+                );
+                assert!(incomplete());
+                assert_eq!(tx.total_changes() - before, u64::from(!already_known));
+            }
+            let counts: (i64,i64,i64) = tx.query_row(
+                "SELECT (SELECT count(*) FROM usage_event), (SELECT count(*) FROM measurement), (SELECT count(*) FROM media_job_incomplete)",
+                [], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?))).unwrap();
+            assert_eq!(counts, (1, 1, i64::from(!marked_first)));
+            if !marked_first {
+                for sql in ["DELETE FROM media_job_incomplete", "UPDATE media_job_incomplete SET event_key=event_key",
+                    "INSERT OR REPLACE INTO media_job_incomplete SELECT * FROM media_job_incomplete"] {
+                    assert!(tx.execute(sql, []).is_err(), "{sql}");
+                }
+            }
+        }
     }
 
     #[test]

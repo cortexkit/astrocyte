@@ -666,9 +666,11 @@ pub fn record_event_with_facts_in_tx(
     let stamps_budget =
         delivery == DeliveryPath::Pushed || media.is_some() || request.budget_request_id.is_some();
 
-    if let Some((stored_event_id, stored_event_key, stored_payload)) =
+    if let Some((stored_event_id, stored_event_key, mut stored_payload)) =
         load_event_payload(tx, request, media.is_some())?
     {
+        let learned_incomplete =
+            crate::media::compare_job_flag(stored_payload.media.as_mut(), media);
         if !stored_payload.restated_by(request, media) {
             let incoming_payload = canonical_incoming_payload(request, media)?;
             record_rejected_delivery_in_tx(
@@ -678,6 +680,14 @@ pub fn record_event_with_facts_in_tx(
                 recorded_at_ms,
             )?;
         } else if !stamps_budget || !budget_stamp::contradicts(tx, stored_event_key, request)? {
+            if learned_incomplete {
+                execute_cached(
+                    tx,
+                    "INSERT INTO media_job_incomplete(event_key) SELECT ?1
+                     WHERE NOT EXISTS (SELECT 1 FROM media_job_incomplete WHERE event_key=?1)",
+                    params![stored_event_key],
+                )?;
+            }
             // An exact re-read may give an event recorded before its reader
             // kept this detail the row it lacks. It never changes a row.
             if record_step_detail(tx, &stored_event_id, &request.step_detail)? {

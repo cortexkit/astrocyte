@@ -859,8 +859,11 @@ dropping a successful computer.
   A charge at a new model's
   [first price](data-model.md#the-first-price-of-a-new-model) names the time of that
   price in `catalog_entry.first_price_from_ms`, which is later than the call.
-  A Voice and Media call whose vendor did not deliver end-of-call totals shows
-  `event.incomplete: true`. That member is otherwise absent. Reported counts
+  A Voice and Media call without vendor end-of-call totals, or a failed or
+  cancelled job with known gaps in reported usage, shows `event.incomplete: true`.
+  The Tracker declares `media-usage-incomplete/v1` to receive the job flag.
+  Older readers could have acknowledged a job without it, so absence does not
+  prove that the vendor reported everything. Reported counts
   are priced as given and may understate the total; missing counts are not estimated.
   Each measurement supplies `role` and `unit`; its charges are
   identified by `pricing_generation` within that measurement. A measurement

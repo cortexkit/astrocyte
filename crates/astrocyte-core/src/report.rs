@@ -3061,7 +3061,8 @@ fn load_event(conn: &Connection, event_id: &str) -> Result<Option<UsageEvent>, R
         "SELECT event_id,producer,producer_lineage,producer_ref,prior_event_ref,harness,
                 project_root,session,run_ref,work_class,occurred_at_ms,emitted_at_ms,
                 recorded_at_ms,terminal_status,attempt_ordinal,vendor_request_id,provider,
-                model,account_ref,charge_basis,pricing_generation,currency,auth_selection,media_facts
+                model,account_ref,charge_basis,pricing_generation,currency,auth_selection,media_facts,
+                EXISTS(SELECT 1 FROM media_job_incomplete j WHERE j.event_key=usage_event.event_key)
          FROM usage_event WHERE event_id=?1",
         [event_id],
         |row| {
@@ -3086,7 +3087,8 @@ fn load_event(conn: &Connection, event_id: &str) -> Result<Option<UsageEvent>, R
                 emitted_at_ms: row.get(11)?,
                 recorded_at_ms: row.get(12)?,
                 terminal_status: row.get(13)?,
-                incomplete: media::read_facts(row, 23)?.is_some_and(|facts| facts.incomplete),
+                incomplete: media::read_facts(row, 23)?.is_some_and(|facts| facts.incomplete)
+                    || row.get::<_, bool>(24)?,
                 attempt_ordinal,
                 vendor_request_id: row.get(15)?,
                 provider: row.get(16)?,

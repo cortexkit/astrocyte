@@ -1693,6 +1693,7 @@ fn manifest(module_id: &str) -> ModuleManifest {
             provides: vec![
                 LOG_READ_WATERMARK_V1.to_string(),
                 "doctor/v1".to_string(),
+                "media-usage-incomplete/v1".to_string(),
                 cortexkit_role_budget::CONTRACT.to_string(),
                 cortexkit_role_budget::BUDGET_MEDIA_CAPABILITY.to_string(),
                 cortexkit_role_budget::BUDGET_CARD_WAIT_CAPABILITY.to_string(),
@@ -4127,6 +4128,7 @@ mod tests {
             json!([
                 "log-read-watermark/v1",
                 "doctor/v1",
+                "media-usage-incomplete/v1",
                 "budget/v1",
                 "budget-media/v1",
                 "budget-card-wait/v1",

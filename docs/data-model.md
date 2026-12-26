@@ -86,6 +86,7 @@ of one.
 | `desired_config` | The row records the committed desired-configuration generation. | one row |
 | `source_runtime` | Each row records a producer's cursor, lineage, last successful drain and whether anything is left to read. A full tick writes the rows of the sources that had nothing new in one transaction; `thalamus-payer` writes its own at once, because the transcripts read after it depend on it. For OpenCode the cursor is the last row read, and the lineage its message ID. | upsert |
 | `media_feed_cursor` | The row records colliculus's committed unsigned feed sequence, last seen feed id, skipped-local count and `pending_ack` flag for an identified feed. | upsert with each page or feed reset; clear the flag after acknowledgment |
+| `media_job_incomplete` | A failed or cancelled job that Voice and Media identified as incomplete only on redelivery (migration 110). | append-only; one row per event |
 | `media_entry_held` | Position in the current media feed of each entry that could not be read, as 20 digits, and since when. The acknowledgement stops before the oldest one for at most 30 days (migration 110). | insert with the page; delete when a later start reads the entry, when the acknowledgement passes it, or when the feed starts again |
 | `thalamus_payer_cursor` | The row records the payer store incarnation, committed sequence and the separate progress of the run-link backfill. | upsert with each mirror page |
 | `thalamus_payer_session` | Each row preserves the declared owner of a THALAMUS session. | insert once per harness and session |
@@ -1571,13 +1572,20 @@ and `allowance/usage.rs`.
 
 Migration 37 adds nullable `usage_event.media_facts`, a JSON object containing
 producer-stated `selectors` and optional `failure`. It also holds `incomplete: true`
-when a media call lacks vendor end-of-call totals; its absence means the record
-is complete. The measurements are priced as given. These facts are immutable and
+when a media call lacks vendor end-of-call totals or a failed or cancelled job
+may have cost more than the vendor reported. For failed or cancelled records,
+`job` distinguishes jobs from calls and streams; older records lack this field.
+The measurements are priced as given. These facts are immutable and
 participate in exact-redelivery comparison. The existing update guard keeps all
 its conditions; a companion guard rejects changes to the new member. Existing
 rows retain NULL and are not rewritten. Pricing copies the stored selectors into
 each measurement plan, removing `speed_mode` into the established mode path so
 `fast` selects `mode.fast` while `standard` and `default` select the base mode.
+
+Voice and Media omits a job's `incomplete` flag for older readers. If an otherwise
+identical replay supplies it later, `media_job_incomplete` records that fact without
+changing the event. An omitted flag never clears it. For voice calls, a changed
+flag is still a conflict.
 
 `media_feed_cursor` stores colliculus's committed `through_seq` and cumulative
 `skipped_local` count. Sequence numbers are decimal text to preserve the feed's

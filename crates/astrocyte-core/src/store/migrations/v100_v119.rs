@@ -396,6 +396,19 @@ CREATE TABLE ledger_computer (
 "#;
 
 pub(in crate::store) const V110: &str = r#"
+-- A job first read without the incomplete flag can supply it after an update.
+-- Never rewrite usage_event or any of its charges to attach that evidence.
+CREATE TABLE media_job_incomplete (
+    event_key INTEGER PRIMARY KEY REFERENCES usage_event(event_key)
+) STRICT;
+CREATE TRIGGER media_job_incomplete_no_update BEFORE UPDATE ON media_job_incomplete
+    BEGIN SELECT RAISE(ABORT,'media_job_incomplete is append-only'); END;
+CREATE TRIGGER media_job_incomplete_no_delete BEFORE DELETE ON media_job_incomplete
+    BEGIN SELECT RAISE(ABORT,'media_job_incomplete is append-only'); END;
+CREATE TRIGGER media_job_incomplete_insert_once BEFORE INSERT ON media_job_incomplete
+    WHEN EXISTS (SELECT 1 FROM media_job_incomplete WHERE event_key=NEW.event_key)
+    BEGIN SELECT RAISE(ABORT,'media_job_incomplete is append-only'); END;
+
 -- What the spend limits keep in memory for an hour with paid calls, saved so
 -- that a start reads only the hours that changed since. All of it is derived
 -- from the ledger: without a row, the hour's calls are read again.
