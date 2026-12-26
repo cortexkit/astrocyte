@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use astrocyte_core::{
     fact::{event_id, ChargeBasis},
-    ingest::EventRecordRequest,
+    ingest::{EventRecordRequest, PI_CACHE_WRITE},
 };
 use rusqlite::{params, OptionalExtension, Transaction};
 
@@ -12,6 +12,8 @@ use super::thalamus_payer_source::{
     count_coverage, mark_conflicts, payer_match, CacheSplitMatch, PayerMatch,
 };
 
+/// What the source of a measurement taken from a payer record starts with.
+pub(crate) const PAYER_SOURCE_PREFIX: &str = "thalamus-payer.";
 pub(crate) const PAYER_WAIT_MS: i64 = 600_000;
 pub(crate) const MAX_WAITING_CALLS: usize = 10_000;
 
@@ -426,6 +428,8 @@ fn event_recorded(tx: &Transaction<'_>, id: &str) -> Result<bool, String> {
     .map_err(|error| error.to_string())
 }
 
+/// Replace the transcript's cache write by the payer's two parts. Returns whether
+/// the two agree; if they don't, the transcript's counts stay.
 fn apply_cache_split(
     request: &mut EventRecordRequest,
     split: CacheSplitMatch,
@@ -435,27 +439,35 @@ fn apply_cache_split(
         CacheSplitMatch::Disagreement => return Ok(false),
         CacheSplitMatch::Agreed(split) => split,
     };
-    let mut writes = request
+    // The transcript must supply one exact total, or the two parts that Pi's
+    // reader takes from it. Unknown or fractional measurements and any other
+    // division cannot authorize replacing its cache-write facts.
+    let (mut total, mut short, mut long) = (None, None, None);
+    for write in request
         .measurements
         .iter()
-        .filter(|m| m.role == "cache_write");
-    let Some(total) = writes.next() else {
-        return Ok(false);
-    };
-    // The transcript must supply one exact total. Already split, unknown or
-    // fractional measurements cannot authorize replacing its cache-write facts.
-    if writes.next().is_some()
-        || total.unit != "token"
-        || total.kind != "billed"
-        || total.quantity_exponent != Some(0)
+        .filter(|m| m.role == "cache_write")
     {
-        return Ok(false);
+        let part = match write.unit.as_str() {
+            "token" => &mut total,
+            "token_cache_5m" if write.source == PI_CACHE_WRITE.five_minutes => &mut short,
+            "token_cache_1h" if write.source == PI_CACHE_WRITE.one_hour => &mut long,
+            _ => return Ok(false),
+        };
+        let quantity = write.quantity_units.and_then(|n| u64::try_from(n).ok());
+        if write.kind != "billed" || write.quantity_exponent != Some(0) || quantity.is_none() {
+            return Ok(false);
+        }
+        *part = quantity;
     }
-    let total = total.quantity_units.and_then(|n| u64::try_from(n).ok());
-    let sum = split
-        .cache_write_5m_tokens
-        .checked_add(split.cache_write_1h_tokens);
-    if sum.is_none() || sum != total {
+    let payer = (split.cache_write_5m_tokens, split.cache_write_1h_tokens);
+    let agrees = match (total, short, long) {
+        (Some(total), None, None) => payer.0.checked_add(payer.1) == Some(total),
+        // The reader leaves out a part of zero, and the payer states it.
+        (None, short, Some(long)) => (short.unwrap_or(0), long) == payer,
+        _ => false,
+    };
+    if !agrees {
         return Ok(false);
     }
     let measurements = [

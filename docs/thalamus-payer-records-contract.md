@@ -250,12 +250,14 @@ when the two counts sum exactly to that call's own reported cache-write total.
 It replaces the plain cache-write measurement with two billed measurements,
 using units `token_cache_5m` and `token_cache_1h`, integer quantities and exponent
 0, including a measurement for a zero part. The rule is arithmetic, regardless
-of provider. Other measurements and payer attribution are unchanged.
+of provider. Other measurements and payer attribution are unchanged. A Pi
+transcript can divide its total by lifetime itself. Then the split is used only
+when both parts are the same, not just their sum.
 
 If multiple otherwise matching payer rows report a split, all reported splits
 must agree before one can be used. A row with no split does not contradict a
-sibling's split. Disagreeing splits, a sum that differs from the transcript's
-total, or a transcript without a cache-write total keep the transcript's original
+sibling's split. Disagreeing splits, a sum or parts that differ from the
+transcript's, or a transcript without a cache-write total keep the transcript's original
 measurements and count the call once as `cache_split_mismatch`, exposed as
 `cache_split_mismatches` in THALAMUS payer coverage. They are not errors or
 set-aside records. With no split, the call is recorded exactly as before.

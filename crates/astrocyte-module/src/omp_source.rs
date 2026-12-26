@@ -25,7 +25,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Mutex;
 
 use astrocyte_core::fact::ChargeBasis;
-use astrocyte_core::ingest::EventRecordRequest;
+use astrocyte_core::ingest::{EventRecordRequest, OMP_CACHE_WRITE};
 use astrocyte_readers::sessions::omp::{
     try_parse_omp_file_resumable, OmpCall, OmpOutput, OmpParseCounts, OmpResumePoint,
 };
@@ -33,9 +33,9 @@ use astrocyte_readers::sessions::omp::{
 use crate::harness_paths::{OmpFolders, OtherFolders};
 use crate::refresher::harness_drain::read_batches::ReadPass;
 use crate::refresher::harness_drain::{
-    derived_measurement, drain_jsonl, health_reason, unlisted_reason, verbatim_measurement,
-    DrainHealth, HarnessSource, JsonlDrainOutcome, JsonlRead, LastingProblem, ResumeCache,
-    SourceRoot as OmpRoot,
+    cache_write_measurements, derived_measurement, drain_jsonl, health_reason, unlisted_reason,
+    verbatim_measurement, DrainHealth, HarnessSource, JsonlDrainOutcome, JsonlRead, LastingProblem,
+    ResumeCache, SourceRoot as OmpRoot,
 };
 use crate::refresher::SourceDrainError;
 use crate::state::SharedState;
@@ -255,10 +255,10 @@ fn map_call(call: OmpCall) -> Result<EventRecordRequest, String> {
         "usage.cacheRead",
         usage.cache_read,
     )?);
-    measurements.extend(verbatim_measurement(
-        "cache_write",
-        "usage.cacheWrite",
+    measurements.extend(cache_write_measurements(
+        &OMP_CACHE_WRITE,
         usage.cache_write,
+        usage.cache_write_1h,
     )?);
     measurements.extend(match usage.output {
         OmpOutput::Visible(visible) => {
@@ -460,6 +460,91 @@ mod tests {
                 assert_eq!(recorded(&state), [2, 64, 0]);
             }
         }
+    }
+
+    const WRITING: &str = r#"{"input":10,"output":2,"cacheRead":3,"cacheWrite":1000,"totalTokens":1015,"cttl":{"ephemeral1h":750}}"#;
+
+    /// The first header line and one call with `usage`.
+    fn one_call(usage: &str) -> String {
+        let text = session();
+        let header = text.lines().next().unwrap();
+        format!("{header}\n{}", assistant("a1", usage))
+    }
+
+    fn requests(path: &Path) -> Vec<EventRecordRequest> {
+        astrocyte_readers::sessions::omp::parse_omp_file_resumable(path, None, PrefixCheck::Full)
+            .calls
+            .into_iter()
+            .map(|call| map_call(call).unwrap())
+            .collect()
+    }
+
+    /// The part and the rest have different prices. A part that says nothing, or
+    /// can't be right, leaves the total as it is.
+    #[test]
+    fn omp_cache_writes_are_divided_by_how_long_they_live() {
+        let part = |unit: &str, quantity: i64, source: &str| {
+            (unit.to_string(), quantity, format!("usage.{source}"))
+        };
+        let whole = vec![part("token", 1000, "cacheWrite")];
+        for (cttl, expected) in [
+            (
+                r#"{"ephemeral1h":750}"#,
+                vec![
+                    part("token_cache_1h", 750, "cttl.ephemeral1h"),
+                    part("token_cache_5m", 250, "cacheWrite-cttl.ephemeral1h"),
+                ],
+            ),
+            (
+                r#"{"ephemeral1h":1000}"#,
+                vec![part("token_cache_1h", 1000, "cttl.ephemeral1h")],
+            ),
+            (r#"{"ephemeral1h":0}"#, whole.clone()),
+            (r#"{"ephemeral1h":1001}"#, whole.clone()),
+            (r#"{"ephemeral1h":"750"}"#, whole.clone()),
+            (r#"{}"#, whole.clone()),
+            ("7", whole),
+        ] {
+            let temp = TempDir::new().unwrap();
+            let usage = WRITING.replace(r#"{"ephemeral1h":750}"#, cttl);
+            write_file(temp.path(), FILE, &one_call(&usage));
+            let state = test_state();
+            drain(&OmpSource::at(temp.path()), &state, 1);
+            let writes = crate::refresher::harness_drain::cache_writes(&state);
+            assert_eq!(writes, expected, "{cttl}");
+        }
+    }
+
+    #[test]
+    fn omp_calls_recorded_with_an_undivided_cache_write_stay_the_same_calls() {
+        use crate::refresher::harness_drain::{
+            assert_recorded_calls_stay, with_undivided_cache_write,
+        };
+        let temp = TempDir::new().unwrap();
+        let path = write_file(temp.path(), FILE, &one_call(WRITING));
+        let earlier: Vec<_> = requests(&path)
+            .into_iter()
+            .map(with_undivided_cache_write)
+            .collect();
+        assert_recorded_calls_stay(&OmpSource::at(temp.path()), &earlier);
+    }
+
+    /// Without a response id a copy is recognised by its token counts, and the
+    /// recorded call can still have the cache write as one total.
+    #[test]
+    fn an_omp_copy_of_a_call_with_an_undivided_cache_write_is_skipped() {
+        use crate::refresher::harness_drain::{
+            assert_recorded_calls_stay, with_undivided_cache_write,
+        };
+        let temp = TempDir::new().unwrap();
+        let text = one_call(WRITING).replace(r#","responseId":"resp_a1""#, "");
+        let path = write_file(temp.path(), FILE, &text);
+        let earlier: Vec<_> = requests(&path)
+            .into_iter()
+            .map(with_undivided_cache_write)
+            .collect();
+        write_file(temp.path(), FORK_FILE, &text.replace(SESSION, FORK));
+        assert_recorded_calls_stay(&OmpSource::at(temp.path()), &earlier);
     }
 
     /// Two sessions can hold real calls with one timestamp and equal counts.

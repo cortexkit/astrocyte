@@ -78,13 +78,39 @@ fn recorded_at_same_start(
     Ok(calls)
 }
 
-/// Whether both calls report the same token counts, and at least one count.
+/// One token count: role, unit, quantity and its power of ten.
+type Count = (String, String, Option<i64>, Option<i32>);
+
+/// `counts` with a cache write that is divided by lifetime as one plain total, or
+/// `None` if there is none.
+fn with_whole_cache_write(counts: &BTreeSet<Count>) -> Option<BTreeSet<Count>> {
+    let mut total: Option<i64> = None;
+    let mut whole = BTreeSet::new();
+    for count in counts {
+        match count {
+            (role, unit, Some(units), Some(0))
+                if role == "cache_write"
+                    && matches!(unit.as_str(), "token_cache_5m" | "token_cache_1h") =>
+            {
+                total = Some(total.unwrap_or(0).checked_add(*units)?);
+            }
+            _ => {
+                whole.insert(count.clone());
+            }
+        }
+    }
+    whole.insert(("cache_write".into(), "token".into(), Some(total?), Some(0)));
+    Some(whole)
+}
+
+/// Whether both calls report the same token counts, and at least one count. An
+/// earlier version of Oh My Pi's reader recorded a cache write as one total that
+/// is divided by lifetime now, so the two are the same count.
 fn same_token_counts(
     tx: &Transaction<'_>,
     recorded: &RecordedCall,
     request: &EventRecordRequest,
 ) -> Result<bool, String> {
-    type Count = (String, String, Option<i64>, Option<i32>);
     if request
         .measurements
         .iter()
@@ -114,7 +140,10 @@ fn same_token_counts(
             )
         })
         .collect::<BTreeSet<_>>();
-    Ok(stored == incoming)
+    Ok(
+        stored == incoming
+            || with_whole_cache_write(&incoming).is_some_and(|whole| stored == whole),
+    )
 }
 
 /// Whether this exact call, not a copy of it, is already in the ledger.

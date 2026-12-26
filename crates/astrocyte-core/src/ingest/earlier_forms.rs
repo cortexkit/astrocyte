@@ -16,6 +16,28 @@ pub const CODEX_INPUT: &str = "input_tokens-cached_input_tokens";
 pub const CODEX_INPUT_BESIDE_WRITE: &str =
     "input_tokens-cached_input_tokens-cache_write_input_tokens";
 
+/// The sources of a cache write that a harness divides by how long it lives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CacheWriteParts {
+    /// The whole write, which is stored alone if it isn't divided.
+    pub total: &'static str,
+    /// The part that lives for an hour, as reported.
+    pub one_hour: &'static str,
+    /// The rest. The harness doesn't report it, so it is a difference.
+    pub five_minutes: &'static str,
+}
+
+pub const PI_CACHE_WRITE: CacheWriteParts = CacheWriteParts {
+    total: "usage.cacheWrite",
+    one_hour: "usage.cacheWrite1h",
+    five_minutes: "usage.cacheWrite-cacheWrite1h",
+};
+pub const OMP_CACHE_WRITE: CacheWriteParts = CacheWriteParts {
+    total: "usage.cacheWrite",
+    one_hour: "usage.cttl.ephemeral1h",
+    five_minutes: "usage.cacheWrite-cttl.ephemeral1h",
+};
+
 /// Whether `incoming` is the call recorded as `stored` in its present form. Both
 /// are sorted by role and unit.
 pub(super) fn restated(
@@ -30,6 +52,8 @@ pub(super) fn restated(
                     stored == *incoming || codex_input_beside_write(stored, incoming)
                 })
         }
+        "pi" => divided_cache_write(&PI_CACHE_WRITE, stored, incoming),
+        "omp" => divided_cache_write(&OMP_CACHE_WRITE, stored, incoming),
         _ => false,
     }
 }
@@ -50,4 +74,45 @@ fn codex_input_beside_write(stored: &MeasurementInput, incoming: &MeasurementInp
             (stored.source == format!("{block}.{CODEX_INPUT}:underivable") && (known || conflicted))
                 || (stored.source == format!("{block}.{CODEX_INPUT}:conflicted") && conflicted)
         })
+}
+
+/// The readers of Pi and Oh My Pi stored a cache write as one plain total before
+/// they read how much of it lives for an hour.
+fn divided_cache_write(
+    sources: &CacheWriteParts,
+    stored: &[MeasurementInput],
+    incoming: &[&MeasurementInput],
+) -> bool {
+    let is_write = |measurement: &MeasurementInput| measurement.role == "cache_write";
+    let mut totals = stored.iter().filter(|stored| is_write(stored));
+    let (Some(total), None) = (totals.next(), totals.next()) else {
+        return false;
+    };
+    if total.unit != "token" || total.source != sources.total || total.quantity_exponent != Some(0)
+    {
+        return false;
+    }
+    let mut sum = Some(0_i64);
+    let mut has_one_hour = false;
+    for part in incoming.iter().filter(|incoming| is_write(incoming)) {
+        let source = match part.unit.as_str() {
+            "token_cache_1h" => sources.one_hour,
+            "token_cache_5m" => sources.five_minutes,
+            _ => return false,
+        };
+        if part.source != source || part.kind != total.kind || part.quantity_exponent != Some(0) {
+            return false;
+        }
+        has_one_hour |= part.unit == "token_cache_1h";
+        sum = sum
+            .zip(part.quantity_units)
+            .and_then(|(sum, units)| sum.checked_add(units));
+    }
+    has_one_hour
+        && sum.is_some()
+        && sum == total.quantity_units
+        && stored.iter().filter(|stored| !is_write(stored)).eq(incoming
+            .iter()
+            .copied()
+            .filter(|incoming| !is_write(incoming)))
 }

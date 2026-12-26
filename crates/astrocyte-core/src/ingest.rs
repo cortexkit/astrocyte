@@ -19,7 +19,9 @@ use crate::fact::{event_id, ChargeBasis};
 mod budget_stamp;
 mod earlier_forms;
 pub use budget_stamp::EventOwner;
-pub use earlier_forms::{CODEX_INPUT, CODEX_INPUT_BESIDE_WRITE};
+pub use earlier_forms::{
+    CacheWriteParts, CODEX_INPUT, CODEX_INPUT_BESIDE_WRITE, OMP_CACHE_WRITE, PI_CACHE_WRITE,
+};
 
 #[derive(Debug)]
 pub enum IngestError {

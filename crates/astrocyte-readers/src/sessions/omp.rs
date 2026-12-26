@@ -85,6 +85,31 @@ struct OmpUsage {
     cache_write: Option<u64>,
     total_tokens: Option<u64>,
     reasoning_tokens: Option<u64>,
+    #[serde(default, deserialize_with = "lenient_cache_lifetimes")]
+    cttl: Option<OmpCacheLifetimes>,
+}
+
+/// How long parts of `cacheWrite` live.
+#[derive(Debug, Clone, Copy, Deserialize)]
+struct OmpCacheLifetimes {
+    #[serde(
+        default,
+        rename = "ephemeral1h",
+        deserialize_with = "super::lenient::unsigned"
+    )]
+    one_hour: Option<u64>,
+}
+
+/// `None` for anything but an object, so that a malformed `cttl` doesn't make the
+/// whole record unreadable.
+fn lenient_cache_lifetimes<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<OmpCacheLifetimes>, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(value
+        .is_object()
+        .then(|| OmpCacheLifetimes::deserialize(value).ok())
+        .flatten())
 }
 
 /// Visible output of one call, and how it was obtained.
@@ -108,6 +133,9 @@ pub struct OmpCallUsage {
     pub input: DerivedRole,
     pub cache_read: Option<u64>,
     pub cache_write: Option<u64>,
+    /// `cttl.ephemeral1h` as reported: the part of `cacheWrite` that lives for an
+    /// hour.
+    pub cache_write_1h: Option<u64>,
     pub output: OmpOutput,
     /// `reasoningTokens` verbatim.
     pub reasoning: Option<u64>,
@@ -149,6 +177,7 @@ impl OmpCallUsage {
             input: DerivedRole::verbatim(usage.input).unless(cache_write_unmeasured),
             cache_read: usage.cache_read,
             cache_write: usage.cache_write,
+            cache_write_1h: usage.cttl.and_then(|parts| parts.one_hour),
             output,
             reasoning: usage.reasoning_tokens,
         }
@@ -543,6 +572,7 @@ mod tests {
                 input: DerivedRole::Measured(858),
                 cache_read: Some(28416),
                 cache_write: Some(0),
+                cache_write_1h: None,
                 output: OmpOutput::Visible(DerivedRole::Measured(38)),
                 reasoning: Some(30),
             }

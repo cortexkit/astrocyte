@@ -625,8 +625,11 @@ Each source resolves its store path by these rules, implemented in
   only after their calls commit, including calls delayed by payer waits.
   Copies count as recorded only when their token quantities agree; absent
   counts are distinct from zero. When payer facts split the cache-write count
-  by lifetime, the reader compares their sum with the transcript's total. A
-  disagreement is set aside by file and record and holds the folder's acknowledgement.
+  by lifetime, the reader compares their sum with the transcript's total. The
+  payer's split is also the one recorded if the transcript divides the write
+  itself and both agree. Tests: `hosted_pi_calls_keep_the_payers_cache_split`,
+  `hosted_pi_calls_in_an_earlier_form_are_not_set_aside`. A
+  disagreement about a copy's counts is set aside by file and record and holds the folder's acknowledgement.
 - For a Pi or Claude Code folder received in a move, `imported_through_bytes`
   marks the first billable byte offset: lines starting before it count as read
   for acknowledgement but do not produce calls or steps. The reader accepts a
@@ -1180,11 +1183,11 @@ names the harness field it came from, and `kind` is `billed`. Test:
 | `claude-code` | `input_tokens` | `cache_read_input_tokens` | 5-minute and 1-hour writes as units `token_cache_5m` and `token_cache_1h`; unsplit `cache_creation_input_tokens` as `token` | `output_tokens` | not reported |
 | `codex` | `input_tokens - cached_input_tokens - cache_write_input_tokens`; an absent write takes nothing out | `cached_input_tokens` | `cache_write_input_tokens` | `output_tokens - reasoning_output_tokens` | `reasoning_output_tokens` |
 | `opencode` | `input` | `cacheRead` | `cacheWrite` | `output` (excludes reasoning) | `reasoning` |
-| `pi` | `input` | `cacheRead` | `cacheWrite` | `output - reasoning`; a record with reasoning above output is set aside | `reasoning` |
+| `pi` | `input` | `cacheRead` | `cacheWrite`; with a `cacheWrite1h` above zero and at most as large, that part as `token_cache_1h` and the rest as `token_cache_5m` | `output - reasoning`; a record with reasoning above output is set aside | `reasoning` |
 | `gemini` | `input - cached`; underivable beside non-zero tool tokens or when the parts do not sum to `total` | `cached` | not reported | `output`; underivable when the parts do not sum | `thoughts` |
 | `goose`, a request | `input_tokens - cache_read_tokens - cache_write_tokens`; an absent cache counter takes nothing out | `cache_read_tokens` | `cache_write_tokens` | `output_tokens` | not reported |
 | `goose`, a chat's total | `accumulated_input_tokens`; underivable beside a non-zero cache counter | `accumulated_cache_read_tokens` | `accumulated_cache_write_tokens` | `accumulated_output_tokens` | not reported |
-| `omp` | `input`; underivable beside a non-zero `cacheWrite` the total does not place | `cacheRead` | `cacheWrite` | `output - reasoningTokens`, or gross `output` when `reasoningTokens` is absent | `reasoningTokens` |
+| `omp` | `input`; underivable beside a non-zero `cacheWrite` the total does not place | `cacheRead` | `cacheWrite`; divided like Pi's by `cttl.ephemeral1h` | `output - reasoningTokens`, or gross `output` when `reasoningTokens` is absent | `reasoningTokens` |
 | `kimi`, Kimi CLI | `input_other`; underivable beside a non-zero `input_cache_creation` | `input_cache_read` | `input_cache_creation` | `output`, including reasoning | not reported |
 | `kimi`, Kimi Code | `inputOther`, which its source says excludes both cache counts | `inputCacheRead` | `inputCacheCreation` | `output`, including reasoning | not reported |
 
@@ -1205,6 +1208,17 @@ call. Its rows stay as they are, and nothing is rejected.
 - Codex calls beside a cache write, whose `input` had no quantity and a source
   ending `:underivable`. Test:
   `codex_calls_recorded_without_their_input_stay_the_same_calls`.
+- Pi and Oh My Pi calls whose cache write is one plain total, although a part of
+  it lives for an hour. The two parts must add up to that total. A copy in a
+  forked session is recognised across the two forms as well. Tests:
+  `pi_calls_recorded_with_an_undivided_cache_write_stay_the_same_calls`,
+  `omp_calls_recorded_with_an_undivided_cache_write_stay_the_same_calls`,
+  `an_omp_copy_of_a_call_with_an_undivided_cache_write_is_skipped`.
+
+A cache write that lives for an hour costs more than one of five minutes, and a
+part of one lifetime is never priced at another's rate. Tests:
+`pi_cache_writes_are_divided_by_how_long_they_live`,
+`omp_cache_writes_are_divided_by_how_long_they_live`.
 
 ## 5. Provider, model and charge basis
 

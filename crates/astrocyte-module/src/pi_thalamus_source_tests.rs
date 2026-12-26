@@ -526,6 +526,142 @@ fn pi_payer_cache_split_resolves_a_wait_with_lifetime_measurements() {
     );
 }
 
+/// The transcript's own parts of the cache write change nothing about a hosted
+/// chat: the payer's parts are stored, and a call that was recorded before is the
+/// same call, also when the payer's record is gone by then.
+#[test]
+fn hosted_pi_calls_keep_the_payers_cache_split() {
+    let payer = |f: &Fixture, five_minutes: i64, one_hour: i64| {
+        let usage = json!({"cache_write_5m_tokens":five_minutes,"cache_write_1h_tokens":one_hour});
+        f.state.ordered_write(|tx| {
+            tx.execute("INSERT INTO thalamus_payer_record(attempt_id,seq,incarnation,harness,session,request_kind,step_ref,recorded_at_ms,provider,model,charge_basis,auth_selection,usage_json) VALUES ('attempt',1,'first','pi','pi-synthetic-one','main','pi:response:pi-synthetic-response',1002,'anthropic','claude-sonnet-4','metered_api','synthetic-login',?1)", [usage.to_string()]).unwrap();
+            Ok(((), true))
+        }).unwrap();
+    };
+    let transcript = |one_hour: i64| {
+        TRANSCRIPT.replace(
+            r#""cacheWrite":17"#,
+            &format!(r#""cacheWrite":17,"cacheWrite1h":{one_hour}"#),
+        )
+    };
+    let by_payer = |five_minutes: i64, one_hour: i64| {
+        let part = |unit: &str, quantity: i64, field: &str| {
+            let source = format!("thalamus-payer.{field}");
+            (unit.to_string(), quantity, source)
+        };
+        vec![
+            part("token_cache_1h", one_hour, "cache_write_1h_tokens"),
+            part("token_cache_5m", five_minutes, "cache_write_5m_tokens"),
+        ]
+    };
+    let by_reader = |five_minutes: i64, one_hour: i64| {
+        vec![
+            (
+                "token_cache_1h".to_string(),
+                one_hour,
+                "usage.cacheWrite1h".to_string(),
+            ),
+            (
+                "token_cache_5m".to_string(),
+                five_minutes,
+                "usage.cacheWrite-cacheWrite1h".to_string(),
+            ),
+        ]
+    };
+    let mismatches = "thalamus_payer_coverage WHERE kind='cache_split_mismatch'";
+    // The first transcript doesn't state the parts, and earlier versions didn't read
+    // them. So its call is stored as they stored every hosted call.
+    for (text, split, expected, disagree) in [
+        (TRANSCRIPT.to_string(), (5, 12), by_payer(5, 12), 0),
+        (transcript(12), (5, 12), by_payer(5, 12), 0),
+        (transcript(17), (0, 17), by_payer(0, 17), 0),
+        (transcript(12), (6, 11), by_reader(5, 12), 1),
+    ] {
+        let f = Fixture::new();
+        f.managed();
+        payer(&f, split.0, split.1);
+        fs::write(f.folder.join("session.jsonl"), &text).unwrap();
+        f.declare(vec![f.root()]);
+        assert_eq!(f.tick(1003), None);
+        let stored = || crate::refresher::harness_drain::cache_writes(&f.state);
+        assert_eq!(stored(), expected, "{split:?}");
+        assert_eq!(f.count(mismatches), disagree);
+
+        // A later start reads the parts from the transcript.
+        let one_hour = if split.1 == 11 { 12 } else { split.1 };
+        fs::write(f.folder.join("session.jsonl"), transcript(one_hour)).unwrap();
+        f.state
+            .ordered_write(|tx| {
+                tx.execute_batch(
+                    "DROP TRIGGER thalamus_payer_record_no_delete;
+                     DELETE FROM thalamus_payer_record;",
+                )
+                .unwrap();
+                Ok(((), true))
+            })
+            .unwrap();
+        let data_home = fs::canonicalize(f.home.path()).unwrap();
+        let restarted = PiThalamusSource::from_data_home(data_home);
+        let health = restarted.drain_for_health(&f.state, 2003, &NEVER_STOP);
+        assert_eq!(health.unwrap(), None);
+        assert_eq!(stored(), expected, "{split:?}");
+        assert_eq!(f.count("rejected_delivery"), 0);
+        assert_eq!(f.count("set_aside_record"), 0);
+        assert_eq!(
+            f.acks()["read_through"],
+            json!([{"session":"core-conversation","at_ms":2003}])
+        );
+    }
+}
+
+/// Earlier versions didn't read the transcript's own parts. So a call without a
+/// payer's split has one plain total, and a payer's split was accepted although
+/// the transcript divides the same total otherwise.
+#[test]
+fn hosted_pi_calls_in_an_earlier_form_are_not_set_aside() {
+    let f = Fixture::new();
+    f.call();
+    f.declare(vec![f.root()]);
+    assert_eq!(f.tick(1001), None);
+    let restart = |text: &str, at: i64| {
+        fs::write(f.folder.join("session.jsonl"), text).unwrap();
+        let data_home = fs::canonicalize(f.home.path()).unwrap();
+        let restarted = PiThalamusSource::from_data_home(data_home);
+        restarted
+            .drain_for_health(&f.state, at, &NEVER_STOP)
+            .unwrap()
+    };
+    let one_hour = |part: i64| {
+        TRANSCRIPT.replace(
+            r#""cacheWrite":17"#,
+            &format!(r#""cacheWrite":17,"cacheWrite1h":{part}"#),
+        )
+    };
+    assert_eq!(restart(&one_hour(12), 1002), None);
+    assert_eq!(f.count("set_aside_record"), 0);
+    let whole = ("token".to_string(), 17, "usage.cacheWrite".to_string());
+    assert_eq!(
+        crate::refresher::harness_drain::cache_writes(&f.state),
+        [whole]
+    );
+
+    let f = Fixture::new();
+    f.managed();
+    f.state.ordered_write(|tx| {
+        tx.execute("INSERT INTO thalamus_payer_record(attempt_id,seq,incarnation,harness,session,request_kind,step_ref,recorded_at_ms,provider,model,charge_basis,auth_selection,usage_json) VALUES ('attempt',1,'first','pi','pi-synthetic-one','main','pi:response:pi-synthetic-response',1002,'anthropic','claude-sonnet-4','metered_api','synthetic-login',?1)", [r#"{"cache_write_5m_tokens":5,"cache_write_1h_tokens":12}"#]).unwrap();
+        Ok(((), true))
+    }).unwrap();
+    f.call();
+    f.declare(vec![f.root()]);
+    assert_eq!(f.tick(1003), None);
+    fs::write(f.folder.join("session.jsonl"), one_hour(9)).unwrap();
+    let data_home = fs::canonicalize(f.home.path()).unwrap();
+    let restarted = PiThalamusSource::from_data_home(data_home);
+    let health = restarted.drain_for_health(&f.state, 2003, &NEVER_STOP);
+    assert_eq!(health.unwrap(), None);
+    assert_eq!(f.count("set_aside_record"), 0);
+}
+
 #[test]
 fn pi_payer_waits_keep_copy_locations_and_compare_against_split_measurements() {
     let f = Fixture::new();

@@ -85,6 +85,44 @@ pub(crate) fn assert_set_aside(state: &crate::state::SharedState, source: &str, 
     }).unwrap();
 }
 
+/// `request` as an earlier version recorded it, with the cache write as one total.
+#[cfg(test)]
+pub(crate) fn with_undivided_cache_write(mut request: EventRecordRequest) -> EventRecordRequest {
+    let is_write = |m: &MeasurementInput| m.role == "cache_write";
+    let writes = request.measurements.iter().filter(|m| is_write(m));
+    let total = writes.map(|m| m.quantity_units.unwrap()).sum::<i64>();
+    let total = u64::try_from(total).unwrap();
+    request.measurements.retain(|m| !is_write(m));
+    let whole = measurement("cache_write", "usage.cacheWrite", Some(total)).unwrap();
+    request.measurements.push(whole);
+    request
+}
+
+/// Unit, quantity and source of each cache write of the only recorded call.
+#[cfg(test)]
+pub(crate) fn cache_writes(state: &SharedState) -> Vec<(String, i64, String)> {
+    state
+        .with_conn(|conn| {
+            let events: i64 = conn
+                .query_row("SELECT COUNT(*) FROM usage_event", [], |row| row.get(0))
+                .map_err(|error| error.to_string())?;
+            assert_eq!(events, 1);
+            let mut statement = conn
+                .prepare(
+                    "SELECT unit,quantity_units,source FROM measurement
+                     WHERE role='cache_write' ORDER BY unit",
+                )
+                .map_err(|error| error.to_string())?;
+            let rows = statement
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+                .map_err(|error| error.to_string())?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(|error| error.to_string());
+            rows
+        })
+        .unwrap()
+}
+
 /// Records `earlier` as an earlier version did, reads the files of `source` as
 /// after a start, and checks that each call is the one already recorded: no row
 /// is added or changed, no delivery is rejected, and the source is healthy.
@@ -209,7 +247,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
-use astrocyte_core::ingest::{EventRecordRequest, MeasurementInput, RecordDisposition};
+use astrocyte_core::ingest::{
+    CacheWriteParts, EventRecordRequest, MeasurementInput, RecordDisposition,
+};
 use astrocyte_readers::sessions::jsonl_resume::{PartLimit, PrefixCheck};
 use astrocyte_readers::sessions::roles::DerivedRole;
 use rusqlite::params;
@@ -897,6 +937,35 @@ pub(crate) fn verbatim_measurement(
     quantity
         .map(|quantity| measurement(role, source, Some(quantity)))
         .transpose()
+}
+
+/// The cache write of a call. If the harness says how much of it lives for an
+/// hour, that part and the rest are stored apart, because they have different
+/// prices. A call without such a part, or with one that is larger than the whole,
+/// keeps the plain total.
+pub(crate) fn cache_write_measurements(
+    sources: &CacheWriteParts,
+    total: Option<u64>,
+    one_hour: Option<u64>,
+) -> Result<Vec<MeasurementInput>, String> {
+    let divided = one_hour
+        .filter(|part| *part > 0)
+        .zip(total)
+        .and_then(|(part, total)| Some((part, total.checked_sub(part)?)));
+    let Some((part, rest)) = divided else {
+        let whole = verbatim_measurement("cache_write", sources.total, total)?;
+        return Ok(whole.into_iter().collect());
+    };
+    let mut parts = vec![("token_cache_1h", sources.one_hour, part)];
+    if rest > 0 {
+        parts.push(("token_cache_5m", sources.five_minutes, rest));
+    }
+    parts
+        .into_iter()
+        .map(|(unit, source, quantity)| {
+            measurement_with_unit("cache_write", unit, source, Some(quantity))
+        })
+        .collect()
 }
 
 /// What one commit did with its requests.

@@ -120,6 +120,14 @@ pub struct PiUsage {
     pub cache_write: Option<u64>,
     pub total_tokens: Option<u64>,
     pub reasoning: Option<u64>,
+    /// The part of `cache_write` that lives for an hour. Decoded leniently, so that
+    /// a malformed value doesn't make the whole record unreadable.
+    #[serde(
+        default,
+        rename = "cacheWrite1h",
+        deserialize_with = "super::lenient::unsigned"
+    )]
+    pub cache_write_1h: Option<u64>,
     /// See [`PiSessionEntry::extra_fields`].
     #[serde(flatten)]
     #[allow(dead_code)]
@@ -180,6 +188,12 @@ struct IngestPiUsage {
     cache_write: Option<u64>,
     total_tokens: Option<u64>,
     reasoning: Option<u64>,
+    #[serde(
+        default,
+        rename = "cacheWrite1h",
+        deserialize_with = "super::lenient::unsigned"
+    )]
+    cache_write_1h: Option<u64>,
 }
 
 /// Decodes `T` from a JSON object only and refuses an array. The object's
@@ -219,6 +233,7 @@ impl From<MapOnly<IngestPiUsage>> for PiUsage {
             cache_write: usage.cache_write,
             total_tokens: usage.total_tokens,
             reasoning: usage.reasoning,
+            cache_write_1h: usage.cache_write_1h,
             extra_fields: BTreeMap::new(),
         }
     }
@@ -435,6 +450,9 @@ pub struct PiUsageRecord {
     /// The message's `stopReason`, for cache diagnostics only. Not part of
     /// the ledger event.
     pub stop_reason: Option<String>,
+    /// `usage.cacheWrite1h` as reported: the part of the cache write that lives
+    /// for an hour. Pi writes it only for providers that state it.
+    pub cache_write_1h: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -488,6 +506,7 @@ fn pi_operation(entry: PiOperationEntry, state: &PiParseState) -> Option<PiUsage
             provider: entry.provider,
         }),
         stop_reason: None,
+        cache_write_1h: usage.cache_write_1h,
     })
 }
 
@@ -712,6 +731,7 @@ fn parse_pi_line(
         occurred_at_ms: recorded_timestamp,
         operation: None,
         stop_reason: message.stop_reason.clone(),
+        cache_write_1h: usage.cache_write_1h,
     });
     ControlFlow::Continue(None)
 }

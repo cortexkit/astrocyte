@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use astrocyte_core::fact::ChargeBasis;
-use astrocyte_core::ingest::{EventRecordRequest, StepDetail};
+use astrocyte_core::ingest::{EventRecordRequest, StepDetail, PI_CACHE_WRITE};
 #[cfg(test)]
 use astrocyte_readers::sessions::pi::{
     parse_pi_file, parse_pi_file_resumable, PI_PREFIX_WINDOW_BYTES,
@@ -1231,6 +1231,7 @@ pub(crate) fn map_message(record: PiUsageRecord) -> Result<EventRecordRequest, S
         occurred_at_ms,
         operation,
         stop_reason,
+        cache_write_1h,
         ..
     } = record;
     if message.output_reasoning_conflicted {
@@ -1240,14 +1241,14 @@ pub(crate) fn map_message(record: PiUsageRecord) -> Result<EventRecordRequest, S
         .dedup_key
         .clone()
         .ok_or_else(|| "Pi assistant record has no stable dedup key".to_string())?;
-    let measurements = [
+    let cache_writes = crate::refresher::harness_drain::cache_write_measurements(
+        &PI_CACHE_WRITE,
+        message.tokens.cache_write,
+        cache_write_1h,
+    );
+    let mut measurements = [
         ("input", "usage.input", message.tokens.input),
         ("cache_read", "usage.cacheRead", message.tokens.cache_read),
-        (
-            "cache_write",
-            "usage.cacheWrite",
-            message.tokens.cache_write,
-        ),
         ("output", "usage.output", message.tokens.output),
         ("reasoning", "usage.reasoning", message.tokens.reasoning),
     ]
@@ -1258,6 +1259,7 @@ pub(crate) fn map_message(record: PiUsageRecord) -> Result<EventRecordRequest, S
             .map_err(|error| format!("Pi {error}"))
     })
     .collect::<Result<Vec<_>, String>>()?;
+    measurements.extend(cache_writes.map_err(|error| format!("Pi {error}"))?);
 
     Ok(EventRecordRequest {
         producer: PI_SOURCE_KEY.to_string(),
@@ -1766,53 +1768,94 @@ fn is_recorded_fork_copy(
         .map_err(|error| format!("compare Pi copy with recorded call: {error:?}"))
 }
 
+/// The token counts of one call by role, with a cache write that is divided by
+/// lifetime counted as a whole and its two parts beside it.
+#[derive(Debug, Default)]
+struct TokenCounts {
+    by_role: BTreeMap<String, i64>,
+    /// The parts that live for five minutes and for an hour.
+    cache_write_parts: Option<(i64, i64)>,
+}
+
+impl TokenCounts {
+    /// `None` if a count is unknown or fractional, or in a unit Pi has no use for.
+    fn of<'a>(
+        measurements: impl IntoIterator<Item = (&'a str, &'a str, Option<i64>, Option<i32>)>,
+    ) -> Option<Self> {
+        let mut counts = Self::default();
+        for (role, unit, quantity, exponent) in measurements {
+            let quantity = quantity.filter(|_| exponent == Some(0))?;
+            let parts = &mut counts.cache_write_parts;
+            match (role, unit) {
+                (_, "token") => {
+                    if counts.by_role.insert(role.into(), quantity).is_some() {
+                        return None;
+                    }
+                }
+                ("cache_write", "token_cache_5m") => parts.get_or_insert((0, 0)).0 = quantity,
+                ("cache_write", "token_cache_1h") => parts.get_or_insert((0, 0)).1 = quantity,
+                _ => return None,
+            }
+        }
+        if let Some((short, long)) = counts.cache_write_parts {
+            let total = short.checked_add(long)?;
+            if counts.by_role.insert("cache_write".into(), total).is_some() {
+                return None;
+            }
+        }
+        Some(counts)
+    }
+}
+
+/// Whether a transcript's copy of a recorded call states the same token counts.
+///
+/// The recorded call can be an earlier version's, with the cache write as one
+/// total, so only two divided writes are compared by their parts. A payer's
+/// division is not compared with the transcript's either: it was accepted when
+/// the call was recorded, possibly before this reader knew the transcript's own.
 fn copy_tokens_match(
     tx: &rusqlite::Transaction<'_>,
     event_key: i64,
     measurements: &[astrocyte_core::ingest::MeasurementInput],
 ) -> rusqlite::Result<bool> {
-    let mut query = tx.prepare_cached(
-        "SELECT role,unit,quantity_units,quantity_exponent FROM measurement
-         WHERE event_key=?1 AND kind='billed'",
-    )?;
-    let mut rows = query.query([event_key])?;
-    let mut stored = BTreeMap::new();
-    let mut cache_5m: Option<i64> = None;
-    let mut cache_1h: Option<i64> = None;
-    while let Some(row) = rows.next()? {
-        let role: String = row.get(0)?;
-        let unit: String = row.get(1)?;
-        let quantity: Option<i64> = row.get(2)?;
-        if row.get::<_, Option<i32>>(3)? != Some(0) || quantity.is_none() {
-            return Ok(false);
-        }
-        match (role.as_str(), unit.as_str()) {
-            (_, "token") => {
-                stored.insert(role, quantity);
-            }
-            ("cache_write", "token_cache_5m") => cache_5m = quantity,
-            ("cache_write", "token_cache_1h") => cache_1h = quantity,
-            _ => return Ok(false),
-        }
-    }
-    // The payer may have split a reported total; compare the transcript to
-    // the whole total without changing the ledger's lifetime measurements.
-    match (cache_5m, cache_1h) {
-        (Some(short), Some(long)) => {
-            let Some(total) = short.checked_add(long) else {
-                return Ok(false);
-            };
-            if stored.insert("cache_write".into(), Some(total)).is_some() {
-                return Ok(false);
-            }
-        }
-        (None, None) => {}
-        _ => return Ok(false),
-    }
-    Ok(stored.len() == measurements.len()
-        && measurements
-            .iter()
-            .all(|m| stored.get(&m.role) == Some(&m.quantity_units)))
+    let stored = tx
+        .prepare_cached(
+            "SELECT role,unit,quantity_units,quantity_exponent,source FROM measurement
+             WHERE event_key=?1 AND kind='billed'",
+        )?
+        .query_map([event_key], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<i64>>(2)?,
+                row.get::<_, Option<i32>>(3)?,
+                row.get::<_, String>(4)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let divided_by_payer = stored.iter().any(|(role, _, _, _, source)| {
+        role == "cache_write" && source.starts_with(super::thalamus_payer_join::PAYER_SOURCE_PREFIX)
+    });
+    let stored = TokenCounts::of(stored.iter().map(|(role, unit, quantity, exponent, _)| {
+        (role.as_str(), unit.as_str(), *quantity, *exponent)
+    }));
+    let copied = TokenCounts::of(measurements.iter().map(|m| {
+        (
+            m.role.as_str(),
+            m.unit.as_str(),
+            m.quantity_units,
+            m.quantity_exponent,
+        )
+    }));
+    let (Some(stored), Some(copied)) = (stored, copied) else {
+        return Ok(false);
+    };
+    let same_parts = divided_by_payer
+        || stored
+            .cache_write_parts
+            .zip(copied.cache_write_parts)
+            .is_none_or(|(stored, copied)| stored == copied);
+    Ok(stored.by_role == copied.by_role && same_parts)
 }
 
 fn copy_stopped_usage_matches(
@@ -1963,6 +2006,68 @@ mod tests {
             .unwrap();
         assert_eq!(reread.exact_redeliveries, 4);
         assert_eq!(reread.quarantined_redeliveries, 0);
+    }
+
+    /// [`fixture`] with `one_hour` as the part of its 17 written tokens that lives
+    /// for an hour.
+    fn one_hour_fixture(session: &str, one_hour: &str) -> String {
+        fixture(session, "/repo", Some("call")).replace(
+            r#""cacheWrite":17"#,
+            &format!(r#""cacheWrite":17,"cacheWrite1h":{one_hour}"#),
+        )
+    }
+
+    /// The part and the rest have different prices. A part that says nothing, or
+    /// can't be right, leaves the total as it is.
+    #[test]
+    fn pi_cache_writes_are_divided_by_how_long_they_live() {
+        let part = |unit: &str, quantity: i64, source: &str| {
+            (unit.to_string(), quantity, format!("usage.{source}"))
+        };
+        let whole = vec![part("token", 17, "cacheWrite")];
+        for (one_hour, expected) in [
+            (
+                "12",
+                vec![
+                    part("token_cache_1h", 12, "cacheWrite1h"),
+                    part("token_cache_5m", 5, "cacheWrite-cacheWrite1h"),
+                ],
+            ),
+            ("17", vec![part("token_cache_1h", 17, "cacheWrite1h")]),
+            ("0", whole.clone()),
+            ("18", whole.clone()),
+            ("null", whole.clone()),
+            ("1.5", whole),
+        ] {
+            let temp = TempDir::new().unwrap();
+            write_fixture(temp.path(), "a", &one_hour_fixture("session", one_hour));
+            let state = test_state();
+            PiSource::at(temp.path())
+                .drain(&state, 100, &NEVER_STOP)
+                .unwrap();
+            let writes = crate::refresher::harness_drain::cache_writes(&state);
+            assert_eq!(writes, expected, "{one_hour}");
+        }
+    }
+
+    /// The transcript that was read first can be gone, and only a fork of it left.
+    #[test]
+    fn pi_calls_recorded_with_an_undivided_cache_write_stay_the_same_calls() {
+        use crate::refresher::harness_drain::{
+            assert_recorded_calls_stay, with_undivided_cache_write,
+        };
+        for one_hour in ["12", "17"] {
+            let temp = TempDir::new().unwrap();
+            let path = write_fixture(temp.path(), "a", &one_hour_fixture("first", one_hour));
+            let earlier: Vec<_> = parse_pi_file_resumable(&path, None, PiPrefixCheck::Full)
+                .messages
+                .into_iter()
+                .map(|record| with_undivided_cache_write(map_message(record).unwrap()))
+                .collect();
+            assert_recorded_calls_stay(&PiSource::at(temp.path()), &earlier);
+            write_fixture(temp.path(), "a", &one_hour_fixture("fork", one_hour));
+            assert_recorded_calls_stay(&PiSource::at(temp.path()), &earlier);
+        }
     }
 
     #[test]
