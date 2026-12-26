@@ -473,24 +473,28 @@ impl DrainMode {
         save_files: Option<file_history::SaveFiles<'_>>,
         operation: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<(T, Option<Mark>), String>,
     ) -> Result<T, String> {
-        self.write_files_when(state, key, save_files, operation, |_| true)
+        self.write_files_when(state, key, save_files, operation, |_, _| true)
     }
 
+    /// `settled` says whether the transaction left nothing of a file open. Such a
+    /// file gets no end mark, and loses the one it has.
     pub(crate) fn write_files_when<T>(
         self,
         state: &SharedState,
         key: &str,
         save_files: Option<file_history::SaveFiles<'_>>,
         operation: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<(T, Option<Mark>), String>,
-        checkpoints_allowed: impl FnOnce(&T) -> bool,
+        settled: impl Fn(&T, &Path) -> bool,
     ) -> Result<T, String> {
-        let (value, written, allowed) = state.ordered_tail_write(|tx| {
+        let (value, written) = state.ordered_tail_write(|tx| {
             let before = tx.total_changes();
             let (value, mark) = operation(tx)?;
-            let allowed = checkpoints_allowed(&value);
             let written = save_files
                 .as_ref()
-                .map(|save| save.write_if_due(tx, key, tx.total_changes() != before, allowed))
+                .map(|save| {
+                    let changed = tx.total_changes() != before;
+                    save.write_if_due(tx, key, changed, &|path| settled(&value, path))
+                })
                 .transpose()?
                 .flatten();
             let mark = if tx.total_changes() == before {
@@ -505,10 +509,10 @@ impl DrainMode {
             if let Some(mark) = mark {
                 mark(tx)?;
             }
-            Ok(((value, written, allowed), true))
+            Ok(((value, written), true))
         })?;
         if let Some(save) = save_files {
-            save.committed(written, allowed);
+            save.committed(written, &|path| settled(&value, path));
         }
         Ok(value)
     }

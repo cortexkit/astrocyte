@@ -993,12 +993,15 @@ impl BatchReader for PiFiles<'_> {
         outcome.observations_deduplicated += observations_deduplicated;
         let waiting = &self.cache.payer_wait;
         let resumable = self.resumable();
-        let files = resumable.then_some(super::harness_drain::file_history::SaveFiles {
-            history: &mut self.cache.files.history,
-            changes: &batch.files.checkpoints,
-            now: self.recorded_at_ms,
+        let files = resumable.then_some(PiEndMarks {
+            save: super::harness_drain::file_history::SaveFiles {
+                history: &mut self.cache.files.history,
+                changes: &batch.files.checkpoints,
+                now: self.recorded_at_ms,
+            },
+            calls_by_file: [&self.cache.identities_by_file, &batch.observed_identities],
         });
-        if !files.as_ref().is_some_and(|files| files.has_work())
+        if !files.as_ref().is_some_and(|files| files.save.has_work())
             && !self
                 .mode
                 .has_work(requests.len() + waiting.len(), batch.set_aside.len())
@@ -1509,6 +1512,13 @@ fn call_digest(request: &EventRecordRequest) -> CallDigest {
 /// `update_runtime`, refresh source health and disclose any remaining waits.
 /// The test helper
 /// `drain_file_without_cache` passes false because it creates no runtime row.
+/// What a batch may say about the files it read to their end, and the calls of
+/// each file, known from before and new in this batch.
+struct PiEndMarks<'a> {
+    save: super::harness_drain::file_history::SaveFiles<'a>,
+    calls_by_file: [&'a HashMap<PathBuf, HashSet<CallKey>>; 2],
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "the transaction records the read and its proposed payer waits together"
@@ -1523,7 +1533,7 @@ fn record_requests(
     outcome: &mut PiDrainOutcome,
     stop_requested: &dyn Fn() -> bool,
     payer_wait: &super::thalamus_payer_join::WaitQueue,
-    save_files: Option<super::harness_drain::file_history::SaveFiles<'_>>,
+    end_marks: Option<PiEndMarks<'_>>,
 ) -> Result<super::thalamus_payer_join::WaitQueue, SourceDrainError> {
     let calls = requests
         .into_iter()
@@ -1546,7 +1556,7 @@ fn record_requests(
         outcome,
         stop_requested,
         payer_wait,
-        save_files,
+        end_marks,
     )
 }
 
@@ -1599,7 +1609,7 @@ fn record_calls_of_pass(
     outcome: &mut PiDrainOutcome,
     stop_requested: &dyn Fn() -> bool,
     payer_wait: &super::thalamus_payer_join::WaitQueue,
-    save_files: Option<super::harness_drain::file_history::SaveFiles<'_>>,
+    end_marks: Option<PiEndMarks<'_>>,
 ) -> Result<super::thalamus_payer_join::WaitQueue, SourceDrainError> {
     use crate::refresher::harness_drain::{
         progress_mark, record_events_in_tx, record_set_aside_in_tx, RecordTally,
@@ -1612,6 +1622,9 @@ fn record_calls_of_pass(
     };
     let await_session_snapshot = source_key == super::pi_thalamus_source::SOURCE_KEY
         && super::thalamus_payer_join::snapshot_wait_enabled(state);
+    let (save_files, calls_by_file) = end_marks
+        .map(|marks| (marks.save, marks.calls_by_file))
+        .unzip();
     let committed = mode.write_files_when(
         state,
         source_key,
@@ -1716,23 +1729,31 @@ fn record_calls_of_pass(
                 };
                 progress_mark(source_key, "Pi", recorded_at_ms, coverage)
             });
-            Ok((
-                (
-                    dispositions,
-                    newly_seen,
-                    payer,
-                    copied,
-                    conflicting_copies,
-                    fork_copies,
-                ),
-                mark,
-            ))
+            // A call that waits is recorded nowhere yet, so the next start has to
+            // find it in its file again.
+            let waiting: HashSet<CallKey> = payer.next.producer_refs().map(call_key).collect();
+            let recorded = (
+                dispositions,
+                newly_seen,
+                payer,
+                copied,
+                conflicting_copies,
+                fork_copies,
+            );
+            Ok(((recorded, waiting), mark))
         },
-        |(_, _, payer, _, _, _)| payer.next.is_empty(),
+        |(_, waiting), path| {
+            waiting.is_empty()
+                || calls_by_file.iter().flatten().all(|calls| {
+                    calls
+                        .get(path)
+                        .is_none_or(|calls| calls.is_disjoint(waiting))
+                })
+        },
     );
     let (dispositions, newly_seen, payer, copied, conflicting_copies, fork_copies) = match committed
     {
-        Ok(committed) => committed,
+        Ok((committed, _)) => committed,
         Err(_) if stopped => return Err(SourceDrainError::Stopped),
         Err(reason) => return Err(SourceDrainError::Failed(reason)),
     };
@@ -3178,6 +3199,52 @@ INSERT INTO payer_meta VALUES('schema_version','1'),('incarnation','pi-fixture')
             assert_eq!(conn.query_row("SELECT COUNT(*) FROM thalamus_payer_coverage WHERE kind='late'",[],|row|row.get::<_,i64>(0)).unwrap(),1);
             Ok(())
         }).unwrap();
+    }
+
+    /// Hosted chats have a waiting call at almost any time. It keeps only its own
+    /// file open, or every start would read nearly the whole history again.
+    #[test]
+    fn read_history_once_a_waiting_call_keeps_only_its_own_pi_file_open() {
+        let home = TempDir::new().unwrap();
+        let sessions = home.path().join("sessions");
+        let waits = write_fixture(
+            &sessions,
+            "hosted",
+            &fixture("pi-session-1", "/actual/project", Some("response-1")),
+        );
+        let own = write_fixture(
+            &sessions,
+            "terminal",
+            &fixture("pi-session-2", "/actual/project", Some("response-2")),
+        );
+        let (store, payer) = payer_fixture(home.path(), "pi-session-1");
+        let state = test_state();
+        payer_tick(&payer, &state, PI_COMPLETED + 1);
+        let source = PiSource::at(&sessions);
+        let marked = || -> Vec<String> {
+            source.flush_history(&state).unwrap();
+            state
+                .with_conn(|conn| {
+                    conn.prepare("SELECT CAST(path AS TEXT) FROM harness_file ORDER BY 1")
+                        .and_then(|mut rows| rows.query_map([], |row| row.get(0))?.collect())
+                        .map_err(|error| error.to_string())
+                })
+                .unwrap()
+        };
+        let name = |path: &Path| path.to_str().unwrap().to_owned();
+        source.drain(&state, PI_COMPLETED + 1, &NEVER_STOP).unwrap();
+        assert_eq!(source.cache.lock().unwrap().payer_wait.len(), 1);
+        assert_eq!(marked(), [name(&own)]);
+
+        payer_call(&store, "attempt-1", "pi:response:response-1", "vault-login");
+        payer_tick(&payer, &state, PI_COMPLETED + 2);
+        source.drain(&state, PI_COMPLETED + 2, &NEVER_STOP).unwrap();
+        assert_eq!(source.cache.lock().unwrap().payer_wait.len(), 0);
+        // The file is looked at once more within the next minutes, and is done.
+        source
+            .drain(&state, PI_COMPLETED + 400_000, &NEVER_STOP)
+            .unwrap();
+        assert_eq!(marked(), [name(&waits), name(&own)]);
     }
 
     #[test]

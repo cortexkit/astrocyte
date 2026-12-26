@@ -164,6 +164,12 @@ pub(crate) fn test_state_without_payer_source() -> crate::state::SharedState {
 }
 
 impl WaitQueue {
+    pub(crate) fn producer_refs(&self) -> impl Iterator<Item = &str> {
+        self.waiting
+            .values()
+            .map(|call| call.request.producer_ref.as_str())
+    }
+
     /// Keep the waits unreleased until a full drain can confirm the cutoff for
     /// the replaced journal.
     pub(crate) fn defer_sessions(&mut self, sessions: HashSet<String>) {

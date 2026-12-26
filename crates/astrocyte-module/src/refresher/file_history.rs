@@ -175,7 +175,7 @@ impl SaveFiles<'_> {
         tx: &Transaction<'_>,
         source: &str,
         ledger_changed: bool,
-        checkpoints_allowed: bool,
+        settled: &dyn Fn(&Path) -> bool,
     ) -> Result<Option<Updates>, String> {
         let history = &self.history;
         if history.saved_at.is_none()
@@ -185,11 +185,8 @@ impl SaveFiles<'_> {
         }
         let mut writes = history.pending.clone();
         for (path, fingerprint) in self.changes {
+            let stamp = self.stamp(path, fingerprint, settled);
             let path = key(path);
-            let stamp = fingerprint
-                .clone()
-                .filter(|_| checkpoints_allowed)
-                .map(|value| (value, history.version));
             if history.saved.get(path) == stamp.as_ref() {
                 writes.remove(path);
             } else {
@@ -200,15 +197,22 @@ impl SaveFiles<'_> {
         Ok(Some(writes))
     }
 
-    pub(super) fn committed(self, written: Option<Updates>, checkpoints_allowed: bool) {
+    fn stamp(
+        &self,
+        path: &Path,
+        fingerprint: &Option<Fingerprint>,
+        settled: &dyn Fn(&Path) -> bool,
+    ) -> Option<Saved> {
+        let fingerprint = fingerprint.clone().filter(|_| settled(path))?;
+        Some((fingerprint, self.history.version))
+    }
+
+    pub(super) fn committed(self, written: Option<Updates>, settled: &dyn Fn(&Path) -> bool) {
         if let Some(written) = written {
             self.history.adopt(written, self.now);
         } else if self.history.saved_at.is_some() {
             for (path, fingerprint) in self.changes {
-                let stamp = fingerprint
-                    .clone()
-                    .filter(|_| checkpoints_allowed)
-                    .map(|value| (value, self.history.version));
+                let stamp = self.stamp(path, fingerprint, settled);
                 self.history.update(key(path).to_vec(), stamp);
             }
         }
