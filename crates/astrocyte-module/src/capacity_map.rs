@@ -137,6 +137,9 @@ pub fn map_known_usage(
     let mut windowless_entries = Vec::new();
     // Keyed by provider, account, person and pool.
     let mut account_pool_counts = BTreeMap::<(String, String, String, String), usize>::new();
+    // How many readings each person of a split account has, whatever pools they
+    // report: two that share no pool are as contradictory as two that do.
+    let mut person_entries = BTreeMap::<(String, String, String), usize>::new();
     let mut invalid_account_pools = BTreeMap::<(String, String, String, String), &str>::new();
     // This is the number of degraded labeled accounts, not failed credentials. Degraded entries
     // without an account identity are intentionally excluded because the health signal can name
@@ -221,6 +224,15 @@ pub fn map_known_usage(
                 "discarding capacity reading without a person in an account of several people"
             );
             continue;
+        }
+        if let Some(account_ref) = account_ref.filter(|_| split) {
+            *person_entries
+                .entry((
+                    entry.provider.clone(),
+                    account_ref.to_string(),
+                    person.to_string(),
+                ))
+                .or_default() += 1;
         }
         let entry_window_start = windows.len();
         // Whether the entry reported any window at all, valid or not. An entry
@@ -408,32 +420,43 @@ pub fn map_known_usage(
         }
     }
 
-    let mut duplicate_accounts =
-        BTreeMap::<(String, String, String), BTreeMap<String, usize>>::new();
-    for ((provider, account_ref, person, pool_key), count) in account_pool_counts {
+    // What is discarded, by provider, account and person, and why.
+    let mut duplicate_accounts = BTreeMap::<(String, String, String), Vec<String>>::new();
+    for ((provider, account_ref, person), count) in person_entries {
         if count > 1 {
-            duplicate_accounts
-                .entry((provider, account_ref, person))
-                .or_default()
-                .insert(pool_key, count);
+            tracing::warn!(
+                provider = %provider,
+                account_ref = %account_ref,
+                person = %person,
+                count,
+                "discarding capacity readings of a person with several entries; previously stored readings are retained"
+            );
+            duplicate_accounts.insert(
+                (provider, account_ref, person),
+                vec![format!("{count} entries name the same person")],
+            );
         }
     }
-    for ((provider, account_ref, person), duplicate_pools) in &duplicate_accounts {
-        let detail = duplicate_pools
-            .iter()
-            .map(|(pool_key, count)| format!("{pool_key} appeared {count} times"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        for (pool_key, count) in duplicate_pools {
+    let discarded_people: BTreeSet<_> = duplicate_accounts.keys().cloned().collect();
+    for ((provider, account_ref, person, pool_key), count) in account_pool_counts {
+        let account = (provider, account_ref, person);
+        if count > 1 && !discarded_people.contains(&account) {
+            let (provider, account_ref, person) = &account;
             tracing::warn!(
                 provider = %provider,
                 account_ref = %account_ref,
                 person = (!person.is_empty()).then_some(person.as_str()),
                 pool_key = %pool_key,
-                count = *count,
+                count,
                 "discarding capacity reading with duplicate pool key; previously stored windows are retained"
             );
+            duplicate_accounts
+                .entry(account)
+                .or_default()
+                .push(format!("{pool_key} appeared {count} times"));
         }
+    }
+    for ((provider, account_ref, person), reasons) in &duplicate_accounts {
         windows.retain(|(of, window)| {
             window.provider != *provider || window.account_ref != *account_ref || of != person
         });
@@ -453,7 +476,7 @@ pub fn map_known_usage(
                 account_ref: account_ref.clone(),
                 observation_state: "degraded".into(),
                 error_class: Some("invalid_capacity_snapshot".into()),
-                error_detail: Some(detail),
+                error_detail: Some(reasons.join(", ")),
                 source: None,
                 fetched_at: None,
             },

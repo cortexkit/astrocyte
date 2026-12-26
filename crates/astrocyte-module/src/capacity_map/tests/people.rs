@@ -15,6 +15,15 @@ fn seat(person: Option<&str>, minute: u32, used: f64) -> Value {
     entry
 }
 
+/// A reading whose only window is the weekly one, in another pool than `seat`'s.
+fn weekly_seat(person: &str, minute: u32, used: f64) -> Value {
+    let mut entry = seat(Some(person), minute, used);
+    let usage = entry["usage"].as_object_mut().unwrap();
+    let window = usage.remove("primary").unwrap();
+    usage.insert("secondary".into(), window);
+    entry
+}
+
 fn failed(person: Option<&str>, class: &str) -> Value {
     let mut entry = seat(person, 0, 0.0);
     entry.as_object_mut().unwrap().remove("usage");
@@ -141,6 +150,11 @@ fn an_unusable_seat_of_a_shared_account_leaves_the_others_alone() {
             vec![seat(Some("bob"), 1, 1.0), seat(Some("bob"), 1, 2.0)],
             1,
         ),
+        // The same, though the two entries have no pool in common.
+        (
+            vec![seat(Some("bob"), 1, 1.0), weekly_seat("bob", 1, 2.0)],
+            1,
+        ),
         (vec![seat(None, 1, 1.0), seat(Some("bob"), 1, 104.0)], 2),
         (vec![failed(Some("bob"), "auth")], 1),
     ] {
@@ -161,6 +175,32 @@ fn an_unusable_seat_of_a_shared_account_leaves_the_others_alone() {
         observation(&conn),
         ("degraded".to_string(), Some("auth".to_string()))
     );
+}
+
+/// One person's two readings are discarded once, with one warning, and a failed
+/// entry next to a reading is no second reading.
+#[test]
+fn two_entries_of_one_person_with_different_pools_are_discarded_with_a_warning() {
+    let map_all = |reply: Value| {
+        let entries: Vec<ProviderUsage> = serde_json::from_value(reply).unwrap();
+        let (snapshot, events) =
+            captured_map(&entries, Some(BTreeSet::from(["codex".to_string()])));
+        (snapshot.unwrap(), events.len())
+    };
+    let ann = seat(Some("ann"), 1, 10.0);
+    let bobs = [seat(Some("bob"), 1, 1.0), weekly_seat("bob", 1, 2.0)];
+    let (snapshot, warnings) = map_all(json!([bobs[0], bobs[1], ann]));
+    let people: Vec<_> = snapshot
+        .person_windows
+        .iter()
+        .map(|window| window.person_id.as_str())
+        .collect();
+    assert_eq!(people, ["ann"]);
+    assert_eq!((snapshot.degraded_entries, warnings), (1, 1));
+
+    let (snapshot, warnings) = map_all(json!([failed(Some("bob"), "auth"), bobs[0], ann]));
+    assert_eq!(snapshot.person_windows.len(), 2);
+    assert_eq!((snapshot.degraded_entries, warnings), (1, 0));
 }
 
 /// The cached windows of the whole account were a mix of its people. They go
