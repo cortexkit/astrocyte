@@ -351,7 +351,16 @@ impl Published {
                         .get(id)
                         .is_some_and(|limits| !limits.is_empty())
             };
+            // Without a hold we cannot distinguish a later key selection from
+            // a new request. Only the latter may ask for approval. Keep the
+            // first amount while a media job waits to choose its sign-in.
+            let awaiting_key = request.kind == Kind::Media
+                && request.hold_id.is_none()
+                && request.credential_id.is_none()
+                && settings.at_limit == AtLimit::Card
+                && settings.sign_in.values().any(|limit| !limit.is_empty());
             if active.is_some()
+                || awaiting_key
                 || named
                     .as_ref()
                     .or(request.credential_id.as_ref())

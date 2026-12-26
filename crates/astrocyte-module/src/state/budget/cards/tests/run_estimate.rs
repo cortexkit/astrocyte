@@ -12,6 +12,44 @@ fn served(state: &SharedState, params: &Value, now: i64) -> Value {
 }
 
 #[tokio::test]
+async fn budget_model_cleanup_neither_files_nor_consumes_a_pending_card() {
+    let now = FIRST_OF_MONTH;
+    let state = test_state();
+    prepare(&state, 5, 50);
+    let cleanup = |id| json!({"request_id":id,"kind":"model","est_cost_nanos":0,"card":"never"});
+    let mut placed = request("run", 7, None);
+    placed["est_covers"] = json!("run");
+    let pending = served(&state, &placed, now);
+    let card = pending_id(&pending);
+    let peer = Fake::default();
+    flush_and_file(&state, &peer, now + 1).await;
+    state.reload_budget().unwrap();
+    let refused = served(&state, &cleanup("run"), now + 2);
+    assert_eq!(
+        refused,
+        json!({"decision":"refuse", "limit":pending["limit"]})
+    );
+    assert_eq!(pending_id(&served(&state, &placed, now + 3)), card);
+    state.with_budget_ledger(|ledger, _, _| {
+        assert_eq!(ledger.cards()[card].state, "pending");
+        assert!(ledger.holds.by_request("run").is_none());
+    });
+
+    let first = served(&state, &cleanup("missing"), now + 4);
+    assert_eq!(first["decision"], "allow");
+    assert!(first["hold_id"].is_string());
+    let fresh = served(&state, &cleanup("missing"), now + FORTY_MINUTES);
+    assert_eq!(fresh["decision"], "allow");
+    assert_ne!(fresh["hold_id"], first["hold_id"]);
+    state.with_budget_ledger(|ledger, _, _| {
+        assert_eq!(ledger.cards().len(), 1);
+        let hold = ledger.holds.by_request("missing").unwrap();
+        assert_eq!(hold.original_estimate("missing"), Some(0));
+        assert_eq!(hold.hold_id(), fresh["hold_id"].as_str().unwrap());
+    });
+}
+
+#[tokio::test]
 async fn budget_run_estimate_card_deadline_and_paired_amounts_replay_after_restart() {
     let state = test_state();
     let peer = Fake::default();

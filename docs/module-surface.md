@@ -2287,7 +2287,9 @@ zero:
   the hold keeps its current expiry and nothing is added. A refusal without a
   card or an `allow` without a hold is checked fresh.
 - A provider of media with several sign-ins can ask before one is chosen and
-  repeat the question with its `credential_id` before it sends anything. If the
+  repeat the question with its `credential_id` before it sends anything. When
+  only a sign-in limit could ask for approval, an unnamed media placement still
+  gets a hold. This distinguishes the late choice from a new request. If the
   hold of a `media` placement doesn't have this sign-in yet, only the limits of the
   sign-in are checked, with all that the hold reserves. If it fits, the answer is
   `allow` with the same hold, which counts toward this sign-in from then on and no
@@ -2407,6 +2409,9 @@ A spender that lost its terms can look up an already granted ordinary hold
 by `request_id` with `est_cost_nanos: 0`, without the old sign-in or marker.
 A lookup never bypasses a pending or answered card and never replaces an
 approved estimate with zero.
+The lookup is not read-only. For cleanup, `card: "never"` prevents filing a card
+and leaves a pending card open. It can still claim an approved grant. Test:
+`budget_model_cleanup_neither_files_nor_consumes_a_pending_card`.
 With no card or prior grant to look up, a zero estimate can place or reopen an
 ordinary or stack hold even over a limit or before the first reconciliation.
 If reopening a whole-run hold would restore a reservation, the limits are

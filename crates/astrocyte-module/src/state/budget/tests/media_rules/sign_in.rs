@@ -30,6 +30,34 @@ fn held(state: &SharedState, key: &str) -> Value {
 }
 
 #[test]
+fn media_stack_late_key_never_files_a_card_when_only_the_key_has_a_limit() {
+    for with_details in [false, true] {
+        let state = prepared();
+        settings(
+            &state,
+            json!({"sign_in":{(FIRST_KEY):{"day_usd":0}}, "at_limit":"card"}),
+        );
+        let mut job = request("two-keys", "stack", DOLLAR);
+        if !with_details {
+            job.as_object_mut().unwrap().remove("media");
+        }
+        let placed = verdict(&state, job.clone(), NOW);
+        assert_eq!(placed["decision"], "allow");
+        state.flush_budget_mirror().unwrap();
+        state.reload_budget().unwrap();
+        let refused = verdict(&state, with_key(job.clone(), FIRST_KEY), NOW + 1);
+        assert_eq!(refused["decision"], "refuse", "{refused}");
+        assert_eq!(refused["limit"]["id"], FIRST_KEY);
+        state.with_budget_ledger(|ledger, _, _| assert!(ledger.cards().is_empty()));
+
+        // A key known from the start is an ordinary spending question.
+        job["request_id"] = json!("known-key");
+        let asked = verdict(&state, with_key(job, FIRST_KEY), NOW + 2);
+        assert_eq!(asked["decision"], "pending");
+    }
+}
+
+#[test]
 fn media_key_named_after_the_first_question_is_held_to_its_limits() {
     for at_limit in ["refuse", "card"] {
         for usage in ["alfonso", "stack"] {
