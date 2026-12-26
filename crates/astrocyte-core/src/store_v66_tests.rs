@@ -12,7 +12,7 @@ mod parent_session_refs {
     #[test]
     fn parent_session_ref_backfill_dirties_only_hours_with_matching_children() {
         let (_directory, store) = migration_store();
-        let (before, _) = migration_parts(66);
+        let (before, parent_refs) = migration_parts(66);
         store.migrate("astrocyte", before).unwrap();
         let revisions = |conn: &Connection| {
             conn.prepare("SELECT revision FROM attribution_hour ORDER BY kind,hour_number")?
@@ -43,12 +43,30 @@ mod parent_session_refs {
             revisions(conn)
         }).unwrap();
 
+        // Check the parent backfill on its own. Later migrations may also
+        // invalidate hours, even those with no matching child.
+        store
+            .with_conn(|conn| {
+                Ok(migrate_session_refs(
+                    conn,
+                    parent_refs,
+                    crate::attribution::backfill_parent_session_refs,
+                ))
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            store.with_conn(revisions).unwrap(),
+            [before[0] + 1, before[1]]
+        );
         assert_eq!(
             migrate_store(&store).unwrap().recorded,
             MIGRATIONS.last().unwrap().version
         );
         let after = store.with_conn(revisions).unwrap();
-        assert_eq!(after, [before[0] + 1, before[1]]);
+        // Neither hour has a clean summary to prove it contains only CortexKit
+        // calls, so the migration that separates unmanaged calls requeues both.
+        assert_eq!(after, [before[0] + 2, before[1] + 1]);
         // Reopening the migrated store does not mark the children again.
         assert_eq!(migrate_store(&store).unwrap().applied, 0);
         assert_eq!(store.with_conn(revisions).unwrap(), after);

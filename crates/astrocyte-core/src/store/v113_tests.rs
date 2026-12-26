@@ -203,7 +203,8 @@ fn v113_seed_store(undated_outside: bool) -> (TempStoreDirectory, SqliteStore) {
                 "UPDATE summary_hour SET built_revision=built_revision-1 WHERE kind=0 AND hour_number=14",
                 [],
             )?;
-            // Measurements and charges prove the migration touches no ledger evidence.
+            // Hour 10 has both standalone and hosted Pi calls. The standalone
+            // call's measurement must survive the change to attribution.
             conn.execute(
                 "INSERT INTO measurement(event_key,role,unit,kind,source,quantity_units,quantity_exponent)
                  SELECT event_key,'input','token','billed','fixture',7,0 FROM usage_event WHERE event_id='call-36000001'",
@@ -262,7 +263,10 @@ fn migration_113_advances_only_qualifying_attribution_revisions_and_queues_runs(
             (expected, attribution, tables)
         };
 
-        let outcome = store.migrate("astrocyte", MIGRATIONS).unwrap();
+        // Stop at the migration under test, even when later ones also
+        // invalidate hours or add columns to the tables compared below.
+        let through_split = &MIGRATIONS[..=migration_parts(113).0.len()];
+        let outcome = store.migrate("astrocyte", through_split).unwrap();
         assert_eq!((outcome.applied, outcome.recorded), (1, 113));
 
         store
@@ -325,7 +329,7 @@ fn migration_113_advances_only_qualifying_attribution_revisions_and_queues_runs(
             .unwrap();
 
         // Recorded migration state prevents a second run from bumping again.
-        let again = store.migrate("astrocyte", MIGRATIONS).unwrap();
+        let again = store.migrate("astrocyte", through_split).unwrap();
         assert_eq!((again.applied, again.recorded), (0, 113));
     }
 }

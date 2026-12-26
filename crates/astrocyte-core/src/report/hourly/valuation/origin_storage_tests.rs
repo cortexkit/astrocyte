@@ -8,6 +8,25 @@ use serde_json::{json, Value};
 
 const NOW: i64 = 3 * fees::DAY_MS;
 
+#[test]
+fn a_broken_origin_marker_is_not_a_cortexkit_call() {
+    for raw in [
+        r#"["other",{}]"#,
+        r#"["unmanaged",null]"#,
+        r#"["unmanaged",{},{}]"#,
+        r#"["unmanaged"]"#,
+        "not-json",
+    ] {
+        assert!(
+            matches!(
+                decode_dictionary_tuple(Some(raw)),
+                Err(ReportError::Integrity(_))
+            ),
+            "{raw}"
+        );
+    }
+}
+
 fn schema_before_113(conn: &Connection) {
     crate::store::initialize_connection(conn).unwrap();
     for migration in crate::store::MIGRATIONS
