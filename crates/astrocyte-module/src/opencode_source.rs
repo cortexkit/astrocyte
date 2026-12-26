@@ -4137,9 +4137,9 @@ pub(crate) mod fixtures {
     }
 
     /// Iterations of the counting loop inside the slow fixture's page
-    /// statement. Run by hand with the sqlite3 shell, the fixture's three
-    /// preliminary queries (lineage, high water, page boundary) finished in
-    /// 10 ms together, and its page statement took about 8 s at 5,000,000
+    /// statement. Run by hand with the sqlite3 shell, queries that don't read
+    /// `data`, like the walk before the page statement, finished in
+    /// milliseconds, and its page statement took about 8 s at 5,000,000
     /// iterations. At this count it runs for hours, so a drain that returns
     /// within seconds did so because the statement was interrupted, not
     /// because it finished.
@@ -4154,7 +4154,8 @@ pub(crate) mod fixtures {
 
     /// An OpenCode database whose page statement runs for hours and whose
     /// other queries are instant. `message` is a view over one real finished
-    /// turn. Its `data` column hides a scalar subquery that counts to
+    /// turn, with a `rowid` column because a view has no row IDs of its own. Its
+    /// `data` column hides a scalar subquery that counts to
     /// `SLOW_PAGE_SPIN`. Only the page statement reads `data` (through
     /// json_extract), so only that statement pays for the count. This keeps
     /// the slow part inside the one statement a stop has to interrupt.
@@ -4171,7 +4172,7 @@ pub(crate) mod fixtures {
                      data TEXT NOT NULL
                  );
                  CREATE VIEW message AS
-                 SELECT id,session_id,time_created,time_updated,
+                 SELECT rowid AS rowid,id,session_id,time_created,time_updated,
                         CASE WHEN (
                             WITH RECURSIVE spin(i) AS (
                                 SELECT 1 UNION ALL
@@ -4201,7 +4202,7 @@ pub(crate) mod fixtures {
     /// exercising the interrupt. Once the drain's read transaction has read
     /// from the file it holds SQLite's shared lock until the snapshot ends.
     /// From then on the only way out is an interrupt of a running statement:
-    /// the preliminary queries finish in milliseconds, and the page statement
+    /// the walk over the rows finishes in milliseconds, and the page statement
     /// runs for hours. Waiting on a fixed sleep instead let a loaded runner
     /// set the stop before the drain got this far.
     ///

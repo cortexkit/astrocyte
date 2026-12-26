@@ -223,8 +223,11 @@ at most 2,000 facts. Test:
 turns with the sources while its last pass ended at a limit, one second at a time.
 
 OpenCode 1's `message` table has no index on its update times, so an ordinary page
-scans the table to find its rows. A full pass that needs several pages does that
-only at its start and end. Its first page lists the update time and rowid of every row still to
+walks the table to find its rows. One walk finds everything the page needs: the
+oldest message, the newest update, the page's end and its rows. Only a cursor of
+another store, or a creation time that is no whole number, takes a second one. A
+full pass that needs several pages walks the table only at its start and end. Its
+first page lists the update time and rowid of every row still to
 come, 16 bytes each, and the next pages look their rows up by rowid
 (`opencode_row_list.rs`). The list stays in memory until the pass ends. A page from
 it covers the same rows as an ordinary page from the same durable cursor, so
@@ -248,6 +251,8 @@ collect rows without a usable update time. One gap remains, as in every reader
 with an update-time cursor: if the clock is set back during the pass, a change to
 a row that was already read can go unseen until the row changes again.
 Tests:
+`the_first_page_walks_the_table_once`,
+`a_walked_page_equals_one_from_separate_queries`,
 `a_page_in_the_middle_costs_the_same_in_a_table_of_any_size`,
 `a_store_the_list_no_longer_describes_is_read_from_the_table`,
 `v1_oracle_list_and_table_scans_record_the_same_calls`.

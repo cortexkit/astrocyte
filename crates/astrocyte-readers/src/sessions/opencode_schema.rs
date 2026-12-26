@@ -354,7 +354,7 @@ pub(super) fn read_page(
         return Err("OpenCode page limit must be positive".to_string().into());
     }
     with_read_snapshot(db_path, stop, |connection| {
-        let (mut page, _) = read_snapshot(connection, since, options.check_remount, limit, stop)?;
+        let mut page = read_snapshot(connection, since, options.check_remount, limit, stop)?;
         if options.sessions_created {
             page.add_sessions_created(connection, stop)?;
         }
@@ -510,7 +510,7 @@ pub(super) fn remount_matches<'a>(
     row_anchors: impl IntoIterator<Item = (i64, &'a str)>,
 ) -> Result<bool, OpenCodeReadError> {
     // The empty-store lineage names no message and cannot prove continuity.
-    if cursor.lineage == "empty"
+    if cursor.lineage == EMPTY_LINEAGE
         || counted_query_row(connection, cost, lineage_lookup, [&cursor.lineage], |_| {
             Ok(())
         })
@@ -528,49 +528,64 @@ pub(super) fn remount_matches<'a>(
     Ok(true)
 }
 
-/// Read one page by scanning the table. Also returns the update time the page
-/// starts at: the cursor's, or zero if the read starts over.
-pub(super) fn read_snapshot(
+/// The cursor to read from, or `None` if the store may be another one than the
+/// cursor's.
+pub(super) fn trusted_cursor<'a>(
+    connection: &Connection,
+    cost: &mut OpenCodeScanCost,
+    since: Option<&'a OpenCodeCursor>,
+    check_remount: bool,
+    stop: &AtomicBool,
+) -> Result<Option<&'a OpenCodeCursor>, OpenCodeReadError> {
+    let Some(cursor) = since.filter(|_| check_remount) else {
+        return Ok(since);
+    };
+    let same = remount_matches(connection, cost, stop, V1_LINEAGE_LOOKUP, cursor, [])?;
+    Ok(since.filter(|_| same))
+}
+
+/// The ID of the oldest message, which names the store's lineage.
+pub(super) fn read_lineage(
+    connection: &Connection,
+    cost: &mut OpenCodeScanCost,
+    stop: &AtomicBool,
+) -> Result<String, OpenCodeReadError> {
+    counted_query_row(
+        connection,
+        cost,
+        "SELECT id FROM message ORDER BY time_created,id LIMIT 1",
+        [],
+        |row| row.get::<_, String>(0),
+    )
+    .or_else(|error| match error {
+        rusqlite::Error::QueryReturnedNoRows => Ok(EMPTY_LINEAGE.to_string()),
+        other => Err(other),
+    })
+    .map_err(|error| sqlite_error(stop, "read OpenCode lineage", error))
+}
+
+/// The lineage of a store without messages.
+pub(super) const EMPTY_LINEAGE: &str = "empty";
+
+/// Read one page with one SQL query for each thing the page needs to know. Each
+/// query scans the whole table, so the module reads with
+/// `read_opencode_page_with_list` instead. This function says what a page is,
+/// and tests compare the other one with it.
+fn read_snapshot(
     connection: &Connection,
     since: Option<&OpenCodeCursor>,
     check_remount: bool,
     limit: usize,
     stop: &AtomicBool,
-) -> Result<(OpenCodePage, i64), OpenCodeReadError> {
+) -> Result<OpenCodePage, OpenCodeReadError> {
     // The oldest message id is immutable while the store's front remains
     // intact and changes when a fresh store starts with different contents. If
     // OpenCode prunes from the front, this deliberately changes lineage and
     // causes a conservative full replay; content-derived event ids make that
     // extra work safe, while retaining the old cursor could skip live rows.
     let mut cost = OpenCodeScanCost::default();
-    let since = match since {
-        Some(cursor)
-            if check_remount
-                && !remount_matches(
-                    connection,
-                    &mut cost,
-                    stop,
-                    V1_LINEAGE_LOOKUP,
-                    cursor,
-                    [],
-                )? =>
-        {
-            None
-        }
-        since => since,
-    };
-    let lineage = counted_query_row(
-        connection,
-        &mut cost,
-        "SELECT id FROM message ORDER BY time_created,id LIMIT 1",
-        [],
-        |row| row.get::<_, String>(0),
-    )
-    .or_else(|error| match error {
-        rusqlite::Error::QueryReturnedNoRows => Ok("empty".to_string()),
-        other => Err(other),
-    })
-    .map_err(|error| sqlite_error(stop, "read OpenCode lineage", error))?;
+    let since = trusted_cursor(connection, &mut cost, since, check_remount, stop)?;
+    let lineage = read_lineage(connection, &mut cost, stop)?;
     let high_water_ordinal = counted_query_row(
         connection,
         &mut cost,
@@ -701,9 +716,23 @@ pub(super) fn read_snapshot(
         .query(params![lower_bound, cutoff])
         .map_err(|error| sqlite_error(stop, "query OpenCode messages", error))?;
 
-    let lineage_reset = since.is_some_and(|cursor| cursor.lineage != lineage);
     let mut page = OpenCodePage::empty(lineage, cutoff, high_water_ordinal);
+    add_page_rows(&mut page, &mut rows, represented, stop)?;
+    drop(rows);
+    cost.add_statement(&statement);
+    page.front_row_id = read_front_row_id(connection, &mut cost, stop)?;
+    page.cost = cost;
+    Ok(page)
+}
 
+/// Decode the rows of a page's statement, whose columns are `id`, `session_id`,
+/// `time_updated` and `data`. `represented` is the cursor the page starts from.
+pub(super) fn add_page_rows(
+    page: &mut OpenCodePage,
+    rows: &mut rusqlite::Rows<'_>,
+    represented: Option<&OpenCodeCursor>,
+    stop: &AtomicBool,
+) -> Result<(), OpenCodeReadError> {
     while let Some(row) = rows
         .next()
         .map_err(|error| sqlite_error(stop, "step OpenCode message scan", error))?
@@ -716,19 +745,10 @@ pub(super) fn read_snapshot(
             return Err(OpenCodeReadError::Stopped);
         }
         let row = PageRow::read(row, [0, 1, 2, 3])?;
-        let after_cursor =
-            represented.is_none_or(|cursor| row.is_after(cursor.ordinal)) || lineage_reset;
-        add_page_row(&mut page, row, after_cursor);
+        let after_cursor = represented.is_none_or(|cursor| row.is_after(cursor.ordinal));
+        add_page_row(page, row, after_cursor);
     }
-
-    drop(rows);
-    cost.add_statement(&statement);
-    // Read last, inside the same snapshot. The stop tests' slow fixture
-    // makes `message` a view, which has no rowid; it never gets this far
-    // because those tests interrupt the page statement above.
-    page.front_row_id = read_front_row_id(connection, &mut cost, stop)?;
-    page.cost = cost;
-    Ok((page, lower_bound))
+    Ok(())
 }
 
 /// A `message` row as stored. A value that can't be read becomes evidence for

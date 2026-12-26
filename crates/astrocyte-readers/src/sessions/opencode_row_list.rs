@@ -1,11 +1,11 @@
 //! A list of the rows a long full pass over OpenCode 1's `message` table still
 //! has to read, so that a page does not search the table for its rows.
 //!
-//! No index covers `time_updated` or `time_created`. An ordinary page finds the
-//! oldest message, the newest update, its own boundary and its rows with one
-//! table scan each. A pass of many pages would repeat these scans for every
-//! page. Its first page therefore also lists every row to come, and the
-//! next pages look their rows up by rowid.
+//! No index covers `time_updated` or `time_created`, so an ordinary page walks
+//! the whole table. It does that once: one walk finds the oldest message, the
+//! newest update, the page's boundary and the rowids of its rows. A pass of many
+//! pages would still repeat the walk for every page. Its first page therefore
+//! also lists every row to come, and the next pages look their rows up by rowid.
 //!
 //! A page from the list covers the same rows as an ordinary page from the same
 //! cursor would. Where the list cannot tell what those are, it is thrown away
@@ -19,9 +19,9 @@ use rusqlite::types::{Value, ValueRef};
 use rusqlite::{params, Connection, OptionalExtension};
 
 use super::opencode_schema::{
-    add_page_row, counted_query_row, eligible_row, read_front_row_id, read_snapshot, sqlite_error,
-    with_read_snapshot, OpenCodeCursor, OpenCodePage, OpenCodePageOptions, OpenCodeReadError,
-    OpenCodeScanCost, PageRow,
+    add_page_row, add_page_rows, counted_query_row, eligible_row, read_front_row_id, read_lineage,
+    sqlite_error, trusted_cursor, with_read_snapshot, OpenCodeCursor, OpenCodePage,
+    OpenCodePageOptions, OpenCodeReadError, OpenCodeScanCost, PageRow, EMPTY_LINEAGE,
 };
 
 /// The list leaves out rows updated within this time before the read.
@@ -97,19 +97,170 @@ pub fn read_opencode_page_with_list(
                 return Ok(page);
             }
         }
-        let (mut page, lower) =
-            read_snapshot(connection, since, options.check_remount, limit, stop)?;
+        let since = trusted_cursor(connection, &mut cost, since, options.check_remount, stop)?;
+        let (mut page, lower, keys) = ordinary_page(connection, since, limit, &mut cost, stop)?;
         if page.consumed_ordinal < page.high_water_ordinal {
             let through = now_ms.saturating_sub(SETTLED_AFTER_MS);
-            *list = OpenCodeRowList::collect(connection, &page, lower, through, &mut cost, stop)?
-                .filter(|list| list.rows_after(page.consumed_ordinal) > limit);
+            *list = OpenCodeRowList::from_keys(
+                connection, &page, keys, lower, through, &mut cost, stop,
+            )?
+            .filter(|list| list.rows_after(page.consumed_ordinal) > limit);
         }
-        page.cost.add_assign_saturating(&cost);
+        page.cost = cost;
         if options.sessions_created {
             page.add_sessions_created(connection, stop)?;
         }
         Ok(page)
     })
+}
+
+/// What one walk over the table finds.
+struct Walk {
+    /// The oldest message: when it was created, and its ID.
+    oldest: Option<(i64, Vec<u8>)>,
+    /// Every creation time is a whole number and every ID a text, so that
+    /// `oldest` is what SQLite's own order would give.
+    ordered: bool,
+    /// The newest update time.
+    newest: Option<i64>,
+    /// The rows updated at or after the time the walk was given.
+    keys: Vec<RowKey>,
+    /// The rowids of rows whose update time is no whole number.
+    malformed: Vec<i64>,
+}
+
+impl Walk {
+    fn read(
+        connection: &Connection,
+        lower: i64,
+        cost: &mut OpenCodeScanCost,
+        stop: &AtomicBool,
+    ) -> Result<Self, OpenCodeReadError> {
+        let failed = |error| sqlite_error(stop, "walk OpenCode's messages", error);
+        let mut walk = Self {
+            oldest: None,
+            ordered: true,
+            newest: None,
+            keys: Vec::new(),
+            malformed: Vec::new(),
+        };
+        let mut statement = crate::read_io::prepare_cached(
+            connection,
+            "SELECT rowid,time_updated,time_created,id FROM message",
+        )
+        .map_err(failed)?;
+        let mut rows = statement.query([]).map_err(failed)?;
+        while let Some(row) = rows.next().map_err(failed)? {
+            let rowid = row.get(0).map_err(failed)?;
+            if let ValueRef::Integer(updated) = row.get_ref(1).map_err(failed)? {
+                walk.newest = walk.newest.max(Some(updated));
+                if updated >= lower {
+                    walk.keys.push((updated, rowid));
+                }
+            } else {
+                walk.malformed.push(rowid);
+            }
+            let created = row.get_ref(2).map_err(failed)?;
+            let id = row.get_ref(3).map_err(failed)?;
+            if let (ValueRef::Integer(created), ValueRef::Text(id)) = (created, id) {
+                if walk
+                    .oldest
+                    .as_ref()
+                    .is_none_or(|(time, known)| (created, id) < (*time, known.as_slice()))
+                {
+                    walk.oldest = Some((created, id.to_vec()));
+                }
+            } else {
+                walk.ordered = false;
+            }
+        }
+        drop(rows);
+        cost.add_statement(&statement);
+        Ok(walk)
+    }
+
+    fn lineage(
+        &mut self,
+        connection: &Connection,
+        cost: &mut OpenCodeScanCost,
+        stop: &AtomicBool,
+    ) -> Result<String, OpenCodeReadError> {
+        let oldest = match self.oldest.take() {
+            _ if !self.ordered => None,
+            None => Some(EMPTY_LINEAGE.to_string()),
+            Some((_, id)) => String::from_utf8(id).ok(),
+        };
+        oldest.map_or_else(|| read_lineage(connection, cost, stop), Ok)
+    }
+}
+
+/// Read a page from a walk over the table. Also returns the update time the
+/// page starts at, and every row from there on in the order of its time.
+///
+/// The page is the one that `read_snapshot` in `opencode_schema.rs` describes,
+/// which also gives the reasons for its bounds.
+fn ordinary_page(
+    connection: &Connection,
+    since: Option<&OpenCodeCursor>,
+    limit: usize,
+    cost: &mut OpenCodeScanCost,
+    stop: &AtomicBool,
+) -> Result<(OpenCodePage, i64, Vec<RowKey>), OpenCodeReadError> {
+    // The cursor almost always belongs to this store. Then the walk keeps only
+    // the rows after it, which are few once the history has been read.
+    let mut walk = Walk::read(
+        connection,
+        since.map_or(0, |cursor| cursor.ordinal),
+        cost,
+        stop,
+    )?;
+    let lineage = walk.lineage(connection, cost, stop)?;
+    let represented = since.filter(|cursor| cursor.lineage == lineage);
+    if represented.is_none() && since.is_some_and(|cursor| cursor.ordinal != 0) {
+        walk = Walk::read(connection, 0, cost, stop)?;
+    }
+    let Walk {
+        newest,
+        mut keys,
+        malformed,
+        ..
+    } = walk;
+    keys.sort_unstable();
+    let lower = represented.map_or(0, |cursor| cursor.ordinal);
+    let high_water = newest.unwrap_or(0).max(lower);
+    let mut cutoff = keys.get(limit - 1).map_or(high_water, |key| key.0);
+    if cutoff == lower && lower < high_water {
+        let past_the_tie = keys.partition_point(|key| key.0 <= lower);
+        cutoff = keys.get(past_the_tie).map_or(high_water, |key| key.0);
+    }
+
+    let end = keys.partition_point(|key| key.0 <= cutoff);
+    let rowids: Vec<i64> = keys[..end]
+        .iter()
+        .map(|key| key.1)
+        .chain(malformed)
+        .collect();
+    let rowids = serde_json::to_string(&rowids)
+        .map_err(|error| format!("list the rows of an OpenCode page: {error}"))?;
+    let failed = |error| sqlite_error(stop, "query OpenCode messages", error);
+    let mut statement = crate::read_io::prepare_cached(
+        connection,
+        &format!(
+            "SELECT id,session_id,time_updated,data FROM message
+             WHERE rowid IN (SELECT value FROM json_each(?1))
+               AND (typeof(time_updated)!='integer' OR {})
+             ORDER BY time_updated,id",
+            eligible_row(true)
+        ),
+    )
+    .map_err(failed)?;
+    let mut rows = statement.query([rowids]).map_err(failed)?;
+    let mut page = OpenCodePage::empty(lineage, cutoff, high_water);
+    add_page_rows(&mut page, &mut rows, represented, stop)?;
+    drop(rows);
+    cost.add_statement(&statement);
+    page.front_row_id = read_front_row_id(connection, cost, stop)?;
+    Ok((page, lower, keys))
 }
 
 /// What a listed row's place in the table holds now.
@@ -124,9 +275,11 @@ enum Lookup {
 }
 
 impl OpenCodeRowList {
-    fn collect(
+    /// A list of `keys`, which are every row updated from `lower` on, in order.
+    fn from_keys(
         connection: &Connection,
         page: &OpenCodePage,
+        mut keys: Vec<RowKey>,
         lower: i64,
         through: i64,
         cost: &mut OpenCodeScanCost,
@@ -135,26 +288,10 @@ impl OpenCodeRowList {
         let Some(lineage_created) = created_at(connection, &page.lineage, cost, stop)? else {
             return Ok(None);
         };
-        let mut rows = Vec::new();
-        let mut statement = crate::read_io::prepare_cached(
-            connection,
-            "SELECT time_updated,rowid FROM message
-             WHERE typeof(time_updated)='integer' AND time_updated>=?1 AND time_updated<=?2",
-        )
-        .map_err(|error| sqlite_error(stop, "prepare OpenCode row list", error))?;
-        let listed = statement
-            .query_map(params![lower, through], |row| {
-                Ok((row.get(0)?, row.get(1)?))
-            })
-            .map_err(|error| sqlite_error(stop, "query OpenCode row list", error))?;
-        for key in listed {
-            rows.push(key.map_err(|error| sqlite_error(stop, "list OpenCode rows", error))?);
-        }
-        cost.add_statement(&statement);
-        rows.sort_unstable();
-        rows.shrink_to_fit();
+        keys.truncate(keys.partition_point(|key| key.0 <= through));
+        keys.shrink_to_fit();
         Ok(Some(Self {
-            rows,
+            rows: keys,
             lower,
             through,
             high_water: page.high_water_ordinal,
@@ -518,6 +655,97 @@ mod tests {
         let (small, large) = (middle(20_000), middle(200_000));
         assert_eq!(large.fullscan_steps, 0, "the page scanned the table");
         assert_eq!(large, small);
+    }
+
+    #[test]
+    fn the_first_page_walks_the_table_once() {
+        const ROWS: i64 = 20_000;
+        let rows = u64::try_from(ROWS).unwrap();
+        let store = Store::new(ROWS, 1);
+        let mut list = None;
+        let first = store.page(None, 2_000, &mut list);
+        assert_eq!(first.messages.len(), 2_000);
+        assert_eq!(list.as_ref().unwrap().rows.len(), 20_000);
+        // A walk takes one step for each row, and the page's lookups a few.
+        let walks = |page: &OpenCodePage| page.cost.fullscan_steps / (rows / 10 * 9);
+        assert_eq!(walks(&first), 1, "{:?}", first.cost);
+        // A start with everything read, and one with the cursor of another store.
+        let newest = OpenCodeCursor {
+            ordinal: first.high_water_ordinal,
+            ..cursor(&first)
+        };
+        let caught_up = store.page(Some(&newest), 2_000, &mut None);
+        assert_eq!(outputs(&caught_up), [rows]);
+        assert_eq!(walks(&caught_up), 1, "{:?}", caught_up.cost);
+        let foreign = OpenCodeCursor {
+            lineage: "elsewhere".into(),
+            ..newest
+        };
+        let restarted = store.page(Some(&foreign), 2_000, &mut None);
+        assert_eq!(restarted.messages.len(), 2_000);
+        assert_eq!(walks(&restarted), 2, "{:?}", restarted.cost);
+    }
+
+    /// The walk decides in Rust what SQL decides in the reference read: the
+    /// order of equal and malformed times, and where a page ends.
+    #[test]
+    fn a_walked_page_equals_one_from_separate_queries() {
+        for change in [
+            "SELECT 1",
+            "DELETE FROM message",
+            "UPDATE message SET time_updated=1000",
+            "UPDATE message SET time_updated=-rowid",
+            // Rows without a usable update time belong to every page.
+            "UPDATE message SET time_updated='soon' WHERE rowid IN (3,9);
+             UPDATE message SET time_updated=1001.5 WHERE rowid=7;
+             UPDATE message SET time_updated=x'00' WHERE rowid=5",
+            // Any of these decides which message is the oldest.
+            "UPDATE message SET time_created=100 WHERE rowid IN (8,20,30)",
+            "UPDATE message SET time_created=99.5 WHERE rowid=11",
+            "UPDATE message SET time_created='early'",
+        ] {
+            let store = Store::new(40, 6);
+            store.write(change);
+            let first = store.page(None, 5, &mut None);
+            let mut cursors = vec![None];
+            for ordinal in [0, 999, 1_000, 1_003, first.high_water_ordinal, 9_999] {
+                for lineage in [first.lineage.as_str(), "elsewhere"] {
+                    cursors.push(Some(OpenCodeCursor {
+                        lineage: lineage.into(),
+                        ordinal,
+                    }));
+                }
+            }
+            for since in &cursors {
+                for (limit, check_remount) in [(1, false), (5, true), (6, false), (100, false)] {
+                    let options = OpenCodePageOptions {
+                        check_remount,
+                        ..OPTIONS
+                    };
+                    let since = since.as_ref();
+                    let walked = read_opencode_page_with_list(
+                        &store.path,
+                        since,
+                        options,
+                        limit,
+                        NOW,
+                        &mut None,
+                        &NEVER_STOP,
+                    )
+                    .unwrap();
+                    let mut expected = read_opencode_page_with_options(
+                        &store.path,
+                        since,
+                        options,
+                        limit,
+                        &NEVER_STOP,
+                    )
+                    .unwrap();
+                    expected.cost = walked.cost;
+                    assert_eq!(walked, expected, "{change}: {since:?}, limit {limit}");
+                }
+            }
+        }
     }
 
     #[test]
