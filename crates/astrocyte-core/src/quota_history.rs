@@ -459,6 +459,25 @@ const RESET_AT_SQL: &str = "SELECT (SELECT reset_ms FROM quota_reset_samples
     WHERE provider=?1 AND identity=?2 AND pool_key=?3 AND person_id=?4
       AND fetched_at_instant=?5 AND credential=?6)";
 
+fn normalize_reset(
+    raw: ValueRef<'_>,
+    lookup: impl FnOnce() -> rusqlite::Result<Option<i64>>,
+) -> rusqlite::Result<Option<i64>> {
+    // Both conversions truncate fractions to milliseconds and advance leap
+    // seconds by one second. Chrono also accepts a Unicode minus in offsets;
+    // leave non-ASCII text and values it cannot parse to the SQLite view.
+    let time = match raw {
+        ValueRef::Text(bytes) if bytes.is_ascii() => std::str::from_utf8(bytes)
+            .ok()
+            .and_then(|text| chrono::DateTime::parse_from_rfc3339(text).ok()),
+        _ => None,
+    };
+    match time {
+        Some(time) => Ok(Some(time.timestamp_millis())),
+        None => lookup(),
+    }
+}
+
 /// The newest allowance period seen at `at`, among those first seen at `since`
 /// or later.
 fn reset_period_at(
@@ -610,14 +629,16 @@ fn read_window(
                 return Ok(*reset);
             }
         }
-        let statement = match point_lookup {
-            Some(ref mut statement) => statement,
-            None => point_lookup.insert(conn.prepare_cached(RESET_AT_SQL)?),
-        };
-        let reset = statement.query_row(
-            params![provider, identity, pool, person, at, credential],
-            |r| r.get(0),
-        )?;
+        let reset = normalize_reset(raw, || {
+            let statement = match point_lookup {
+                Some(ref mut statement) => statement,
+                None => point_lookup.insert(conn.prepare_cached(RESET_AT_SQL)?),
+            };
+            statement.query_row(
+                params![provider, identity, pool, person, at, credential],
+                |r| r.get(0),
+            )
+        })?;
         last_raw_reset = Some((kind, bytes.to_vec(), reset));
         Ok(reset)
     })

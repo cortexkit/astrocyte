@@ -164,13 +164,89 @@ fn quota_reset_scan_bounds_normalization_for_repeated_values() {
 }
 
 #[test]
+fn quota_reset_scan_matches_sqlite_at_millisecond_precision() {
+    const UNICODE_MINUS: &str = "2026-11-01T04:30:00−05:30";
+    assert!(chrono::DateTime::parse_from_rfc3339(UNICODE_MINUS).is_ok());
+
+    let conn = conn();
+    let mut point = conn.prepare_cached(RESET_AT_SQL).unwrap();
+    for (index, (raw, fast)) in [
+        ("2026-11-01T05:00:00Z", true),
+        ("2026-11-01t04:30:00.4+05:30", true),
+        ("2026-11-01 05:00:00.123456789987654321z", true),
+        ("1970-01-01T00:00:00.000999+00:01", true),
+        ("2016-12-31T23:59:60Z", true),
+        ("2016-12-31T18:59:60.999999-05:00", true),
+        ("0000-02-29T00:00:00.9+23:59", true),
+        ("9999-12-31T23:59:60.123-23:59", true),
+        ("2026-11-01T05:00:00Z\0tail", false),
+        ("2026-11-01T05:00:00+24:00", false),
+        ("2026-02-29T05:00:00Z", false),
+        ("2026-11-01T05:00:00.Z", false),
+        ("not a timestamp", false),
+        (UNICODE_MINUS, false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let at = i64::try_from(index).unwrap();
+        sample(&conn, false, "account", at, 12.0, None, Some(raw));
+        let mut lookup = || {
+            point.query_row(
+                params!["claude", "account", "primary", "", at * NANOS_PER_MS, false],
+                |row| row.get::<_, Option<i64>>(0),
+            )
+        };
+        let expected = lookup().unwrap();
+        let mut used_lookup = false;
+        let actual = normalize_reset(ValueRef::Text(raw.as_bytes()), || {
+            used_lookup = true;
+            lookup()
+        })
+        .unwrap();
+        assert_eq!(actual, expected, "{raw:?}");
+        assert_eq!(used_lookup, !fast, "{raw:?}");
+    }
+}
+
+#[test]
+fn quota_reset_scan_bounds_normalization_for_changing_valid_values() {
+    const SAMPLES: i64 = 1024;
+    let conn = conn();
+    for at in 0..SAMPLES {
+        let reset = chrono::DateTime::from_timestamp_millis(at * HOUR_MS)
+            .unwrap()
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        sample(&conn, false, "account", at, 12.0, None, Some(&reset));
+    }
+    let (history, steps) = crate::multiplier::vm_steps(&conn, || {
+        quota_history(&conn, &request(0, HOUR_MS, "hour")).unwrap()
+    });
+    let count = u64::try_from(SAMPLES).unwrap();
+    assert_eq!(history.windows[0].buckets[0].samples, count);
+    assert_eq!(
+        history.windows[0].resets.len(),
+        usize::try_from(SAMPLES - 1).unwrap()
+    );
+    assert!(
+        steps < 32_000,
+        "{steps} SQLite VM steps for {count} changing valid resets"
+    );
+}
+
+#[test]
 #[ignore = "manual quota history timing run; no wall-clock assertions"]
 fn quota_reset_scan_timing() {
+    for per_period in [1, 7, 60] {
+        measure_reset_scan(per_period);
+    }
+}
+
+fn measure_reset_scan(per_period: i64) {
     use std::{hint::black_box, time::Instant};
 
     const DAYS: i64 = 30;
     const INTERVAL_MS: i64 = 5 * 60_000;
-    const PER_PERIOD: i64 = 60;
     const PER_SERIES: i64 = DAYS * DAY_MS / INTERVAL_MS;
     let start = chrono::DateTime::parse_from_rfc3339("2026-11-01T00:00:00Z")
         .unwrap()
@@ -179,11 +255,11 @@ fn quota_reset_scan_timing() {
     let tx = conn.unchecked_transaction().unwrap();
     for index in 0..PER_SERIES {
         let at = start + index * INTERVAL_MS;
-        let reset_ms = start + (index / PER_PERIOD + 1) * PER_PERIOD * INTERVAL_MS;
+        let reset_ms = start + (index / per_period + 1) * per_period * INTERVAL_MS;
         let reset = chrono::DateTime::from_timestamp_millis(reset_ms)
             .unwrap()
             .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-        let used = f64::from(u32::try_from(index % PER_PERIOD).unwrap());
+        let used = f64::from(u32::try_from(index % per_period).unwrap());
         sample(&tx, false, "account", at, used, None, Some(&reset));
         sample(&tx, true, "token", at, used, None, Some(&reset));
         person_sample(&tx, "ann", at, used, Some(&reset));
@@ -228,7 +304,7 @@ fn quota_reset_scan_timing() {
     before_times.sort_unstable();
     after_times.sort_unstable();
     eprintln!(
-        "{} samples, median of 9 reads: before {:?} ({before_steps} SQLite VM steps), after {:?} ({after_steps} SQLite VM steps)",
+        "{} samples, {per_period} readings per reset, median of 9 reads: before {:?} ({before_steps} SQLite VM steps), after {:?} ({after_steps} SQLite VM steps)",
         3 * PER_SERIES, before_times[4], after_times[4]
     );
 }
