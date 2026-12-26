@@ -7,6 +7,7 @@ use astrocyte_core::{
         RecentPrice, Setting,
     },
     budget_holds::AllowanceGrant,
+    catalog_client::CatalogClientError,
     fact::ChargeBasis,
 };
 use chrono::DateTime;
@@ -14,7 +15,29 @@ use serde::Serialize;
 
 use super::{fleet::FleetTotals, BudgetPeriods, BudgetTimezone, Published, SharedState};
 
-pub(super) type CatalogUnits = BTreeMap<String, (i64, BTreeSet<String>)>;
+/// The units that each provider bills in, as the Model Catalog last said.
+#[derive(Default)]
+pub(super) struct CatalogUnits {
+    pub(super) providers: BTreeMap<String, ProviderUnits>,
+    /// Providers whose last read failed. It is logged once until one succeeds.
+    failing: BTreeSet<String>,
+}
+
+pub(super) struct ProviderUnits {
+    /// The rates version of the answer, or `None` when it must be read again. Until
+    /// then it still counts: a catalog that doesn't answer hasn't changed its mind.
+    pub(super) version: Option<i64>,
+    pub(super) units: BTreeSet<String>,
+}
+
+impl CatalogUnits {
+    fn note_failure(&mut self, provider: &str, error: &CatalogClientError) {
+        if self.failing.insert(provider.to_owned()) {
+            tracing::warn!(target: "pricing", provider, ?error,
+                "could not read which units a provider bills; the last answer stays in use");
+        }
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Snapshot {
@@ -208,8 +231,8 @@ impl SharedState {
         let unbilled = |provider: Option<&str>, setting: &Setting| {
             setting.unit != "usd"
                 && provider
-                    .and_then(|id| catalog.get(id))
-                    .is_some_and(|(_, units)| !units.contains(&setting.unit))
+                    .and_then(|id| catalog.providers.get(id))
+                    .is_some_and(|known| !known.units.contains(&setting.unit))
         };
         let published = self.0.budget.published.read().unwrap();
         Ok(assemble(
@@ -222,9 +245,12 @@ impl SharedState {
         ))
     }
 
-    /// Forget which units each provider bills, so the next refresh reads them again.
-    pub(crate) fn clear_allowance_catalog(&self) {
-        self.0.budget.allowance_catalog.write().unwrap().clear();
+    /// Read again which units each provider bills, with the next refresh.
+    pub(crate) fn reread_allowance_catalog(&self) {
+        let mut catalog = self.0.budget.allowance_catalog.write().unwrap();
+        for known in catalog.providers.values_mut() {
+            known.version = None;
+        }
     }
 
     pub(crate) fn refresh_allowance_catalog(&self) {
@@ -243,29 +269,42 @@ impl SharedState {
             return;
         };
         let client = client.with_budget(Duration::from_secs(2));
-        let Ok(version) = client.rates_version() else {
-            return;
+        let catalog = &self.0.budget.allowance_catalog;
+        let version = match client.rates_version() {
+            Ok(version) => version,
+            Err(error) => {
+                let mut catalog = catalog.write().unwrap();
+                for id in &providers {
+                    let known = catalog.providers.get(id);
+                    if known.is_none_or(|known| known.version.is_none()) {
+                        catalog.note_failure(id, &error);
+                    }
+                }
+                return;
+            }
         };
         for id in providers {
-            if self
-                .0
-                .budget
-                .allowance_catalog
+            let current = catalog
                 .read()
                 .unwrap()
+                .providers
                 .get(&id)
-                .is_some_and(|(v, _)| *v == version)
-            {
+                .is_some_and(|known| known.version == Some(version));
+            if current {
                 continue;
             }
-            if let Ok(units) = client.provider_priced_units(&id) {
-                self.0
-                    .budget
-                    .allowance_catalog
-                    .write()
-                    .unwrap()
-                    .insert(id, (version, units));
-                self.0.budget.wake();
+            let read = client.provider_priced_units(&id);
+            let mut catalog = catalog.write().unwrap();
+            match read {
+                Ok(units) => {
+                    catalog.failing.remove(&id);
+                    let version = Some(version);
+                    catalog
+                        .providers
+                        .insert(id, ProviderUnits { version, units });
+                    self.0.budget.wake();
+                }
+                Err(error) => catalog.note_failure(&id, &error),
             }
         }
     }

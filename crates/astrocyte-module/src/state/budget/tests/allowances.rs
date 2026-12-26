@@ -3,9 +3,14 @@ use super::*;
 use crate::ops::{
     dispatch_with_clock, OP_ALLOWANCE_LEFT, OP_BUDGET_RELEASE, OP_LIMITS_STATUS, OP_VERDICT,
 };
+use crate::state::budget::allowance::ProviderUnits;
 use astrocyte_core::allowance::{Setting, UNIT_SCALE};
+use astrocyte_core::catalog_client::{CatalogCallError, CatalogClient, CatalogConnection};
 use astrocyte_core::charge_basis::{VaultAllowance, VaultAnswer, VaultBasis};
 use astrocyte_core::fact::ChargeBasis;
+use fusiform_protocol::{
+    catalog_trust_path, CatalogGetRequest, CatalogGetResponse, StatusRequest, StatusResponse,
+};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use subc_protocol::MachineId;
@@ -149,7 +154,14 @@ fn allowance_left_vectors_from_dispatch() {
         .allowance_catalog
         .write()
         .unwrap()
-        .insert("openai".into(), (1, ["token".into()].into()));
+        .providers
+        .insert(
+            "openai".into(),
+            ProviderUnits {
+                version: Some(1),
+                units: ["token".into()].into(),
+            },
+        );
     seed_call(&state, USD, date(11), 1, 650_000_001);
     state.identify_budget_computer(Some(MachineId::parse(OWN).unwrap()));
     state
@@ -179,6 +191,125 @@ fn allowance_left_vectors_from_dispatch() {
         "allowance-left-v1",
         &exchange(OP_ALLOWANCE_LEFT, params, reply),
     );
+}
+
+/// A Model Catalog that bills in one unit, or doesn't answer while there is none.
+#[derive(Default)]
+struct UnitCatalog(std::sync::Mutex<Option<&'static str>>);
+
+impl UnitCatalog {
+    fn unit(&self) -> Result<&'static str, CatalogCallError> {
+        self.0.lock().unwrap().ok_or(CatalogCallError {
+            code: "unavailable".into(),
+            message: "no route".into(),
+        })
+    }
+}
+
+impl CatalogConnection for UnitCatalog {
+    fn catalog_status(&self, _: StatusRequest) -> Result<StatusResponse, CatalogCallError> {
+        self.unit()?;
+        Ok(serde_json::from_value(json!({
+            "source":"fake", "catalog_version":1, "rates_version":1, "model_count":1,
+            "era_count":1, "recent_polls":[], "history_begins_at_ms":1
+        }))
+        .unwrap())
+    }
+
+    fn catalog_get(
+        &self,
+        request: CatalogGetRequest,
+    ) -> Result<CatalogGetResponse, CatalogCallError> {
+        let key = match self.unit()? {
+            "token" => "rate.input".to_owned(),
+            unit => format!("rate.input.per_{unit}"),
+        };
+        let rate = json!({"state":"priced", "units":1, "exponent":0, "currency":"USD",
+            "unit_provenance":{"kind":"stated"}});
+        let model = format!("{}/model", request.provider_id.unwrap());
+        Ok(serde_json::from_value(json!({
+            "source":"fake", "resolved_at_ms":1, "catalog_version":1, "models":{model:{key:rate}}
+        }))
+        .unwrap())
+    }
+}
+
+/// With the free amount counted as usable, Service Connections would be told of free
+/// searches that don't exist.
+#[test]
+fn allowance_unit_that_is_not_billed_stays_so_until_the_catalog_answers_again() {
+    let directory = tempfile::tempdir().unwrap();
+    let trust_file = catalog_trust_path(directory.path());
+    std::fs::create_dir_all(trust_file.parent().unwrap()).unwrap();
+    let trusted = |state: &SharedState, sample: &[u8]| {
+        std::fs::write(&trust_file, sample).unwrap();
+        state.catalog_trust().expire_check_for_test();
+        assert!(state.check_catalog_trust().is_none());
+    };
+    let state = state_with_limit();
+    let now = date(12);
+    let catalog = Arc::new(UnitCatalog::default());
+    *catalog.0.lock().unwrap() = Some("token");
+    state
+        .configure_catalog_trust(directory.path(), catalog.clone())
+        .unwrap();
+    trusted(
+        &state,
+        include_bytes!("../../../../test-vectors/fusiform-catalog-trust-v1/verified-file.json"),
+    );
+    state
+        .install_catalog(Some(CatalogClient::connect(catalog.clone()).unwrap()))
+        .unwrap();
+    let answers = || BTreeMap::from([(BAD_UNIT.into(), answer("7", "result", "openai", now))]);
+    state.replace_vault_answers(answers());
+    let left = || {
+        let reply = read(
+            &state,
+            OP_ALLOWANCE_LEFT,
+            json!({"credentials":[BAD_UNIT]}),
+            now,
+        );
+        (
+            reply["keys"][0]["status"].clone(),
+            reply["keys"][0]["left"].clone(),
+        )
+    };
+    let not_billed = (json!("unit_not_billed"), Value::Null);
+    state.refresh_allowance_catalog();
+    assert_eq!(left(), not_billed);
+
+    let (_listener, problems) = crate::test_support::listen_to_problems();
+    let failures = || {
+        let lines = problems.lock().unwrap();
+        let read = |line: &&String| line.contains("could not read which units a provider bills");
+        lines.iter().filter(read).count()
+    };
+    *catalog.0.lock().unwrap() = None;
+    trusted(
+        &state,
+        include_bytes!("../../../../test-vectors/fusiform-catalog-trust-v1/recovered-file.json"),
+    );
+    // The new trust period also waits for a new listing of the vault.
+    state.replace_vault_answers(answers());
+    for _ in 0..3 {
+        state.refresh_allowance_catalog();
+        assert_eq!(left(), not_billed);
+    }
+    assert_eq!(failures(), 1);
+
+    *catalog.0.lock().unwrap() = Some("result");
+    state.refresh_allowance_catalog();
+    assert_eq!(left(), (json!("active"), json!("7")));
+    assert_eq!(failures(), 1);
+
+    // An outage while the answer is current needs no line, and the next failed read
+    // gets a new one.
+    *catalog.0.lock().unwrap() = None;
+    state.refresh_allowance_catalog();
+    assert_eq!(failures(), 1);
+    state.reread_allowance_catalog();
+    state.refresh_allowance_catalog();
+    assert_eq!(failures(), 2);
 }
 
 /// The budget pass can hold the ledger connection for seconds. A spender that

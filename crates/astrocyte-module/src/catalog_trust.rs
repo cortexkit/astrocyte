@@ -501,7 +501,7 @@ impl SharedState {
             self.retire_vault_answers();
             Ok(((), true))
         })?;
-        self.clear_allowance_catalog();
+        self.reread_allowance_catalog();
         let gate = self.catalog_trust();
         gate.note_stored(trust);
         let mut current = gate.current();

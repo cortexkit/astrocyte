@@ -2541,7 +2541,8 @@ in `stop` mode.
   `active` entry has `allowance: {amount, unit}` and the decimal strings
   `used` and `left` in that unit. A `unit_not_billed` entry has the allowance
   but no usage figures: the catalog confirms that the provider does not bill
-  in that unit. Unknown keys and keys without a metered allowance return
+  in that unit. That answer stays while the catalog can't be read, until it says
+  something else or the Spending Tracker restarts. Unknown keys and keys without a metered allowance return
   `none`. Each computer publishes its own per-key daily usage for the month with
   its spend totals, so other computers' usage is counted once their records have
   synced. It then counts for the rest of the month, even when the record is stale

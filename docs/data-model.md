@@ -637,8 +637,12 @@ rule that judges copies read under an earlier id.
   method) facts and the plan facts are deleted. The Vault's saved answers are
   retired, except those with source `override`; their rows stay, because the
   person's allowance settings on those keys remain in force. In-memory copies go
-  too: price windows kept by the pricing pass, retry waits, and the units each
-  provider bills. Everything is read again even if the rates version did not
+  too: price windows kept by the pricing pass, and retry waits. The units that each
+  provider bills stay in use until the catalog answers again, so a free amount in a
+  unit that isn't billed doesn't turn into free units that don't exist. A failed read
+  is logged once per provider until one succeeds. Test:
+  `allowance_unit_that_is_not_billed_stays_so_until_the_catalog_answers_again`.
+  Everything is read again even if the rates version did not
   move, and the Vault is asked for a new listing at once. A data reply from another period is refused, so one
   result never mixes two periods, and a paged read starts again from its first page.
 - **Withdrawn:** calls are still recorded, but no catalog data is requested. The
