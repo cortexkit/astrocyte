@@ -61,7 +61,8 @@ async fn budget_run_estimate_card_deadline_and_paired_amounts_replay_after_resta
     let asked = served(&state, &params, now + 1);
     let id = pending_id(&asked);
     assert_eq!(asked["limit"]["spent_nanos"], 3 * ONE_DOLLAR);
-    assert_eq!(asked["limit"]["held_nanos"], 3 * ONE_DOLLAR);
+    assert!(asked["limit"].get("held_nanos").is_none());
+    crate::state::budget::assert_reserved(&state, &params, now + 1, 3 * ONE_DOLLAR);
     assert!(asked.get("card_expires_at_ms").is_none());
 
     flush_and_file(&state, &peer, now + 2).await;
@@ -94,6 +95,7 @@ async fn budget_run_estimate_card_deadline_and_paired_amounts_replay_after_resta
     assert_eq!(pending["card_id"], id);
     assert_eq!(pending["card_expires_at_ms"], expiry);
     assert_eq!(pending["limit"], asked["limit"]);
+    crate::state::budget::assert_reserved(&state, &params, now + 130_000, 3 * ONE_DOLLAR);
     // The local time alone cannot settle a still-pending Approvals answer.
     assert_eq!(served(&state, &params, expiry + 1), pending);
     peer.answer(id, "expired", None, false);

@@ -221,10 +221,7 @@ fn check_or_export(
         .collect();
     names.sort_unstable();
     for name in names {
-        let bytes = if let Some(mut sample) = samples.remove(name) {
-            if let Some(result) = sample.pointer_mut("/reply/result") {
-                crate::state::budget::legacy_verdict(result);
-            }
+        let bytes = if let Some(sample) = samples.remove(name) {
             let mut bytes = serde_json::to_vec_pretty(&sample).unwrap();
             bytes.push(b'\n');
             bytes

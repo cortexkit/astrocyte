@@ -41,7 +41,8 @@ fn route_budget_run_estimate_covers_the_first_steps_without_adding_them_twice() 
     let refused = verdict(&state, request("other-task", 1), NOW + 4);
     assert_eq!(refused["decision"], "refuse");
     assert_eq!(refused["limit"]["spent_nanos"], 8_000_000);
-    assert_eq!(refused["limit"]["held_nanos"], 8_000_000);
+    assert!(refused["limit"].get("held_nanos").is_none());
+    crate::state::budget::assert_reserved(&state, &request("other-task", 1), NOW + 4, 8_000_000);
 }
 
 fn vector_dir() -> PathBuf {
@@ -70,7 +71,6 @@ fn read_sample(name: &str, part: &str) -> Value {
 }
 
 fn reply_shape(name: &str, mut reply: Value) -> Value {
-    crate::state::budget::legacy_verdict(&mut reply);
     // In the captured shape, discard owner-specific values, keeping scope and period.
     for path in ["/hold_id", "/card_id"] {
         if let Some(value) = reply.pointer_mut(path) {

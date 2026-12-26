@@ -897,15 +897,16 @@ impl Drop for BudgetWorker<'_> {
 #[cfg(test)]
 mod tests;
 
-/// Compare against fixtures from before verdicts separated held and counted spend.
+/// Verify the reservation behind an already refused or pending request, even
+/// while the external verdict omits that part of the counted amount.
 #[cfg(test)]
-fn legacy_verdict(reply: &mut serde_json::Value) {
-    if let Some(limit) = reply
-        .get_mut("limit")
-        .and_then(serde_json::Value::as_object_mut)
-    {
-        if let Some(held) = limit.remove("held_nanos") {
-            assert!(held.as_u64().unwrap() <= limit["spent_nanos"].as_u64().unwrap());
-        }
-    }
+fn assert_reserved(state: &SharedState, params: &serde_json::Value, at: i64, expected: u64) {
+    use cortexkit_role_budget::{decode_verdict_ask, Verdict};
+    let ask = decode_verdict_ask(params).unwrap();
+    let reply = state.budget_verdict(ask, "example", at).unwrap();
+    let (Verdict::Refuse { limit } | Verdict::Pending { limit, .. }) = reply.verdict else {
+        panic!("expected a refusal or pending card");
+    };
+    assert_eq!(limit.held_nanos, Some(expected));
+    assert!(expected <= limit.spent_nanos);
 }

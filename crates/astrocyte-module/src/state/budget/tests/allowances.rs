@@ -413,10 +413,9 @@ fn budget_allowance_vectors_from_dispatch() {
         "credit must not change recorded charges"
     );
     let over_params = cost("past-allowance");
-    let mut over = read(&state, OP_VERDICT, over_params.clone(), now);
+    let over = read(&state, OP_VERDICT, over_params.clone(), now);
     assert_eq!(over["decision"], "refuse");
     assert_eq!(over["limit"]["spent_nanos"], NANOS);
-    crate::state::budget::legacy_verdict(&mut over);
     assert!(status["status_revision"].is_u64());
     status["status_revision"] = json!(now);
     wire_sample(

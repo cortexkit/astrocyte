@@ -37,7 +37,13 @@ fn budget_run_estimate_steps_share_the_placement_and_cross_only_above_the_limit(
     let refused = served(&state, &extension("step-c", 1, id), NOW + 3);
     assert_eq!(refused["decision"], "refuse");
     assert_eq!(refused["limit"]["spent_nanos"], 10_000_000_000_u64);
-    assert_eq!(refused["limit"]["held_nanos"], 10_000_000_000_u64);
+    assert!(refused["limit"].get("held_nanos").is_none());
+    crate::state::budget::assert_reserved(
+        &state,
+        &extension("step-c", 1, id),
+        NOW + 3,
+        10_000_000_000,
+    );
     state.with_budget_ledger(|ledger, _, _| {
         assert!(ledger.holds.by_increment("step-c").is_none());
     });

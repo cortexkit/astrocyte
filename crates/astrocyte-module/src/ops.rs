@@ -15,7 +15,7 @@ pub mod share_read;
 pub use share_read::dispatch_share_read;
 
 use computers_member::Computers;
-use cortexkit_role_budget::{ReleaseReply, WithdrawReply, MAX_NANOS};
+use cortexkit_role_budget::{ReleaseReply, Verdict, WithdrawReply, MAX_NANOS};
 use cortexkit_role_llm_runner::watermark::{WatermarkReply, NOT_A_READ_SOURCE, WATERMARK_GET};
 use serde_json::{json, Value};
 use subc_protocol::Principal;
@@ -1017,7 +1017,14 @@ fn op_verdict(
 ) -> OpResult {
     let outcome = decode::verdict(params)
         .and_then(|ask| state.budget_verdict(ask, spender_module, clock()))
-        .and_then(|verdict| {
+        .and_then(|mut verdict| {
+            // Older runners discard the entire spending refusal if it gains a
+            // field they do not recognize. Keep the reservation in saved cards
+            // but omit it from verdicts until the readers have shipped.
+            if let Verdict::Refuse { limit } | Verdict::Pending { limit, .. } = &mut verdict.verdict
+            {
+                limit.held_nanos = None;
+            }
             serde_json::to_value(verdict).map_err(|error| ("internal".into(), error.to_string()))
         });
     // A spender that gets no verdict proceeds as if the tracker were down, so

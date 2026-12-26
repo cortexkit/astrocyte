@@ -2211,9 +2211,9 @@ its first step sends its own estimate with the returned `hold_id`.
   the first crossed limit, with `scope` (`sign_in`, `alfonso`, `project` or
   `overall`), `id` (omitted for overall), `period` (`day` or `month`),
   `limit_nanos`, the amount already counted in `spent_nanos`, and `resets_at_ms`.
-  `held_nanos`, when known, is the part of `spent_nanos` reserved by open holds
-  before the request, locally and on peers. Expired estimates are counted spend,
-  not held spend. When the totals cannot be checked, Astrocyte omits `held_nanos`.
+  `spent_nanos` includes open reservations and estimates for unresolved calls.
+  This version omits `held_nanos` from verdicts. For the current breakdown,
+  read `spend.limits.status`.
   Limits are checked in that scope order (sign-ins in credential ID order),
   day before month within each scope.
 - `{"decision":"pending","limit":…, "card_id":…}` means do not spend yet.
@@ -2221,8 +2221,7 @@ its first step sends its own estimate with the returned `hold_id`.
   `card-requester-astrocyte/v1`; without that capability Astrocyte refuses
   and reports degraded health. Retry with the same `request_id` for the card
   outcome. If approved, a retry grants the original terms, not any new amount.
-  A pending repeat reports the original paired `spent_nanos` and `held_nanos`;
-  older cards that did not record `held_nanos` omit it. The approval passes every
+  A pending repeat reports the original `spent_nanos`. The approval passes every
   limit that the card named, with the same amount and for the same day or month.
   If other spending has reached
   another limit since, the request is asked about again: `pending` with a new

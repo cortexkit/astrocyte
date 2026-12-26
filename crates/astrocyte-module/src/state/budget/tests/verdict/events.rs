@@ -131,7 +131,7 @@ fn spend_limits_reads_events_pages_only_committed_latches() {
     let mut params = request("day-refusal", 3);
     params["agent_id"] = json!("alfa");
     params["project_id"] = json!("project");
-    let mut day = verdict(&state, params, NOW);
+    let day = verdict(&state, params, NOW);
     assert_eq!(day["limit"]["spent_nanos"], 8_000_000_000_u64);
     assert_eq!(
         limits_status(&state, NOW)["overall"]["day"]["reached"],
@@ -145,12 +145,9 @@ fn spend_limits_reads_events_pages_only_committed_latches() {
         limits_status(&state, NOW)["overall"]["day"]["reached"],
         false
     );
-    let mut month = verdict(&state, request("month-refusal", 3), NOW);
+    let month = verdict(&state, request("month-refusal", 3), NOW);
     assert_eq!(month["limit"]["period"], "month");
     assert!(state.flush_budget_mirror().unwrap());
-    // The event records the crossing, not the verdict's live held breakdown.
-    crate::state::budget::legacy_verdict(&mut day);
-    crate::state::budget::legacy_verdict(&mut month);
     assert_eq!(
         page(json!({"limit":1})),
         json!({"rows":[{

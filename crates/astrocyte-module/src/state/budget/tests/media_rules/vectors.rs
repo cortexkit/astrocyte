@@ -320,9 +320,7 @@ fn check_vectors(
         } else {
             value
         };
-        let mut value = value.clone();
-        crate::state::budget::legacy_verdict(&mut value);
-        let mut bytes = serde_json::to_vec_pretty(&value).unwrap();
+        let mut bytes = serde_json::to_vec_pretty(value).unwrap();
         bytes.push(b'\n');
         writeln!(hashes, "{:x}  {name}", Sha256::digest(&bytes)).unwrap();
         check_or_export(name, &bytes);
@@ -350,7 +348,6 @@ fn check_vectors_without_empty_media(dir: &std::path::Path, samples: &BTreeMap<&
         if live.get("media") == Some(&json!([])) {
             live.as_object_mut().unwrap().remove("media");
         }
-        crate::state::budget::legacy_verdict(&mut live);
         assert_eq!(live, pinned, "{name}");
     }
 }
