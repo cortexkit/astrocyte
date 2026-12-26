@@ -149,7 +149,6 @@ fn runs_subscribe_notifies_when_only_the_list_prices_arrive() {
     let stop = AtomicBool::new(false);
     let budget = Duration::from_secs(5);
     let mut valuations = astrocyte_core::report::valuation::ValuationMaintenance::default();
-    let mut atoms = astrocyte_core::report::AtomMaintenance::default();
     // The first valuation also records its format. Do that now, so that the
     // prices are the only change after the page opens.
     valuation_tick(&state, &mut valuations, &stop, Duration::ZERO);
@@ -159,7 +158,6 @@ fn runs_subscribe_notifies_when_only_the_list_prices_arrive() {
         &stop,
         budget,
     );
-    atom_tick(&state, &mut atoms, &stop, budget, None);
 
     let notices = state.open_runs_watch().unwrap();
     let opened = notices.borrow().clone();
