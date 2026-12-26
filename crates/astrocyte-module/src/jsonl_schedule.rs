@@ -438,7 +438,7 @@ mod tests {
 
     impl Reader {
         fn flush(&self, state: &SharedState) {
-            let source: &dyn HarnessSource = match self {
+            let source: &dyn crate::refresher::harness_drain::HarnessSource = match self {
                 Self::Pi(source) => &**source,
                 Self::Claude(source) => source,
                 Self::Codex(source) => source,
