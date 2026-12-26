@@ -266,6 +266,62 @@ fn budget_second_admission_recorded_runs_keep_one_hold_each() {
     }
 }
 
+/// A cache refresh on a paid key asks for itself and names its own admission in its
+/// usage, beside the run whose cache it keeps. Model Runner recorded both. The times
+/// in the usage are changed to the test's.
+#[test]
+fn budget_second_admission_a_cache_refresh_uses_its_own_hold() {
+    const SAMPLES: &str = "broca-refresh-spending-v1";
+    assert_checksums(
+        SAMPLES,
+        "b22ec0eec80d37fabf29a2ed984179dd337534a6cfdc5dd0f9a2c7b4ab6b4102",
+    );
+    let read = |name: &str| -> Value {
+        let text = std::fs::read(sample_dir(SAMPLES).join(name)).unwrap();
+        serde_json::from_slice(&text).unwrap()
+    };
+    let ask = |state: &SharedState, name: &str| {
+        dispatch_with_clock(state, OP_VERDICT, read(name), || NOW).unwrap()
+    };
+    let state = test_state();
+    limits(&state, json!({"overall":{"day_usd":100}}));
+    state.reconcile_budget_at(NOW, zone("UTC"));
+    let mut fact = read("warm-fact.json");
+    let run = fact["run_id"].as_str().unwrap().to_owned();
+    hold(&verdict(&state, request(&run, 2), NOW));
+
+    let question = read("allowed.json");
+    let refresh = question["request_id"].as_str().unwrap();
+    let reply = ask(&state, "allowed.json");
+    assert_eq!(reply["verdict"], "allow");
+    hold(&reply);
+    assert_eq!(reserved(&state, refresh), Some(50_000));
+    for time in ["occurred_at_ms", "pricing_at_ms"] {
+        fact[time] = json!(NOW);
+    }
+    let events = record(&state, &[fact], NOW);
+    assert_eq!(linked_holds(&state), vec![Some(refresh.to_owned())]);
+
+    // Its price takes the place of its own estimate, and the turn keeps what it
+    // reserved.
+    price_amount(&state, &events[0], 40_000);
+    state.reconcile_budget_at(NOW, zone("UTC"));
+    let status =
+        dispatch_with_clock(&state, crate::ops::OP_LIMITS_STATUS, json!({}), || NOW).unwrap();
+    let day = &status["overall"]["day"];
+    assert_eq!(day["priced_nanos"], 40_000);
+    assert_eq!(day["held_nanos"], 2 * DOLLAR + 10_000);
+
+    // At the limit the answer is "refuse" and no card.
+    let state = test_state();
+    limits(&state, json!({"overall":{"day_usd":0}, "at_limit":"card"}));
+    state.reconcile_budget_at(NOW, zone("UTC"));
+    for name in ["refused.json", "unpriced.json"] {
+        let reply = ask(&state, name);
+        assert_eq!(reply["verdict"], "refuse", "{name}: {reply}");
+    }
+}
+
 /// What the hold was granted in all, or `None` without a hold.
 fn reserved(state: &SharedState, id: &str) -> Option<i128> {
     state.with_budget_ledger(|ledger, _, _| {
