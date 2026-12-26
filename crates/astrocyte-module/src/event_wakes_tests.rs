@@ -75,6 +75,18 @@ fn event_wakes_backstop_and_fallback_are_independent() {
     }
 }
 
+#[test]
+fn a_clock_set_back_does_not_put_off_the_regular_read() {
+    let control = Control::default();
+    control.attached(&[Source::Media], true);
+    control
+        .begin(Source::Media, true, 5_000_000)
+        .unwrap()
+        .finish(true);
+    assert!(control.begin(Source::Media, true, 5_000_001).is_none());
+    assert!(control.begin(Source::Media, true, 1_000_000).is_some());
+}
+
 #[tokio::test]
 async fn event_wakes_real_nats_denied_catalog_preserves_other_consumers_and_redelivery() {
     use crate::quota_events::tests::NatsServer;

@@ -2,6 +2,7 @@
 
 use std::{collections::BTreeMap, sync::Mutex, time::Duration};
 
+use astrocyte_core::clock::due;
 use async_nats::jetstream::{self, consumer::PullConsumer};
 use cortexkit_bus_naming::AccountNames;
 use cortexkit_bus_nats::NatsConnection;
@@ -170,11 +171,7 @@ impl Control {
         self.begin_when(source, now, |lane| {
             full_tick
                 && lane.absent.may_try(now)
-                && (!lane.attached
-                    || lane.failed
-                    || lane
-                        .last_started
-                        .is_none_or(|last| now.saturating_sub(last) >= source.backstop()))
+                && (!lane.attached || lane.failed || due(lane.last_started, source.backstop(), now))
         })
     }
 

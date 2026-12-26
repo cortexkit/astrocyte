@@ -8,7 +8,7 @@ use std::{
 
 use astrocyte_core::{
     capacity::CapacityFreshness, catalog_client::CatalogClient, charge_basis::VaultAnswer,
-    store::StoreInitError,
+    clock::due, store::StoreInitError,
 };
 use cortexkit_store::SqliteStore;
 use rusqlite::{Connection, OpenFlags, Transaction};
@@ -1521,9 +1521,8 @@ impl PublicProjection {
                 let horizon_ms = wakes
                     .freshness_horizon_ms(&source.source_key)
                     .unwrap_or(horizon_ms);
-                source.last_success_ms.is_none_or(|last_success_ms| {
-                    now_ms.saturating_sub(last_success_ms) > horizon_ms
-                })
+                // The horizon itself is still in time, so an age has to pass it.
+                due(source.last_success_ms, horizon_ms.saturating_add(1), now_ms)
             })
             .map(|source| source.source_key.as_str())
             .collect::<Vec<_>>();
@@ -2134,6 +2133,14 @@ mod health_tests {
         );
     }
 
+    #[test]
+    fn a_success_dated_after_now_is_late_like_an_old_one() {
+        let state = test_state();
+        drain_broca(&state, 500_000, 5, 5);
+        assert_eq!(state.public_projection().health(500_000).status, "ok");
+        assert_eq!(state.public_projection().health(499_999).status, "degraded");
+    }
+
     /// While Colliculus's bus consumer is pulling, its feed is read only on a bus
     /// wake or at the 10-minute backstop, so the ordinary four-interval horizon
     /// would call a quiet, healthy feed stale. Attached, it gets two backstops
@@ -2143,8 +2150,6 @@ mod health_tests {
     fn attached_wake_driven_source_is_fresh_for_two_backstops() {
         use crate::event_wakes::Source;
         let state = test_state();
-        // Keep every other source fresh at all the instants checked below.
-        drain_broca(&state, 2_200_000, 5, 5);
         state
             .ordered_write(|tx| {
                 tx.execute(
@@ -2158,19 +2163,18 @@ mod health_tests {
                 Ok(((), true))
             })
             .unwrap();
+        let status = |at| {
+            // Every other source was read just now.
+            drain_broca(&state, at, 5, 5);
+            state.public_projection().health(at).status
+        };
         let at = 1_000_000 + 300_000;
-        assert_eq!(state.public_projection().health(at).status, "degraded");
+        assert_eq!(status(at), "degraded");
         state.event_wakes().attached(&[Source::Media], true);
-        assert_eq!(state.public_projection().health(at).status, "ok");
-        assert_eq!(
-            state
-                .public_projection()
-                .health(1_000_000 + 1_200_001)
-                .status,
-            "degraded"
-        );
+        assert_eq!(status(at), "ok");
+        assert_eq!(status(1_000_000 + 1_200_001), "degraded");
         state.event_wakes().attached(&[Source::Media], false);
-        assert_eq!(state.public_projection().health(at).status, "degraded");
+        assert_eq!(status(at), "degraded");
     }
 }
 

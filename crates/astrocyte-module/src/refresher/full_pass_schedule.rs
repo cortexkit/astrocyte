@@ -8,6 +8,8 @@
 
 use std::time::Duration;
 
+use astrocyte_core::clock::due;
+
 use super::multiplier_stage::DAY_MS;
 
 /// How long a store waits for its next pass, in multiples of the time the last
@@ -68,8 +70,7 @@ impl FullPassSchedule {
                 .unwrap_or(i64::MAX)
                 .max(shortest_ms)
         };
-        now_ms < last.ended_at_ms
-            || now_ms.saturating_sub(last.ended_at_ms) >= interval_ms
+        due(Some(last.ended_at_ms), interval_ms, now_ms)
             || now_ms.div_euclid(DAY_MS) != last.started_at_ms.div_euclid(DAY_MS)
     }
 

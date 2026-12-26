@@ -735,14 +735,12 @@ pub fn freshness(conn: &Connection) -> rusqlite::Result<CapacityFreshness> {
 
 /// Derives staleness from the runtime variant and caller-supplied age horizon.
 pub fn is_stale(freshness: &CapacityFreshness, now_ms: i64, max_age_ms: i64) -> bool {
+    // The horizon itself is still in time, so an age has to pass it.
+    let outdated = |since| crate::clock::due(since, max_age_ms.saturating_add(1), now_ms);
     match freshness.runtime_variant.as_str() {
         "disabled" => false,
-        "configured_unavailable" => freshness
-            .enabled_at_ms
-            .is_none_or(|enabled| now_ms.saturating_sub(enabled) > max_age_ms),
-        "active" => freshness
-            .last_success_ms
-            .is_none_or(|success| now_ms.saturating_sub(success) > max_age_ms),
+        "configured_unavailable" => outdated(freshness.enabled_at_ms),
+        "active" => outdated(freshness.last_success_ms),
         _ => true,
     }
 }
@@ -1440,6 +1438,10 @@ mod tests {
             "horizon equality is fresh"
         );
         assert!(is_stale(&active, 140_001, horizon));
+        assert!(
+            is_stale(&active, 99_999, horizon),
+            "a reading dated after now is no proof of a fresh one"
+        );
 
         let disabled = CapacityFreshness {
             runtime_variant: "disabled".into(),

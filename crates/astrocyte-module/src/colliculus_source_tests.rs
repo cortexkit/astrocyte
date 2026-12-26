@@ -1691,6 +1691,14 @@ fn media_absent_wait_doubles_to_ten_minutes_and_resets_when_present() {
 }
 
 #[test]
+fn a_clock_set_back_does_not_put_off_the_next_try_of_an_absent_program() {
+    let mut backoff = AbsentBackoff::default();
+    backoff.absent(5_000_000);
+    assert!(!backoff.may_try(5_000_001));
+    assert!(backoff.may_try(1_000_000));
+}
+
+#[test]
 fn media_feed_not_admitted_degrades_immediately() {
     let state = test_state();
     let peer = Peer::start(Arc::new(move |value| {

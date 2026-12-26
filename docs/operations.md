@@ -278,6 +278,15 @@ while the status stays `ok`. `ck upgrade` waits three minutes for a healthy modu
 and then takes an update back, and reading long histories again can take longer.
 Test: `a_start_does_not_degrade_health_until_its_time_is_up`.
 
+If the computer's clock ran ahead and was set back, times from before lie in the
+future. A regular read or the next try to reach a module is then due at once, and a
+source or quota reading with such a time counts as late until its next successful
+read. Tests: `a_time_in_the_future_is_due`,
+`a_clock_set_back_does_not_put_off_the_regular_read`,
+`a_clock_set_back_does_not_put_off_the_next_try_of_an_absent_program`,
+`vault_plans_are_compared_again_after_the_clock_was_set_back`,
+`a_success_dated_after_now_is_late_like_an_old_one`.
+
 ## 8. After an update was taken back
 
 `ck upgrade --undo`, and an update that takes itself back, put the store back as it

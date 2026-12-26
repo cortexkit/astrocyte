@@ -1,6 +1,7 @@
 //! The daily pricing queue backstop has its own resumable walk, separate from ordinary pricing.
 
 use super::*;
+use astrocyte_core::clock::due;
 
 /// How long after one pricing queue check finishes the next one starts. The
 /// last completion is durable, so restarting does not repeat a recent check.
@@ -18,7 +19,7 @@ use super::*;
 /// a write path that bypassed it. A pass reads the whole ledger, so the check
 /// runs daily: an unqueued event is found within one day plus one pass, which
 /// is short for a spend ledger read in days.
-const QUEUE_RECONCILE_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+const QUEUE_RECONCILE_INTERVAL_MS: i64 = 24 * 60 * 60 * 1_000;
 
 /// Events per reconciliation chunk. Each chunk is one short write transaction
 /// over a range of event keys, so the whole-ledger check never holds the store
@@ -277,15 +278,13 @@ impl QueueReconciler {
                         "cannot read pricing queue check completion; starting a full check");
                     None
                 });
-            // A future completion means the wall clock moved backwards. Treat
-            // it like no completion rather than postponing the backstop.
-            let delay = completed_ms
-                .and_then(|completed| current_time_ms().checked_sub(completed))
-                .and_then(|age| u64::try_from(age).ok())
-                .map(Duration::from_millis)
-                .map(|age| QUEUE_RECONCILE_INTERVAL.saturating_sub(age))
-                .unwrap_or(Duration::ZERO);
-            std::time::Instant::now() + delay
+            let now = current_time_ms();
+            let left = completed_ms
+                .filter(|_| !due(completed_ms, QUEUE_RECONCILE_INTERVAL_MS, now))
+                .map_or(0, |completed| {
+                    QUEUE_RECONCILE_INTERVAL_MS - (now - completed)
+                });
+            std::time::Instant::now() + Duration::from_millis(u64::try_from(left).unwrap_or(0))
         });
         let mut walk = match self.walk.take() {
             Some(walk) => walk,
@@ -331,7 +330,10 @@ impl QueueReconciler {
                 );
             }
         }
-        self.next_due = Some(std::time::Instant::now() + QUEUE_RECONCILE_INTERVAL);
+        self.next_due = Some(
+            std::time::Instant::now()
+                + Duration::from_millis(QUEUE_RECONCILE_INTERVAL_MS.unsigned_abs()),
+        );
     }
 }
 

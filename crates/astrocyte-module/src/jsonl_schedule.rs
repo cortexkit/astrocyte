@@ -6,6 +6,7 @@ use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+use astrocyte_core::clock::due;
 use astrocyte_readers::file_identity::{inode_of, same_identity};
 
 pub(crate) const DAILY_VERIFY_MS: i64 = 24 * 60 * 60 * 1000;
@@ -25,7 +26,7 @@ pub(crate) fn full_due(path: &Path, verified: Option<i64>, now: i64, interval: i
 fn phase_passed(path: &Path, checked: i64, now: i64, interval: i64) -> bool {
     let phase = phase(path, interval);
     let wait = interval - (checked.rem_euclid(interval) - phase).rem_euclid(interval);
-    now < checked || now.saturating_sub(checked) >= wait
+    due(Some(checked), wait, now)
 }
 
 pub(super) fn phase(path: &Path, interval: i64) -> i64 {

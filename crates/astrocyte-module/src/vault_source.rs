@@ -12,6 +12,7 @@ use astrocyte_core::charge_basis::{
     load_vault_answers, replace_vault_answers, VaultAllowance, VaultAnswer, VaultBasis,
     VaultBasisSource,
 };
+use astrocyte_core::clock::due;
 use astrocyte_core::fact::ChargeBasis;
 use astrocyte_core::multiplier::PlanPriceSource;
 use astrocyte_core::vault_plan::{self, VaultPlan};
@@ -417,7 +418,7 @@ impl Reader {
                             access = Some(tick);
                             may_reopen = true;
                             reread = polling || new_epoch
-                                || last_list.is_none_or(|at| crate::state::now_ms() - at >= DAY_MS);
+                                || due(last_list, DAY_MS, crate::state::now_ms());
                             if watch.as_ref().is_none_or(|task| task.is_finished()) && !polling {
                                  watch = Some(tokio::spawn(Route::watch(access.as_ref().unwrap().0.clone(), notices.clone())));
                             }
@@ -778,14 +779,9 @@ impl Stage {
         let reconcile = changes.history
             || changes.presence
             || changes.seed_confirmed
-            || self
-                .last_reconcile_ms
-                .is_none_or(|at| now.saturating_sub(at) >= interval)
+            || due(self.last_reconcile_ms, interval, now)
             || self.first_call_arrived(state)?;
-        let mismatches = changes.history
-            || self
-                .last_mismatch_ms
-                .is_none_or(|at| now.saturating_sub(at) >= DAY_MS);
+        let mismatches = changes.history || due(self.last_mismatch_ms, DAY_MS, now);
         if !reconcile && !mismatches {
             return Ok(false);
         }

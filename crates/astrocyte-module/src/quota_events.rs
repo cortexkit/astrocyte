@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use astrocyte_core::capacity::{apply_account_in_tx, AccountPeople, CapacitySnapshot};
+use astrocyte_core::clock::due;
 use async_nats::jetstream::{self, consumer::PullConsumer};
 use cortexkit_bus_naming::AccountNames;
 use cortexkit_bus_nats::NatsConnection;
@@ -184,12 +185,6 @@ impl Control {
     ) -> Option<PollTicket> {
         let mut inner = self.0.lock().unwrap_or_else(|p| p.into_inner());
         let healthy = mode(&mut inner, now);
-        // A time ahead of the clock says that the clock was set back. Until it has
-        // caught up, `submit` takes every notice for one that the last full read
-        // covers, so another full read has to bring its boundary back.
-        let due = |last: Option<i64>, interval: i64| {
-            last.is_none_or(|last| last > now || now.saturating_sub(last) >= interval)
-        };
         // Empty pulls prove broker health, not producer liveness. Refresh a quiet reading
         // one cadence before its unchanged freshness horizon, and never later than ten minutes.
         let freshness_due = freshness.is_none_or(|freshness| {
@@ -197,12 +192,14 @@ impl Control {
                 .horizon_ms()
                 .saturating_sub(freshness.effective_cadence_ms)
                 .clamp(0, BACKSTOP_MS);
-            due(freshness.last_success_ms, interval)
+            due(freshness.last_success_ms, interval, now)
         });
         if !healthy
             || freshness_due
             || inner.owed != inner.fulfilled
-            || due(inner.last_snapshot_ms, BACKSTOP_MS)
+            // Also due when the clock was set back. Until it has caught up, `submit`
+            // would drop new notices as already covered by the last full read.
+            || due(inner.last_snapshot_ms, BACKSTOP_MS, now)
         {
             inner.snapshot_in_flight = true;
             Some(PollTicket {

@@ -4,6 +4,8 @@
 //! every tick would log a refusal forever. These publishers keep their records
 //! until astrocyte reads them, so a later first read loses nothing.
 
+use astrocyte_core::clock::due;
+
 const FIRST_RETRY_MS: i64 = 60_000;
 const MAX_RETRY_MS: i64 = 600_000;
 
@@ -20,7 +22,7 @@ impl AbsentBackoff {
 
     pub(crate) fn may_try(&self, now: i64) -> bool {
         self.waiting
-            .is_none_or(|(since, wait)| now.saturating_sub(since) >= wait)
+            .is_none_or(|(since, wait)| due(Some(since), wait, now))
     }
 
     pub(crate) fn absent(&mut self, now: i64) {

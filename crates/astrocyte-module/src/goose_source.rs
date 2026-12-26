@@ -39,6 +39,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
+use astrocyte_core::clock::due;
 use astrocyte_core::fact::ChargeBasis;
 use astrocyte_core::ingest::{EventRecordRequest, MeasurementInput};
 use astrocyte_readers::sessions::goose::{
@@ -283,11 +284,7 @@ impl GooseSource {
         let replaced = cache
             .signature
             .is_some_and(|old| old.0 != signature.0 || signature.1 < old.1);
-        let full = replaced
-            || cache.last_full_ms.is_none_or(|last| {
-                recorded_at_ms < last
-                    || recorded_at_ms.saturating_sub(last) >= FULL_PASS_INTERVAL_MS
-            });
+        let full = replaced || due(cache.last_full_ms, FULL_PASS_INTERVAL_MS, recorded_at_ms);
         let from_request = if replaced { 0 } else { cache.request_id };
         let read = read_goose(
             db_path,

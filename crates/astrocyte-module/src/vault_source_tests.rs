@@ -620,6 +620,30 @@ fn vault_idle_full_ticks_do_not_call_prices_or_open_store_transactions() {
 }
 
 #[test]
+fn vault_plans_are_compared_again_after_the_clock_was_set_back() {
+    let state = test_state();
+    ingest(&state, 10);
+    let source = CountingPrices {
+        calls: 0.into(),
+        priced: AtomicBool::new(true),
+    };
+    let mut stage = stage();
+    let ran_ahead = 10 * 86_400_000;
+    stage.apply(
+        &state,
+        vec![snapshot("pro_200", 100)],
+        Some(&source),
+        ran_ahead,
+    );
+    assert_eq!(source.calls.load(Ordering::Relaxed), 1);
+    stage.tick(&state, Some(&source), 30_101);
+    assert_eq!(source.calls.load(Ordering::Relaxed), 2);
+    assert_eq!(stage.last_mismatch_ms, Some(30_101));
+    stage.tick(&state, Some(&source), 60_101);
+    assert_eq!(source.calls.load(Ordering::Relaxed), 2);
+}
+
+#[test]
 fn vault_unpriced_retry_waits_an_hour_then_applies_new_price() {
     let state = test_state();
     ingest(&state, 10);
