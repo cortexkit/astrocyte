@@ -56,8 +56,8 @@ cortexkit-claustrum-client = { version = "=0.24.0", default-features = false }
 # The `log-read-watermark/v1` wire types (`watermark` module) and the
 # `step.finished.v1` live step event (`step_events`, added in 0.7.5).
 cortexkit-role-llm-runner = "=0.10.73"
-cortexkit-role-media = "=0.3.1"
-cortexkit-role-budget = "=0.1.11"
+cortexkit-role-media = "=0.3.5"
+cortexkit-role-budget = "=0.1.13"
 cortexkit-usage-steps = "=0.2.13"
 
 serde = { version = "1", features = ["derive"] }
