@@ -104,6 +104,7 @@ impl World {
             world.now += world.rng.below(60) * MINUTE;
         }
         world.now = T0;
+        world.stamp_store();
         world
     }
 
@@ -119,6 +120,18 @@ impl World {
                 },
             )
         }
+    }
+
+    /// Give the store's file the test clock's time, as a real write would. A
+    /// restart decides from it whether the store must be read.
+    fn stamp_store(&self) {
+        let now = std::time::Duration::from_millis(u64::try_from(self.now).unwrap());
+        std::fs::File::options()
+            .write(true)
+            .open(&self.path)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(std::time::UNIX_EPOCH + now))
+            .unwrap();
     }
 
     fn note(&mut self, text: impl Into<String>) {
@@ -408,8 +421,12 @@ impl World {
                 1 | 2 => 2 * MINUTE,
                 _ => self.rng.below(5_000),
             };
-            for _ in 0..self.rng.below(3) {
+            let changes = self.rng.below(3);
+            for _ in 0..changes {
                 self.mutate();
+            }
+            if changes > 0 {
+                self.stamp_store();
             }
             if self.rng.one_in(3) {
                 self.note("fast lane");

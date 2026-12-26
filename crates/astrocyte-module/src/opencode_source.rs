@@ -3,6 +3,7 @@
 use super::forked_copies::{log_skipped, OpenCodeCopies, PageStore};
 use super::full_pass_schedule::{read_clock, FullPassSchedule};
 use super::harness_drain::DrainMode;
+use super::store_picture::{self, PassPicture, StorePicture, UnchangedFront};
 use super::thalamus_payer_join::{self, Resolution, WaitQueue, WaitingCall};
 use std::collections::{BTreeMap, HashMap};
 #[cfg(any(test, feature = "test-support"))]
@@ -216,26 +217,33 @@ impl CursorHome {
         recorded_at_ms: i64,
     ) -> rusqlite::Result<usize> {
         match (self, cursor) {
-            (Self::Runtime(key), Some(cursor)) => tx.execute(
-                "UPDATE source_runtime
-                 SET lineage=?2,consumed_ordinal=?3,high_water_ordinal=?4,
-                     last_success_ms=?5,pending_known=0,pending_unknown=?6,
-                      file_identity=COALESCE(?7,file_identity)
-                 WHERE source_key=?1",
-                params![
-                    key,
-                    cursor.lineage,
-                    cursor.consumed_ordinal,
-                    cursor.high_water_ordinal,
-                    recorded_at_ms,
-                    i64::from(
-                        cursor.has_more
-                            || cursor.consumed_ordinal < cursor.high_water_ordinal
-                            || cursor.unread_beyond
-                    ),
-                    cursor.file_identity,
-                ],
-            ),
+            (Self::Runtime(key), Some(cursor)) => {
+                let updated = tx.execute(
+                    "UPDATE source_runtime
+                     SET lineage=?2,consumed_ordinal=?3,high_water_ordinal=?4,
+                         last_success_ms=?5,pending_known=0,pending_unknown=?6,
+                          file_identity=COALESCE(?7,file_identity)
+                     WHERE source_key=?1",
+                    params![
+                        key,
+                        cursor.lineage,
+                        cursor.consumed_ordinal,
+                        cursor.high_water_ordinal,
+                        recorded_at_ms,
+                        i64::from(
+                            cursor.has_more
+                                || cursor.consumed_ordinal < cursor.high_water_ordinal
+                                || cursor.unread_beyond
+                        ),
+                        cursor.file_identity,
+                    ],
+                )?;
+                if let Some(pass) = cursor.complete_pass.filter(|_| updated == 1) {
+                    let ordinal = cursor.consumed_ordinal;
+                    store_picture::save_in_tx(tx, key, cursor.lineage, ordinal, pass)?;
+                }
+                Ok(updated)
+            }
             (Self::Runtime(key), None) => tx.execute(
                 "UPDATE source_runtime SET last_success_ms=?2 WHERE source_key=?1",
                 params![key, recorded_at_ms],
@@ -494,7 +502,8 @@ impl FileSignature {
 }
 
 /// Process-local read state. None of it is durable: a restart starts with a
-/// full pass from the durable cursor, which does not depend on any of this.
+/// full pass from the durable cursor, which does not depend on any of this. If
+/// the store has not changed, `skip_unchanged_store` sets what such a pass would.
 #[derive(Debug, Default)]
 struct OpenCodeCache {
     reader: Option<OpenCodeTailReader>,
@@ -528,6 +537,10 @@ struct OpenCodeCache {
     tail_after_rowid: Option<i64>,
     /// Open rows to re-read: rowid to the `time_updated` last seen.
     open_rows: BTreeMap<i64, i64>,
+    /// A full page was read in this process.
+    page_read: bool,
+    /// The store's files when the running full pass began.
+    pass_picture: Option<StorePicture>,
 }
 
 impl OpenCodeCache {
@@ -676,10 +689,12 @@ impl OpenCodeCache {
 ///   than the last full pass did (a replaced or front-pruned store) or finds
 ///   rowids going backwards; the tail's rows are then dropped uncommitted.
 ///
-/// There is no tick that reads nothing. Deciding that nothing changed from
-/// file length and modification time is unsound: coarse file timestamps let
-/// two commits carry the same mtime, a WAL commit need not change the WAL's
-/// length, and a tail read costs about a thousand SQLite steps anyway.
+/// Only a start can find that there is nothing to read: until a full page has
+/// been read in this process, a full pass that is due counts as done if the
+/// store's files are still what they were when the last complete pass began (see
+/// `store_picture.rs`). Tail reads never rely on file length and modification
+/// time: coarse file timestamps let two commits carry the same mtime, and a tail
+/// read costs only about a thousand SQLite steps.
 ///
 /// The two positions never mix. Only a full pass moves the durable cursor,
 /// and it moves it exactly as it always has; the tail keeps its rowid
@@ -1044,6 +1059,9 @@ impl OpenCodeSource {
         if mode.is_full()
             && cache.choose(&signature, recorded_at_ms, &self.cadence) == OpenCodePass::Full
         {
+            if self.skip_unchanged_store(&mut cache, signature, state, root, recorded_at_ms)? {
+                return Ok(OpenCodeDrainOutcome::default());
+            }
             return self.full_pass(
                 &mut cache,
                 signature,
@@ -1158,6 +1176,31 @@ impl OpenCodeSource {
         Ok(outcome)
     }
 
+    /// Count a full pass as done without reading, if this process has read no
+    /// page yet and the files are as the last complete pass found them.
+    fn skip_unchanged_store(
+        &self,
+        cache: &mut OpenCodeCache,
+        signature: FileSignature,
+        state: &SharedState,
+        root: &Path,
+        at: i64,
+    ) -> Result<bool, SourceDrainError> {
+        let Some(key) = self.home.runtime_key().filter(|_| !cache.page_read) else {
+            return Ok(false);
+        };
+        let Some(UnchangedFront(front)) = store_picture::unchanged_front(state, key, root, at)?
+        else {
+            return Ok(false);
+        };
+        DrainMode::Full.write(state, key, |_| Ok(((), tail_mark(&self.home, at))))?;
+        cache.signature = Some(signature);
+        cache.front_row_id = Some(front);
+        cache.read_through = true;
+        cache.schedule.complete(at, None, true);
+        Ok(true)
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "one call site pair; the arguments are the drain's own context"
@@ -1186,6 +1229,12 @@ impl OpenCodeSource {
         {
             cache.row_list = None;
             cache.schedule.abandon();
+        }
+        if !cache.schedule.is_running() {
+            cache.pass_picture = self
+                .home
+                .runtime_key()
+                .and_then(|_| StorePicture::take(root, recorded_at_ms));
         }
         let cursor = stored.as_ref().map(|position| &position.cursor);
         let check_remount = stored
@@ -1230,6 +1279,17 @@ impl OpenCodeSource {
             })
             .collect();
         let requests = map_messages(root, page.messages, &mut set_aside, options);
+        // A picture says that nothing is left to read, not even an open call.
+        let complete =
+            page.consumed_ordinal >= page.high_water_ordinal && cache.open_rows.is_empty();
+        let complete_pass = cache
+            .pass_picture
+            .as_ref()
+            .filter(|_| complete)
+            .map(|picture| PassPicture {
+                picture,
+                front_row_id: front_row_id.as_deref(),
+            });
         let committed = commit_page_in_lane(
             state,
             &self.home,
@@ -1246,12 +1306,14 @@ impl OpenCodeSource {
                 file_identity: identity.as_deref(),
                 unread_beyond: false,
                 has_more: false,
+                complete_pass,
             }),
             recorded_at_ms,
             &|| stop.load(Ordering::Relaxed),
             DrainMode::Full,
             &mut self.waiting.lock().unwrap_or_else(|p| p.into_inner()),
         )?;
+        cache.page_read = true;
 
         // The reader starts over when the front message changed or a remounted
         // file no longer holds the cursor's message.
@@ -1461,6 +1523,8 @@ pub(crate) struct PageCursor<'a> {
     /// so the source stays pending even though the cursor moves. OpenCode 1
     /// pages pass `false`.
     pub unread_beyond: bool,
+    /// Set by the last page of a full pass that left nothing to read.
+    pub complete_pass: Option<PassPicture<'a>>,
 }
 
 /// Ingest one page and, for a full pass, advance the cursor, in a single
@@ -2866,6 +2930,7 @@ mod tests {
                         high_water_ordinal: 10,
                         file_identity: Some("0000000000000000:ffffffffffffffff"),
                         unread_beyond: false,
+                        complete_pass: None,
                     };
                     home.record_read_in_tx(tx, Some(&cursor), 100)
                         .map_err(|e| e.to_string())?;
@@ -3774,6 +3839,7 @@ mod tests {
             high_water_ordinal: page.high_water_ordinal,
             file_identity: None,
             unread_beyond: false,
+            complete_pass: None,
         };
         let requests = page
             .messages

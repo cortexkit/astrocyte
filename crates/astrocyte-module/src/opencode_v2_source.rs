@@ -25,9 +25,10 @@ use super::forked_copies::{log_skipped, OpenCodeCopies, PageStore};
 use super::full_pass_schedule::{read_clock, FullPassSchedule};
 use super::harness_drain::{self, DrainMode, HarnessSource};
 use super::opencode_source::{
-    resolve_payer_in_tx, tail_mark, CursorHome, DurableIdentity, FileSignature, PageCursor,
-    ReadOptions,
+    resolve_payer_in_tx, tail_mark, CursorHome, DurableIdentity, DurablePosition, FileSignature,
+    PageCursor, ReadOptions,
 };
+use super::store_picture::{self, PassPicture, StorePicture, UnchangedFront};
 use super::thalamus_payer_join::{self, WaitQueue, WaitingCall};
 use super::{SetAsideRecord, SourceDrainError};
 use crate::state::SharedState;
@@ -124,6 +125,8 @@ struct Cache {
     /// the multiplier's coverage, and only full ticks look them up. The list
     /// needs no rowids to stay valid, so it survives `clear_tail`.
     sleeping: BTreeMap<String, TailPending>,
+    /// The store's files when the running sweep began.
+    sweep_picture: Option<StorePicture>,
     #[cfg(test)]
     last_vm_steps: u64,
 }
@@ -502,6 +505,15 @@ impl OpenCodeV2Source {
         } else {
             return self.absent(state, mode);
         };
+        if mode.is_full()
+            && cache.signature.is_none()
+            && self.skip_unchanged_store(&mut cache, signature, state, path, now)?
+        {
+            return Ok(Outcome {
+                multiplier_covered_through_ms: Some(now),
+                ..Outcome::default()
+            });
+        }
         let replaced = mode.is_full()
             && cache
                 .signature
@@ -584,6 +596,9 @@ impl OpenCodeV2Source {
             )
             .map_err(read_error)
         };
+        if full && !cache.schedule.is_running() {
+            cache.sweep_picture = self.picture(path, now);
+        }
         let page = if full {
             let began = read_clock();
             let page = full_page(replaced, cache.full_progress.as_ref())?;
@@ -679,6 +694,9 @@ impl OpenCodeV2Source {
                     }
                     fallback_tail = Some(outcome);
                     full = true;
+                    if !cache.schedule.is_running() {
+                        cache.sweep_picture = self.picture(path, now);
+                    }
                     let began = read_clock();
                     let page = full_page(false, None)?;
                     cache.schedule.page_read(now, read_clock() - began);
@@ -789,6 +807,24 @@ impl OpenCodeV2Source {
                 covered,
             }
         });
+        // The next start may leave the store alone only if this sweep left
+        // nothing to read or to look up again.
+        let nothing_left = page.continuation.is_none()
+            && page.consumed >= page.high_water
+            && page.reached_sweep_high_water
+            && page.verified_mark.is_some()
+            && !page.lost_rows
+            && !unresolved_in_sweep
+            && page.sleeping_rows.is_empty()
+            && cache.sleeping.is_empty();
+        let complete_pass = cache
+            .sweep_picture
+            .as_ref()
+            .filter(|_| nothing_left)
+            .map(|picture| PassPicture {
+                picture,
+                front_row_id: page.front_id.as_deref(),
+            });
         let outcome = commit(
             state,
             &self.home,
@@ -804,6 +840,7 @@ impl OpenCodeV2Source {
                 // The multiplier gate must consult coverage until a tail
                 // catches up and resolves them.
                 unread_beyond: !newest_read || unresolved_in_sweep,
+                complete_pass,
             }),
             covered_through_ms,
             tail_runtime,
@@ -902,6 +939,64 @@ impl OpenCodeV2Source {
             cache.last_vm_steps = outcome.cost.vm_steps;
         }
         Ok(outcome)
+    }
+
+    fn picture(&self, path: &Path, now: i64) -> Option<StorePicture> {
+        self.home.runtime_key()?;
+        StorePicture::take(path, now)
+    }
+
+    /// Count a start's sweep as done without reading, if the files are as the
+    /// last complete one found them. What a sweep leaves in memory follows from
+    /// that: nothing was in flight, and the stored mark is at the newest row.
+    fn skip_unchanged_store(
+        &self,
+        cache: &mut Cache,
+        signature: FileSignature,
+        state: &SharedState,
+        path: &Path,
+        now: i64,
+    ) -> Result<bool, SourceDrainError> {
+        let Some(key) = self.home.runtime_key() else {
+            return Ok(false);
+        };
+        let Some(UnchangedFront(front)) = store_picture::unchanged_front(state, key, path, now)?
+        else {
+            return Ok(false);
+        };
+        let Some(DurablePosition {
+            mark: Some(mark),
+            identity: DurableIdentity::Same,
+            ..
+        }) = self.home.read_position(state, signature, None)?
+        else {
+            return Ok(false);
+        };
+        DrainMode::Full.write(state, key, |_| {
+            let mark: harness_drain::Mark = Box::new(move |tx| {
+                let updated = tx
+                    .execute(
+                        "UPDATE source_runtime SET last_success_ms=?2,multiplier_covered_through_ms=?2
+                         WHERE source_key=?1",
+                        rusqlite::params![key, now],
+                    )
+                    .map_err(|error| format!("record an unchanged OpenCode 2 store: {error}"))?;
+                if updated == 1 {
+                    Ok(())
+                } else {
+                    Err("OpenCode 2 source runtime row disappeared".into())
+                }
+            });
+            Ok(((), Some(mark)))
+        })?;
+        cache.marker_present = true;
+        cache.signature = Some(signature);
+        cache.front = front;
+        cache.verified = Some(mark);
+        cache.completed_sweep_started_at_ms = Some(now);
+        cache.last_sweep_start = Some(now);
+        cache.schedule.complete(now, None, true);
+        Ok(true)
     }
 
     fn absent(&self, state: &SharedState, mode: DrainMode) -> Result<Outcome, SourceDrainError> {

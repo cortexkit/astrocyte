@@ -87,6 +87,8 @@ mod queue;
 pub(crate) mod read_marks;
 #[path = "refresher/source_drain.rs"]
 mod source_drain;
+#[path = "refresher/store_picture.rs"]
+mod store_picture;
 #[path = "refresher/summaries.rs"]
 mod summaries;
 #[cfg(test)]

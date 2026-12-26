@@ -35,6 +35,7 @@ of one.
 | `spend_limit_event` | Each row records the first refusal or pending decision for a scope, period and limit value, with a durable cursor. | derived; prunable |
 | `budget_hour_saved` | What the [spend limits](#spend-limit-totals) keep in memory for an hour with paid calls, as JSON, with the revisions of the hour it was read at (migration 110). | derived; saved every ten minutes and at a graceful stop, deleted by trigger when a link or an owner stamp of the hour's calls changes |
 | `budget_hour_saved_for` | The format, time zone with the version of its rules, and allowance units that every row of `budget_hour_saved` was computed for. | one row; replaced together with all saved hours |
+| `opencode_store_picture` | Identity, size and modification time of an OpenCode store's file and of its write-ahead log when the last complete full pass over it began, with the cursor that pass stored and the ID at the smallest rowid, one row for each of the `opencode` and `opencode-v2` sources (migration 110). A start that finds the same files [doesn't read the store](harness-readers.md). | derived; replaced by a complete pass that left nothing open, deleted with the source's `source_runtime` row |
 | `fleet_spend_record` | The last saved totals record per peer, with its receipt time. This is a copy, not evidence. | upsert on a refresher tick; delete when it no longer counts |
 | `ledger_computer` | The computer IDs this ledger has used, keyed by when each became current. | append on a change of ID |
 | `measurement` | Each row records one immutable event quantity for a role and unit. | insert only |
@@ -1571,7 +1572,8 @@ not evidence of calls or charges. They do not change recorded spend.
 
 Migration 110 adds the empty tables `budget_hour_saved` and `budget_hour_saved_for`
 and the triggers that delete a saved hour when a link or an owner stamp of its calls
-changes. See [spend-limit totals](#spend-limit-totals). It
+changes. See [spend-limit totals](#spend-limit-totals). It adds the empty table
+`opencode_store_picture`, so the first start after it still reads each OpenCode store. It
 also drops `summary_run_cell`, which nothing has read since version 0.1.0. It changes
 no recorded call, quantity or charge. The first start after it still reads every
 paid call. Test:

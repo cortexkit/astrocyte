@@ -277,7 +277,24 @@ that, and after at least an hour. A pass that reads for 18 seconds or less stays
 hourly; one that reads for three minutes runs again after ten hours. A pass is
 also due when the UTC day has changed since the last one began, so no store waits
 longer than a day and the multiplier's day still completes. The interval is kept
-in memory only: every start begins with a full pass.
+in memory only, so a pass is due at every start.
+
+A start doesn't read a store that nobody has written to since the last complete pass
+(`refresher/store_picture.rs`). When a pass over the user's own store begins, the
+reader notes the identity, size and modification time of the database file and of
+its write-ahead log. If the pass ends with nothing left to read or in flight, the
+note is saved with its cursor. A start that finds the same files counts the pass as
+done without opening the store: the source gets a new success time, and OpenCode 2
+also a new multiplier cutoff. From then on the tails read as after any other pass.
+An ordinary pass runs if any of this is unknown or different, if a file changed less
+than two seconds before the read or carries a time in the future, if the source was
+left with work pending or another cursor, or if the clock was set back. OpenCode 1
+checks the same again each time a pass is due, until one has read the store in this
+process. Declared stores always get their pass, because their watermark depends on it.
+Tests: `a_start_does_not_read_a_store_that_nobody_wrote_to`,
+`a_start_reads_a_store_that_may_have_changed`,
+`a_pass_that_leaves_something_open_leaves_no_picture`,
+`a_picture_shows_the_log_unless_it_is_empty`.
 
 A costly store still gets its pass after an hour while the last one left
 something that only the next one settles. In OpenCode 2 that is:
@@ -332,7 +349,7 @@ work, audits and retention keep their existing schedules.
 A fast read uses the same event mapping, identities and commit ordering as a full
 drain, so later full reads deduplicate it normally. BROCA advances its durable
 fact cursor with new facts; each OpenCode reader retains its own in-memory rowid cursor.
-After startup or a detected store replacement, OpenCode waits for a full pass to
+After startup or a detected store replacement, OpenCode waits for the first full tick to
 compare the file identity with the one stored alongside its cursor. If only the
 device number or volume serial changed, the full pass keeps its position only
 if the cursor's message still exists and any saved message IDs for OpenCode 2's
@@ -476,7 +493,8 @@ mark through the largest rowid. Once the tail has covered that range and
 rechecked the tracked calls, it can publish a cutoff no later than the last
 completed sweep's start and strictly before the earliest open call's usage
 time. It withholds the cutoff if any open call has no valid creation time.
-After a restart the reader starts with a sweep before it can establish a cutoff.
+After a restart the reader starts with a sweep before it can establish a cutoff,
+unless the store is unchanged since the last complete one.
 Module health does not read `pending_unknown`. A declared store reports the
 same coverage to its source's pass, independently of settlement.
 

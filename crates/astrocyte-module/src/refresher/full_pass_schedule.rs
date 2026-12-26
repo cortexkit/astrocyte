@@ -109,6 +109,11 @@ impl FullPassSchedule {
         self.required = false;
     }
 
+    /// Whether a pass has read a page and not ended yet.
+    pub(crate) fn is_running(&self) -> bool {
+        self.running.is_some()
+    }
+
     /// Make a pass due now, or keep the running one going.
     pub(crate) fn require(&mut self) {
         self.required = true;
