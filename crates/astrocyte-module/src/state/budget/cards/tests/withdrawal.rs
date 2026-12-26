@@ -393,6 +393,31 @@ fn peer_state(peer: &Fake, card: &str) -> Value {
 }
 
 #[tokio::test]
+async fn budget_card_startup_recovers_an_interrupted_settings_change() {
+    let temp = tempfile::tempdir().unwrap();
+    let state = leased_test_state(&temp);
+    prepare(&state, 5, 100);
+    let peer = Fake::default();
+    let pending = verdict(&state, request("over", 9, None), NOW);
+    let id = pending_id(&pending);
+    file(&state, &peer).await;
+    crate::managed_settings::apply(
+        &state,
+        json!({"spend_limits":{
+            "overall":{"day_usd":50},"at_limit":"card"
+        }}),
+    )
+    .unwrap();
+    // Simulate a restart after saving the raised limit but before flushing
+    // the corresponding change to the unanswered card.
+    drop(state);
+    let state = leased_test_state(&temp);
+    state.with_budget_ledger(|ledger, _, _| assert_eq!(ledger.cards()[id].state, "pending"));
+    crate::hydrate_startup(&state);
+    state.with_budget_ledger(|ledger, _, _| assert_eq!(ledger.cards()[id].state, "abandoned"));
+}
+
+#[tokio::test]
 async fn budget_card_settings_change_retires_only_the_question_that_changed() {
     let state = test_state();
     prepare(&state, 5, 100);

@@ -2112,6 +2112,7 @@ mod tests {
                 OP_VERDICT,
                 vec![
                     json!({"request_id":"minimal", "kind":"model"}),
+                    json!({"request_id":"whole-task", "kind":"model", "est_cost_nanos":3000000, "est_covers":"run"}),
                     json!({"request_id":"zero", "kind":"model", "est_cost_nanos":0}),
                     json!({"request_id":"no-card", "kind":"embedding", "est_cost_nanos":1, "card":"never"}),
                     json!({"request_id":"x".repeat(128), "kind":"connector", "est_cost_nanos":MAX_NANOS,

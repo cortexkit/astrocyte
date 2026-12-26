@@ -452,8 +452,6 @@ impl SharedState {
             }
         }
         state.reload_budget()?;
-        // A restart can fall between saving new settings and saving withdrawals.
-        state.retire_changed_questions(&state.desired_config().spend_limits, now_ms());
         state.load_fleet_totals()?;
         state.refresh_projection()?;
         state.advance_recent_steps(&FeedWrites::default());

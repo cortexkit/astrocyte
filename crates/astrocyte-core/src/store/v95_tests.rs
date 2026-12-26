@@ -33,24 +33,29 @@ fn schema_v95_queues_only_thalamus_atoms_and_backfills_the_host_pair() {
 
     let through_v95 = &MIGRATIONS[..=before.len()];
     assert_eq!(store.migrate("astrocyte", through_v95).unwrap().applied, 1);
-    store.with_conn(|conn| {
-        let dirty = conn.prepare("SELECT runner,atom FROM execution_dirty_atom ORDER BY runner,atom")?
-            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        assert_eq!(dirty, [("thalamus".to_owned(), "fixture-turn".to_owned())]);
+    store
+        .with_conn(|conn| {
+            let dirty = conn
+                .prepare("SELECT runner,atom FROM execution_dirty_atom ORDER BY runner,atom")?
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            assert_eq!(dirty, [("thalamus".to_owned(), "fixture-turn".to_owned())]);
 
-        // The projection looks here for a missing end; migration 110 adds both.
-        conn.execute_batch(
-            "CREATE TABLE run_end_learned (run_id TEXT PRIMARY KEY, at_ms INTEGER, terminal TEXT);
-             CREATE INDEX run_event_thalamus_chat ON run_event(session_ref,at_ms)
-                 WHERE runner='thalamus' AND kind='started';",
-        )?;
+            Ok(())
+        })
+        .unwrap();
+
+    // The dirty set above is v95's. Use the actual upgrade path before
+    // running today's projection and detail reader on the queued atom.
+    store.migrate("astrocyte", MIGRATIONS).unwrap();
+    store.with_conn(|conn| {
         let tx = conn.unchecked_transaction()?;
         assert_eq!(execution::drain_batch(&tx).unwrap(), 1);
         tx.commit()?;
         assert!(!execution::has_pending(conn)?);
 
-        crate::store::add_requested_mode_schema(conn)?;
         let request = serde_json::from_value(json!({"v":2,"key":{
             "computer":"fixture-computer","kind":"run","id":{"runner":"thalamus","turn_id":"fixture-turn"},
         }})).unwrap();

@@ -2785,18 +2785,16 @@ mod tests {
     #[test]
     fn schema_v23_explain_serves_generations_not_local_keys() {
         let conn = integer_store();
-        // The current explain reader runs after migrations. Add its evidence
-        // schema without changing the v23 charge-chain fixture.
-        conn.execute_batch(migration_parts(37).1.statements)
-            .unwrap();
-        conn.execute_batch(migration_parts(85).1.statements)
-            .unwrap();
-        add_requested_mode_schema(&conn).unwrap();
         seed_integer_chains(&conn);
         conn.execute_batch("UPDATE usage_event SET pricing_generation=2 WHERE event_key=10")
             .unwrap();
         conn.execute_batch(&integer_charge(9876, 10, "input", "token", 2, Some(100)))
             .unwrap();
+        // Record both generations on v23, then run today's reader on today's
+        // schema, including the evidence tables it looks up for every call.
+        for migration in MIGRATIONS.iter().filter(|m| m.version > 23) {
+            conn.execute_batch(migration.statements).unwrap();
+        }
         let explanation = crate::report::explain_charge(
             &conn,
             &crate::report::ChargeExplainRequest {

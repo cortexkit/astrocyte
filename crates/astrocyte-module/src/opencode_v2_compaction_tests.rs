@@ -624,7 +624,7 @@ mod compactions {
     /// reply, so a long history costs a waiting compaction nothing.
     #[test]
     fn waiting_for_a_compaction_costs_the_same_in_a_store_of_any_size() {
-        let cost = |history: i64| {
+        let cost = |history: i64, pending: bool| {
             let (_temp, path, conn) = store();
             conn.execute(
                 "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<?1)
@@ -632,20 +632,36 @@ mod compactions {
                 params![history, START],
             )
             .unwrap();
-            write(&conn, "chat", "msg_1", "compaction", START, &running(START));
+            let kind = if pending { "compaction" } else { "user" };
+            write(&conn, "chat", "msg_1", kind, START, &running(START));
             let state = test_state();
             let source = OpenCodeV2Source::at(&path);
             read_all(&source, &state, START + 1);
             for tick in 2..5 {
                 fast(&source, &state, START + tick);
             }
-            assert_eq!(waiting(&source), (1, 1));
+            assert_eq!(waiting(&source), if pending { (1, 1) } else { (0, 0) });
             conn.execute("UPDATE session_message SET seq=seq WHERE id='msg_1'", [])
                 .unwrap();
             let read = fast(&source, &state, START + 5);
             assert!(read.read);
             read.cost
         };
-        assert_eq!(cost(100), cost(5_000));
+        // A changed database now checks older anchors from earlier pages.
+        // With the same one-page history of anchors, total work must match.
+        test_seam::set_page_limits(Some((6_000, 0)));
+        assert_eq!(cost(100, true), cost(5_000, true));
+        test_seam::set_page_limits(None);
+
+        // With normal paging, isolate the compaction lookup from that common
+        // check by changing the type of just the last row in each store.
+        let lookup = |history| {
+            let waiting = cost(history, true);
+            let idle = cost(history, false);
+            assert_eq!(waiting.fullscan_steps, idle.fullscan_steps);
+            assert!(waiting.vm_steps > idle.vm_steps);
+            waiting.vm_steps - idle.vm_steps
+        };
+        assert_eq!(lookup(100), lookup(5_000));
     }
 }
