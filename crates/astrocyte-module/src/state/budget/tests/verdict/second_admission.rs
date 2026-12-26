@@ -118,10 +118,10 @@ fn budget_second_admission_a_fact_that_names_none_uses_the_hold_of_its_run() {
 }
 
 /// A decision model runs beside its run's step. Its price counts, but the step still
-/// needs what it reserved. With a hold of its own, the price ends that one.
+/// needs what it reserved. With a hold of its own, the price reduces that one.
 #[test]
 fn budget_second_admission_a_decision_beside_the_step_leaves_its_reservation() {
-    for (named, held) in [(None, 5 * DOLLAR), (Some(AGAIN), 2 * DOLLAR)] {
+    for (named, held) in [(None, 5 * DOLLAR), (Some(AGAIN), 4 * DOLLAR)] {
         let (state, _) = admitted_twice();
         let mut decision = facts().pop().unwrap();
         if let Some(named) = named {
@@ -135,6 +135,42 @@ fn budget_second_admission_a_decision_beside_the_step_leaves_its_reservation() {
         let day = &status["overall"]["day"];
         assert_eq!(day["priced_nanos"], DOLLAR, "{named:?}");
         assert_eq!(day["held_nanos"], held, "{named:?}");
+    }
+}
+
+/// The batch has a three-dollar grant. Its first priced item must not free
+/// the rest, even when the next item's usage has not arrived yet.
+#[test]
+fn budget_second_admission_batch_prices_use_one_grant_in_parts() {
+    let item = |index: i64| {
+        let mut fact = crate::wire_map::system_one_fixture();
+        fact["fact_id"] = json!(format!("batch-item-{index}"));
+        fact["item_index"] = json!(index);
+        fact["occurred_at_ms"] = json!(NOW + index * 60_000);
+        fact["run_id"] = json!(RUN);
+        fact["admission_id"] = json!(AGAIN);
+        fact
+    };
+    for count in 1..=3 {
+        let (state, _) = admitted_twice();
+        let now = NOW + count * 60_000;
+        let items: Vec<_> = (0..count).map(item).collect();
+        let events = record(&state, &items, now);
+        assert_eq!(events.len(), items.len());
+        for id in events {
+            price_amount(&state, &id, DOLLAR);
+        }
+        state.reconcile_budget_at(now, zone("UTC"));
+        let status =
+            dispatch_with_clock(&state, crate::ops::OP_LIMITS_STATUS, json!({}), || now).unwrap();
+        let day = &status["overall"]["day"];
+        assert_eq!(day["priced_nanos"], count * DOLLAR);
+        assert_eq!(day["held_nanos"], (5 - count) * DOLLAR);
+        let matched = state
+            .with_conn(|conn| astrocyte_core::budget_holds::store::read_matched(conn))
+            .unwrap();
+        assert_eq!(matched[AGAIN].priced_nanos, i128::from(count * DOLLAR));
+        assert_eq!(matched[AGAIN].newest_priced_ms, None);
     }
 }
 

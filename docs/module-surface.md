@@ -2404,6 +2404,9 @@ a second admission, its usage facts name the `request_id` of that placement in
 `admission_id`, and only this one matches. A batch or decision call (`system_one`)
 without `admission_id` counts at its price but matches no hold: it runs beside the
 run's step, whose reservation must stay. Test: `budget_second_admission_a_decision_beside_the_step_leaves_its_reservation`.
+With its own admission, each item reduces the batch's reservation by its
+price. A single item never ends the reservation for the rest of the batch.
+Test: `budget_second_admission_batch_prices_use_one_grant_in_parts`.
 Astrocyte matches
 Voice and Media usage and `spend.event.ingest` only by the explicit
 `budget_request_id` of the initial verdict, not an extension ID or a media job,

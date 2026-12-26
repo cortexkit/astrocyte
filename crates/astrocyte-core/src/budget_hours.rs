@@ -29,7 +29,9 @@ use crate::allowance::{
     RecentPrice,
 };
 use crate::attribution::Resolver;
-use crate::budget_holds::store::{unresolved_sql, CURRENT_HEAD, PRICEABLE_MEASUREMENT};
+use crate::budget_holds::store::{
+    unresolved_sql, CURRENT_HEAD, PRICEABLE_MEASUREMENT, SETTLES_STEP,
+};
 use crate::budget_holds::{MatchedByRequest, MatchedSpend};
 use crate::budget_periods::BudgetPeriods;
 use crate::budget_totals::{self, BudgetTotals, PricedSpend, Scope};
@@ -638,7 +640,7 @@ fn calls_sql(calls: &str) -> String {
                 e.runner,e.session,e.run_ref,e.flow_ref,b.agent_id,b.agent_run_id,b.flow_id,b.call_kind,
                 COALESCE(e.resolved_credential,e.auth_selection),l.request_id,
                 calls.event_key,{PRICEABLE_MEASUREMENT},m.unit,m.quantity_units,m.quantity_exponent,
-                c.outcome IS 'priced',({unresolved})
+                c.outcome IS 'priced',({unresolved}),{SETTLES_STEP}
          FROM ({calls}) calls
          CROSS JOIN usage_event e ON e.event_key=calls.event_key
          LEFT JOIN budget_event_link l ON l.event_id=calls.event_key
@@ -776,7 +778,9 @@ impl CallReader<'_> {
             let spend = hour.matched.entry(key).or_default();
             if let Some(nanos) = nanos {
                 spend.priced_nanos = budget_totals::add(spend.priced_nanos, nanos)?;
-                spend.newest_priced_ms = spend.newest_priced_ms.max(Some(call.at_ms));
+                if sql(row.get::<_, bool>(22))? {
+                    spend.newest_priced_ms = spend.newest_priced_ms.max(Some(call.at_ms));
+                }
             }
             if unresolved {
                 spend.earliest_unresolved_ms = Some(

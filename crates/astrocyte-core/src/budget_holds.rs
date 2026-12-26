@@ -650,7 +650,8 @@ impl HoldIndex {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct MatchedSpend {
     pub priced_nanos: i128,
-    /// When the newest call with a price happened.
+    /// When the newest priced step happened. Batch items use the grant by
+    /// amount only: their prices count above, but they do not finish a step.
     pub newest_priced_ms: Option<i64>,
     pub earliest_unresolved_ms: Option<i64>,
 }

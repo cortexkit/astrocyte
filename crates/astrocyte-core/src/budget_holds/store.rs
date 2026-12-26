@@ -262,6 +262,11 @@ pub fn read_billed_media_charges(
 
 // Observations are never priced, so they cannot keep a metered call unresolved.
 pub(crate) const PRICEABLE_MEASUREMENT: &str = "m.kind <> 'observed'";
+// Model Runner puts a session on every segment and attempt, never on a batch
+// item. One priced item spends part of the batch's grant, but says nothing
+// about when the other items will arrive. We cannot use broca_scope_stamp.call_kind
+// here: items with no agent or flow have no row in that table.
+pub(crate) const SETTLES_STEP: &str = "(e.producer <> 'broca' OR e.session IS NOT NULL)";
 // Both reservation matching and the status count use the same current-head test.
 pub(crate) const CURRENT_HEAD: &str = "c.event_key=m.event_key AND c.role=m.role AND c.unit=m.unit
     AND NOT EXISTS (SELECT 1 FROM priced_charge next WHERE next.supersedes=c.charge_key)";
@@ -322,7 +327,7 @@ pub fn read_billed_matched(
             "SELECT l.request_id,COALESCE(e.occurred_at_ms,e.recorded_at_ms),
                     CASE WHEN c.outcome='priced' AND c.currency='USD' AND c.charge_basis='metered_api'
                          THEN c.charge_nanos END,
-                     ({unresolved}),e.resolved_credential,e.auth_selection
+                     ({unresolved}),e.resolved_credential,e.auth_selection,{SETTLES_STEP}
              FROM budget_event_link l
              CROSS JOIN usage_event e ON e.event_key=l.event_id
              CROSS JOIN measurement m ON m.event_key=e.event_key
@@ -338,17 +343,20 @@ pub fn read_billed_matched(
                 row.get::<_, bool>(3)?,
                 row.get::<_, Option<String>>(4)?,
                 row.get::<_, Option<String>>(5)?,
+                row.get::<_, bool>(6)?,
             ))
         })
         .map_err(|error| error.to_string())?;
     let mut matched = MatchedByRequest::new();
     let mut list_by_key_day = BTreeMap::<(String, &str, u32), (i128, BilledFraction)>::new();
     for row in rows {
-        let (request, at, nanos, unresolved, resolved, selected) =
+        let (request, at, nanos, unresolved, resolved, selected, settles_step) =
             row.map_err(|error| error.to_string())?;
         let spend = matched.entry(request.clone()).or_default();
         if let Some(nanos) = nanos {
-            spend.newest_priced_ms = spend.newest_priced_ms.max(Some(at));
+            if settles_step {
+                spend.newest_priced_ms = spend.newest_priced_ms.max(Some(at));
+            }
             if let Some((key, day, fraction)) =
                 billing.and_then(|b| b.fraction(at, resolved.as_deref(), selected.as_deref()))
             {
