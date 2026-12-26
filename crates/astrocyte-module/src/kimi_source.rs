@@ -11,7 +11,6 @@
 //!
 //! The folders above a file say which layout it has.
 
-use super::forked_copies::CopyRule;
 use super::harness_drain::DrainMode;
 #[cfg(test)]
 use crate::refresher::harness_drain::files_below;
@@ -278,7 +277,6 @@ impl KimiSource {
                 counts.skipped_lines()
             },
             KimiPoint::offset,
-            Some(CopyRule::MessageId),
             mode,
         )?;
         let empty = outcome.counts.code.empty_usage_records;
@@ -426,7 +424,7 @@ fn map_code_call(reference: String, call: KimiCodeCall) -> Result<EventRecordReq
         charge_basis: ChargeBasis::Unknown,
         measurements,
         step_detail: astrocyte_core::ingest::StepDetail {
-            // The line has no message id. `CopyRule::MessageId` therefore compares
+            // The line has no message id. The reader's copy check therefore compares
             // the counts of these calls.
             message_id: None,
             estimated_measurements,
@@ -467,7 +465,7 @@ fn map_call(call: KimiCall) -> Result<EventRecordRequest, String> {
         // completion id, unique per response on its own; the lineage keeps
         // a copy of a session under another group directory on the same
         // identity only if it is the same session. A fork copies the lines into
-        // a new session directory; `CopyRule::MessageId` skips those.
+        // a new session directory; the reader's message-id check skips those.
         producer_lineage: Some(call.session_id.clone()),
         producer_ref: call.message_id.clone(),
         prior_event_ref: None,

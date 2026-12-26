@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use astrocyte_core::app_rules::{CopyPolicy, Source};
 use astrocyte_core::fact::ChargeBasis;
 use astrocyte_core::ingest::{EventRecordRequest, StepDetail, PI_CACHE_WRITE};
 #[cfg(test)]
@@ -1623,7 +1624,10 @@ fn record_calls_of_pass(
     } else {
         DrainMode::Fast
     };
-    let await_session_snapshot = source_key == super::pi_thalamus_source::SOURCE_KEY
+    let source = Source::from_key(source_key);
+    let copy_policy = source.map(|source| source.rules().copies);
+    let keep_first_payload = matches!(copy_policy, None | Some(CopyPolicy::DeclaredFirstPayload));
+    let await_session_snapshot = source == Some(Source::PiThalamus)
         && super::thalamus_payer_join::snapshot_wait_enabled(state);
     let (save_files, calls_by_file) = end_marks
         .map(|marks| (marks.save, marks.calls_by_file))
@@ -1647,7 +1651,7 @@ fn record_calls_of_pass(
                 super::thalamus_payer_join::PayerReads::of(state),
             )?;
             let mut fork_copies = 0;
-            if source_key == PI_SOURCE_KEY {
+            if copy_policy == Some(CopyPolicy::RankedFork) {
                 let mut kept = Vec::with_capacity(payer.ready.len());
                 for request in std::mem::take(&mut payer.ready) {
                     if is_recorded_fork_copy(tx, &request)? {
@@ -1673,20 +1677,23 @@ fn record_calls_of_pass(
             let mut conflicts = Vec::new();
             for call in &payer.declared_pi {
                 let request = &call.request;
-                let id = astrocyte_core::fact::event_id(
-                    &request.producer,
-                    request.producer_lineage.as_deref(),
-                    &request.producer_ref,
-                )
-                .map_err(|e| format!("derive Pi identity: {e:?}"))?;
-                let stored: Option<i64> = tx
-                    .query_row(
+                let stored: Option<i64> = if keep_first_payload {
+                    let id = astrocyte_core::fact::event_id(
+                        &request.producer,
+                        request.producer_lineage.as_deref(),
+                        &request.producer_ref,
+                    )
+                    .map_err(|e| format!("derive Pi identity: {e:?}"))?;
+                    tx.query_row(
                         "SELECT event_key FROM usage_event WHERE event_id=?1",
                         [&id],
                         |row| row.get(0),
                     )
                     .optional()
-                    .map_err(|error| error.to_string())?;
+                    .map_err(|error| error.to_string())?
+                } else {
+                    None
+                };
                 if let Some(event_key) = stored {
                     if copy_tokens_match(tx, event_key, &call.transcript_measurements)
                         .map_err(|error| error.to_string())?

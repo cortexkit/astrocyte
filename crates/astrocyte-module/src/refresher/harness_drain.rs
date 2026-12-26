@@ -1659,7 +1659,6 @@ pub(crate) fn drain_jsonl<P, C: Clone + Default, Call>(
     map: impl Fn(Call) -> Result<EventRecordRequest, String>,
     add_counts: impl Fn(&mut C, &C) -> u64,
     offset: impl Fn(&P) -> u64,
-    copies: Option<CopyRule>,
     mode: DrainMode,
 ) -> Result<JsonlDrainOutcome<C>, SourceDrainError> {
     if mode.is_full() {
@@ -1714,7 +1713,7 @@ pub(crate) fn drain_jsonl<P, C: Clone + Default, Call>(
             map: &map,
             add_counts: &add_counts,
             offset: &offset,
-            copies,
+            copies: CopyRule::for_source(key),
             mode,
             unlisted,
         };
@@ -1833,7 +1832,6 @@ mod tests {
             },
             |_, _| 0,
             |offset| *offset,
-            None,
             DrainMode::Full,
         )
         .unwrap();

@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::state::{CallDelivery, CallRecordError};
+pub(super) use astrocyte_core::app_rules::ingest_key;
 use astrocyte_core::{
     broca::{self, CallKind},
     ingest::RecordDisposition,
@@ -358,15 +359,6 @@ pub(super) fn ingesting(
     }
     state.clear_producer_degraded(source_key);
     false
-}
-
-/// The `harness_ingest` key that governs a source. One key covers both
-/// OpenCode generations.
-pub(super) fn ingest_key(source_key: &str) -> &str {
-    match source_key {
-        opencode_v2_source::SOURCE_KEY => opencode_source::OPENCODE_SOURCE_KEY,
-        key => key,
-    }
 }
 
 /// Drain one harness and record its health. Returns whether the drain

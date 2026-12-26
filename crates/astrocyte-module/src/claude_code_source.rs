@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use astrocyte_core::app_rules::{CopyPolicy, Source};
 use astrocyte_core::fact::ChargeBasis;
 use astrocyte_core::ingest::{EventRecordRequest, IngestError};
 use astrocyte_readers::provider_identity::inferred_provider_from_model;
@@ -925,6 +926,10 @@ fn record_requests_with_coverage(
     {
         return Ok(());
     }
+    let copy_policy = Source::from_key(source_key)
+        .map_or(CopyPolicy::RecordedReference, |source| {
+            source.rules().copies
+        });
     let mut stopped = false;
     let committed = mode.write_files(state, source_key, save_files, |tx| {
         if requests.is_empty() && stop_requested() {
@@ -977,7 +982,7 @@ fn record_requests_with_coverage(
             // THALAMUS can copy earlier history into a private session. The
             // original event and its labels stand, even when its copy has a
             // different owner. Check identity in the recording transaction.
-            if source_key == super::claude_thalamus_source::SOURCE_KEY {
+            if copy_policy == CopyPolicy::DeclaredEventId {
                 let id = astrocyte_core::fact::event_id(
                     &request.producer,
                     request.producer_lineage.as_deref(),
@@ -995,8 +1000,9 @@ fn record_requests_with_coverage(
                     dispositions.push(astrocyte_core::ingest::RecordDisposition::ExactRedelivery);
                     continue;
                 }
-            } else if astrocyte_core::ingest::copies_recorded_event(tx, request)
-                .map_err(|error| format!("look for a copied Claude Code call: {error:?}"))?
+            } else if copy_policy == CopyPolicy::RecordedReference
+                && astrocyte_core::ingest::copies_recorded_event(tx, request)
+                    .map_err(|error| format!("look for a copied Claude Code call: {error:?}"))?
             {
                 // Branching a chat (`/branch`, `/fork`, `--fork-session`) writes
                 // its lines again under a new session, with the same request ids.

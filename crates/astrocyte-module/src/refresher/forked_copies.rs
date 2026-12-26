@@ -17,6 +17,7 @@
 use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
 
+use astrocyte_core::app_rules::{CopyPolicy, Source};
 use astrocyte_core::fact::event_id;
 use astrocyte_core::ingest::EventRecordRequest;
 use astrocyte_core::opencode_provider;
@@ -179,6 +180,14 @@ pub(crate) enum CopyRule {
 }
 
 impl CopyRule {
+    pub(super) fn for_source(key: &str) -> Option<Self> {
+        match Source::from_key(key)?.rules().copies {
+            CopyPolicy::ResponseId => Some(Self::ResponseId),
+            CopyPolicy::MessageId => Some(Self::MessageId),
+            _ => None,
+        }
+    }
+
     /// Whether `request` is a copy of a call already recorded from another
     /// session, and is not recorded itself.
     pub(crate) fn is_copy(

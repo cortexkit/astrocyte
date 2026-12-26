@@ -8,7 +8,6 @@
 //! `PI_CODING_AGENT_DIR`: Pi reads that same variable, so honouring it here could
 //! point both sources at one tree.
 
-use super::forked_copies::CopyRule;
 use super::harness_drain::DrainMode;
 #[cfg(test)]
 use crate::refresher::harness_drain::files_below;
@@ -189,7 +188,6 @@ impl OmpSource {
                 counts.skipped_lines
             },
             astrocyte_readers::sessions::omp::OmpResumePoint::offset,
-            Some(CopyRule::ResponseId),
             mode,
         )?;
         if mode.is_full() {
@@ -296,7 +294,7 @@ fn map_call(call: OmpCall) -> Result<EventRecordRequest, String> {
         producer: OMP_SOURCE_KEY.to_string(),
         // The session header's id; the entry id is unique within it
         // (measured: 14 distinct entry ids over 14 usage records). A fork copies
-        // entries under a new session id; `CopyRule::ResponseId` skips those.
+        // entries under a new session id; the reader's response-id check skips those.
         producer_lineage: Some(call.session_id.clone()),
         // The prefix keeps a call beside the chat out of the chat's steps, by the
         // list in `astrocyte-core/src/side_calls.rs`.
