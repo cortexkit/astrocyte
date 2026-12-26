@@ -135,7 +135,7 @@ of one.
 | `summary_cost_frequency` | Each row counts an exact current-head value in the dated, complete, currency-known work-class sample. | Rebuilds replace these rows. |
 | `summary_atom_hour` | Each row holds the revision of what an hour's calls recorded and of the run or turn each call belongs to. The hour's Runs cells are current only at this revision. | Ledger writes and payer links advance the revision. |
 | `summary_audit_state` | The row records the independent audit's cursor, next start time and progress statistics. | The audit updates this row. |
-| `rate_era` | Each row caches one served rate-key segment, including absent and refused intervals, separately from ledger prices. The key `requested_mode` holds the mode of a `<base>-<mode>` name that uses its base's rates. | Refresher publication replaces changed timelines. A new catalog trust period deletes them all. |
+| `rate_era` | Each row caches one served rate-key segment, including absent and refused intervals, separately from ledger prices. The key `requested_mode` holds the mode of a `<base>-<mode>` name that uses its base's rates, and the key `time_windows` holds the dated definitions of the provider's price windows, without their evidence. | Refresher publication replaces changed timelines. A new catalog trust period deletes them all. |
 | `rate_model` | Each row records a fetched catalog version and current alias target, a plan provider's public API-card target (its API twin), the base of a `<base>-<mode>` name or the vendor's model for a sign-in's name; an index finds referring models. | The refresher discovers new models incrementally, continuing between full ticks while pages of 2,000 calls are full, and re-reads them on catalog advances and after a new trust period clears every version. |
 | `rate_cache_state` | The singleton records fusiform's rates version (its catalog version from a fusiform too old to serve one), cache generation, call-discovery cursor and twin configuration. | The refresher updates this row. |
 | `rate_dirty_hour` | Each row queues a summary-backed hour holding a model whose timeline or reference changed. | Rate publication inserts keys for the model and its referrers; valuation maintenance consumes them. |
@@ -902,7 +902,7 @@ tier and the reply holds a rate for the model that astrocyte can't read, also on
 of a mode the call doesn't use, nothing is recorded and the call stays queued, as
 below the threshold when its own rate can't be read. A threshold that can't be
 read keeps every call of the model queued. A call that is also
-inside a price window needs a rate that names both the tier and the window;
+inside a [price window](#price-windows) needs a rate that names both the tier and the window;
 without one it is `no_rate`. Calls refused before the ledger chose tiers keep their
 refusal until an operator reprices them with `spend.event.reprice`. Tests:
 `the_ledger_charges_what_the_list_value_says_for_random_replies_and_calls`,
@@ -916,6 +916,38 @@ A served `rate.cache_write` billed as `rate.input` uses the selected input rate
 for plain writes unless an applicable cache-write variant states its own verdict.
 A tier rule must name the same-tier input key, and lifetime-tagged writes still
 require a matching lifetime price.
+
+#### Price windows
+
+DeepSeek and Ollama Cloud charge more in certain hours. The Model Catalog serves
+those prices as `rate.<role>.window.<name>`, beside dated definitions of the hours
+(`time_windows`). The ledger, the list value and the subscription multiplier
+decide with the same function (`place_call` in `pricing/time_window.rs`) whether
+the time of a call lies in a window, from the definition in force at that time.
+A call outside every window has the base price. Inside one, a role without a
+window price is `no_rate`, and a window price that isn't the base price times the
+definition's multiplier is `rate_uncertain`. A DeepSeek call since 16 August 2026
+that no served definition covers is `rate_time_banded`: it has no price and no
+list value, because the base price could be wrong.
+
+The list value of a plan's model that the catalog prices by another provider's
+public card (`quota_proxy`) follows the windows of the provider on that card, and
+windows of the plan's own provider don't count.
+
+An hour's list value is the sum of its calls' values, so a window can begin or end
+inside an hour. Before migration 110, list values used the base price at all hours.
+The migration has the refresher read the rates of providers with windows once
+more, and storing them queues the hours with calls of these models or of models
+priced by them for a new valuation. The hours are found through the summary cells,
+without reading calls. Recorded charges and multiplier rows stay as they are.
+Tests: `the_ledger_charges_what_the_list_value_says_for_random_replies_and_calls`,
+`the_time_of_a_call_and_not_its_hour_decides_its_price_window`,
+`a_holiday_and_a_day_before_the_first_window_have_the_base_value`,
+`a_deepseek_call_without_a_calendar_has_no_value`,
+`a_model_priced_by_another_providers_card_follows_that_cards_windows`,
+`old_hours_of_a_provider_with_windows_are_valued_again_after_the_update`.
+
+#### Unit rates
 
 Unit rates use `rate.<role>.per_<unit>` followed by zero or more selector/value
 pairs. The closed unit list is `second`, `character`, `utf8_byte` (text bytes,

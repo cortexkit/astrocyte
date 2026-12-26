@@ -334,3 +334,42 @@ fn pace_reasoning_follows_only_the_recorded_rate_rule() {
         10
     );
 }
+
+/// Pace values calls from the rates that the day's row keeps, so the row keeps
+/// the window rates and their calendar with them.
+#[test]
+fn pace_values_calls_in_a_price_window_from_the_stored_rates() {
+    let mut conn = conn();
+    let mut history = crate::test_support::window_history("ollama-cloud", "deepseek-v4.1-flash");
+    let window = &mut history.time_windows[0];
+    window.established_at_ms = 0;
+    window.spans[0].weekdays = vec![4];
+    window.spans[0].start_minute = 0;
+    window.spans[0].end_minute = 30;
+    for eras in history.served_by_key.as_mut().unwrap().values_mut() {
+        eras.retain(|era| era.value.is_some());
+        eras[0].from_ms = 0;
+    }
+    crate::test_support::publish_windows(&conn, history);
+    let model = ("ollama-cloud".to_owned(), "deepseek-v4.1-flash".to_owned());
+    let rates = crate::rate_era::resolved_rates(&conn, &BTreeSet::from([model.clone()]), 100).unwrap();
+    let mut head = pace_head(&conn);
+    head.api_nanos_by_model = vec![ModelLine {
+        producer: "opencode".into(),
+        provider: model.0.clone(),
+        model: Some(model.1.clone()),
+        rates: rates.models.get(&model).cloned(),
+        ..ModelLine::default()
+    }];
+    insert_pace_observation(&mut conn, &head);
+    for (id, at) in [("peak", 30 * 60_000 - 1), ("after", 30 * 60_000)] {
+        let input = [("input", "usage", 1_000)];
+        let basis = "subscription_included";
+        account_event(&conn, id, "opencode", &model.0, &model.1, basis, at, &input);
+    }
+    let reply = multiplier_pace(&conn, &pace_request(3 * HOUR_MS, None, None)).unwrap();
+    // 1,000 input tokens at $0.30 and at $0.15 per million.
+    let usage = &reply["hours"][0]["producers"]["opencode"];
+    assert_eq!(usage["list_nanos"], 450_000);
+    assert_eq!(usage["unpriced_tokens"], 0);
+}

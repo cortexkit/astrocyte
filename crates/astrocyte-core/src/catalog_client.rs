@@ -103,6 +103,9 @@ pub struct CatalogSnapshot {
     pub uncertain_facts: BTreeMap<String, Value>,
     pub fact_overrides: BTreeMap<String, Value>,
     pub alias_target: Option<CatalogModel>,
+    /// The price window definitions served beside the facts; empty when the
+    /// catalog served no window rate.
+    pub time_windows: Vec<TimeWindowWire>,
 }
 
 impl CatalogSnapshot {
@@ -192,7 +195,7 @@ pub enum CatalogLookup {
     PreHistory {
         history_start_ms: i64,
     },
-    Resolved(CatalogSnapshot),
+    Resolved(Box<CatalogSnapshot>),
     /// A historical read the catalog refused as outside its coverage. The
     /// request was fine and the catalog has no row for the model, so there
     /// is nothing to retry: ledger pricing records the event unpriced with
@@ -212,6 +215,13 @@ impl CatalogLookup {
             }
             Self::NoCoverage => true,
             Self::PreHistory { .. } => false,
+        }
+    }
+
+    pub(crate) fn time_windows(&self) -> &[TimeWindowWire] {
+        match self {
+            Self::Resolved(snapshot) => &snapshot.time_windows,
+            Self::NoCoverage | Self::PreHistory { .. } => &[],
         }
     }
 }
@@ -241,15 +251,6 @@ pub(crate) fn requested_rate_mode(mode: &str) -> &str {
         "flex" | "spot" => "standard",
         mode => mode,
     }
-}
-
-/// A dated pricing read: the model's lookup and the price window definitions
-/// the reply served beside it (`time_windows`, empty when it served no window
-/// rate or when no reply was decoded).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct PricingRead {
-    pub(crate) lookup: CatalogLookup,
-    pub(crate) time_windows: Vec<TimeWindowWire>,
 }
 
 #[derive(Clone)]
@@ -341,7 +342,7 @@ impl CatalogClient {
         provider_id: &str,
         model_id: &str,
         at_ms: i64,
-    ) -> Result<PricingRead, CatalogClientError> {
+    ) -> Result<CatalogLookup, CatalogClientError> {
         if at_ms < self.history_start_ms() {
             let checked_boundary = match &self.pricing_history_check {
                 Some(check) => {
@@ -366,13 +367,10 @@ impl CatalogClient {
                 None => self.read_status(false)?.1,
             };
             if let Some(history_start_ms) = checked_boundary.filter(|&start| at_ms < start) {
-                return Ok(PricingRead {
-                    lookup: CatalogLookup::PreHistory { history_start_ms },
-                    time_windows: Vec::new(),
-                });
+                return Ok(CatalogLookup::PreHistory { history_start_ms });
             }
         }
-        self.read_at(provider_id, model_id, Some(at_ms), None, true)
+        self.get_at(provider_id, model_id, Some(at_ms), None, true)
     }
 
     /// The dated read of the base of a `<base>-<mode>` name, with the base and
@@ -382,12 +380,12 @@ impl CatalogClient {
         provider_id: &str,
         model_id: &'a str,
         at_ms: i64,
-    ) -> Result<Option<(PricingRead, &'a str, &'a str)>, CatalogClientError> {
+    ) -> Result<Option<(CatalogLookup, &'a str, &'a str)>, CatalogClientError> {
         let Some((base, mode)) = split_mode_name(model_id) else {
             return Ok(None);
         };
-        let read = self.read_at(provider_id, base, Some(at_ms), None, false)?;
-        let served = matches!(&read.lookup, CatalogLookup::Resolved(snapshot)
+        let read = self.get_at(provider_id, base, Some(at_ms), None, false)?;
+        let served = matches!(&read, CatalogLookup::Resolved(snapshot)
             if serves_mode(snapshot.facts.keys(), mode));
         Ok(served.then_some((read, base, mode)))
     }
@@ -668,24 +666,6 @@ impl CatalogClient {
         auth_method: Option<&str>,
         confirm_pre_history: bool,
     ) -> Result<CatalogLookup, CatalogClientError> {
-        self.read_at(
-            provider_id,
-            model_id,
-            at_ms,
-            auth_method,
-            confirm_pre_history,
-        )
-        .map(|read| read.lookup)
-    }
-
-    fn read_at(
-        &self,
-        provider_id: &str,
-        model_id: &str,
-        at_ms: Option<i64>,
-        auth_method: Option<&str>,
-        confirm_pre_history: bool,
-    ) -> Result<PricingRead, CatalogClientError> {
         let response = match self.connection.catalog_get_with_timeout(
             CatalogGetRequest {
                 paged: false,
@@ -717,17 +697,11 @@ impl CatalogClient {
                 if let Some(history_start_ms) =
                     boundary.filter(|&start| at_ms.is_some_and(|at| at < start))
                 {
-                    return Ok(PricingRead {
-                        lookup: CatalogLookup::PreHistory { history_start_ms },
-                        time_windows: Vec::new(),
-                    });
+                    return Ok(CatalogLookup::PreHistory { history_start_ms });
                 }
                 // A generic dated coverage refusal says nothing about the history start.
                 if at_ms.is_some() && kind == RefusalKind::OutsideCoverage {
-                    return Ok(PricingRead {
-                        lookup: CatalogLookup::NoCoverage,
-                        time_windows: Vec::new(),
-                    });
+                    return Ok(CatalogLookup::NoCoverage);
                 }
                 return Err(CatalogClientError::Call(error));
             }
@@ -787,19 +761,21 @@ impl CatalogClient {
                     .map_err(|error| CatalogClientError::ProtocolEncoding(error.to_string()))
             })
             .collect::<Result<_, _>>()?;
-        Ok(PricingRead {
-            lookup: CatalogLookup::Resolved(CatalogSnapshot {
-                source: response.source,
-                resolved_at_ms: response.resolved_at_ms,
-                model_key,
-                facts,
-                withheld_facts,
-                uncertain_facts,
-                fact_overrides,
-                alias_target,
-            }),
-            time_windows: response.time_windows,
-        })
+        Ok(CatalogLookup::Resolved(Box::new(CatalogSnapshot {
+            source: response.source,
+            resolved_at_ms: response.resolved_at_ms,
+            model_key,
+            facts,
+            withheld_facts,
+            uncertain_facts,
+            fact_overrides,
+            alias_target,
+            time_windows: response
+                .time_windows
+                .into_iter()
+                .map(crate::pricing::price_terms)
+                .collect(),
+        })))
     }
 }
 
@@ -1360,9 +1336,7 @@ mod tests {
         let boundary = Arc::new(FakeConnection::new(64, BTreeMap::new()));
         let client = CatalogClient::connect(boundary.clone()).unwrap();
         assert_eq!(
-            client
-                .get_for_pricing("provider", "model", 10)
-                .map(|read| read.lookup),
+            client.get_for_pricing("provider", "model", 10),
             Ok(CatalogLookup::PreHistory {
                 history_start_ms: 64
             })
@@ -1377,8 +1351,7 @@ mod tests {
         let requests_before = legacy.request_count();
         assert!(matches!(
             client
-                .get_for_pricing("provider", "model", 10)
-                .map(|read| read.lookup),
+                .get_for_pricing("provider", "model", 10),
             Err(CatalogClientError::Call(CatalogCallError { code, .. })) if code == "bad_request"
         ));
         assert_eq!(legacy.request_count(), requests_before + 1);
@@ -1391,9 +1364,7 @@ mod tests {
         );
         let client = CatalogClient::connect(earlier_text).unwrap();
         assert_eq!(
-            client
-                .get_for_pricing("provider", "model", 10)
-                .map(|read| read.lookup),
+            client.get_for_pricing("provider", "model", 10),
             Ok(CatalogLookup::NoCoverage)
         );
     }

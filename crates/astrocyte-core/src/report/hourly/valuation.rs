@@ -6,7 +6,9 @@ use crate::valuation::{list_value_event, EventTokens, ListValue, Unvalued, EVENT
 // Never serve cached values under a superseded pricing rule, even before the
 // refresher has started the rebuild. The rule that prices unreported flex and
 // spot at standard kept "served-rates-v1": no flex or spot call had been
-// recorded when it shipped, so no cached value changed.
+// recorded when it shipped, so no cached value changed. Neither did valuing calls
+// in price windows change it, because only a few providers have windows: their
+// rates are read again after the update, and that queues just their hours.
 const VALUATION_FORMAT: &str = "served-rates-v1";
 
 pub(crate) mod execution;
@@ -332,6 +334,10 @@ fn reduce_both(
             }
             continue;
         }
+        let windows = match resolution {
+            Some(ModelResolution::Rates(rates)) => rates.windows.as_deref(),
+            _ => None,
+        };
         let mut value =
             list_value_event(resolution, &tokens).map_err(|_| ReportError::Arithmetic)?;
         for ((role, unit, _, raw_units, raw_exponent), _, _) in measured {
@@ -358,6 +364,7 @@ fn reduce_both(
                         (units, exponent),
                         media.as_ref(),
                         tokens.mode.as_deref(),
+                        windows.zip(event.occurred_at_ms),
                     )
                 });
             match result {

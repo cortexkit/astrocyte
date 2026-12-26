@@ -263,3 +263,58 @@ pub(crate) fn priced_era(
         "state":"priced","units":nanos_per_million,"exponent":9,"currency":"USD",
         "unit_provenance":{"kind":"stated"}}})
 }
+
+/// 2026-09-01 00:00 UTC, a Tuesday.
+pub(crate) const SEPTEMBER_1_MS: i64 = 1_788_220_800_000;
+
+/// The rate history of a model with price windows, built from a pinned dated
+/// reply: its base rates since time zero, its window rates since the first
+/// definition took effect, and the reply's definitions.
+pub(crate) fn window_history(provider: &str, model: &str) -> fusiform_protocol::HistoryResponse {
+    let case: serde_json::Value = serde_json::from_str(match provider {
+        "deepseek" => {
+            include_str!("../test-vectors/fusiform-62368b98/deepseek-peak-both-schedules.json")
+        }
+        "ollama-cloud" => {
+            include_str!("../test-vectors/fusiform-62368b98/ollama-cloud-deepseek-rows.json")
+        }
+        other => panic!("no pinned reply for {other}"),
+    })
+    .unwrap();
+    let reply = &case["response"];
+    let first = &reply["time_windows"][0]["established_at_ms"];
+    let segments: serde_json::Map<_, _> = reply["models"][format!("{provider}/{model}")]
+        .as_object()
+        .unwrap()
+        .iter()
+        .map(|(key, value)| {
+            let since = |from: &serde_json::Value| {
+                serde_json::json!({"from_ms":from,"until_ms":null,"state":"value","value":value})
+            };
+            let eras = if key.contains(".window.") {
+                serde_json::json!([
+                    {"from_ms":0,"until_ms":first,"state":"absent"},
+                    since(first)
+                ])
+            } else {
+                serde_json::json!([since(&0.into())])
+            };
+            (key.clone(), eras)
+        })
+        .collect();
+    serde_json::from_value(serde_json::json!({
+        "source":"synthetic","provider_id":provider,"model_id":model,"fact_prefix":"rate.",
+        "served_by_key":segments,"eras":[],"time_windows":reply["time_windows"],
+    }))
+    .unwrap()
+}
+
+/// Caches that history as the refresher does.
+pub(crate) fn publish_windows(
+    conn: &rusqlite::Connection,
+    history: fusiform_protocol::HistoryResponse,
+) {
+    let (provider, model) = (history.provider_id.clone(), history.model_id.clone());
+    let fetched = crate::rate_era::fetched(history, &provider, &model, None).unwrap();
+    crate::rate_era::publish(conn, &fetched, 1).unwrap();
+}

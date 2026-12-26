@@ -298,9 +298,10 @@ fn list_valuation_still_has_no_rate_for_a_stated_zero() {
         uncertain_facts: BTreeMap::new(),
         fact_overrides: BTreeMap::new(),
         alias_target: None,
+        time_windows: Vec::new(),
     };
     let value = |role| {
-        measurement_list_numerator(&snapshot, role, "token", (ONE_MILLION, 0), None, None)
+        measurement_list_numerator(&snapshot, role, "token", (ONE_MILLION, 0), None, None, None)
     };
     assert_eq!(
         value("input").unwrap(),

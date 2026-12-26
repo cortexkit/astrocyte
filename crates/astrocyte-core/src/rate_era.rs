@@ -2,12 +2,15 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use fusiform_protocol::{HistoryRefusalReason, HistoryResponse, HistorySegment, HistoryState};
+use fusiform_protocol::{
+    HistoryRefusalReason, HistoryResponse, HistorySegment, HistoryState, TimeWindowWire,
+};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;
 
 use crate::catalog_client::{
-    serves_mode, split_mode_name, CatalogClient, CatalogLookup, CatalogModel, CatalogSnapshot,
+    parse_rate_key, serves_mode, split_mode_name, CatalogClient, CatalogLookup, CatalogModel,
+    CatalogSnapshot,
 };
 use crate::multiplier::{self, ModelResolution, MultiplierError, RateState, ResolvedRates};
 
@@ -17,6 +20,11 @@ type Model = (String, String);
 /// reference is the base. An alias or a quota proxy has no such entry. The
 /// catalog cannot serve this key, because each served key starts with `rate.`.
 const REQUESTED_MODE_FACT: &str = "requested_mode";
+
+/// The price window definitions behind a model's window rates, all in one
+/// segment. Each definition states its own period of force, so a past call finds
+/// the one of its day. The catalog cannot serve this key either.
+const TIME_WINDOWS_FACT: &str = "time_windows";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedEra {
@@ -213,11 +221,8 @@ pub fn fetch(
             .iter()
             .filter(|(_, eras)| eras.iter().any(|era| era.state == HistoryState::Value));
         if serves_mode(valued.map(|(key, _)| key), mode) {
-            let marker = serde_json::from_value(serde_json::json!({
-                "from_ms":0, "until_ms":null, "state":"value", "value":mode
-            }))
-            .map_err(catalog_error)?;
-            read.segments = BTreeMap::from([(REQUESTED_MODE_FACT.into(), vec![marker])]);
+            read.segments =
+                BTreeMap::from([(REQUESTED_MODE_FACT.into(), vec![undated(mode.into())?])]);
             read.reference = Some(CatalogModel {
                 provider_id: provider.into(),
                 model_id: base.into(),
@@ -225,6 +230,14 @@ pub fn fetch(
         }
     }
     Ok(read)
+}
+
+/// A segment of one of this cache's own keys, whose value is not dated by it.
+fn undated(value: Value) -> Result<HistorySegment, MultiplierError> {
+    serde_json::from_value(serde_json::json!({
+        "from_ms":0, "until_ms":null, "state":"value", "value":value
+    }))
+    .map_err(catalog_error)
 }
 
 fn model_history(
@@ -255,11 +268,11 @@ pub fn fetched(
     {
         return Err(catalog_error("history reply identity or prefix mismatch"));
     }
-    let segments = history
+    let mut segments = history
         .served_by_key
         .ok_or_else(|| catalog_error("history reply omitted served_by_key"))?;
     for (key, eras) in &segments {
-        crate::catalog_client::parse_rate_key(key)
+        parse_rate_key(key)
             .map_err(|error| MultiplierError::RateFactUnrecognized(format!("{key}: {error:?}")))?;
         let mut previous_until = None;
         for (index, era) in eras.iter().enumerate() {
@@ -271,6 +284,25 @@ pub fn fetched(
             }
             previous_until = era.until_ms;
         }
+    }
+    if !history.time_windows.is_empty() {
+        let windows: Vec<_> = history
+            .time_windows
+            .into_iter()
+            .map(crate::pricing::price_terms)
+            .collect();
+        let windows = serde_json::to_value(windows).map_err(catalog_error)?;
+        segments.insert(TIME_WINDOWS_FACT.into(), vec![undated(windows)?]);
+    } else if let Some(key) = segments
+        .keys()
+        .find(|key| parse_rate_key(key).is_ok_and(|key| key.selectors.contains_key("window")))
+    {
+        // The catalog serves them beside every window rate. Stored without them,
+        // the model would count as read, and the value of its calls would stay
+        // wrong or unknown until its rates change.
+        return Err(catalog_error(format!(
+            "{provider}/{model} has {key} without a window definition"
+        )));
     }
     Ok(FetchedModel {
         provider: provider.into(),
@@ -411,18 +443,19 @@ pub fn record_failure(
     Ok(())
 }
 
-fn snapshot_at(segments: &BTreeMap<String, Vec<HistorySegment>>, at_ms: i64) -> CatalogSnapshot {
+fn snapshot_at(model: &ResolvedModel, at_ms: i64) -> CatalogSnapshot {
     let mut snapshot = CatalogSnapshot {
         source: "rate_era".into(),
         resolved_at_ms: at_ms,
-        model_key: String::new(),
+        model_key: format!("{}/{}", model.source.0, model.source.1),
         facts: BTreeMap::new(),
         withheld_facts: BTreeMap::new(),
         uncertain_facts: BTreeMap::new(),
         fact_overrides: BTreeMap::new(),
         alias_target: None,
+        time_windows: model.windows.clone(),
     };
-    for (key, eras) in segments {
+    for (key, eras) in &model.segments {
         if let Some(era) = eras
             .iter()
             .find(|era| era.from_ms <= at_ms && era.until_ms.is_none_or(|until| at_ms < until))
@@ -479,16 +512,13 @@ fn resolution(snapshot: &CatalogSnapshot) -> ModelResolution {
     resolution
 }
 
-fn set_source(
-    resolution: &mut ModelResolution,
-    reference: &Option<CatalogModel>,
-    requested_mode: &Option<String>,
-) {
+fn set_source(resolution: &mut ModelResolution, model: &ResolvedModel) {
     let ModelResolution::Rates(rates) = resolution else {
         return;
     };
     // The base must serve the mode at this time, also if standard rates price it.
-    if requested_mode
+    if model
+        .requested_mode
         .as_ref()
         .is_some_and(|mode| !rates.modes.contains_key(mode))
     {
@@ -497,8 +527,8 @@ fn set_source(
         };
         return;
     }
-    rates.reference_model.clone_from(reference);
-    rates.requested_mode.clone_from(requested_mode);
+    rates.reference_model.clone_from(&model.reference);
+    rates.requested_mode.clone_from(&model.requested_mode);
 }
 
 /// `None` means not yet fetched, not an absence of rates. Consumers must leave
@@ -522,35 +552,33 @@ impl ModelTimeline {
         provider: &str,
         model: &str,
     ) -> Result<Option<Self>, MultiplierError> {
-        Ok(
-            resolved_model(conn, provider, model)?.map(|(segments, reference, requested_mode)| {
-                let mut boundaries = BTreeSet::from([i64::MIN]);
-                for era in segments.values().flatten() {
-                    boundaries.insert(era.from_ms);
-                    boundaries.extend(era.until_ms);
-                }
-                let boundaries: Vec<_> = boundaries.into_iter().collect();
-                Self(
-                    boundaries
-                        .iter()
-                        .enumerate()
-                        .map(|(index, from)| {
-                            let snapshot = snapshot_at(&segments, *from);
-                            let mut resolved = resolution(&snapshot);
-                            set_source(&mut resolved, &reference, &requested_mode);
-                            (
-                                ResolvedEra {
-                                    from_ms: *from,
-                                    until_ms: boundaries.get(index + 1).copied(),
-                                    resolution: resolved,
-                                },
-                                snapshot,
-                            )
-                        })
-                        .collect(),
-                )
-            }),
-        )
+        Ok(resolved_model(conn, provider, model)?.map(|model| {
+            let mut boundaries = BTreeSet::from([i64::MIN]);
+            for era in model.segments.values().flatten() {
+                boundaries.insert(era.from_ms);
+                boundaries.extend(era.until_ms);
+            }
+            let boundaries: Vec<_> = boundaries.into_iter().collect();
+            Self(
+                boundaries
+                    .iter()
+                    .enumerate()
+                    .map(|(index, from)| {
+                        let snapshot = snapshot_at(&model, *from);
+                        let mut resolved = resolution(&snapshot);
+                        set_source(&mut resolved, &model);
+                        (
+                            ResolvedEra {
+                                from_ms: *from,
+                                until_ms: boundaries.get(index + 1).copied(),
+                                resolution: resolved,
+                            },
+                            snapshot,
+                        )
+                    })
+                    .collect(),
+            )
+        }))
     }
 
     pub(crate) fn at(&self, at_ms: i64) -> &ModelResolution {
@@ -567,12 +595,17 @@ impl ModelTimeline {
     }
 }
 
-/// A timeline, the other model it comes from, and the mode in the name.
-type ResolvedModel = (
-    BTreeMap<String, Vec<HistorySegment>>,
-    Option<CatalogModel>,
-    Option<String>,
-);
+/// The cached timeline that prices a recorded name.
+struct ResolvedModel {
+    /// The catalog's model whose timeline this is.
+    source: Model,
+    segments: BTreeMap<String, Vec<HistorySegment>>,
+    windows: Vec<TimeWindowWire>,
+    /// The source, when it is another model than the recorded one.
+    reference: Option<CatalogModel>,
+    /// The mode in the recorded name.
+    requested_mode: Option<String>,
+}
 
 fn resolved_model(
     conn: &Connection,
@@ -609,7 +642,13 @@ fn resolved_model(
                 // A mode belongs only to the recorded name, not to the rest of
                 // a name after its reasoning level is removed.
                 if requested_mode.is_some() && visited.len() > first_steps {
-                    return Ok(Some((BTreeMap::new(), None, None)));
+                    return Ok(Some(ResolvedModel {
+                        source: current,
+                        segments: BTreeMap::new(),
+                        windows: Vec::new(),
+                        reference: None,
+                        requested_mode: None,
+                    }));
                 }
                 current = (provider, model);
             }
@@ -619,11 +658,23 @@ fn resolved_model(
                         provider_id: current.0.clone(),
                         model_id: current.1.clone(),
                     });
-                return Ok(Some((
-                    stored_segments(conn, &current.0, &current.1)?,
+                let mut segments = stored_segments(conn, &current.0, &current.1)?;
+                let windows = segments
+                    .remove(TIME_WINDOWS_FACT)
+                    .into_iter()
+                    .flatten()
+                    .find_map(|segment| segment.value);
+                return Ok(Some(ResolvedModel {
+                    source: current,
+                    segments,
+                    windows: windows
+                        .map(serde_json::from_value)
+                        .transpose()
+                        .map_err(catalog_error)?
+                        .unwrap_or_default(),
                     reference,
                     requested_mode,
-                )));
+                }));
             }
             _ => return Ok(None),
         }
@@ -641,8 +692,7 @@ pub fn resolved_rates(
         ..ResolvedRates::default()
     };
     for (provider, model) in models {
-        let Some((segments, reference, requested_mode)) = resolved_model(conn, provider, model)?
-        else {
+        let Some(resolved) = resolved_model(conn, provider, model)? else {
             let diagnostic: Option<String> = conn
                 .query_row(
                     "SELECT last_error FROM rate_model WHERE provider=?1 AND model=?2",
@@ -657,7 +707,7 @@ pub fn resolved_rates(
             return Err(catalog_error(format!("not_yet_valued: {provider}/{model}")));
         };
         let mut boundaries = BTreeSet::from([i64::MIN]);
-        for era in segments.values().flatten() {
+        for era in resolved.segments.values().flatten() {
             boundaries.insert(era.from_ms);
             boundaries.extend(era.until_ms);
         }
@@ -666,14 +716,14 @@ pub fn resolved_rates(
         for (index, from_ms) in boundaries.iter().enumerate() {
             // Routing and the desktop consume the multiplier's stored diagnostic.
             // Preserve its missing-model wording; list_value_event normalizes it to no_rate.
-            let mut resolution = if segments.is_empty() {
+            let mut resolution = if resolved.segments.is_empty() {
                 ModelResolution::Unpriceable {
                     reason: "no_catalog_coverage".into(),
                 }
             } else {
-                resolution(&snapshot_at(&segments, *from_ms))
+                resolution(&snapshot_at(&resolved, *from_ms))
             };
-            set_source(&mut resolution, &reference, &requested_mode);
+            set_source(&mut resolution, &resolved);
             if let ModelResolution::Unpriceable { reason } = &resolution {
                 if matches!(
                     reason.as_str(),

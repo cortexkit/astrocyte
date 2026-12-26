@@ -30,8 +30,10 @@ use crate::valuation::{is_one_request, RateSelection, EVENT_ONE_REQUEST_SQL};
 
 mod time_window;
 
-pub use time_window::{enqueue_rescheduled_in_tx, enqueue_time_band_seed_in_tx, ScheduledEra};
-use time_window::{ActiveWindow, WindowAt};
+pub use time_window::{
+    enqueue_rescheduled_in_tx, enqueue_time_band_seed_in_tx, ScheduledEra, WindowRates,
+};
+pub(crate) use time_window::{is_exact_ratio, price_terms, ActiveWindow, WindowAt};
 
 /// Token rates quote nanodollars per million (10^6) tokens. This
 /// exponent is distinct from NUMERATOR_SCALE, the millionths-of-a-nanodollar
@@ -130,6 +132,16 @@ const CATALOG_COVERAGE_GAPS: &[(&str, UnpricedReason, &str, i64)] = &[(
     // https://api-docs.deepseek.com/news/news260813
     1_786_896_000_000,
 )];
+
+/// The refusal of a call's token rates when no window definition covers it.
+fn coverage_gap(provider: &str, at_ms: i64) -> Option<UnpricedReason> {
+    CATALOG_COVERAGE_GAPS
+        .iter()
+        .find(|(gap_provider, _, _, effective_from_ms)| {
+            *gap_provider == provider && at_ms >= *effective_from_ms
+        })
+        .map(|(_, reason, _missing_axis, _)| *reason)
+}
 
 /// True for the units the catalog prices per million tokens: plain `token`
 /// and the cache-write lifetime units such as `token_cache_5m`. These are the
@@ -714,12 +726,6 @@ fn resolve_reprice_with_catalog(
             None,
         ));
     };
-    let gap = CATALOG_COVERAGE_GAPS
-        .iter()
-        .find(|(gap_provider, _, _, effective_from_ms)| {
-            *gap_provider == provider && occurred_at_ms >= *effective_from_ms
-        })
-        .map(|(_, reason, _missing_axis, _)| *reason);
     let Some(catalog) = catalog else {
         // With no catalog there is no reply that could state the band, so a
         // gap's token measurements keep its refusal.
@@ -732,13 +738,13 @@ fn resolve_reprice_with_catalog(
                 None,
             ))
         };
-        return match gap {
+        return match coverage_gap(provider, occurred_at_ms) {
             Some(reason) => refuse_banded_tokens(plan, reason, unconfigured),
             None => unconfigured(plan),
         };
     };
     let mut read = catalog.get_for_pricing(provider, model, occurred_at_ms)?;
-    let named = if read.lookup.has_no_row() {
+    let named = if read.has_no_row() {
         catalog.mode_base_at(provider, model, occurred_at_ms)?
     } else {
         None
@@ -760,7 +766,7 @@ fn resolve_reprice_with_catalog(
         }
         None => (plan, model, None),
     };
-    let lookup = |rest: &RepricePlan, window: &WindowAt| match &read.lookup {
+    let lookup = |rest: &RepricePlan, window: &WindowAt| match &read {
         CatalogLookup::PreHistory { .. } => Ok(unpriced_all(
             rest,
             UnpricedReason::CatalogPreHistory,
@@ -779,17 +785,13 @@ fn resolve_reprice_with_catalog(
         )),
         CatalogLookup::Resolved(snapshot) => resolve_catalog_snapshot(rest, snapshot, window),
     };
-    let mut resolved = match gap
-        .filter(|_| !time_window::provider_scheduled(&read.time_windows, provider, occurred_at_ms))
-    {
-        Some(reason) => {
-            refuse_banded_tokens(plan, reason, |rest| lookup(rest, &WindowAt::Unscheduled))?
-        }
-        None => lookup(
-            plan,
-            &time_window::window_at(&read.time_windows, provider, model, occurred_at_ms),
-        )?,
-    };
+    let mut resolved =
+        match time_window::place_call(read.time_windows(), provider, model, occurred_at_ms) {
+            Err(reason) => {
+                refuse_banded_tokens(plan, reason, |rest| lookup(rest, &WindowAt::Unscheduled))?
+            }
+            Ok(window) => lookup(plan, &window)?,
+        };
     if let Some(evidence) = evidence {
         for measurement in &mut resolved.measurements {
             if let ChargeDecision::Priced { catalog_entry, .. }
@@ -802,7 +804,7 @@ fn resolve_reprice_with_catalog(
             }
         }
     }
-    resolved.scheduled_eras = time_window::scheduled_eras(&read.time_windows);
+    resolved.scheduled_eras = time_window::scheduled_eras(read.time_windows());
     Ok(resolved)
 }
 
@@ -1556,6 +1558,7 @@ pub(crate) fn measurement_list_numerator(
     (units, exponent): (i64, i32),
     facts: Option<&crate::media::MediaFacts>,
     recorded_mode: Option<&str>,
+    windows: Option<(&WindowRates, i64)>,
 ) -> Result<i128, crate::valuation::UnvaluedReason> {
     use crate::valuation::UnvaluedReason;
     if unit == "token" && exponent != 0 {
@@ -1582,6 +1585,17 @@ pub(crate) fn measurement_list_numerator(
         quantity_exponent: Some(exponent),
         current_head: None,
     };
+    // Only token rates have windows, as in ledger pricing.
+    let window = match windows
+        .filter(|_| billed_per_million_tokens(unit))
+        .map(|(windows, at_ms)| windows.place(at_ms))
+    {
+        Some(Ok(WindowAt::Inside(window))) => Some(window),
+        Some(Ok(WindowAt::Undecidable)) => return Err(UnvaluedReason::Refused),
+        Some(Err(_)) => return Err(UnvaluedReason::NoRate),
+        Some(Ok(WindowAt::Base | WindowAt::Unscheduled)) | None => None,
+    };
+    let window_name = window.as_ref().map(|window| window.name.as_str());
     // As in ledger pricing, a plain cache-write token with no price of its own
     // for these selectors is billed at the input rate the catalog's base rule
     // names, and a reasoning token likewise at the output rate. The target
@@ -1596,20 +1610,18 @@ pub(crate) fn measurement_list_numerator(
         Some(target)
             if unit == "token"
                 && snapshot.has_base_billing_rule(role)
-                && !has_selected_variant(snapshot, &measurement, mode, None) =>
+                && !has_selected_variant(snapshot, &measurement, mode, window_name) =>
         {
             target
         }
         _ => role,
     };
-    // Valuation does not place calls in price windows; it values every call
-    // at the base rate, as before windows were served.
     match resolve_measurement(
         snapshot,
         &measurement,
-        &RateChoice::recorded(snapshot, &measurement, rate_role, mode, None),
+        &RateChoice::recorded(snapshot, &measurement, rate_role, mode, window_name),
         mode,
-        None,
+        window.as_ref(),
         units,
         exponent,
     ) {

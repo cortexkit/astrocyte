@@ -10,7 +10,10 @@ use crate::catalog_client::{
 };
 use crate::money::MoneyError;
 use crate::multiplier::{ModelRates, ModelResolution, MultiplierError, RateState, RoleTokens};
-use crate::pricing::{effective_output, prompt_size, EffectiveOutput, PromptSize};
+use crate::pricing::{
+    effective_output, is_exact_ratio, prompt_size, ActiveWindow, EffectiveOutput, PromptSize,
+    WindowAt, WindowRates,
+};
 
 /// Whether an event is exactly one model call. The ledger and the list value
 /// both place only such an event in a context tier.
@@ -389,6 +392,55 @@ impl<'a> RateSelection<'a> {
         }
     }
 
+    /// The rate of a call inside a price window: the key of the rate outside it
+    /// with the window's name added. As in ledger pricing, no other rate stands
+    /// in for a missing window rate, and one that isn't the base rate times the
+    /// window's multiplier is not used.
+    ///
+    /// `crossed` says whether the prompt exceeds any threshold of the model.
+    /// Below all of them, a served window rate of the measured role wins over
+    /// the catalog's rule that bills the role as another.
+    fn select_in_window(
+        &self,
+        role: &'a str,
+        ttl: Option<&str>,
+        crossed: bool,
+        windows: &'a WindowRates,
+        window: &ActiveWindow,
+    ) -> Result<&'a RateState, &'static str> {
+        let windowed = |outside: &SelectedRate<'_>| {
+            let mut selectors = outside.selectors.clone();
+            selectors.insert("window".into(), window.name.clone());
+            windows.rates.get(&token_rate_key(outside.role, &selectors))
+        };
+        let outside = if crossed {
+            self.select(role, ttl)
+        } else {
+            let own = self.of_role(role, ttl);
+            let billed_as = match role {
+                "reasoning" if self.reasoning_rule => Some("output"),
+                "cache_write" if self.cache_write_rule && ttl.is_none() => Some("input"),
+                _ => None,
+            };
+            let own_is_served = windowed(&own).is_some_and(
+                |state| !matches!(state, RateState::Unpriced { reason } if reason == "no_rate"),
+            );
+            match billed_as {
+                Some(target) if !own_is_served => self.of_role(target, ttl),
+                _ => own,
+            }
+        };
+        let state = windowed(&outside).ok_or("no_rate")?;
+        if let RateState::Priced { units_per_million } = state {
+            let exact = matches!(outside.state, Ok(Some(RateState::Priced { units_per_million: base }))
+                if is_exact_ratio((*base, 0), (*units_per_million, 0), window.multiplier));
+            if !exact {
+                return Err("rate_uncertain");
+            }
+        }
+        Ok(state)
+    }
+
     /// The rate of `role` itself. It uses its own largest exceeded threshold.
     fn of_role(&self, role: &'a str, ttl: Option<&str>) -> SelectedRate<'a> {
         let rates = self.rates;
@@ -491,6 +543,25 @@ pub fn value_event(
         }
     };
 
+    // The time of the call decides whether a window's rates price it. When that
+    // can't be decided, ledger pricing refuses the call's tokens, and no rate
+    // values them here either.
+    let windows = model_rates.windows.as_deref();
+    let placed = windows
+        .zip(event.occurred_at_ms)
+        .map(|(windows, at_ms)| windows.place(at_ms));
+    let undecided = match &placed {
+        Some(Err(reason)) => Some(reason.as_str()),
+        Some(Ok(WindowAt::Undecidable)) => Some("rate_uncertain"),
+        _ => None,
+    };
+    if let Some(reason) = undecided {
+        for ((role, ttl), quantity) in &quantities {
+            count_quantity(reason, role, *ttl, *quantity)?;
+        }
+        return Ok(value);
+    }
+
     // Tier: decided from this event's own prompt, and only where one event is
     // one call. Each role uses its own largest exceeded threshold.
     // The prompt is read from the event's measurements as stored, including
@@ -552,7 +623,13 @@ pub fn value_event(
         if quantity == 0 {
             continue;
         }
-        match selection.select(role, ttl).state {
+        let state = match (windows, &placed) {
+            (Some(windows), Some(Ok(WindowAt::Inside(window)))) => selection
+                .select_in_window(role, ttl, event_tier.is_some(), windows, window)
+                .map(Some),
+            _ => selection.select(role, ttl).state,
+        };
+        match state {
             Ok(Some(RateState::Priced { units_per_million })) => {
                 let product = i128::from(*units_per_million)
                     .checked_mul(i128::from(quantity))

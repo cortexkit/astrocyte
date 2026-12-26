@@ -12,26 +12,31 @@
 //! (start inclusive, end exclusive), and none of its exceptions holds the
 //! instant (`from_ms <= t < until_ms`).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use fusiform_protocol::{Amount, RatioWire, TimeWindowSpanWire, TimeWindowWire};
 use rusqlite::{params, Connection};
+use serde::{Deserialize, Serialize};
+
+use super::UnpricedReason;
+use crate::catalog_client::CatalogSnapshot;
+use crate::multiplier::RateState;
 
 const DAY_MS: i64 = 86_400_000;
 const MINUTE_MS: i64 = 60_000;
 
 /// The window a call falls in.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct ActiveWindow {
+pub(crate) struct ActiveWindow {
     /// The `<name>` of the `rate.<role>.window.<name>` key that prices the call.
-    pub(super) name: String,
+    pub(crate) name: String,
     /// The exact ratio of the window rate to the base rate.
-    pub(super) multiplier: RatioWire,
+    pub(crate) multiplier: RatioWire,
 }
 
 /// Where one call stands against the windows a catalog reply served.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum WindowAt {
+pub(crate) enum WindowAt {
     /// No served definition for the call's provider was in force at the call's
     /// instant, so the reply says nothing about a window for it.
     Unscheduled,
@@ -56,13 +61,87 @@ pub struct ScheduledEra {
     pub until_ms: Option<i64>,
 }
 
+/// What the list value needs to price a call by its time of day: the dated
+/// window definitions of the model's provider and the model's window rates.
+///
+/// A multiplier row keeps them with its rates, because its pace report values
+/// calls from those rates alone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowRates {
+    /// The catalog identity whose rates these are. It is not the recorded one
+    /// for an alias or a plan's model.
+    pub provider: String,
+    pub model: String,
+    pub definitions: Vec<TimeWindowWire>,
+    /// Keyed by the rate key with its selectors in name order.
+    pub rates: BTreeMap<String, RateState>,
+}
+
+impl WindowRates {
+    /// `None` for a provider whose rates are the same at every hour.
+    pub(crate) fn of(
+        snapshot: &CatalogSnapshot,
+        rates: BTreeMap<String, RateState>,
+    ) -> Option<Box<Self>> {
+        let (provider, model) = snapshot.model_key.split_once('/')?;
+        let definitions: Vec<_> = snapshot
+            .time_windows
+            .iter()
+            .filter(|window| window.provider == provider)
+            .cloned()
+            .collect();
+        let needs_schedule = super::CATALOG_COVERAGE_GAPS
+            .iter()
+            .any(|(gap, _, _, _)| *gap == provider);
+        (needs_schedule || !definitions.is_empty()).then(|| {
+            Box::new(Self {
+                provider: provider.into(),
+                model: model.into(),
+                definitions,
+                rates,
+            })
+        })
+    }
+
+    pub(crate) fn place(&self, at_ms: i64) -> Result<WindowAt, UnpricedReason> {
+        place_call(&self.definitions, &self.provider, &self.model, at_ms)
+    }
+}
+
+/// The definition without its evidence and review date. Those decide no price,
+/// so a cached copy must not count as changed when only they change.
+pub(crate) fn price_terms(mut window: TimeWindowWire) -> TimeWindowWire {
+    window.source_ref.clear();
+    window.quote.clear();
+    window.review_by_ms = 0;
+    for exception in &mut window.exceptions {
+        exception.note.clear();
+    }
+    window
+}
+
+/// Where a call stands against the windows, or the reason why its token rates
+/// cannot be chosen: the provider's rates depend on the hour and no definition
+/// was in force. Ledger pricing and the list value both decide here.
+pub(super) fn place_call(
+    windows: &[TimeWindowWire],
+    provider: &str,
+    model: &str,
+    at_ms: i64,
+) -> Result<WindowAt, UnpricedReason> {
+    match super::coverage_gap(provider, at_ms) {
+        Some(reason) if !provider_scheduled(windows, provider, at_ms) => Err(reason),
+        _ => Ok(window_at(windows, provider, model, at_ms)),
+    }
+}
+
 fn era_covers(window: &TimeWindowWire, at_ms: i64) -> bool {
     window.established_at_ms <= at_ms && window.until_ms.is_none_or(|until| at_ms < until)
 }
 
 /// Whether any served definition of `provider`'s windows, for any model, was
 /// in force at `at_ms`.
-pub(super) fn provider_scheduled(windows: &[TimeWindowWire], provider: &str, at_ms: i64) -> bool {
+fn provider_scheduled(windows: &[TimeWindowWire], provider: &str, at_ms: i64) -> bool {
     windows
         .iter()
         .any(|window| window.provider == provider && era_covers(window, at_ms))
@@ -82,12 +161,7 @@ fn span_contains(span: &TimeWindowSpanWire, at_ms: i64) -> bool {
 
 /// Place a call of `provider`'s `model` at `at_ms` against the served window
 /// definitions.
-pub(super) fn window_at(
-    windows: &[TimeWindowWire],
-    provider: &str,
-    model: &str,
-    at_ms: i64,
-) -> WindowAt {
+fn window_at(windows: &[TimeWindowWire], provider: &str, model: &str, at_ms: i64) -> WindowAt {
     let mut scheduled = false;
     let mut active: Option<ActiveWindow> = None;
     for window in windows
@@ -143,25 +217,34 @@ pub(super) fn scheduled_eras(windows: &[TimeWindowWire]) -> Vec<ScheduledEra> {
         .collect()
 }
 
-/// Whether `window` is exactly `base` times `multiplier`, compared as exact
-/// rationals: `window.units / 10^window.exponent` must equal
-/// `base.units / 10^base.exponent * numerator / denominator`. A different
-/// currency, a zero denominator or a product too large to compare is not a
-/// match.
+/// Whether `window` is exactly `base` times `multiplier` in the same currency.
 pub(super) fn is_exact_multiple(base: &Amount, window: &Amount, multiplier: RatioWire) -> bool {
-    if base.currency != window.currency || multiplier.denominator == 0 {
+    base.currency == window.currency
+        && is_exact_ratio(
+            (base.units, base.exponent),
+            (window.units, window.exponent),
+            multiplier,
+        )
+}
+
+/// Compares `(units, exponent)` pairs as exact rationals:
+/// `window.units / 10^window.exponent` must equal
+/// `base.units / 10^base.exponent * numerator / denominator`. A zero
+/// denominator or a product too large to compare is not a match.
+pub(crate) fn is_exact_ratio(base: (i64, u8), window: (i64, u8), multiplier: RatioWire) -> bool {
+    if multiplier.denominator == 0 {
         return false;
     }
     let scale = |exponent: u8| 10_i128.checked_pow(u32::from(exponent));
     // Cross-multiplied: window.units * 10^base.exponent * denominator
     //                == base.units * numerator * 10^window.exponent.
-    let left = scale(base.exponent).and_then(|scale| {
-        i128::from(window.units)
+    let left = scale(base.1).and_then(|scale| {
+        i128::from(window.0)
             .checked_mul(scale)?
             .checked_mul(i128::from(multiplier.denominator))
     });
-    let right = scale(window.exponent).and_then(|scale| {
-        i128::from(base.units)
+    let right = scale(window.1).and_then(|scale| {
+        i128::from(base.0)
             .checked_mul(i128::from(multiplier.numerator))?
             .checked_mul(scale)
     });

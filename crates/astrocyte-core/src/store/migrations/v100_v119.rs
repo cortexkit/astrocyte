@@ -522,4 +522,14 @@ UPDATE rate_model SET catalog_version=NULL WHERE provider IN (
 CREATE TRIGGER runs_figure_allowance_changed AFTER INSERT ON vault_allowance_history BEGIN
     UPDATE runs_figure_state SET watermark=watermark+1 WHERE id=1;
 END;
+
+-- List values ignored the hours in which a provider's prices differ, and the
+-- cache doesn't hold when those hours are. Read the rates of such providers
+-- again. Storing them queues the hours with calls of these models and of models
+-- priced by them, found through the summary cells. No other hour is touched.
+-- DeepSeek is named because its calls need these hours even where no window rate
+-- was cached.
+UPDATE rate_model SET catalog_version=NULL
+    WHERE provider='deepseek'
+       OR provider IN (SELECT provider FROM rate_era WHERE fact_key GLOB 'rate.*.window.*');
 "#;

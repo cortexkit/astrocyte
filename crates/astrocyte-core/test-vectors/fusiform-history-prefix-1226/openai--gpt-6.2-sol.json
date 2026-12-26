@@ -1,0 +1,706 @@
+{
+  "eras": [],
+  "fact_keys": [
+    "rate.cache_read",
+    "rate.cache_read.above_context.272000",
+    "rate.cache_read.above_context.272000.mode.fast",
+    "rate.cache_read.above_context.272000.mode.ultrafast",
+    "rate.cache_read.mode.fast",
+    "rate.cache_read.mode.ultrafast",
+    "rate.cache_write",
+    "rate.cache_write.above_context.272000",
+    "rate.cache_write.above_context.272000.mode.fast",
+    "rate.cache_write.above_context.272000.mode.ultrafast",
+    "rate.cache_write.above_context.272000.ttl.12h",
+    "rate.cache_write.above_context.272000.ttl.30m",
+    "rate.cache_write.mode.fast",
+    "rate.cache_write.mode.ultrafast",
+    "rate.cache_write.ttl.12h",
+    "rate.cache_write.ttl.30m",
+    "rate.input",
+    "rate.input.above_context.272000",
+    "rate.input.above_context.272000.mode.fast",
+    "rate.input.above_context.272000.mode.ultrafast",
+    "rate.input.mode.fast",
+    "rate.input.mode.ultrafast",
+    "rate.output",
+    "rate.output.above_context.272000",
+    "rate.output.above_context.272000.mode.fast",
+    "rate.output.above_context.272000.mode.ultrafast",
+    "rate.output.mode.fast",
+    "rate.output.mode.ultrafast",
+    "rate.reasoning"
+  ],
+  "fact_prefix": "rate.",
+  "model_id": "gpt-6.2-sol",
+  "provider_id": "openai",
+  "served_by_key": {
+    "rate.cache_read": [
+      {
+        "from_ms": 1786529249396,
+        "state": "absent",
+        "until_ms": 1794939396782
+      },
+      {
+        "from_ms": 1794939396782,
+        "source": "upstream",
+        "state": "value",
+        "until_ms": null,
+        "value": {
+          "currency": "USD",
+          "exponent": 9,
+          "state": "priced",
+          "unit_provenance": {
+            "kind": "assumed_by_policy",
+            "policy": "models-dev-usd-v1"
+          },
+          "units": 100000000
+        }
+      }
+    ],
+    "rate.cache_read.above_context.272000": [
+      {
+        "from_ms": 1786529249396,
+        "state": "absent",
+        "until_ms": 1794939396782
+      },
+      {
+        "from_ms": 1794939396782,
+        "source": "upstream",
+        "state": "value",
+        "until_ms": null,
+        "value": {
+          "currency": "USD",
+          "exponent": 9,
+          "state": "priced",
+          "unit_provenance": {
+            "kind": "assumed_by_policy",
+            "policy": "models-dev-usd-v1"
+          },
+          "units": 200000000
+        }
+      }
+    ],
+    "rate.cache_read.above_context.272000.mode.fast": [
+      {
+        "from_ms": 1786529249396,
+        "state": "absent",
+        "until_ms": 1797450375722
+      },
+      {
+        "from_ms": 1797450375722,
+        "source": "upstream",
+        "state": "value",
+        "until_ms": null,
+        "value": {
+          "currency": "USD",
+          "exponent": 9,
+          "state": "priced",
+          "unit_provenance": {
+            "kind": "assumed_by_policy",
+            "policy": "models-dev-usd-v1"
+          },
+          "units": 400000000
+        }
+      }
+    ],
+    "rate.cache_read.above_context.272000.mode.ultrafast": [
+      {
+        "from_ms": 1786529249396,
+        "state": "absent",
+        "until_ms": 1797450375722
+      },
+      {
+        "from_ms": 1797450375722,
+        "source": "upstream",
+        "state": "value",
+        "until_ms": null,
+        "value": {
+          "currency": "USD",
+          "exponent": 9,
+          "state": "priced",
+          "unit_provenance": {
+            "kind": "assumed_by_policy",
+            "policy": "models-dev-usd-v1"
+          },
+          "units": 600000000
+        }
+      }
+    ],
+    "rate.cache_read.mode.fast": [
+      {
+        "from_ms": 1786529249396,
+        "state": "absent",
+        "until_ms": 1794939396782
+      },
+      {
+        "from_ms": 1794939396782,
+        "source": "upstream",
+        "state": "value",
+        "until_ms": null,
+        "value": {
+          "currency": "USD",
+          "exponent": 9,
+          "state": "priced",
+          "unit_provenance": {
+            "kind": "assumed_by_policy",
+            "policy": "models-dev-usd-v1"
+          },
+          "units": 200000000
+        }
+      }
+    ],
+    "rate.cache_read.mode.ultrafast": [
+      {
+        "from_ms": 1786529249396,
+        "state": "absent",
+        "until_ms": 1797387580372
+      },
+      {
+        "from_ms": 1797387580372,
+        "source": "upstream",
+        "state": "value",
+        "until_ms": null,
+        "value": {
+          "currency": "USD",
+          "exponent": 9,
+          "state": "priced",
+          "unit_provenance": {
+            "kind": "assumed_by_policy",
+            "policy": "models-dev-usd-v1"
+          },
+          "units": 300000000
+        }
+      }
+    ],
+    "rate.cache_write": [
+      {
+        "from_ms": 1786529249396,
+        "state": "absent",
+        "until_ms": 1794939396782
+      },
+      {
+        "from_ms": 1794939396782,
+        "source": "upstream",
+        "state": "value",
+        "until_ms": null,
+        "value": {
+          "currency": "USD",
+          "exponent": 9,
+          "state": "priced",
+          "unit_provenance": {
+            "kind": "assumed_by_policy",
+            "policy": "models-dev-usd-v1"
+          },
+          "units": 2500000000
+        }
+      }
+    ],
+    "rate.cache_write.above_context.272000": [
+      {
+        "from_ms": 1786529249396,
+        "state": "absent",
+        "until_ms": 1794939396782
+      },
+      {
+        "from_ms": 1794939396782,
+        "source": "upstream",
+        "state": "value",
+        "until_ms": null,
+        "value": {
+          "currency": "USD",
+          "exponent": 9,
+          "state": "priced",
+          "unit_provenance": {
+            "kind": "assumed_by_policy",
+            "policy": "models-dev-usd-v1"
+          },
+          "units": 5000000000
+        }
+      }
+    ],
+    "rate.cache_write.above_context.272000.mode.fast": [
+      {
+        "from_ms": 1786529249396,
+        "state": "absent",
+        "until_ms": 1797450375722
+      },
+      {
+        "from_ms": 1797450375722,
+        "source": "upstream",
+        "state": "value",
+        "until_ms": null,
+        "value": {
+          "currency": "USD",
+          "exponent": 9,
+          "state": "priced",
+          "unit_provenance": {
+            "kind": "assumed_by_policy",
+            "policy": "models-dev-usd-v1"
+          },
+          "units": 10000000000
+        }
+      }
+    ],
+    "rate.cache_write.above_context.272000.mode.ultrafast": [
+      {
+        "from_ms": 1786529249396,
+        "state": "absent",
+        "until_ms": 1797450375722
+      },
+      {
+        "from_ms": 1797450375722,
+        "source": "upstream",
+        "state": "value",
+        "until_ms": null,
+        "value": {
+          "currency": "USD",
+          "exponent": 9,
+          "state": "priced",
+          "unit_provenance": {
+            "kind": "assumed_by_policy",
+            "policy": "models-dev-usd-v1"
+          },
+          "units": 15000000000
+        }
+      }
+    ],
+    "rate.cache_write.above_context.272000.ttl.12h": [
+      {
+        "from_ms": 1786529249396,
+        "state": "absent",
+        "until_ms": 1794963975099
+      },
+      {
+        "from_ms": 1794963975099,
+        "source": "cache_lifetime",
+        "state": "value",
+        "until_ms": null,
+        "value": {
+          "currency": "USD",
+          "exponent": 9,
+          "state": "priced",
+          "unit_provenance": {
+            "kind": "assumed_by_policy",
+            "policy": "models-dev-usd-v1"
+          },
+          "units": 10000000000
+        }
+      }
+    ],
+    "rate.cache_write.above_context.272000.ttl.30m": [
+      {
+        "from_ms": 1786529249396,
+        "state": "absent",
+        "until_ms": 1794963975099
+      },
+      {
+        "from_ms": 1794963975099,
+        "source": "cache_lifetime",
+        "state": "value",
+        "until_ms": null,
+        "value": {
+          "currency": "USD",
+          "exponent": 9,
+          "state": "priced",
+          "unit_provenance": {
+            "kind": "assumed_by_policy",
+            "policy": "models-dev-usd-v1"
+          },
+          "units": 5000000000
+        }
+      }
+    ],
+    "rate.cache_write.mode.fast": [
+      {
+        "from_ms": 1786529249396,
+        "state": "absent",
+        "until_ms": 1794939396782
+      },
+      {
+        "from_ms": 1794939396782,
+        "source": "upstream",
+        "state": "value",
+        "until_ms": null,
+        "value": {
+          "currency": "USD",
+          "exponent": 9,
+          "state": "priced",
+          "unit_provenance": {
+            "kind": "assumed_by_policy",
+            "policy": "models-dev-usd-v1"
+          },
+          "units": 5000000000
+        }
+      }
+    ],
+    "rate.cache_write.mode.ultrafast": [
+      {
+        "from_ms": 1786529249396,
+        "state": "absent",
+        "until_ms": 1797387580372
+      },
+      {
+        "from_ms": 1797387580372,
+        "source": "upstream",
+        "state": "value",
+        "until_ms": null,
+        "value": {
+          "currency": "USD",
+          "exponent": 9,
+          "state": "priced",
+          "unit_provenance": {
+            "kind": "assumed_by_policy",
+            "policy": "models-dev-usd-v1"
+          },
+          "units": 7500000000
+        }
+      }
+    ],
+    "rate.cache_write.ttl.12h": [
+      {
+        "from_ms": 1786529249396,
+        "state": "absent",
+        "until_ms": 1794963975099
+      },
+      {
+        "from_ms": 1794963975099,
+        "source": "cache_lifetime",
+        "state": "value",
+        "until_ms": null,
+        "value": {
+          "currency": "USD",
+          "exponent": 9,
+          "state": "priced",
+          "unit_provenance": {
+            "kind": "assumed_by_policy",
+            "policy": "models-dev-usd-v1"
+          },
+          "units": 5000000000
+        }
+      }
+    ],
+    "rate.cache_write.ttl.30m": [
+      {
+        "from_ms": 1786529249396,
+        "state": "absent",
+        "until_ms": 1794963975099
+      },
+      {
+        "from_ms": 1794963975099,
+        "source": "cache_lifetime",
+        "state": "value",
+        "until_ms": null,
+        "value": {
+          "currency": "USD",
+          "exponent": 9,
+          "state": "priced",
+          "unit_provenance": {
+            "kind": "assumed_by_policy",
+            "policy": "models-dev-usd-v1"
+          },
+          "units": 2500000000
+        }
+      }
+    ],
+    "rate.input": [
+      {
+        "from_ms": 1786529249396,
+        "state": "absent",
+        "until_ms": 1794939396782
+      },
+      {
+        "from_ms": 1794939396782,
+        "source": "upstream",
+        "state": "value",
+        "until_ms": null,
+        "value": {
+          "currency": "USD",
+          "exponent": 9,
+          "state": "priced",
+          "unit_provenance": {
+            "kind": "assumed_by_policy",
+            "policy": "models-dev-usd-v1"
+          },
+          "units": 2000000000
+        }
+      }
+    ],
+    "rate.input.above_context.272000": [
+      {
+        "from_ms": 1786529249396,
+        "state": "absent",
+        "until_ms": 1794939396782
+      },
+      {
+        "from_ms": 1794939396782,
+        "source": "upstream",
+        "state": "value",
+        "until_ms": null,
+        "value": {
+          "currency": "USD",
+          "exponent": 9,
+          "state": "priced",
+          "unit_provenance": {
+            "kind": "assumed_by_policy",
+            "policy": "models-dev-usd-v1"
+          },
+          "units": 4000000000
+        }
+      }
+    ],
+    "rate.input.above_context.272000.mode.fast": [
+      {
+        "from_ms": 1786529249396,
+        "state": "absent",
+        "until_ms": 1797450375722
+      },
+      {
+        "from_ms": 1797450375722,
+        "source": "upstream",
+        "state": "value",
+        "until_ms": null,
+        "value": {
+          "currency": "USD",
+          "exponent": 9,
+          "state": "priced",
+          "unit_provenance": {
+            "kind": "assumed_by_policy",
+            "policy": "models-dev-usd-v1"
+          },
+          "units": 8000000000
+        }
+      }
+    ],
+    "rate.input.above_context.272000.mode.ultrafast": [
+      {
+        "from_ms": 1786529249396,
+        "state": "absent",
+        "until_ms": 1797450375722
+      },
+      {
+        "from_ms": 1797450375722,
+        "source": "upstream",
+        "state": "value",
+        "until_ms": null,
+        "value": {
+          "currency": "USD",
+          "exponent": 9,
+          "state": "priced",
+          "unit_provenance": {
+            "kind": "assumed_by_policy",
+            "policy": "models-dev-usd-v1"
+          },
+          "units": 12000000000
+        }
+      }
+    ],
+    "rate.input.mode.fast": [
+      {
+        "from_ms": 1786529249396,
+        "state": "absent",
+        "until_ms": 1794939396782
+      },
+      {
+        "from_ms": 1794939396782,
+        "source": "upstream",
+        "state": "value",
+        "until_ms": null,
+        "value": {
+          "currency": "USD",
+          "exponent": 9,
+          "state": "priced",
+          "unit_provenance": {
+            "kind": "assumed_by_policy",
+            "policy": "models-dev-usd-v1"
+          },
+          "units": 4000000000
+        }
+      }
+    ],
+    "rate.input.mode.ultrafast": [
+      {
+        "from_ms": 1786529249396,
+        "state": "absent",
+        "until_ms": 1797387580372
+      },
+      {
+        "from_ms": 1797387580372,
+        "source": "upstream",
+        "state": "value",
+        "until_ms": null,
+        "value": {
+          "currency": "USD",
+          "exponent": 9,
+          "state": "priced",
+          "unit_provenance": {
+            "kind": "assumed_by_policy",
+            "policy": "models-dev-usd-v1"
+          },
+          "units": 6000000000
+        }
+      }
+    ],
+    "rate.output": [
+      {
+        "from_ms": 1786529249396,
+        "state": "absent",
+        "until_ms": 1794939396782
+      },
+      {
+        "from_ms": 1794939396782,
+        "source": "upstream",
+        "state": "value",
+        "until_ms": null,
+        "value": {
+          "currency": "USD",
+          "exponent": 9,
+          "state": "priced",
+          "unit_provenance": {
+            "kind": "assumed_by_policy",
+            "policy": "models-dev-usd-v1"
+          },
+          "units": 10000000000
+        }
+      }
+    ],
+    "rate.output.above_context.272000": [
+      {
+        "from_ms": 1786529249396,
+        "state": "absent",
+        "until_ms": 1794939396782
+      },
+      {
+        "from_ms": 1794939396782,
+        "source": "upstream",
+        "state": "value",
+        "until_ms": null,
+        "value": {
+          "currency": "USD",
+          "exponent": 9,
+          "state": "priced",
+          "unit_provenance": {
+            "kind": "assumed_by_policy",
+            "policy": "models-dev-usd-v1"
+          },
+          "units": 15000000000
+        }
+      }
+    ],
+    "rate.output.above_context.272000.mode.fast": [
+      {
+        "from_ms": 1786529249396,
+        "state": "absent",
+        "until_ms": 1797450375722
+      },
+      {
+        "from_ms": 1797450375722,
+        "source": "upstream",
+        "state": "value",
+        "until_ms": null,
+        "value": {
+          "currency": "USD",
+          "exponent": 9,
+          "state": "priced",
+          "unit_provenance": {
+            "kind": "assumed_by_policy",
+            "policy": "models-dev-usd-v1"
+          },
+          "units": 30000000000
+        }
+      }
+    ],
+    "rate.output.above_context.272000.mode.ultrafast": [
+      {
+        "from_ms": 1786529249396,
+        "state": "absent",
+        "until_ms": 1797450375722
+      },
+      {
+        "from_ms": 1797450375722,
+        "source": "upstream",
+        "state": "value",
+        "until_ms": null,
+        "value": {
+          "currency": "USD",
+          "exponent": 9,
+          "state": "priced",
+          "unit_provenance": {
+            "kind": "assumed_by_policy",
+            "policy": "models-dev-usd-v1"
+          },
+          "units": 45000000000
+        }
+      }
+    ],
+    "rate.output.mode.fast": [
+      {
+        "from_ms": 1786529249396,
+        "state": "absent",
+        "until_ms": 1794939396782
+      },
+      {
+        "from_ms": 1794939396782,
+        "source": "upstream",
+        "state": "value",
+        "until_ms": null,
+        "value": {
+          "currency": "USD",
+          "exponent": 9,
+          "state": "priced",
+          "unit_provenance": {
+            "kind": "assumed_by_policy",
+            "policy": "models-dev-usd-v1"
+          },
+          "units": 20000000000
+        }
+      }
+    ],
+    "rate.output.mode.ultrafast": [
+      {
+        "from_ms": 1786529249396,
+        "state": "absent",
+        "until_ms": 1797387580372
+      },
+      {
+        "from_ms": 1797387580372,
+        "source": "upstream",
+        "state": "value",
+        "until_ms": null,
+        "value": {
+          "currency": "USD",
+          "exponent": 9,
+          "state": "priced",
+          "unit_provenance": {
+            "kind": "assumed_by_policy",
+            "policy": "models-dev-usd-v1"
+          },
+          "units": 30000000000
+        }
+      }
+    ],
+    "rate.reasoning": [
+      {
+        "from_ms": 1786529249396,
+        "state": "absent",
+        "until_ms": 1795659546133
+      },
+      {
+        "from_ms": 1795659546133,
+        "override": {
+          "replaces": null,
+          "source_ref": "https://developers.openai.com/api/docs/guides/reasoning (accessed 2026-11-25)"
+        },
+        "source": "override",
+        "state": "value",
+        "until_ms": null,
+        "value": {
+          "key": "rate.output",
+          "state": "billed_as"
+        }
+      }
+    ]
+  },
+  "source": "models.dev",
+  "trust_id": "9c6f704d51d4d55ff259d3313a40b837"
+}

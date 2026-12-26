@@ -290,6 +290,11 @@ pub struct ModelRates {
     /// rates. A call that records no mode itself uses this one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requested_mode: Option<String>,
+    /// The rates of the provider's price windows. Omitted when its rates are the
+    /// same at every hour, and in a row stored before windows were read, whose
+    /// calls keep their base rate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub windows: Option<Box<crate::pricing::WindowRates>>,
 }
 
 impl ModelRates {
@@ -524,7 +529,7 @@ fn resolve_rate_inputs(
                         if let Some(identities) = identities.as_deref_mut() {
                             identities.record(provider, model, provider, base, true);
                         }
-                        lookup = Ok(read.lookup);
+                        lookup = Ok(read);
                         reference_model = Some(CatalogModel {
                             provider_id: provider.clone(),
                             model_id: base.into(),
@@ -753,6 +758,7 @@ pub(crate) fn decode_rates(snapshot: &CatalogSnapshot) -> Result<ModelResolution
     let reasoning_rule = snapshot.has_base_billing_rule("reasoning");
     let cache_write_rule = snapshot.has_base_billing_rule("cache_write");
     let mut rates = ModelRates::default();
+    let mut windowed = BTreeMap::new();
     for key in keys {
         let Ok(parsed) = parse_rate_key(key) else {
             return Err(UnreadableRate::Key(key.clone()));
@@ -771,6 +777,19 @@ pub(crate) fn decode_rates(snapshot: &CatalogSnapshot) -> Result<ModelResolution
         }
         let role = parsed.role.to_string();
         let selectors = &parsed.selectors;
+        // The time of a call decides whether a window rate prices it, so these
+        // stay apart. Two spellings of one key say nothing about the price.
+        if selectors.contains_key("window") {
+            windowed
+                .entry(token_rate_key(parsed.role, selectors))
+                .and_modify(|state| {
+                    *state = RateState::Unpriced {
+                        reason: "no_rate".into(),
+                    }
+                })
+                .or_insert(state);
+            continue;
+        }
         // An explicit missing rate does not override a base billing rule.
         // Lifetime-tagged writes never use the base rule.
         if ((reasoning_rule && role == "reasoning")
@@ -828,6 +847,7 @@ pub(crate) fn decode_rates(snapshot: &CatalogSnapshot) -> Result<ModelResolution
             }
         }
     }
+    rates.windows = crate::pricing::WindowRates::of(snapshot, windowed);
     Ok(ModelResolution::Rates(rates))
 }
 
@@ -2082,6 +2102,7 @@ mod tests {
                 uncertain_facts: BTreeMap::new(),
                 fact_overrides: BTreeMap::new(),
                 alias_target: None,
+                time_windows: Vec::new(),
             };
             rate_state(&snapshot, "rate.input")
         };
@@ -2237,6 +2258,7 @@ mod tests {
                             conditional: BTreeMap::new(),
                             reference_model: None,
                             requested_mode: None,
+                            windows: None,
                         }),
                     )
                 })
@@ -2911,6 +2933,7 @@ mod tests {
         let rate = |units: i64| json!({"state":"priced","units":units,"exponent":9,"currency":"USD","unit_provenance":{"kind":"stated"}});
         let mut snapshot = CatalogSnapshot {
             alias_target: None,
+            time_windows: Vec::new(),
             source: "models.dev".into(),
             resolved_at_ms: 42,
             model_key: "anthropic/m".into(),
@@ -3214,6 +3237,7 @@ mod tests {
         }
         let snapshot = CatalogSnapshot {
             alias_target: None,
+            time_windows: Vec::new(),
             source: "models.dev".into(),
             resolved_at_ms: 42,
             model_key: format!("openai/{model}"),
@@ -3413,6 +3437,7 @@ mod tests {
         let rate = |units: i64| json!({"state":"priced","units":units,"exponent":9,"currency":"USD","unit_provenance":{"kind":"stated"}});
         let snapshot = CatalogSnapshot {
             alias_target: None,
+            time_windows: Vec::new(),
             source: "models.dev".into(),
             resolved_at_ms: 42,
             model_key: "openai/m".into(),
@@ -3450,6 +3475,7 @@ mod tests {
     fn an_undecodable_rate_value_fails_the_model() {
         let snapshot = CatalogSnapshot {
             alias_target: None,
+            time_windows: Vec::new(),
             source: "models.dev".into(),
             resolved_at_ms: 42,
             model_key: "openai/m".into(),
@@ -3477,6 +3503,7 @@ mod tests {
         ] {
             let snapshot = CatalogSnapshot {
                 alias_target: None,
+                time_windows: Vec::new(),
                 source: "models.dev".into(),
                 resolved_at_ms: 42,
                 model_key: "openai/m".into(),
@@ -5438,6 +5465,7 @@ mod tests {
         let rate = |units: i64| json!({"state":"priced","units":units,"exponent":9,"currency":"USD","unit_provenance":{"kind":"stated"}});
         let snapshot = CatalogSnapshot {
             alias_target: None,
+            time_windows: Vec::new(),
             source: "models.dev".into(),
             resolved_at_ms: 1,
             model_key: "openai/m".into(),
@@ -5472,6 +5500,7 @@ mod tests {
         );
         let empty = CatalogSnapshot {
             alias_target: None,
+            time_windows: Vec::new(),
             facts: BTreeMap::new(),
             withheld_facts: BTreeMap::new(),
             ..snapshot
@@ -5493,6 +5522,7 @@ mod tests {
         let origin = json!({"provider_id":"zai","family":"glm","basis":"open_weights"});
         let snapshot = CatalogSnapshot {
             alias_target: None,
+            time_windows: Vec::new(),
             source: "models.dev".into(),
             resolved_at_ms: 1,
             model_key: "openai/m".into(),

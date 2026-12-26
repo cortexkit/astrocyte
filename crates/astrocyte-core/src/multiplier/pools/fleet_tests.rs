@@ -639,3 +639,59 @@ fn fleet_multiplier_mid_hour_plan_change_matches_the_single_ledger() {
         .unwrap();
     assert_eq!(old.fee_api_nanos, Some(46_000_000));
 }
+
+/// The peak ends in the middle of the hour that holds both calls. Another
+/// computer values its calls by the same clock.
+#[test]
+fn a_plan_day_values_calls_inside_and_outside_a_price_window() {
+    let (provider, model) = ("ollama-cloud", "deepseek-v4.1-flash");
+    let mut history = crate::test_support::window_history(provider, model);
+    let window = &mut history.time_windows[0];
+    window.established_at_ms = 0;
+    window.spans[0].start_minute = 0;
+    window.spans[0].end_minute = 30;
+    for eras in history.served_by_key.as_mut().unwrap().values_mut() {
+        eras.retain(|era| era.value.is_some());
+        eras[0].from_ms = 0;
+    }
+    let local = fixture();
+    let remote = fixture();
+    counter(&local, ACCOUNT, "secondary", ALL, 1);
+    for conn in [&local, &remote] {
+        crate::test_support::publish_windows(conn, history.clone());
+    }
+    let edge = START + 30 * 60_000;
+    let calls = [("peak", edge - 1), ("after", edge)];
+    let record = |conn: &Connection| {
+        for (id, at) in calls {
+            let login = (Some(ACCOUNT.1), None, None);
+            call(
+                conn,
+                id,
+                (Some(provider), Some(model)),
+                login,
+                (at, INCLUDED),
+            );
+        }
+    };
+    record(&remote);
+    let served = prices(Vec::new());
+    let ids = PoolModelIdentities::default();
+    let models = BTreeSet::from([(provider.to_owned(), model.to_owned())]);
+    let rates = rate_era::resolved_rates(&local, &models, SNAPSHOT).unwrap();
+    let day = capture_day(&local);
+    let from_remote = compute(&day, &rates, &served, &ids, &[reply(&remote, &day, END)]);
+    record(&local);
+    let from_local = rows_at(&capture_day(&local), &rates, &served, &ids);
+    assert_eq!(from_remote, from_local);
+
+    // 23,000 input tokens at $0.30 and at $0.15 per million.
+    let list = 6_900_000 + 3_450_000;
+    assert_eq!(from_local[0].api_nanos, list);
+    assert!(from_local[0].unpriced_tokens.is_empty());
+    let quota = from_local[0].subscription_nanos;
+    assert_eq!(
+        json!(from_local[0].multiplier),
+        json!(list as f64 / quota as f64)
+    );
+}

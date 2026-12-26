@@ -627,7 +627,11 @@ dropping a successful computer.
   Every row and currency total also carries `list_value`, with
   `{currency: "USD", nanos, unvalued: {measurements, tokens, by_reason},
   not_yet_valued_hours}`. It values positive measurements at the published USD
-  API rates in force at each call, independently of recorded charge basis.
+  API rates in force at each call, independently of recorded charge basis. For a
+  provider that charges more in certain hours, the time of the call decides, as it
+  does for recorded charges
+  ([price windows](data-model.md#price-windows)). A call whose hours aren't known
+  counts under `no_rate`.
   Exact token line values are summed before one half-even rounding to nanodollars.
   Unit-billed measurements are valued per measurement, as they would be charged.
   Unusable positive measurements each count once under `no_rate`, `refused`,
@@ -936,6 +940,13 @@ dropping a successful computer.
   A supported billing rule is stored at its role and condition as
   `{"state":"billed_as","key":"rate.output"}` for reasoning, or with `rate.input`
   (including its named context-tier key) for cache writes.
+  For a provider that charges more in certain hours, `rates` includes an optional
+  `windows` member: the catalog's `provider` and `model` whose rates these are, the
+  dated `definitions` of the hours as the Model Catalog serves them, with empty
+  evidence and a `review_by_ms` of 0, and the `rates` inside them by rate key. It is
+  omitted for every other provider and on rows recorded before this member existed, whose values
+  use base rates at all hours. `spend.multiplier.pace` values calls from these stored
+  rates.
   `stability_diagnostics` adds the recorded day-block bootstrap interval/width,
   active-day count, held-out-day six-hour RMSE/R² and resampling parameters;
   older rows without calibration inputs return null there. Adequacy uses clean

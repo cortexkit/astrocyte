@@ -8,6 +8,8 @@ use serde_json::json;
 
 #[path = "attribution_report_tests.rs"]
 mod attribution_report_tests;
+#[path = "window_tests.rs"]
+mod window_tests;
 
 fn record_id(ledger: PlanLedger, identity: &str, effective_from_ms: i64) -> PlanRecordId {
     PlanRecordId {

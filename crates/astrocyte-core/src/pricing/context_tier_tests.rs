@@ -401,7 +401,7 @@ fn a_mode_without_its_own_tier_price_stays_unpriced() {
 }
 
 /// Inside a price window, a call above the threshold needs a rate that names
-/// both. The list value knows no windows, so this is no question for it.
+/// both. The list value says the same.
 #[test]
 fn a_tier_inside_a_price_window_needs_a_rate_for_both() {
     let both = "rate.input.above_context.100.window.peak";
@@ -432,12 +432,16 @@ fn a_tier_inside_a_price_window_needs_a_rate_for_both() {
         let fake = FakeCatalog::new(BTreeMap::new());
         *fake.response.lock().unwrap() = reply;
         let mut conn = conn();
-        let event_id = price_tier_call(&mut conn, &call, fake);
+        let event_id = price_tier_call(&mut conn, &call, fake.clone());
         // Output has no tier, so its ordinary window rate prices it.
         assert_eq!(
             window_rows(&conn, &event_id),
             [expected, deepseek_peak().remove(1)]
         );
+        let input = served.filter(|units| *units == 600_000_000).unwrap_or(0);
+        let (numerator, unvalued) = list_value(&call, &fake);
+        assert_eq!(numerator, i128::from(input + 1_200_000_000) * NUMERATOR_SCALE);
+        assert_eq!(unvalued.len(), usize::from(input == 0));
     }
 }
 
@@ -500,14 +504,15 @@ fn list_value(
         call.provider.clone().unwrap(),
         call.model.clone().unwrap(),
     );
-    let lookup = client(fake.clone()).get(&provider, &model, 700).unwrap();
+    let at = call.occurred_at_ms.unwrap();
+    let lookup = client(fake.clone()).get(&provider, &model, at).unwrap();
     let CatalogLookup::Resolved(snapshot) = lookup else {
         panic!("the fake catalog always answers");
     };
     let event = EventTokens {
         producer: call.producer.clone(),
         provider,
-        occurred_at_ms: None,
+        occurred_at_ms: Some(at),
         model: Some(model),
         mode: call.step_detail.requested_mode.clone(),
         one_request: false,
@@ -625,6 +630,46 @@ fn random_reply(dice: &mut Dice) -> Arc<FakeCatalog> {
     fake
 }
 
+/// Adds a price window that most random calls are in, and for most prices of the
+/// model twice that price inside it. The rest are missing or can't be used.
+fn add_random_window(dice: &mut Dice, fake: &FakeCatalog) {
+    let mut reply = fake.response.lock().unwrap();
+    let window = json!({
+        "provider": RANDOM_MODEL.0, "window": "peak",
+        "multiplier": {"numerator": 2, "denominator": 1},
+        "timezone": if dice.one_in(12) { "Asia/Shanghai" } else { "UTC" },
+        // The calls are in the first minute of 1970, a Thursday.
+        "spans": [{"weekdays": [4], "start_minute": i64::from(dice.one_in(6)), "end_minute": 60}],
+        "established_at_ms": 0, "review_by_ms": 0, "source_ref": "", "quote": "",
+    });
+    reply.time_windows = vec![serde_json::from_value(window).unwrap()];
+    let row = reply.models.get_mut("provider/model").unwrap();
+    let mut withheld = Vec::new();
+    for (key, mut value) in row.clone() {
+        let Some(units) = value["units"].as_i64().filter(|_| value["state"] == "priced") else {
+            continue;
+        };
+        value["units"] = json!(2 * units);
+        let key = format!("{key}.window.peak");
+        match dice.below(16) {
+            0 | 1 => continue,
+            2 => value["units"] = json!(3 * units),
+            3 => value = json!({"state": "unpriced", "reason": "missing_rate"}),
+            4 => {
+                withheld.push(WithheldFactWire {
+                    model: "provider/model".into(),
+                    fact_key: key,
+                    corrections: vec![],
+                });
+                continue;
+            }
+            _ => {}
+        }
+        row.insert(key, value);
+    }
+    reply.withheld.extend(withheld);
+}
+
 /// A call whose prompt lies just below, at or above a threshold, or anywhere.
 fn random_call(dice: &mut Dice, reference: &str) -> EventRecordRequest {
     let threshold = RANDOM_THRESHOLDS[usize::try_from(dice.below(3)).unwrap()];
@@ -670,8 +715,6 @@ fn random_call(dice: &mut Dice, reference: &str) -> EventRecordRequest {
 ///
 /// The others need a call or a reply that this test does not generate:
 ///
-/// - a call in a price window has a window's rate only in the ledger
-///   (`a_tier_inside_a_price_window_needs_a_rate_for_both`);
 /// - an event that sums up requests and is above a threshold has a list value at
 ///   base rates only
 ///   (`a_summed_event_is_charged_only_when_no_request_can_be_above_the_threshold`);
@@ -690,6 +733,10 @@ fn the_ledger_charges_what_the_list_value_says_for_random_replies_and_calls() {
         tier_lifetime: usize,
         tier_of_other_role: usize,
         base_beside_tier: usize,
+        window: usize,
+        window_tier: usize,
+        window_of_other_role: usize,
+        base_beside_window: usize,
         zero_only_in_ledger: usize,
         neither: usize,
     }
@@ -699,6 +746,10 @@ fn the_ledger_charges_what_the_list_value_says_for_random_replies_and_calls() {
         let mut dice = Dice((case + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15));
         let fake = random_reply(&mut dice);
         let call = random_call(&mut dice, &case.to_string());
+        let windowed = case % 2 == 0;
+        if windowed {
+            add_random_window(&mut dice, &fake);
+        }
         let event_id = price_tier_call(&mut conn, &call, fake.clone());
         let (numerator, unvalued) = list_value(&call, &fake);
         let context = || {
@@ -747,6 +798,14 @@ fn the_ledger_charges_what_the_list_value_says_for_random_replies_and_calls() {
             seen.tier_lifetime += usize::from(key.contains(".ttl."));
             seen.tier_of_other_role += usize::from(!key.starts_with(&format!("rate.{role}.")));
         }
+        for (role, key) in keys.iter().filter(|(_, key)| key.ends_with(".window.peak")) {
+            seen.window += 1;
+            seen.window_tier += usize::from(tiered(key));
+            seen.window_of_other_role += usize::from(!key.starts_with(&format!("rate.{role}.")));
+        }
+        seen.base_beside_window += usize::from(
+            windowed && keys.iter().any(|(_, key)| !key.ends_with(".window.peak")),
+        );
         seen.base_beside_tier += usize::from(
             keys.iter().any(|(_, key)| tiered(key)) && keys.iter().any(|(_, key)| !tiered(key)),
         );
@@ -757,6 +816,10 @@ fn the_ledger_charges_what_the_list_value_says_for_random_replies_and_calls() {
         tier_lifetime,
         tier_of_other_role,
         base_beside_tier,
+        window,
+        window_tier,
+        window_of_other_role,
+        base_beside_window,
         zero_only_in_ledger,
         neither,
     } = seen;
@@ -767,6 +830,10 @@ fn the_ledger_charges_what_the_list_value_says_for_random_replies_and_calls() {
             tier_lifetime,
             tier_of_other_role,
             base_beside_tier,
+            window,
+            window_tier,
+            window_of_other_role,
+            base_beside_window,
             zero_only_in_ledger,
             neither
         ]

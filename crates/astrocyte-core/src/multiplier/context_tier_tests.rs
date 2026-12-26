@@ -1,6 +1,7 @@
 fn context_tier_rates(entries: &[(&str, i64)]) -> ResolvedRates {
     let snapshot = CatalogSnapshot {
         alias_target: None,
+        time_windows: Vec::new(),
         source: "models.dev".into(),
         resolved_at_ms: 42,
         model_key: "openai/m".into(),
