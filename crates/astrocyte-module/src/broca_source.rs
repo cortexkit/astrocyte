@@ -33,7 +33,7 @@ use astrocyte_readers::{
     read_io,
 };
 use rusqlite::types::ValueRef;
-use rusqlite::{Connection, ErrorCode};
+use rusqlite::{Connection, ErrorCode, OptionalExtension};
 use serde_json::Value;
 
 use super::{interrupt_on_stop, ExportPage, PullError, SourceClient, SourceCursor};
@@ -69,10 +69,10 @@ enum BrocaRoot {
 ///
 /// A stored lineage that differs from the store's own names another
 /// database (BROCA rebuilt `run-index.db`, which mints a new instance id) or
-/// a new epoch, and the read restarts at `export_seq` 0. The facts read again
+/// a new epoch, and the read restarts at `export_seq` 0. It also does when the
+/// stored database is behind the cursor (see [`is_behind`]). The facts read again
 /// carry the same content-derived event ids, so they are recorded as exact
-/// redeliveries. A store that answers under the stored identity from behind
-/// the cursor is refused by [`refuse_broca_regression`].
+/// redeliveries.
 pub(crate) struct BrocaSource {
     root: BrocaRoot,
     cache: Mutex<BrocaCache>,
@@ -201,8 +201,9 @@ impl BrocaSource {
         if result.is_err() || !read_io::retain_harness_connections() {
             cache.connection = None;
         }
-        // A read never goes back over consumed facts, so every fact beyond
-        // the page is one that was not read yet.
+        // Every fact beyond the page counts as one that was not read yet. After
+        // a restart from the first fact most of them were, but any new one is
+        // among them.
         cache.behind = result
             .as_ref()
             .is_ok_and(|page: &ExportPage| page.cursor != page.high_water);
@@ -240,14 +241,6 @@ impl SourceClient for BrocaSource {
             BrocaRoot::Unresolved(_) => None,
         }
     }
-
-    fn refuse_regression(
-        &self,
-        stored: Option<&SourceCursor>,
-        page: &ExportPage,
-    ) -> Result<(), PullError> {
-        refuse_broca_regression(stored, page)
-    }
 }
 
 /// One row of `export_facts`.
@@ -270,51 +263,26 @@ fn encode_lineage(source_instance_id: &str, source_epoch: i64) -> String {
 
 /// Split a stored lineage at its LAST colon, as the pull did, so an instance
 /// id that itself contains a colon still round-trips.
-fn decode_lineage(lineage: &str) -> Result<(&str, i64), PullError> {
-    let (source_instance_id, epoch) = lineage
-        .rsplit_once(':')
-        .ok_or_else(|| PullError::InvalidResponse("broca lineage is not instance:epoch".into()))?;
-    if source_instance_id.is_empty() {
-        return Err(PullError::InvalidResponse(
-            "broca lineage has an empty instance".into(),
-        ));
-    }
-    let source_epoch = epoch.parse::<i64>().map_err(|_| {
-        PullError::InvalidResponse("broca lineage epoch is not a stored integer".into())
-    })?;
-    if source_epoch < 0 {
-        return Err(PullError::InvalidResponse(
-            "broca lineage epoch is negative".into(),
-        ));
-    }
-    Ok((source_instance_id, source_epoch))
+fn decode_lineage(lineage: &str) -> Option<(&str, i64)> {
+    let (source_instance_id, epoch) = lineage.rsplit_once(':')?;
+    Some((source_instance_id, epoch.parse().ok()?))
 }
 
-/// Refuse a store that answers under the stored instance from behind the
-/// cursor: a lower epoch, or the same epoch with a high water below the
-/// consumed ordinal. That is an older copy of the database put back (or its
-/// tail lost), and advancing would either skip facts or read them twice. A
-/// different instance is a rebuilt store and is read from the start instead.
-pub(crate) fn refuse_broca_regression(
-    stored: Option<&SourceCursor>,
-    page: &ExportPage,
-) -> Result<(), PullError> {
-    let Some(stored) = stored else {
-        return Ok(());
+/// Whether the stored database now ends before the cursor: the same instance
+/// with a lower epoch, or the same epoch with an older newest fact. That is an
+/// older copy put back. It numbers its next facts below the cursor, so they would
+/// never be read, and is therefore read again from its first fact.
+///
+/// Such a copy can only be told apart until it has grown past the cursor. The
+/// reader looks every few seconds, but not while Spending Tracker is stopped.
+pub(crate) fn is_behind(newest: &SourceCursor, cursor: &SourceCursor) -> bool {
+    let (Some((instance, epoch)), Some((read_instance, read_epoch))) = (
+        decode_lineage(&newest.lineage),
+        decode_lineage(&cursor.lineage),
+    ) else {
+        return false;
     };
-    let offered = &page.high_water;
-    let (stored_instance, stored_epoch) = decode_lineage(&stored.lineage)?;
-    let (offered_instance, offered_epoch) = decode_lineage(&offered.lineage)?;
-    if stored_instance == offered_instance
-        && (offered_epoch < stored_epoch
-            || (offered_epoch == stored_epoch && offered.ordinal < stored.ordinal))
-    {
-        return Err(PullError::LineageRegressed {
-            stored: stored.clone(),
-            offered: offered.clone(),
-        });
-    }
-    Ok(())
+    instance == read_instance && (epoch, newest.ordinal) < (read_epoch, cursor.ordinal)
 }
 
 /// Percent-encode `path` into a read-only SQLite URI.
@@ -372,8 +340,10 @@ fn read_snapshot(
             ))
         })?;
         let lineage = encode_lineage(&source_instance_id, source_epoch);
+        // Any other cursor belongs to another database, an earlier epoch or a
+        // newer copy, whose positions name other facts.
         let start = since
-            .filter(|cursor| cursor.lineage == lineage)
+            .filter(|cursor| cursor.lineage == lineage && cursor.ordinal <= high_water)
             .map_or(0, |cursor| cursor.ordinal);
         let mut statement = read_io::prepare_cached(
             connection,
@@ -548,6 +518,42 @@ pub(crate) fn locator(path: &Path, lineage: &str, export_seq: i64) -> String {
     format!("{path:?}:{lineage}:export_seq:{export_seq}")
 }
 
+/// Comes between a fact's position and its ID in the longer form of a locator.
+const FACT_ID_MARK: &str = ":fact:";
+
+/// Shorten the locators of unreadable facts to their positions, unless a position
+/// already names another fact. That happens after an older copy of the store was
+/// put back. The other fact's row would swallow this one: health would not count
+/// it, and [`reread`] could pass over it because of the other's reason.
+pub(crate) fn name_unreadable_facts_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    records: &mut [crate::refresher::SetAsideRecord],
+) -> rusqlite::Result<()> {
+    let mut earlier = tx
+        .prepare_cached("SELECT reason FROM set_aside_record WHERE source_key=?1 AND locator=?2")?;
+    for record in records {
+        let Some((position, fact_id)) = record
+            .locator
+            .rfind(":export_seq:")
+            .and_then(|at| Some(at + record.locator[at..].find(FACT_ID_MARK)?))
+            .map(|at| record.locator.split_at(at))
+        else {
+            continue;
+        };
+        let fact_id = &fact_id[FACT_ID_MARK.len()..];
+        let reason: Option<String> = earlier
+            .query_row([BROCA_SOURCE_KEY, position], |row| row.get(0))
+            .optional()?;
+        // A reason names its fact, except when a column has the wrong type.
+        let names_another =
+            reason.is_some_and(|reason| reason != record.reason && !reason.contains(fact_id));
+        if !names_another {
+            record.locator = position.to_owned();
+        }
+    }
+    Ok(())
+}
+
 impl StoreRow {
     fn decode(self) -> Result<BrocaFact, String> {
         let fact_id = self.fact_id?;
@@ -564,20 +570,27 @@ fn page_from_snapshot(snapshot: Snapshot, path: &Path) -> Result<ExportPage, Pul
         .map_or(snapshot.high_water, |row| row.export_seq);
     for row in snapshot.rows {
         let export_seq = row.export_seq;
+        let fact_id = row.fact_id.clone().ok();
         match row.decode() {
             Ok(fact) => broca_facts.push((export_seq, fact)),
-            Err(reason) => set_aside.push(crate::refresher::SetAsideRecord {
-                locator: locator(path, &snapshot.lineage, export_seq),
-                reason,
-                spending_missing: true,
-            }),
+            Err(reason) => {
+                let mut locator = locator(path, &snapshot.lineage, export_seq);
+                if let Some(fact_id) = fact_id {
+                    locator += FACT_ID_MARK;
+                    locator += &fact_id;
+                }
+                set_aside.push(crate::refresher::SetAsideRecord {
+                    locator,
+                    reason,
+                    spending_missing: true,
+                });
+            }
         }
     }
     // With rows, the cursor is the last one read. With none, the snapshot
     // holds nothing past the position read from, so the store is read up to
     // its high water; committing that high water is what the pull did for an
-    // empty page. A high water below a stored cursor is left for
-    // `refuse_broca_regression` to refuse.
+    // empty page.
     let high_water = snapshot.high_water.max(consumed);
     Ok(ExportPage {
         broca_facts,
@@ -855,7 +868,6 @@ pub(crate) mod tests {
     fn runtime(state: &SharedState) -> Runtime {
         state
             .with_conn(|conn| {
-                use rusqlite::OptionalExtension;
                 conn.query_row(
                     "SELECT lineage,consumed_ordinal,last_success_ms,pending_unknown
                      FROM source_runtime WHERE source_key='broca'",
@@ -1015,9 +1027,10 @@ pub(crate) mod tests {
     }
 
     /// An older copy of the same database put back: same instance, high water
-    /// below the cursor. The drain is refused and the cursor holds.
+    /// below the cursor. It is read again from its first fact, so the facts that
+    /// it then numbers below the old cursor are all recorded.
     #[test]
-    fn a_restored_older_copy_of_the_same_store_is_refused() {
+    fn a_restored_older_copy_of_the_same_store_is_read_from_its_first_fact() {
         let directory = TempDir::new().unwrap();
         let path = directory.path().join("run-index.db");
         create_store(&path, "instance-a", 1);
@@ -1030,15 +1043,144 @@ pub(crate) mod tests {
         std::fs::remove_file(&path).unwrap();
         create_store(&path, "instance-a", 1);
         add_fact(&path, 1, "f1");
-        let result = drain_once(&state, &source(&path), BROCA_SOURCE_KEY, PAGE_LIMIT, 200);
-
-        assert!(
-            matches!(result, Err(PullError::LineageRegressed { .. })),
-            "{result:?}"
-        );
+        let reader = source(&path);
+        drain_once(&state, &reader, BROCA_SOURCE_KEY, PAGE_LIMIT, 200).unwrap();
         assert_eq!(
             runtime(&state),
-            Some((Some("instance-a:1".into()), Some(3), Some(100), 0))
+            Some((Some("instance-a:1".into()), Some(1), Some(200), 0))
+        );
+
+        for (seq, fact) in [(2, "g2"), (3, "g3"), (4, "g4")] {
+            add_fact(&path, seq, fact);
+        }
+        drain_once(&state, &reader, BROCA_SOURCE_KEY, PAGE_LIMIT, 300).unwrap();
+        assert_eq!(
+            runtime(&state),
+            Some((Some("instance-a:1".into()), Some(4), Some(300), 0))
+        );
+        let recorded: Vec<String> = stored_events(&state)
+            .into_iter()
+            .map(|event| event.0)
+            .collect();
+        assert_eq!(recorded, ["f1", "f2", "f3", "g2", "g3", "g4"]);
+        for table in ["rejected_delivery", "quarantine_evidence", "redelivery_log"] {
+            assert_eq!(count(&state, table), 0, "{table}");
+        }
+    }
+
+    /// In a copy put back, a position can name another fact than the one set
+    /// aside under it before. An unreadable fact there gets a row of its own, which
+    /// health counts and a later start tries again.
+    #[test]
+    fn an_unreadable_fact_at_a_position_used_before_is_not_lost() {
+        let directory = TempDir::new().unwrap();
+        let path = directory.path().join("run-index.db");
+        create_store(&path, "instance-a", 1);
+        let state = test_state();
+        let position = locator(&path, "instance-a:1", 1);
+        state
+            .ordered_write(|tx| {
+                let earlier = crate::refresher::SetAsideRecord {
+                    locator: position.clone(),
+                    reason: "segment_already_billed: f1".into(),
+                    spending_missing: false,
+                };
+                crate::refresher::harness_drain::record_set_aside_in_tx(
+                    tx,
+                    BROCA_SOURCE_KEY,
+                    &[earlier],
+                    1,
+                )?;
+                Ok(((), true))
+            })
+            .unwrap();
+        add_segment(&path, 1, "g1", "{}");
+        // The second drain reads the fact again and finds its row.
+        for at in [100, 200] {
+            drain_once(&state, &source(&path), BROCA_SOURCE_KEY, PAGE_LIMIT, at).unwrap();
+            let locators: Vec<String> = set_aside_rows(&state)
+                .into_iter()
+                .map(|(locator, _)| locator)
+                .collect();
+            assert_eq!(locators, [position.clone(), format!("{position}:fact:g1")]);
+            assert_eq!(state.set_aside_watch().counted(BROCA_SOURCE_KEY).0, 1);
+            state
+                .with_conn(|conn| {
+                    conn.execute(
+                        "UPDATE source_runtime SET consumed_ordinal=0 WHERE source_key='broca'",
+                        [],
+                    )
+                    .map_err(|error| error.to_string())
+                })
+                .unwrap();
+        }
+
+        // Stands for a later version, which can read the fact.
+        Connection::open(&path)
+            .unwrap()
+            .execute(
+                "UPDATE export_facts SET segment_json=?1",
+                [stored_segment("g1")],
+            )
+            .unwrap();
+        assert_eq!(source(&path).reread_page(&state, 300).unwrap(), 1);
+        assert_eq!(count(&state, "usage_event"), 1);
+    }
+
+    /// A fact found under the position of a lost one is recorded once, whichever
+    /// of the two reads comes first.
+    #[test]
+    fn a_position_that_names_another_fact_after_a_restore_records_it_once() {
+        let directory = TempDir::new().unwrap();
+        let path = directory.path().join("run-index.db");
+        create_store(&path, "instance-a", 1);
+        add_segment(&path, 1, "lost", "{}");
+        let state = test_state();
+        drain_once(&state, &source(&path), BROCA_SOURCE_KEY, PAGE_LIMIT, 100).unwrap();
+        assert_eq!(set_aside_rows(&state).len(), 1);
+
+        std::fs::remove_file(&path).unwrap();
+        create_store(&path, "instance-a", 1);
+        add_fact(&path, 1, "other");
+        assert_eq!(source(&path).reread_page(&state, 200).unwrap(), 1);
+        state
+            .with_conn(|conn| {
+                conn.execute(
+                    "UPDATE source_runtime SET consumed_ordinal=0 WHERE source_key='broca'",
+                    [],
+                )
+                .map_err(|error| error.to_string())
+            })
+            .unwrap();
+        drain_once(&state, &source(&path), BROCA_SOURCE_KEY, PAGE_LIMIT, 300).unwrap();
+        assert_eq!(count(&state, "usage_event"), 1);
+        assert_eq!(count(&state, "rejected_delivery"), 0);
+    }
+
+    /// The stamps are filled up to the cursor. While the store is behind it, the
+    /// cursor belongs to a newer copy, so the pass waits for the next drain.
+    #[test]
+    fn filling_scope_stamps_waits_while_the_store_is_behind_the_cursor() {
+        let directory = TempDir::new().unwrap();
+        let path = directory.path().join("run-index.db");
+        create_store(&path, "instance-a", 1);
+        for (seq, fact) in [(1, "f1"), (2, "f2")] {
+            add_fact(&path, seq, fact);
+        }
+        let state = test_state();
+        drain_once(&state, &source(&path), BROCA_SOURCE_KEY, PAGE_LIMIT, 100).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        create_store(&path, "instance-a", 1);
+        add_fact(&path, 1, "f1");
+
+        let reader = source(&path);
+        assert_eq!(reader.backfill_scope_page(&state, PAGE_LIMIT).unwrap(), 0);
+        assert_eq!(count(&state, "broca_scope_backfill"), 0);
+        drain_once(&state, &reader, BROCA_SOURCE_KEY, PAGE_LIMIT, 200).unwrap();
+        reader.backfill_scope_page(&state, PAGE_LIMIT).unwrap();
+        assert_eq!(
+            count(&state, "broca_scope_backfill WHERE ordinal=1 AND done=1"),
+            1
         );
     }
 

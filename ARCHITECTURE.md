@@ -55,8 +55,8 @@ through `INSERT OR REPLACE`. Internal row IDs are not exposed. The
 - **Harness stores.** One reader per harness reads its session files or database
   read-only; see [harness readers](docs/harness-readers.md).
 - **BROCA.** `drain_once` reads pages of `export_facts` from BROCA's `run-index.db`
-  past a cursor, refuses a cursor that moves backwards, and commits facts and
-  cursor together. BROCA plans to replace this with an acknowledged billing feed.
+  past a cursor, starts over if an older copy was put back, and commits facts
+  and cursor together. BROCA plans to replace this with an acknowledged billing feed.
 - **Declared folders.** THALAMUS lists its private sessions in roots files, read as
   `claude-code-thalamus`, `pi-thalamus` and `opencode-thalamus`. Each entry
   must resolve to its exact expected path. After commit astrocyte acknowledges

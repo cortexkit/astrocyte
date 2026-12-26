@@ -198,14 +198,6 @@ pub trait SourceClient: Send + Sync {
     fn resolved_path(&self) -> Option<PathBuf> {
         None
     }
-
-    fn refuse_regression(
-        &self,
-        stored: Option<&SourceCursor>,
-        page: &ExportPage,
-    ) -> Result<(), PullError> {
-        refuse_regression(stored, page)
-    }
 }
 
 pub trait CapacitySource: Send + Sync {
@@ -227,15 +219,6 @@ pub enum PullError {
     /// the source's health was learned.
     Stopped,
     InvalidResponse(String),
-    /// The producer answered under the identity we hold but from a position
-    /// behind our cursor: a restore, a clock rollback, or both. Advancing
-    /// would either skip past facts (strand) or re-read them (double count);
-    /// refusing leaves the cursor where it was and lets freshness age into a
-    /// visible degradation with this reason on the log.
-    LineageRegressed {
-        stored: SourceCursor,
-        offered: SourceCursor,
-    },
     Store(String),
 }
 

@@ -1,7 +1,9 @@
 use astrocyte_core::{broca, ingest};
 use rusqlite::{params, OptionalExtension};
 
-use super::{BrocaFact, BrocaSource, PullError, SourceClient, SourceCursor, BROCA_SOURCE_KEY};
+use super::{
+    is_behind, BrocaFact, BrocaSource, PullError, SourceClient, SourceCursor, BROCA_SOURCE_KEY,
+};
 use crate::state::SharedState;
 
 impl BrocaSource {
@@ -46,10 +48,9 @@ impl BrocaSource {
             }),
             limit,
         )?;
-        self.refuse_regression(Some(&target), &page)?;
-        if page.cursor.lineage != target.lineage {
+        if page.cursor.lineage != target.lineage || is_behind(&page.high_water, &target) {
             // The file changed between the normal drain and this read. Wait
-            // until the reader commits a cursor on that lineage.
+            // until the reader commits a cursor in the store that is there now.
             return Ok(0);
         }
         let through = page.cursor.ordinal.min(target.ordinal);

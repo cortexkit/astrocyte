@@ -13,7 +13,7 @@ use rusqlite::Connection;
 
 use super::{
     encode_lineage, interrupt_on_stop, locator, readonly_uri, row_text, sqlite_error, BrocaRoot,
-    BrocaSource, PullError, StoreRow, BROCA_SOURCE_KEY,
+    BrocaSource, PullError, StoreRow, BROCA_SOURCE_KEY, FACT_ID_MARK,
 };
 use crate::refresher::{harness_drain, source_drain};
 use crate::state::SharedState;
@@ -25,9 +25,16 @@ pub(super) type Queue = VecDeque<(String, i64)>;
 
 /// The lineage and position in a locator. A share's locator has no position at
 /// its end, and its fact was decoded.
+///
+/// After an older copy of the store was put back, the position can name another
+/// fact than the one set aside. That does no harm: a fact is recorded by its own
+/// ID, and the read from the first fact would record the same one.
 fn position(locator: &str) -> Option<(String, i64)> {
-    let (fact, export_seq) = locator.rsplit_once(":export_seq:")?;
-    let (_, lineage) = fact.rsplit_once("\":")?;
+    let (store, position) = locator.rsplit_once(":export_seq:")?;
+    let (_, lineage) = store.rsplit_once("\":")?;
+    let export_seq = position
+        .split_once(FACT_ID_MARK)
+        .map_or(position, |(export_seq, _)| export_seq);
     Some((lineage.to_owned(), export_seq.parse().ok()?))
 }
 
@@ -43,6 +50,7 @@ fn queue(conn: &Connection) -> rusqlite::Result<Queue> {
         positions.extend(position(&locator?));
     }
     positions.sort_unstable();
+    positions.dedup();
     Ok(positions.into())
 }
 

@@ -58,12 +58,14 @@ pub(super) fn drain_once_in_lane(
         }
     };
     validate_page(&page)?;
-    source.refuse_regression(current.as_ref(), &page)?;
     if !mode.has_work(page.broca_facts.len(), page.set_aside.len()) {
         return Ok(DrainOutcome::default());
     }
     let cursor = &page.cursor;
     let high_water = &page.high_water;
+    let left_behind = current
+        .as_ref()
+        .filter(|read| broca_source::is_behind(high_water, read));
     // The schema stores one lineage for both ordinals. If the producer already
     // reports a later lineage but this page consumed only the old one, retain a
     // same-lineage high water and keep lag unknown until a new-lineage event lands.
@@ -95,6 +97,8 @@ pub(super) fn drain_once_in_lane(
                 &mut set_aside,
                 now_ms,
             )?;
+            broca_source::name_unreadable_facts_in_tx(tx, &mut set_aside)
+                .map_err(|error| format!("look up set-aside evidence: {error}"))?;
             let newly_seen =
                 harness_drain::record_set_aside_in_tx(tx, &source_key, &set_aside, now_ms)?;
             let mark: harness_drain::Mark = {
@@ -149,6 +153,16 @@ pub(super) fn drain_once_in_lane(
             ))
         })
         .map_err(PullError::Store)?;
+    // The cursor in that store is saved now, so this is said once.
+    if let Some(read) = left_behind {
+        tracing::warn!(
+            target: "drain",
+            source = %source_key,
+            read_through = %format_args!("{}:{}", read.lineage, read.ordinal),
+            newest = %format_args!("{}:{}", high_water.lineage, high_water.ordinal),
+            "an older copy of the store was put back; reading it again from its first fact"
+        );
+    }
     harness_drain::note_committed(state, &source_key, now_ms, &newly_seen, newly_recorded);
     Ok(outcome)
 }
@@ -295,25 +309,6 @@ fn durable_cursor(state: &SharedState, source_key: &str) -> Result<Option<Source
     })
 }
 
-/// The generic guard preserves the same-lineage ordinal regression rule. Each
-/// adapter additionally validates lineage ordering using its own wire semantics.
-pub(super) fn refuse_regression(
-    stored: Option<&SourceCursor>,
-    page: &ExportPage,
-) -> Result<(), PullError> {
-    let Some(stored) = stored else {
-        return Ok(());
-    };
-    let high_water = &page.high_water;
-    if high_water.lineage == stored.lineage && high_water.ordinal < stored.ordinal {
-        return Err(PullError::LineageRegressed {
-            stored: stored.clone(),
-            offered: high_water.clone(),
-        });
-    }
-    Ok(())
-}
-
 fn validate_page(page: &ExportPage) -> Result<(), PullError> {
     if page.pending_known < 0
         || page.cursor.lineage.is_empty()
@@ -440,25 +435,20 @@ pub(super) fn drain_producer(
         Err(error) => {
             let reason = format!("{error:?}");
             state.mark_producer_degraded(&producer.source_key, reason.clone());
-            // A lineage-regression refusal must leave the durable producer row
-            // byte-for-byte unchanged. Other failures retain the cursor but
-            // expose unknown pending work durably, in a row created if the
-            // source had none, so a store that exists but cannot be read
-            // shows as a failed source rather than an absent one.
-            let degraded = if matches!(error, PullError::LineageRegressed { .. }) {
-                Ok(())
-            } else {
-                state.ordered_write(|tx| {
-                    harness_drain::ensure_runtime_row_in_tx(tx, &producer.source_key)
-                        .map_err(|error| error.to_string())?;
-                    tx.execute(
-                        "UPDATE source_runtime SET pending_unknown=1 WHERE source_key=?1",
-                        [&producer.source_key],
-                    )
+            // A failure retains the cursor but exposes unknown pending work
+            // durably, in a row created if the source had none, so a store that
+            // exists but cannot be read shows as a failed source rather than an
+            // absent one.
+            let degraded = state.ordered_write(|tx| {
+                harness_drain::ensure_runtime_row_in_tx(tx, &producer.source_key)
                     .map_err(|error| error.to_string())?;
-                    Ok(((), true))
-                })
-            };
+                tx.execute(
+                    "UPDATE source_runtime SET pending_unknown=1 WHERE source_key=?1",
+                    [&producer.source_key],
+                )
+                .map_err(|error| error.to_string())?;
+                Ok(((), true))
+            });
             log_producer_drain_failed(&producer.source_key, &reason, &degraded);
             ProducerDrain::Failed
         }
@@ -737,17 +727,14 @@ mod tests {
         assert_eq!(values, (None, 1));
     }
 
-    /// A page from the SAME instance sitting behind the stored cursor: the
-    /// shape a producer restore or clock rollback produces. The page carries a
-    /// real event so the assertion is about non-application, not about an
-    /// empty page having nothing to apply.
-    struct RegressedPage {
+    /// A caught-up page of one real event at this position.
+    struct PageAt {
         instance: &'static str,
         epoch: i64,
         seq: i64,
     }
 
-    impl SourceClient for RegressedPage {
+    impl SourceClient for PageAt {
         fn pull(&self, _since: Option<SourceCursor>, _limit: u32) -> Result<ExportPage, PullError> {
             let event = crate::wire_map::map_fact(
                 serde_json::from_value(crate::wire_map::wire_fixture()).unwrap(),
@@ -765,14 +752,6 @@ mod tests {
                 pending_known: 0,
                 pending_unknown: false,
             })
-        }
-
-        fn refuse_regression(
-            &self,
-            stored: Option<&SourceCursor>,
-            page: &ExportPage,
-        ) -> Result<(), PullError> {
-            broca_source::refuse_broca_regression(stored, page)
         }
     }
 
@@ -804,28 +783,6 @@ mod tests {
                 .map_err(|e| e.to_string())
             })
             .unwrap()
-    }
-
-    #[test]
-    fn same_instance_lower_sequence_is_refused_and_nothing_is_written() {
-        let state = test_state();
-        seed_cursor(&state, "inst", 2, 500);
-        let result = drain_once(
-            &state,
-            &RegressedPage {
-                instance: "inst",
-                epoch: 2,
-                seq: 499,
-            },
-            "broca",
-            20,
-            99,
-        );
-        assert!(
-            matches!(result, Err(PullError::LineageRegressed { .. })),
-            "{result:?}"
-        );
-        assert_eq!(stored_state(&state), ("inst:2".into(), 500, 50, 0));
     }
 
     /// A page whose consumed position is past the high water it reports. Only
@@ -896,65 +853,56 @@ mod tests {
         assert_eq!(validate_page(&caught_up), Ok(()));
     }
 
+    /// The cursor follows the store that is there now, also back: to a lower
+    /// sequence or epoch when an older copy was put back, to a restarted sequence
+    /// of a higher epoch, and into another instance.
     #[test]
-    fn same_instance_lower_epoch_is_refused_and_nothing_is_written() {
-        let state = test_state();
-        seed_cursor(&state, "inst", 2, 500);
-        let result = drain_once(
-            &state,
-            &RegressedPage {
-                instance: "inst",
-                epoch: 1,
-                seq: 9_000,
-            },
-            "broca",
-            20,
-            99,
-        );
-        assert!(
-            matches!(result, Err(PullError::LineageRegressed { .. })),
-            "{result:?}"
-        );
-        assert_eq!(stored_state(&state), ("inst:2".into(), 500, 50, 0));
+    fn the_cursor_moves_to_the_page_wherever_that_is() {
+        for (instance, epoch, seq) in [
+            ("inst", 2, 499),
+            ("inst", 1, 9_000),
+            ("inst", 3, 4),
+            ("other", 0, 1),
+        ] {
+            let state = test_state();
+            seed_cursor(&state, "inst", 2, 500);
+            let page = PageAt {
+                instance,
+                epoch,
+                seq,
+            };
+            drain_once(&state, &page, "broca", 20, 99).unwrap();
+            assert_eq!(
+                stored_state(&state),
+                (format!("{instance}:{epoch}"), seq, 99, 1)
+            );
+        }
     }
 
-    /// The guard must not fire on the two legitimate backward-looking shapes:
-    /// a higher epoch whose sequence restarted, and a different instance
-    /// (the announced-identity-change path). Without this twin the
-    /// regression tests could pass against a guard that refuses every page.
+    /// Only the first page after an older copy was put back starts over, so the
+    /// log says it once.
     #[test]
-    fn higher_epoch_with_restarted_sequence_and_new_instance_both_apply() {
-        let state = test_state();
-        seed_cursor(&state, "inst", 2, 500);
-        drain_once(
-            &state,
-            &RegressedPage {
-                instance: "inst",
-                epoch: 3,
-                seq: 4,
-            },
-            "broca",
-            20,
-            99,
-        )
-        .unwrap();
-        assert_eq!(stored_state(&state), ("inst:3".into(), 4, 99, 1));
-
-        let state = test_state();
-        seed_cursor(&state, "inst", 2, 500);
-        drain_once(
-            &state,
-            &RegressedPage {
-                instance: "other",
-                epoch: 0,
-                seq: 1,
-            },
-            "broca",
-            20,
-            99,
-        )
-        .unwrap();
-        assert_eq!(stored_state(&state), ("other:0".into(), 1, 99, 1));
+    fn a_store_is_behind_the_cursor_only_within_one_instance() {
+        let at = |lineage: &str, ordinal| SourceCursor {
+            lineage: lineage.into(),
+            ordinal,
+        };
+        let cursor = at("inst:2", 500);
+        for (newest, behind) in [
+            (at("inst:2", 499), true),
+            (at("inst:1", 9_000), true),
+            (at("inst:2", 500), false),
+            (at("inst:2", 501), false),
+            (at("inst:3", 4), false),
+            (at("other:1", 1), false),
+            (at("unnamed", 1), false),
+        ] {
+            assert_eq!(
+                broca_source::is_behind(&newest, &cursor),
+                behind,
+                "{newest:?}"
+            );
+        }
     }
 }
 

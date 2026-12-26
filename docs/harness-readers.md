@@ -990,6 +990,17 @@ Rules that affect what is recorded:
   `facts_that_were_set_aside_are_recorded_exactly_once`,
   `session_and_system_one_facts_in_one_store_are_both_recorded`,
   `set_aside_unknown_kind_and_malformed_system_one_rows_keep_good_rows_and_progress`.
+- When an older copy of BROCA's store is put back, BROCA numbers its next facts
+  below the cursor. A store of the same instance that ends before the cursor, or
+  has a lower epoch, is therefore read again from its first fact, with one warning
+  in the log. A fact keeps its ID, so facts read before are recorded only once. This works
+  only if the reader sees the copy before it has grown past the cursor, which is
+  not so if Spending Tracker was stopped meanwhile. A position can then name
+  another fact than before. An unreadable fact at a position that is already
+  taken in `set_aside_record` gets a row under its position and fact ID. Tests:
+  `a_restored_older_copy_of_the_same_store_is_read_from_its_first_fact`,
+  `an_unreadable_fact_at_a_position_used_before_is_not_lost`,
+  `a_position_that_names_another_fact_after_a_restore_records_it_once`.
 
 ## 4. Token roles
 
