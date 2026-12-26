@@ -11,6 +11,7 @@ use std::borrow::Cow;
 
 use super::measurement::{ExactUsage, Exposure};
 use super::*;
+use crate::rate_era::catalog_identity;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -118,8 +119,8 @@ impl MultiplierHoursReply {
     pub fn models(&self) -> impl Iterator<Item = (String, String)> + '_ {
         self.slices
             .iter()
-            .filter(|slice| !slice.provider.is_empty())
-            .filter_map(|slice| Some((slice.provider.clone(), slice.model.clone()?)))
+            .filter_map(|slice| catalog_identity(Some(&slice.provider), slice.model.as_deref()))
+            .map(|(provider, model)| (provider.to_owned(), model.to_owned()))
     }
 }
 
@@ -250,12 +251,10 @@ pub fn read_multiplier_hours(
                 end,
             );
             let slice = slices.entry(key).or_default();
-            let (resolution, pending) = if let Some(model) = tokens
-                .model
-                .as_ref()
-                .filter(|_| !tokens.provider.is_empty())
+            let (resolution, pending) = if let Some((provider, model)) =
+                catalog_identity(Some(&tokens.provider), tokens.model.as_deref())
             {
-                let key = (tokens.provider.clone(), model.clone());
+                let key = (provider.to_owned(), model.to_owned());
                 let timeline = match rates.entry(key) {
                     std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
                     std::collections::btree_map::Entry::Vacant(entry) => {

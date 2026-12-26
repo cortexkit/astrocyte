@@ -625,7 +625,10 @@ dropping a successful computer.
   Exact token line values are summed before one half-even rounding to nanodollars.
   Unit-billed measurements are valued per measurement, as they would be charged.
   Unusable positive measurements each count once under `no_rate`, `refused`,
-  `non_usd`, `missing_model` or `valuation_error`; `tokens` counts their token
+  `non_usd`, `missing_model` or `valuation_error`. `missing_model` covers every
+  call the catalog cannot be asked about: one without a model, or with a model
+  but no provider, for which recorded pricing says `missing_catalog_identity`.
+  Such a call never holds its hour back. `tokens` counts their token
   quantities. Zero quantities do not count as unvalued. Other valued measurements
   in the same call still contribute, except that a valuation error discards the
   entire call's partial valuation. `not_yet_valued_hours` counts distinct UTC

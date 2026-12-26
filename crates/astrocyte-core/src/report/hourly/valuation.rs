@@ -159,7 +159,7 @@ fn reduce_both(
         (Some(projection), Some(maps))
     });
     use crate::multiplier::ModelResolution;
-    use crate::rate_era::ModelTimeline;
+    use crate::rate_era::{catalog_identity, ModelTimeline};
     use crate::valuation::MeasuredRole;
     let ledger = if visit.is_some() || runs.is_some() {
         load_scoped_ledger_bound(conn, &DIMENSIONS, Some(filter), &[], true)?
@@ -217,13 +217,13 @@ fn reduce_both(
     let mut timelines = BTreeMap::new();
     for event in &ledger.events {
         let key = valuation_key(&ledger, event);
-        if let Some(model) = &key.0[Grouping::Model as usize] {
-            let provider = key.0[Grouping::Provider as usize]
-                .clone()
-                .unwrap_or_default();
+        if let Some((provider, model)) = catalog_identity(
+            key.0[Grouping::Provider as usize].as_deref(),
+            key.0[Grouping::Model as usize].as_deref(),
+        ) {
             timelines
-                .entry((provider.clone(), model.clone()))
-                .or_insert_with(|| ModelTimeline::load(conn, &provider, model));
+                .entry((provider.to_owned(), model.to_owned()))
+                .or_insert_with(|| ModelTimeline::load(conn, provider, model));
         }
     }
     let mut members: BTreeMap<(PlanMember, attribution::Attribution), Data> = BTreeMap::new();
@@ -231,6 +231,12 @@ fn reduce_both(
     let mut fetched = true;
     let valuation_error = ModelResolution::Unpriceable {
         reason: "valuation_error".into(),
+    };
+    // The reason with which recorded pricing refuses the same call.
+    let no_identity = ModelResolution::Unpriceable {
+        reason: crate::pricing::UnpricedReason::MissingCatalogIdentity
+            .as_str()
+            .into(),
     };
     for event in &ledger.events {
         let key = valuation_key(&ledger, event);
@@ -304,18 +310,19 @@ fn reduce_both(
             }
             event_members.insert(event.key, (key.clone(), member.clone(), tuple.clone()));
         }
-        let timeline = tokens
-            .model
-            .as_ref()
-            .and_then(|model| timelines.get(&(tokens.provider.clone(), model.clone())));
+        let identity = catalog_identity(Some(&tokens.provider), tokens.model.as_deref())
+            .map(|(provider, model)| (provider.to_owned(), model.to_owned()));
+        let timeline = identity.as_ref().and_then(|key| timelines.get(key));
         let (resolution, catalog) = match (timeline, event.occurred_at_ms) {
+            _ if identity.is_none() => (Some(&no_identity), None),
             (Some(Ok(Some(timeline))), Some(at)) => {
                 (Some(timeline.at(at)), Some(timeline.catalog_at(at)))
             }
             (Some(Err(_)), Some(_)) => (Some(&valuation_error), None),
             _ => (None, None),
         };
-        if tokens.model.is_some() && (resolution.is_none() || event.occurred_at_ms.is_none()) {
+        // Only a rate that can still arrive holds the hour back.
+        if identity.is_some() && (resolution.is_none() || event.occurred_at_ms.is_none()) {
             fetched = false;
             if let Some(runs) = runs.as_deref_mut() {
                 runs.observe(conn, &ledger, event, &stamps, &member, None)?;
@@ -338,7 +345,7 @@ fn reduce_both(
             }
             use crate::valuation::UnvaluedReason;
             let result = catalog
-                .ok_or(if tokens.model.is_none() {
+                .ok_or(if identity.is_none() {
                     UnvaluedReason::MissingModel
                 } else {
                     UnvaluedReason::ValuationError

@@ -506,6 +506,84 @@ fn report_surface_pending_hours_preserve_recorded_spend_and_distinct_counts() {
     assert_eq!(built["rows"][0]["list_value"]["not_yet_valued_hours"], 0);
 }
 
+/// No rate can ever arrive for a call that lacks a provider or a model. Its
+/// quantities count as unvalued, and the other calls of its hour keep their list
+/// value and their plan. Only a rate that is still to be fetched holds an hour back.
+#[test]
+fn a_call_the_catalog_cannot_be_asked_about_does_not_hold_its_hour_back() {
+    let mut conn = conn();
+    rate(&conn, "A", 1_000_000_000);
+    let key = event(&mut conn, "known", 1, "A", None, None, "metered_api", 100);
+    recorded_price(&conn, key, 123);
+    for (name, provider, model) in [
+        ("no-provider", None, "own-name"),
+        ("empty-provider", Some(""), "own-name"),
+        ("empty-model", Some("provider"), ""),
+    ] {
+        let request = serde_json::from_value(json!({
+            "producer":"claude-code","producer_ref":name,"provider":provider,"model":model,
+            "occurred_at_ms":2,"charge_basis":"unknown","measurements":[
+                {"role":"input","unit":"token","kind":"billed","source":"fixture","quantity_units":1,"quantity_exponent":0},
+                {"role":"input_audio","unit":"second","kind":"billed","source":"fixture","quantity_units":2,"quantity_exponent":0}
+            ]
+        }))
+        .unwrap();
+        ingest::record_event(&mut conn, &request, 1).unwrap();
+    }
+    let discovered = |conn: &Connection| -> Vec<String> {
+        crate::rate_era::discover(conn, 100).unwrap();
+        conn.prepare("SELECT provider||'/'||model FROM rate_model ORDER BY 1")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    };
+    assert_eq!(discovered(&conn), ["provider/A"]);
+
+    let plans = request(&["plan"], 0, DAY_MS);
+    let workloads = request(&["workload"], 0, DAY_MS);
+    let row = |report: &serde_json::Value, plan: &str| {
+        report["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["plan"] == plan)
+            .unwrap_or_else(|| panic!("no row for plan {plan}: {report}"))
+            .clone()
+    };
+    for built in [false, true] {
+        if built {
+            ready(&mut conn);
+            assert_eq!(state(&conn, 0), "built");
+        }
+        let shown = report(&conn, &plans);
+        let api = row(&shown, "api");
+        assert_eq!(api["total_nanos"], 123, "built: {built}");
+        assert_eq!(api["list_value"]["nanos"], 200_000, "built: {built}");
+        assert_eq!(api["list_value"]["not_yet_valued_hours"], 0);
+        assert_eq!(api["list_value"]["unvalued"]["measurements"], 0);
+        assert_eq!(
+            row(&shown, "none")["list_value"],
+            json!({"currency":"USD","nanos":0,"not_yet_valued_hours":0,
+                "unvalued":{"measurements":6,"tokens":3,"by_reason":{"missing_model":6}}}),
+            "built: {built}"
+        );
+        for total in report(&conn, &workloads)["totals"].as_array().unwrap() {
+            assert_eq!(total["list_value"]["not_yet_valued_hours"], 0, "{total}");
+        }
+    }
+
+    event(&mut conn, "unfetched", 3, "B", None, None, "unknown", 100);
+    assert_eq!(discovered(&conn), ["provider/A", "provider/B"]);
+    ready(&mut conn);
+    assert_eq!(state(&conn, 0), "not_yet_valued");
+    assert_eq!(
+        row(&report(&conn, &plans), "pending")["list_value"]["not_yet_valued_hours"],
+        1
+    );
+}
+
 #[test]
 fn report_surface_dirty_fallback_matches_built_across_five_timezones() {
     let mut conn = conn();

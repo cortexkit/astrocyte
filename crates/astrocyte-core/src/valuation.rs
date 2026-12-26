@@ -103,11 +103,12 @@ impl UnvaluedReason {
         // Missing or unusable rates (including unit_not_priced and
         // rate_not_resolved) become no_rate only in the list-value adapter.
         // Withheld/uncertain rates and refused history segments are refused;
-        // currency, absent model identity and arithmetic errors stay distinct.
+        // currency, a call without a model or a provider to look up, and
+        // arithmetic errors stay distinct.
         match reason {
             "refused" | "rate_withheld" | "rate_uncertain" => Self::Refused,
             "non_usd" => Self::NonUsd,
-            "missing_model" => Self::MissingModel,
+            "missing_model" | "missing_catalog_identity" => Self::MissingModel,
             "valuation_error" => Self::ValuationError,
             _ => Self::NoRate,
         }

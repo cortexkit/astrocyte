@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use rusqlite::{types::Value, Connection};
 
 use crate::catalog_client::CatalogClient;
+use crate::rate_era::catalog_identity;
 use crate::valuation::EventTokens;
 
 use super::super::{
@@ -294,8 +295,10 @@ impl PoolDayCapture {
         self.calls
             .iter()
             .filter(|call| members.contains(&(call.plan.as_str(), &call.login)))
-            .filter(|call| !call.tokens.provider.is_empty())
-            .filter_map(|call| Some((call.tokens.provider.clone(), call.tokens.model.clone()?)))
+            .filter_map(|call| {
+                catalog_identity(Some(&call.tokens.provider), call.tokens.model.as_deref())
+            })
+            .map(|(provider, model)| (provider.to_owned(), model.to_owned()))
             .collect()
     }
 

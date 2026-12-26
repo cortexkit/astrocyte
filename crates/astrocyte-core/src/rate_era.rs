@@ -37,6 +37,18 @@ fn catalog_error(error: impl std::fmt::Debug) -> MultiplierError {
     MultiplierError::Catalog(format!("rate cache: {error:?}"))
 }
 
+/// The provider and model to ask the catalog about, or `None` for a call that
+/// names no provider or no model. No rate is ever fetched for such a call, so
+/// a reader of rates must treat it as having none instead of waiting for one.
+pub(crate) fn catalog_identity<'a>(
+    provider: Option<&'a str>,
+    model: Option<&'a str>,
+) -> Option<(&'a str, &'a str)> {
+    provider
+        .zip(model)
+        .filter(|(provider, model)| !provider.is_empty() && !model.is_empty())
+}
+
 /// Discover only newly ingested calls. The cursor bounds both startup and steady-state work.
 /// Returns whether the page was full, so that more calls may wait behind it.
 pub fn discover(conn: &Connection, limit: i64) -> Result<bool, MultiplierError> {
@@ -62,8 +74,8 @@ pub fn discover(conn: &Connection, limit: i64) -> Result<bool, MultiplierError> 
         let (key, provider, model) = row?;
         last = key;
         read += 1;
-        if let (Some(provider), Some(model)) = (provider, model) {
-            models.insert((provider, model));
+        if let Some((provider, model)) = catalog_identity(provider.as_deref(), model.as_deref()) {
+            models.insert((provider.to_owned(), model.to_owned()));
         }
     }
     for (provider, model) in models {

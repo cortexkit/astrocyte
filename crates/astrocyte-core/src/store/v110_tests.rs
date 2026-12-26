@@ -63,3 +63,54 @@ fn budget_saved_hours_migration_110_starts_empty_and_follows_links_and_stamps() 
         })
         .unwrap();
 }
+
+#[test]
+fn migration_110_values_the_waiting_hours_again_with_what_depends_on_them() {
+    let (_directory, store) = migration_store();
+    let (before, _) = migration_parts(110);
+    store.migrate("astrocyte", before).unwrap();
+    store
+        .with_conn(|conn| {
+            // Hour 0 and the undated calls wait for a rate. Hour 1 has ordinary
+            // values, but its Runs cells were built while a rate was missing.
+            // Hour 2 is complete.
+            conn.execute_batch(
+                "INSERT INTO usage_event(event_id,producer,producer_ref,occurred_at_ms,recorded_at_ms,charge_basis) VALUES
+                   ('zero','fixture','zero',1,1,'metered_api'),
+                   ('one','fixture','one',3600000,1,'metered_api'),
+                   ('two','fixture','two',7200000,1,'metered_api'),
+                   ('undated','fixture','undated',NULL,1,'metered_api');
+                 UPDATE valuation_hour SET revision=5,
+                   state=CASE WHEN kind=1 OR hour_number=0 THEN 'not_yet_valued' ELSE 'built' END;
+                 INSERT INTO valuation_run_hour(kind,hour_number,revision,attribution_revision,atom_revision,valued)
+                   VALUES(0,0,5,0,1,0),(0,1,5,0,1,0),(0,2,5,0,1,1),(1,0,5,0,1,0);
+                 UPDATE attribution_hour SET valuation_revision=5,valuation_attribution_revision=revision;
+                 DELETE FROM valuation_run_dirty_hour;",
+            )
+        })
+        .unwrap();
+
+    store.migrate("astrocyte", &MIGRATIONS[..=before.len()]).unwrap();
+    store
+        .with_conn(|conn| {
+            let rows = |sql: &str| -> rusqlite::Result<Vec<String>> {
+                conn.prepare(sql)?.query_map([], |row| row.get(0))?.collect()
+            };
+            assert_eq!(
+                rows("SELECT printf('%d:%d:%s:%d',kind,hour_number,state,revision) FROM valuation_hour ORDER BY kind,hour_number")?,
+                ["0:0:dirty:6", "0:1:built:5", "0:2:built:5", "1:0:not_yet_valued:5"]
+            );
+            assert_eq!(
+                rows("SELECT printf('%d:%d',kind,hour_number) FROM attribution_hour WHERE valuation_revision IS NULL")?,
+                ["0:0"],
+                "the attributed values of the hour wait too"
+            );
+            assert_eq!(
+                rows("SELECT printf('%d:%d',kind,hour_number) FROM valuation_run_dirty_hour ORDER BY 1")?,
+                ["0:0", "0:1"],
+                "the Runs cells of the hour wait too"
+            );
+            Ok(())
+        })
+        .unwrap();
+}

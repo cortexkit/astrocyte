@@ -703,19 +703,16 @@ fn resolve_reprice_with_catalog(
             None,
         ));
     }
-    let (provider, model) = match (plan.provider.as_deref(), plan.model.as_deref()) {
-        (Some(provider), Some(model)) if !provider.is_empty() && !model.is_empty() => {
-            (provider, model)
-        }
-        _ => {
-            return Ok(unpriced_all(
-                plan,
-                UnpricedReason::MissingCatalogIdentity,
-                None,
-                None,
-                None,
-            ));
-        }
+    let Some((provider, model)) =
+        crate::rate_era::catalog_identity(plan.provider.as_deref(), plan.model.as_deref())
+    else {
+        return Ok(unpriced_all(
+            plan,
+            UnpricedReason::MissingCatalogIdentity,
+            None,
+            None,
+            None,
+        ));
     };
     let gap = CATALOG_COVERAGE_GAPS
         .iter()

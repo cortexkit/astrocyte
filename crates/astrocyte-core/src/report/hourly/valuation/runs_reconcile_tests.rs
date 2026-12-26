@@ -298,6 +298,59 @@ fn runs_v2_sparse_figures_reconcile_across_hour_and_day_cells() {
     assert!(hourly["rows"][0]["range"]["tokens"].get("input").is_none());
 }
 
+#[test]
+fn runs_v2_values_the_hour_of_a_call_without_a_provider() {
+    let mut conn = conn();
+    rate(&conn, "A", 1_000_000_000);
+    lifecycle(&mut conn, "run", 1, 10);
+    Usage {
+        name: "known",
+        at: 2,
+        producer: "broca",
+        runner: Some("broca"),
+        run: Some("run"),
+        flow: None,
+        units: 100,
+        cost: Some(123),
+        plan: false,
+    }
+    .record(&mut conn);
+    let unnamed = serde_json::from_value(json!({
+        "producer":"broca","producer_ref":"unnamed","model":"own-name","run_ref":"run",
+        "occurred_at_ms":3,"charge_basis":"unknown","measurements":[
+            {"role":"input","unit":"token","kind":"billed","source":"fixture","quantity_units":7,"quantity_exponent":0}
+        ]
+    }))
+    .unwrap();
+    ingest::record_event(&mut conn, &unnamed, 3).unwrap();
+    project(&mut conn);
+    let filter = json!({"runner":[{"runner":"broca"}]});
+    let live = runs(&conn, 0, DAY_MS, &filter, false);
+    summaries(&mut conn);
+    drain_atoms(&conn);
+    drain(&mut conn);
+    let valued: bool = conn
+        .query_row(
+            "SELECT valued FROM valuation_run_hour WHERE (kind,hour_number)=(0,0)",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(valued, "the hour's Runs cells must not wait for a rate");
+    let cached = runs(&conn, 0, DAY_MS, &filter, false);
+    assert_eq!(cached["rows"], live["rows"]);
+    assert_eq!(cached["totals"], live["totals"]);
+    assert_eq!(
+        cached["rows"][0]["range"]["list_value"],
+        json!({"currency":"USD","nanos":200_000,"not_yet_valued_hours":0,
+            "unvalued":{"measurements":1,"tokens":7,"by_reason":{"missing_model":1}}})
+    );
+    assert_eq!(
+        cached["totals"]["deduced_coverage"],
+        json!({"valued_calls":1,"calls":2})
+    );
+}
+
 fn drain_atoms(conn: &Connection) {
     let mut atoms = AtomMaintenance::default();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);

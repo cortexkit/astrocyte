@@ -272,6 +272,32 @@ fn fleet_multiplier_dirty_vetoes_but_pending_computers_contribute_nothing() {
     assert_eq!(compute(&day, &rates, &served, &identity, &[short]), alone);
 }
 
+/// Discovery never asks the catalog about an empty model name, so neither the
+/// day's own rates nor another computer's reply may wait for one.
+#[test]
+fn fleet_multiplier_does_not_wait_for_the_rates_of_an_empty_model_name() {
+    let local = fixture();
+    let remote = fixture();
+    counter(&local, ACCOUNT, "secondary", ALL, 1);
+    for (conn, id) in [(&local, "local"), (&remote, "away")] {
+        event(conn, id, "", Some(ACCOUNT), START + 10);
+    }
+    let day = capture_day(&local);
+    let planned = plan_pools(&day.readings, &[]);
+    assert_eq!(
+        day.select_calls(&planned[0], &PoolModelIdentities::default())
+            .unwrap()
+            .calls
+            .len(),
+        1
+    );
+    assert_eq!(day.models_for_pools(&planned), BTreeSet::new());
+    let away = reply(&remote, &day, END);
+    assert_eq!(away.slices[0].state, SliceState::Dirty);
+    assert!(!away.is_pending(END));
+    assert_eq!(away.models().count(), 0);
+}
+
 #[test]
 fn fleet_multiplier_two_subset_pools_match_the_single_ledger() {
     let local = fixture();

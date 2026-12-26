@@ -439,4 +439,15 @@ END;
 -- Version 0.1.0 was the last to use this table, for the first version of the
 -- Runs reads. Its indexes go with it.
 DROP TABLE summary_run_cell;
+
+-- A call that named a model but no provider counted as one whose rate was still
+-- to be fetched. No rate ever came, so its whole hour waited for ever. Value the
+-- waiting hours again. The triggers on the revision queue their attributed
+-- values and Runs figures too. A Runs hour can also have been built while its
+-- ordinary values were still queued, and that build does not move the revision.
+UPDATE valuation_hour SET state='dirty',revision=revision+1
+    WHERE kind=0 AND state='not_yet_valued';
+INSERT INTO valuation_run_dirty_hour
+    SELECT kind,hour_number FROM valuation_run_hour WHERE kind=0 AND NOT valued
+    ON CONFLICT DO NOTHING;
 "#;
