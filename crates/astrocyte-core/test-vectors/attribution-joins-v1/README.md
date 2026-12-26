@@ -1,7 +1,7 @@
 # Attribution join inputs, version 1
 
-`claude-roots.json` preserves a real THALAMUS Claude Code roots entry. Its
-reference is computed from the bound `owner_session`, not Claude Code's own
-UUID. Both names identify the same session and must meet through the stored
-aliases. The runner and harness spellings are the published inputs, without
-normalisation. `SHA256SUMS` pins the bytes.
+`claude-roots.json` uses invented session IDs in the format that the
+Third-Party Harnesses module writes for Claude Code. The runner library
+computes `session_ref` from the runner, harness and `owner_session`, not
+Claude Code's UUID. Both the reference and the UUID must point to the same
+owner. `SHA256SUMS` pins the bytes.
