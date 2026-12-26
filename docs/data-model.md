@@ -1,7 +1,7 @@
 # Data model
 
 astrocyte keeps one SQLite ledger at `<data home>/cortexkit/astrocyte/store.db`.
-The schema is the `MIGRATIONS` chain in `crates/astrocyte-core/src/store.rs`, now at version 114.
+The schema is the `MIGRATIONS` chain in `crates/astrocyte-core/src/store.rs`, now at version 115.
 A schema change appends a migration; an applied
 migration is never edited. A binary refuses to serve a store whose schema is
 ahead of its own chain (test: `store_ahead_of_binary_refuses_startup_by_name`).
@@ -63,6 +63,7 @@ of one.
 | `cache_read_session` | Each row names a producer's session with a dated cache-read step and records the cursor of its first positive read. | derived; a measurement trigger inserts it and lowers the cursor |
 | `cache_read_step` | Each row locates one dated step of a session that carries a plain cache-read measurement, zero reads included. | derived; a measurement trigger inserts it |
 | `step_feed` | Each row is one emission of a served cache step for `usage.steps.read`; the newest row for a harness and step wins. | insert; rows older than 24 hours are deleted, once a minute |
+| `unmanaged_feed_step` | A feed cursor whose recorded step came from an app outside CortexKit. | insert; deleted with its feed row |
 | `step_feed_state` | The row records the cache cursor the feed has caught up to and the newest feed cursor retention deleted. | one row |
 | `step_evidence` | Each row retains a step's runner identity, provider and model, first feed cursor, indexed live ordering and cache witnesses, and the optional runner-event facts used to explain prompt-cache rewrites (facts that only the runner's live event carries) under `(harness, step_ref)`. | upsert; bounded 30-day retention |
 | `step_digest` | Each row interns one distinct tool or system digest used by retained evidence. | insert; delete after its last reference expires or changes |
@@ -1787,3 +1788,27 @@ Migration 113 lets `broca_attempt_detail.attempt_id` be null. It leaves old
 rows and their protections intact. The fact ID and the position of each share
 still identify each call on a repeat read. Test:
 `migration_113_preserves_attempt_ids_and_allows_missing_ones`.
+
+## Schema 114: separate unmanaged calls in hourly totals
+
+An app can run both on its own and through CortexKit in the same hour.
+The Tracker stores separate attribution totals for the two sets of calls,
+even when neither has a known owner. Migration 114 queues hours that contain
+unmanaged calls or have
+no clean summary yet. Until the new totals are ready, reports use the recorded
+calls for those hours. The ledger does not change. Test:
+`migration_114_advances_only_qualifying_attribution_revisions_and_queues_runs`.
+
+## Schema 115: separate unmanaged steps in the live feed and chat history
+
+The Tracker marks only outside steps. For each file row it looks up the recorded
+call by session, time, producer and step reference, not by who owns the chat
+today. Migration 115 does this once for retained rows. A trigger does it for
+new rows, including corrections. Superseded rows stay hidden in both views.
+`usage.speed.read` excludes marked steps, even if a runner repeats an older announcement
+for the same step. Test: `step_feed_origin_migration_backfills_retained_rows_and_prunes_markers`.
+
+`step_span` bounds each app's history reads by the first and last times recorded
+for a session and origin. A late step can extend either end. The ranges can
+overlap, so the reader still checks each event's runner. Test:
+`step_span_upgrade_and_late_events_match_the_same_origin_bounds`.
