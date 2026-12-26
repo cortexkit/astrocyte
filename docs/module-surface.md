@@ -988,8 +988,8 @@ model step each: `claude-code`, `codex`, `gemini`, `kimi`, `omp`, `opencode` and
 that a harness makes beside the chat are recorded under its producer too, but they
 are no steps: neither operation serves them, nor do they count in a verdict. They
 are the summaries OpenCode 2 asks a model for, Pi's compactions, branch summaries
-and `cache_warm` requests, Oh My Pi's `model_usage` entries, such as titles, and the
-calls Kimi Code makes outside a turn.
+and `cache_warm` requests, Oh My Pi's `model_usage` entries, such as titles, the
+calls Kimi Code makes outside a turn, and those made inside a Claude Code response.
 
 Antigravity keeps no transcript. Its steps are the `main` requests recorded from
 the [payer records](thalamus-payer-records-contract.md) of third-party harnesses,
@@ -1783,7 +1783,8 @@ first and stable ledger order for ties. Missing provider or model identity is
 `null`. `step_ref` is the verbatim producer reference also used by the feed for
 step-based harnesses. The `step_ref` of a call that a harness made beside the chat
 starts with `compaction:` (OpenCode 2), `pi:operation:`, `omp:operation:` or
-`kimi:operation:` and is in no feed. A BROCA attempt's
+`kimi:operation:`, or ends with `:advisor:<n>` or `:compaction:<n>` after the
+reference of a Claude Code response. It is in no feed. A BROCA attempt's
 `step_ref` identifies the attempt share in the ledger, not its live feed step id.
 Other BROCA items carry `segment_ref`, the fact id, instead: they cover a part of
 the run, so clients must not divide their cost over feed calls.

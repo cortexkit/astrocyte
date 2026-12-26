@@ -646,6 +646,7 @@ Each source resolves its store path by these rules, implemented in
 |---|---|---|---|
 | `thalamus-payer` | One row-less attempt, or one entry of its model fallback array | `attempt_id`, or `<attempt_id>#<1-based entry position>` | session |
 | `claude-code` | One API request: the records sharing a `requestId` (or, without one, a `message.id`), folded at the per-field maximum | `requestId`, else `message.id` | none |
+| `claude-code` | One call inside a response: an `advisor_message` or `compaction` entry of `usage.iterations` | `<call key>:advisor:<n>` or `<call key>:compaction:<n>`, where the call key is the response's reference and `n` counts from 1 among the entries of that type | none |
 | `codex` | One advancing `token_count` record (`last_token_usage`) | `<turn id>:<n>` for the n-th response of the turn, `<turn id>:after-reset:<n>` for one recovered after a context-window reset, else `<thread id>:ordinal:<n>` | `session_meta.session_id` |
 | `codex` | One otherwise unconfirmed `token_usage_record` | `<thread id>:request:response:<response id>`, else `<thread id>:request:ordinal:<n>` | `session_meta.session_id` |
 | `opencode`, `opencode-thalamus` | One assistant `message` row whose tokens are final (`time.completed` or `finish` set) | `message.id` | none |
@@ -777,6 +778,28 @@ Rules that affect what is recorded:
   refused, not merged. Tests:
   `billed_record_without_request_id_is_keyed_by_its_message_id`,
   `message_id_key_equal_to_a_request_id_key_is_refused_not_merged`.
+- A Claude Code response can hold calls of its own: a second model that was asked
+  for advice (Claude Code's `/advisor` setting), or a summary of the conversation. Anthropic bills them,
+  but the response's own counts leave them out; only `usage.iterations` has them.
+  Each becomes an event with its own counts and the response's time, session and
+  project. The advisor's event has the advisor's model, and a summary has the
+  response's. Neither has a `vendor_request_id` or a `terminal_status`: both
+  belong to the response. The rules for a call hold for it as well: it is recorded
+  when the response is complete, a later line may only grow it, and a copy written
+  by a compaction is no new call. A count that can't be read sets the call aside
+  with its line and leaves the response alone. Entries of any other type are not
+  recorded, because nothing says whether the response's counts include them. The
+  drain log names each file that has some.
+  Such a call counts in every report of spending, in Runs, in limits and in the
+  multiplier. It is no step of the chat, so the cache page, the step feed and the
+  speed figures leave it out. Tests:
+  `the_calls_inside_a_response_are_recorded_beside_it_and_are_no_steps`,
+  `a_call_inside_a_response_follows_the_rules_of_a_call`,
+  `a_copy_written_by_a_compaction_repeats_no_call_inside_a_response`,
+  `an_unreadable_call_inside_a_response_is_set_aside_with_its_place`,
+  `an_unknown_shape_costs_the_response_nothing`,
+  `a_response_recorded_before_only_gains_the_calls_inside_it`,
+  `steps_do_not_depend_on_the_chats_calls_that_are_no_steps`.
 - Forking an OpenCode session writes its earlier messages again under a new
   session, with new ids but the same times and token counts. One provider
   response is one call, whichever copy is read first, so before recording a call
@@ -1471,6 +1494,16 @@ OpenCode's message id or Pi's shared `pi_step_ref`. Only `subscription_included`
 are known bases; other values and NULL stay unknown. A matching row supplies
 `auth_selection` and `account_ref` without guessing from the login's type.
 On first recording, an exact two-part `main` cache-write split replaces the transcript's total with 5-minute and 1-hour measurements only when their sum matches that total; otherwise the original measurements remain, with mismatches counted in payer coverage (see the [contract amendment](thalamus-payer-records-contract.md#amendment-2026-11-15-cache-write-lifetimes-on-main-rows)).
+
+A call inside a Claude Code response has no payer record of its own. It is paid by
+whoever paid for the response, so it waits for the response's row and takes
+`auth_selection`, `account_ref` and the charge basis from it. The row's counts,
+cache split, model, speed and hold describe the response alone. If the row never
+comes, both calls are recorded without a payer. Runs shows the call in the
+response's run, whether the payer row or the transcript is read first. Tests:
+`a_call_inside_a_hosted_response_is_paid_by_whoever_paid_for_the_response`,
+`a_call_inside_a_hosted_response_without_a_payer_is_recorded_with_the_response`,
+`a_call_inside_a_hosted_response_is_in_the_responses_run`.
 
 Schema 2 adds nullable `payer_record.admission_id`, the `request_id` of the
 routing `budget.verdict` that placed the hold. For both row-less calls and

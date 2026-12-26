@@ -585,6 +585,15 @@ impl ProjectFiles<'_, '_> {
         }
         outcome.hashed_bytes += parse.hashed_bytes;
         add_counts(&mut outcome.counts, &parse.counts);
+        if parse.counts.unknown_parts > 0 {
+            tracing::warn!(
+                target: "drain",
+                source = CLAUDE_CODE_SOURCE_KEY,
+                file = %path.display(),
+                entries = parse.counts.unknown_parts,
+                "usage.iterations has entries of an unknown type; whether the response's counts include them is unknown"
+            );
+        }
         if parse.counts.skipped_lines > 0 {
             *outcome
                 .skipped_lines_by_file
@@ -683,6 +692,8 @@ fn add_counts(total: &mut ClaudeParseCounts, add: &ClaudeParseCounts) {
     total.calls_refused_after_emission += add.calls_refused_after_emission;
     total.replayed_records += add.replayed_records;
     total.replay_only_calls += add.replay_only_calls;
+    total.unknown_parts += add.unknown_parts;
+    total.unreadable_parts += add.unreadable_parts;
 }
 
 /// JSONL files and directory depths, preserving project/subagent ordering.
@@ -699,25 +710,30 @@ fn map_call(call: ClaudeCodeCall) -> Result<EventRecordRequest, String> {
     // and source follow the other session readers: `billed` counters, with
     // the source naming the transcript field they came from.
     let usage = &call.usage;
+    let field = if call.part_of.is_some() {
+        "usage.iterations"
+    } else {
+        "usage"
+    };
     let measurements = [
-        ("input", "token", "usage.input_tokens", usage.input),
-        ("output", "token", "usage.output_tokens", usage.output),
+        ("input", "token", "input_tokens", usage.input),
+        ("output", "token", "output_tokens", usage.output),
         (
             "cache_read",
             "token",
-            "usage.cache_read_input_tokens",
+            "cache_read_input_tokens",
             usage.cache_read,
         ),
         (
             "cache_write",
             "token_cache_5m",
-            "usage.cache_creation.ephemeral_5m_input_tokens",
+            "cache_creation.ephemeral_5m_input_tokens",
             usage.cache_write_5m,
         ),
         (
             "cache_write",
             "token_cache_1h",
-            "usage.cache_creation.ephemeral_1h_input_tokens",
+            "cache_creation.ephemeral_1h_input_tokens",
             usage.cache_write_1h,
         ),
         // Only when the record had no 5m/1h split: stored without a lifetime,
@@ -725,17 +741,17 @@ fn map_call(call: ClaudeCodeCall) -> Result<EventRecordRequest, String> {
         (
             "cache_write",
             "token",
-            "usage.cache_creation_input_tokens",
+            "cache_creation_input_tokens",
             usage.cache_write_unsplit,
         ),
         // Claude Code reports no separate reasoning count; none is invented.
     ]
     .into_iter()
     .filter_map(|(role, unit, source, quantity)| {
-        quantity.map(|quantity| (role, unit, source, quantity))
+        quantity.map(|quantity| (role, unit, format!("{field}.{source}"), quantity))
     })
     .map(|(role, unit, source, quantity)| {
-        crate::refresher::harness_drain::measurement_with_unit(role, unit, source, Some(quantity))
+        crate::refresher::harness_drain::measurement_with_unit(role, unit, &source, Some(quantity))
             .map_err(|error| format!("Claude Code {error}"))
     })
     .collect::<Result<Vec<_>, String>>()?;
@@ -762,11 +778,13 @@ fn map_call(call: ClaudeCodeCall) -> Result<EventRecordRequest, String> {
         work_class: None,
         occurred_at_ms: call.occurred_at_ms,
         emitted_at_ms: None,
-        // Claude Code's stop_reason verbatim; absent for an interrupted call.
-        terminal_status: call.stop_reason,
+        // Claude Code's stop_reason verbatim; absent for an interrupted call. A
+        // call inside a response has none: the reason is the response's own.
+        terminal_status: call.stop_reason.filter(|_| call.part_of.is_none()),
         attempt_ordinal: None,
         // Absent for a call keyed by its message id: a message id is not a
-        // request id.
+        // request id. Absent for a call inside a response too: the response has
+        // the id, and an event is looked up by it.
         vendor_request_id: call.request_id,
         provider,
         model: call.model,
@@ -915,6 +933,7 @@ fn record_requests_with_coverage(
                     continue;
                 }
             }
+            super::thalamus_payer_source::link_part_to_run(tx, request)?;
             let result = state
                 .record_read_event_in_tx(tx, request, recorded_at_ms)
                 .map_err(|error| format!("record Claude Code event: {error:?}"))?;
@@ -970,6 +989,10 @@ fn record_requests_with_coverage(
     outcome.quarantined_refs.extend(quarantined_refs);
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "claude_code_parts_tests.rs"]
+mod parts_tests;
 
 // Test fixtures use a fixed prefix window and a small number of lines.
 #[allow(clippy::cast_possible_truncation)]

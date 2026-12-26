@@ -1,0 +1,341 @@
+//! Calls that were made inside a Claude Code response, from a transcript to the
+//! ledger and the pages. The ids and counts are made up.
+
+use super::*;
+use crate::ops::{dispatch, OP_CACHE_SESSIONS, OP_CACHE_STEPS};
+use crate::refresher::run_iteration_with_claude_code;
+use crate::state::test_state;
+use astrocyte_core::ingest::{record_event_in_tx, DeliveryPath, RecordDisposition};
+use serde_json::{json, Value};
+use tempfile::TempDir;
+
+/// 2096-10-02T07:06:40Z. Far ahead, so no step leaves the feed's day while a
+/// test runs.
+const START: i64 = 4_000_000_000_000;
+const NOW: i64 = START + 3_600_000;
+static STOP: AtomicBool = AtomicBool::new(false);
+
+fn usage(input: u64, output: u64, read: u64, writes: [u64; 2]) -> Value {
+    json!({"input_tokens": input, "output_tokens": output, "cache_read_input_tokens": read,
+        "cache_creation_input_tokens": writes[0] + writes[1],
+        "cache_creation": {"ephemeral_5m_input_tokens": writes[0],
+                           "ephemeral_1h_input_tokens": writes[1]}})
+}
+
+fn entry(kind: &str, model: Option<&str>, mut usage: Value) -> Value {
+    usage["type"] = json!(kind);
+    if let Some(model) = model {
+        usage["model"] = json!(model);
+    }
+    usage
+}
+
+fn advisor() -> Value {
+    entry(
+        "advisor_message",
+        Some("claude-fable-5"),
+        usage(77_025, 3_427, 0, [0, 0]),
+    )
+}
+
+/// The usage of a response in which the model asked for advice and then went on.
+/// Its own counts add up both of its turns, but `cache_creation` is the first
+/// one's.
+fn advised() -> Value {
+    let mut total = usage(3, 900, 140_030, [0, 11_142]);
+    total["cache_creation_input_tokens"] = json!(12_323);
+    total["iterations"] = json!([
+        entry("message", None, usage(2, 300, 63_253, [0, 11_142])),
+        advisor(),
+        entry("message", None, usage(1, 600, 76_777, [1_181, 0])),
+    ]);
+    total
+}
+
+/// The line of response `id`, `minute` minutes after the start of the chat.
+fn line(session: &str, id: &str, minute: i64, usage: &Value) -> String {
+    let at = START + minute * 60_000;
+    let time = format!("2096-10-02T07:{:02}:40.000Z", 6 + minute);
+    assert!(at < NOW);
+    let line = json!({"type": "assistant", "timestamp": time, "requestId": id,
+        "sessionId": session, "cwd": "/work/example",
+        "message": {"id": format!("msg_{id}"), "model": "claude-opus-5",
+                    "stop_reason": "end_turn", "usage": usage}});
+    format!("{line}\n")
+}
+
+fn write(home: &TempDir, name: &str, lines: &[String]) {
+    let folder = home.path().join("project");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join(name), lines.concat()).unwrap();
+}
+
+/// Rows of a statement that selects one JSON text.
+fn rows(state: &SharedState, sql: &str) -> Vec<Value> {
+    state
+        .with_conn(|conn| {
+            let mut statement = conn.prepare(sql).map_err(|error| error.to_string())?;
+            let rows = statement
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(|error| error.to_string())?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(|error| error.to_string())?;
+            Ok(rows)
+        })
+        .unwrap()
+        .iter()
+        .map(|row| serde_json::from_str(row).unwrap())
+        .collect()
+}
+
+const EVENTS: &str = "SELECT json_array(producer_ref,session,project_root,occurred_at_ms,
+        provider,model,vendor_request_id,terminal_status) FROM usage_event ORDER BY event_key";
+const QUANTITIES: &str = "SELECT json_array(e.producer_ref,m.role,m.unit,m.source,m.quantity_units)
+    FROM measurement m JOIN usage_event e USING(event_key)
+    ORDER BY e.event_key,m.role,m.unit";
+
+/// What reading the whole folder from the start adds, as a start does: no event
+/// twice, nothing refused, and a healthy source.
+fn read_again(state: &SharedState, home: &TempDir) -> ClaudeCodeDrainOutcome {
+    let source = ClaudeCodeSource::at(home.path());
+    let outcome = source.drain(state, NOW, &STOP).unwrap();
+    assert_eq!(outcome.quarantined_refs, BTreeSet::new());
+    assert_eq!(outcome.counts.calls_refused, 0);
+    run_iteration_with_claude_code(state, &[], &ClaudeCodeSource::at(home.path()), &STOP);
+    assert_eq!(state.producer_degraded_reason("claude-code"), None);
+    assert_eq!(
+        rows(
+            state,
+            "SELECT json_array(incoming_payload) FROM rejected_delivery"
+        ),
+        Vec::<Value>::new()
+    );
+    outcome
+}
+
+/// Record a call as version 0.1.0 did, which knew nothing of `iterations`.
+fn record_as_before(state: &SharedState, id: &str, minute: i64, measurements: &Value) {
+    let request: EventRecordRequest = serde_json::from_value(json!({
+        "producer": "claude-code", "producer_ref": id, "session": "chat",
+        "project_root": "/work/example", "occurred_at_ms": START + minute * 60_000,
+        "terminal_status": "end_turn", "vendor_request_id": id, "provider": "anthropic",
+        "model": "claude-opus-5", "charge_basis": "unknown", "measurements": measurements,
+    }))
+    .unwrap();
+    state
+        .ordered_write(|tx| {
+            let recorded = record_event_in_tx(tx, &request, START, DeliveryPath::Read)
+                .map_err(|error| format!("{error:?}"))?;
+            assert_eq!(recorded.disposition, RecordDisposition::Recorded);
+            Ok(((), true))
+        })
+        .unwrap();
+}
+
+fn measured(role: &str, unit: &str, source: &str, quantity: u64) -> Value {
+    json!({"role": role, "unit": unit, "kind": "billed", "source": source,
+        "quantity_units": quantity, "quantity_exponent": 0})
+}
+
+/// What version 0.1.0 stored for [`advised`].
+fn advised_as_before() -> Value {
+    json!([
+        measured("input", "token", "usage.input_tokens", 3),
+        measured("output", "token", "usage.output_tokens", 900),
+        measured(
+            "cache_read",
+            "token",
+            "usage.cache_read_input_tokens",
+            140_030
+        ),
+        measured(
+            "cache_write",
+            "token_cache_5m",
+            "usage.cache_creation.ephemeral_5m_input_tokens",
+            0
+        ),
+        measured(
+            "cache_write",
+            "token_cache_1h",
+            "usage.cache_creation.ephemeral_1h_input_tokens",
+            11_142
+        ),
+    ])
+}
+
+/// The references of the steps that the cache page and the feed serve, which
+/// must be the same.
+fn served_steps(state: &SharedState) -> Vec<Value> {
+    let request = json!({"harness": "claude-code", "session": "chat"});
+    let steps = dispatch(state, OP_CACHE_STEPS, request.clone()).unwrap();
+    let steps = steps["steps"].as_array().unwrap().clone();
+    let feed = crate::step_feed::read(state, request)
+        .unwrap_or_else(|_| panic!("the feed read was refused"))
+        .rows;
+    let mut fed = feed
+        .iter()
+        .map(|row| (row["occurred_at_ms"].as_i64(), &row["step_ref"]))
+        .collect::<Vec<_>>();
+    fed.sort_by_key(|(at, _)| *at);
+    let served = steps.iter().map(|step| &step["step_ref"]);
+    assert_eq!(
+        served.collect::<Vec<_>>(),
+        fed.iter().map(|(_, step)| *step).collect::<Vec<_>>()
+    );
+    steps
+}
+
+#[test]
+fn the_calls_inside_a_response_are_recorded_beside_it_and_are_no_steps() {
+    let home = TempDir::new().unwrap();
+    let mut used = advised();
+    let entries = used["iterations"].as_array_mut().unwrap();
+    entries.push(entry("compaction", None, usage(50_000, 700, 9, [0, 0])));
+    entries.push(advisor());
+    // Whether the response's counts include this one is not known.
+    entries.push(entry("something_new", None, usage(1, 1, 1, [1, 1])));
+    write(
+        &home,
+        "chat.jsonl",
+        &[
+            line("chat", "req_1", 0, &usage(5, 10, 60_000, [0, 3_000])),
+            line("chat", "req_2", 1, &used),
+            line("chat", "req_3", 2, &usage(1, 40, 76_767, [1_500, 0])),
+        ],
+    );
+    let state = test_state();
+    let outcome = read_again(&state, &home);
+    assert_eq!(
+        (outcome.rows_recorded, outcome.counts.unknown_parts),
+        (6, 1)
+    );
+
+    let event = |id: &str, minute: i64, model: &str, own: bool| {
+        json!([
+            id,
+            "chat",
+            "/work/example",
+            START + minute * 60_000,
+            "anthropic",
+            model,
+            own.then_some(id),
+            own.then_some("end_turn")
+        ])
+    };
+    assert_eq!(
+        rows(&state, EVENTS),
+        [
+            event("req_1", 0, "claude-opus-5", true),
+            event("req_2", 1, "claude-opus-5", true),
+            event("req_2:advisor:1", 1, "claude-fable-5", false),
+            event("req_2:compaction:1", 1, "claude-opus-5", false),
+            event("req_2:advisor:2", 1, "claude-fable-5", false),
+            event("req_3", 2, "claude-opus-5", true),
+        ]
+    );
+    let quantities = rows(&state, QUANTITIES);
+    let of = |id: &str| {
+        let mut found = quantities.clone();
+        found.retain(|row| row[0] == id);
+        found
+    };
+    let part = |role: &str, unit: &str, source: &str, quantity: u64| {
+        json!([
+            "req_2:advisor:1",
+            role,
+            unit,
+            format!("usage.iterations.{source}"),
+            quantity
+        ])
+    };
+    assert_eq!(
+        of("req_2:advisor:1"),
+        [
+            part("cache_read", "token", "cache_read_input_tokens", 0),
+            part(
+                "cache_write",
+                "token_cache_1h",
+                "cache_creation.ephemeral_1h_input_tokens",
+                0
+            ),
+            part(
+                "cache_write",
+                "token_cache_5m",
+                "cache_creation.ephemeral_5m_input_tokens",
+                0
+            ),
+            part("input", "token", "input_tokens", 77_025),
+            part("output", "token", "output_tokens", 3_427),
+        ]
+    );
+    assert_eq!(of("req_2")[3][4], 3, "the response keeps its own input");
+
+    let steps = served_steps(&state);
+    let served = steps.iter().map(|step| step["step_ref"].as_str().unwrap());
+    assert_eq!(served.collect::<Vec<_>>(), ["req_1", "req_2", "req_3"]);
+    let request = json!({"since_ms": START, "harness": "claude-code"});
+    let sessions = dispatch(&state, OP_CACHE_SESSIONS, request).unwrap();
+    assert_eq!(sessions["sessions"][0]["steps"], 3);
+    assert_eq!(
+        rows(
+            &state,
+            "SELECT json_array(event_key) FROM step_message
+             JOIN usage_event USING(event_key) WHERE producer_ref GLOB '*:*'"
+        ),
+        Vec::<Value>::new(),
+        "the message belongs to the response"
+    );
+    assert_eq!(read_again(&state, &home).rows_recorded, 0);
+}
+
+/// A start reads every file again. The response that an earlier version recorded
+/// without looking inside stays as it is, and only what it missed is added.
+#[test]
+fn a_response_recorded_before_only_gains_the_calls_inside_it() {
+    let home = TempDir::new().unwrap();
+    write(&home, "chat.jsonl", &[line("chat", "req_1", 0, &advised())]);
+    let state = test_state();
+    record_as_before(&state, "req_1", 0, &advised_as_before());
+    let before = rows(&state, QUANTITIES);
+
+    let outcome = read_again(&state, &home);
+    assert_eq!((outcome.rows_recorded, outcome.exact_redeliveries), (1, 1));
+    let mut after = rows(&state, QUANTITIES);
+    after.retain(|row| row[0] == "req_1");
+    assert_eq!(after, before);
+    let events = rows(&state, EVENTS);
+    let recorded = events.iter().map(|event| event[0].as_str().unwrap());
+    assert_eq!(recorded.collect::<Vec<_>>(), ["req_1", "req_1:advisor:1"]);
+}
+
+/// A count of such a call that can't be read is kept as evidence with its place.
+/// The response's own counts and its other calls are recorded all the same.
+#[test]
+fn an_unreadable_call_inside_a_response_is_set_aside_with_its_place() {
+    let home = TempDir::new().unwrap();
+    let mut used = advised();
+    let mut unreadable = advisor();
+    unreadable["output_tokens"] = json!(-1);
+    // One more than the ledger can store.
+    let mut too_large = advisor();
+    too_large["input_tokens"] = json!(1_u64 << 63);
+    let entries = used["iterations"].as_array_mut().unwrap();
+    entries.push(unreadable);
+    entries.push(too_large);
+    write(
+        &home,
+        "chat.jsonl",
+        &[
+            line("chat", "req_1", 0, &usage(5, 10, 0, [0, 0])),
+            line("chat", "req_2", 1, &used),
+        ],
+    );
+    let state = test_state();
+    let outcome = ClaudeCodeSource::at(home.path())
+        .drain(&state, NOW, &STOP)
+        .unwrap();
+    assert_eq!(outcome.rows_recorded, 3);
+    let places = rows(&state, "SELECT json_array(locator) FROM set_aside_record");
+    assert_eq!(places.len(), 1, "both stand in one line: {places:?}");
+    assert!(places[0][0].as_str().unwrap().ends_with(":line:2"));
+}

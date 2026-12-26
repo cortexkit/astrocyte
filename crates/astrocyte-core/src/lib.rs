@@ -20,6 +20,7 @@ pub mod capacity;
 pub mod catalog_client;
 pub mod catalog_trust;
 pub mod charge_basis;
+pub mod claude_part;
 pub mod execution;
 pub mod fact;
 pub mod fleet_quota;

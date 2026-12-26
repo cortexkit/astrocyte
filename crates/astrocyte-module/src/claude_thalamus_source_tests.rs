@@ -1121,3 +1121,195 @@ fn moved_session_root_claude_rejects_malformed_cutoffs() {
         assert!(!f.ack.exists(), "{bad}");
     }
 }
+
+impl Fixture {
+    /// A response in which another model was asked for advice.
+    fn advised_call(&self, request: &str) {
+        self.call(SESSION, request, true);
+        let path = self
+            .config(SESSION)
+            .join("projects/encoded-cwd/session/subagents")
+            .join(format!("{request}.jsonl"));
+        let mut line: Value =
+            serde_json::from_str(fs::read_to_string(&path).unwrap().trim()).unwrap();
+        line["message"]["usage"]["iterations"] = json!([
+            {"type":"message","input_tokens":3,"output_tokens":5},
+            {"type":"advisor_message","model":"claude-fable-5","input_tokens":700,
+             "output_tokens":30,"cache_read_input_tokens":0,"cache_creation_input_tokens":40}
+        ]);
+        fs::write(path, format!("{line}\n")).unwrap();
+    }
+
+    /// Each call with the turn that Runs shows it in.
+    fn turns(&self) -> Vec<(String, Option<String>)> {
+        self.state
+            .with_conn(|conn| {
+                Ok(conn
+                    .prepare(
+                        "SELECT e.producer_ref,a.atom FROM usage_event e
+                         JOIN execution_call_atom a USING(event_key) ORDER BY e.producer_ref",
+                    )
+                    .unwrap()
+                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                    .unwrap()
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .unwrap())
+            })
+            .unwrap()
+    }
+}
+
+/// Nothing bills the advisor's answer apart from the response, so it waits for
+/// the response's payer record. That record's cache split, counts, model, speed
+/// and hold are the response's.
+#[test]
+fn a_call_inside_a_hosted_response_is_paid_by_whoever_paid_for_the_response() {
+    let f = Fixture::new();
+    f.manage_payer_session();
+    f.advised_call("req");
+    f.declare(vec![f.root(SESSION, true)]);
+    f.tick(PAYER_COMPLETION_MS);
+    assert!(f.events().is_empty());
+    assert_eq!(f.state.payer_waiting().get(SOURCE_KEY), Some(&2));
+    assert_eq!(f.acks()["read_through"], json!([]));
+
+    f.payer("req", "metered_api");
+    f.state
+        .ordered_write(|tx| {
+            // The mirrored rows can't be changed, so take the guard off for the
+            // members that the helper leaves out.
+            tx.execute_batch(
+                "DROP TRIGGER IF EXISTS thalamus_payer_record_no_update;
+                 UPDATE thalamus_payer_record SET admission_id='hold',usage_json=
+                    '{\"service_tier_applied\":\"fast\",\"cache_write_5m_tokens\":40,\"cache_write_1h_tokens\":0}';",
+            )
+            .unwrap();
+            Ok(((), true))
+        })
+        .unwrap();
+    f.fast(PAYER_COMPLETION_MS + 1);
+    let paid = |reference: &str| {
+        (
+            reference.to_owned(),
+            "metered_api".to_owned(),
+            Some("vault-login".to_owned()),
+            Some("provider-account".to_owned()),
+        )
+    };
+    assert_eq!(f.payer_facts(), [paid("req"), paid("req:advisor:1")]);
+    f.state
+        .with_conn(|conn| {
+            let facts: (String, i64, String, i64, Option<String>) = conn
+                .query_row(
+                    "SELECT e.model,
+                        (SELECT count(*) FROM budget_event_stamp s WHERE s.event_id=e.event_key),
+                        m.unit,m.quantity_units,
+                        (SELECT mode FROM event_requested_mode r WHERE r.event_key=e.event_key)
+                     FROM usage_event e JOIN measurement m USING(event_key)
+                     WHERE e.producer_ref='req:advisor:1' AND m.role='cache_write'",
+                    [],
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                        ))
+                    },
+                )
+                .unwrap();
+            assert_eq!(
+                facts,
+                ("claude-fable-5".into(), 0, "token".into(), 40, None)
+            );
+            Ok(())
+        })
+        .unwrap();
+
+    f.tick(PAYER_COMPLETION_MS + 2);
+    assert_eq!(f.events().len(), 2);
+    assert_eq!(f.acks()["read_through"][0]["session"], SESSION);
+}
+
+#[test]
+fn a_call_inside_a_hosted_response_without_a_payer_is_recorded_with_the_response() {
+    let f = Fixture::new();
+    f.manage_payer_session();
+    f.advised_call("req");
+    f.declare(vec![f.root(SESSION, true)]);
+    f.tick(PAYER_COMPLETION_MS);
+    f.fast(PAYER_COMPLETION_MS + 599_999);
+    assert!(f.events().is_empty());
+    f.fast(PAYER_COMPLETION_MS + 600_000);
+    let unpaid = |reference: &str| (reference.to_owned(), "unknown".to_owned(), None, None);
+    assert_eq!(f.payer_facts(), [unpaid("req"), unpaid("req:advisor:1")]);
+}
+
+/// Runs finds a call through the payer attempts that name it, and they name only
+/// the response. Their link to the turn can arrive before the transcript is read
+/// or long after.
+#[test]
+fn a_call_inside_a_hosted_response_is_in_the_responses_run() {
+    use crate::refresher::thalamus_payer_source::ThalamusPayerSource;
+    use crate::test_support::thalamus_payer::{insert_recorded_row, open_store};
+
+    for link_first in [true, false] {
+        let f = Fixture::new();
+        f.advised_call("req");
+        f.call(SESSION, "req_other", true);
+        f.declare(vec![f.root(SESSION, true)]);
+        let home = fs::canonicalize(f.temp.path()).unwrap();
+        let store = open_store(&home);
+        store
+            .execute_batch(
+                "ALTER TABLE payer_record ADD COLUMN admission_id TEXT;
+                 ALTER TABLE payer_record ADD COLUMN turn_id TEXT;
+                 ALTER TABLE payer_record ADD COLUMN run_id TEXT;
+                 UPDATE payer_meta SET value='2' WHERE key='schema_version';",
+            )
+            .unwrap();
+        store
+            .execute(
+                "INSERT INTO payer_session VALUES ('claude-code',?1,'owner',0)",
+                [SESSION],
+            )
+            .unwrap();
+        insert_recorded_row(
+            &store,
+            &json!({"attempt_id":"attempt","harness":"claude-code","session":SESSION,
+                "request_kind":"main","step_ref":"req","recorded_at_ms":PAYER_COMPLETION_MS,
+                "provider":"anthropic","model":"claude-opus-5","auth_selection":"login",
+                "usage_json":null}),
+        );
+        store
+            .execute("UPDATE payer_record SET turn_id='turn-1'", [])
+            .unwrap();
+        let payers = ThalamusPayerSource::from_data_home(home);
+        let read_payers = || {
+            payers
+                .drain_for_health(&f.state, PAYER_COMPLETION_MS, &AtomicBool::new(false))
+                .unwrap()
+        };
+        if link_first {
+            read_payers();
+        }
+        f.tick(PAYER_COMPLETION_MS + 600_000);
+        if !link_first {
+            let turns = f.turns();
+            assert_eq!(turns.len(), 3);
+            assert!(turns.iter().all(|(_, turn)| turn.is_none()), "{turns:?}");
+            read_payers();
+        }
+        let turn = Some("thalamus:turn-1".to_owned());
+        assert_eq!(
+            f.turns(),
+            [
+                ("req".to_owned(), turn.clone()),
+                ("req:advisor:1".to_owned(), turn),
+                ("req_other".to_owned(), None),
+            ],
+            "link first: {link_first}"
+        );
+    }
+}

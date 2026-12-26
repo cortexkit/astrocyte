@@ -112,6 +112,8 @@ impl FinishedCalls {
         let ClaudeCodeCall {
             source_line,
             call_key,
+            // Part of the key, so every line with this key repeats it.
+            part_of: _,
             request_id,
             message_id,
             session_id,
@@ -208,6 +210,7 @@ impl FinishedCalls {
             call: ClaudeCodeCall {
                 source_line: row.source_line.into(),
                 call_key: record.key.clone(),
+                part_of: record.part_of.clone(),
                 request_id: record.request_id.clone(),
                 message_id: record.message_id.clone(),
                 session_id: record.session_id.clone(),
@@ -274,6 +277,7 @@ mod tests {
             call: ClaudeCodeCall {
                 source_line: 7,
                 call_key: "req".into(),
+                part_of: None,
                 request_id: Some("req".into()),
                 message_id: Some("msg".into()),
                 session_id: None,
@@ -300,6 +304,7 @@ mod tests {
     fn late_line(call: &ClaudeCodeCall) -> UsageRecord {
         UsageRecord {
             key: call.call_key.clone(),
+            part_of: call.part_of.clone(),
             request_id: call.request_id.clone(),
             message_id: call.message_id.clone(),
             session_id: call.session_id.clone(),

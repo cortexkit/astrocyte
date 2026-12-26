@@ -88,7 +88,7 @@ of one.
 | `thalamus_payer_session` | Each row preserves the declared owner of a THALAMUS session. | insert once per harness and session |
 | `thalamus_payer_record` | Each row preserves one payer attempt, including its original usage JSON, after THALAMUS deletes its copy. | insert only |
 | `thalamus_payer_run_link` | Each row links a mirrored payer attempt to its turn and, when reported, its run handle. | insert only; invalidates the linked call's Runs atom hour |
-| `thalamus_payer_call_identity` | Each row records a ledger event identity claimed by a payer attempt, even before that event arrives. | insert only, before the attempt's link is recorded |
+| `thalamus_payer_call_identity` | Each row records a ledger event identity claimed by a payer attempt, even before that event arrives. | insert only; once the attempt's link is recorded, only for an event that isn't recorded yet (migration 110) |
 | `thalamus_payer_first_seen` | Each row preserves when a transcript call first waited for its payer when its reported time was absent or in the future. | insert once per event |
 | `thalamus_payer_coverage` | Each row identifies one payer coverage exception, so replay cannot count it twice. | insert once per kind and identity |
 | `set_aside_record` | Each row records an unreadable producer record by source and locator, including its reason and observation times. | upsert |
@@ -1578,3 +1578,10 @@ also drops `summary_run_cell`, which nothing has read since version 0.1.0. It ch
 no recorded call, quantity or charge. The first start after it still reads every
 paid call. Test:
 `budget_saved_hours_migration_110_starts_empty_and_follows_links_and_stamps`.
+
+A call inside a Claude Code response takes the payer identities of its response,
+which are known only after the attempt was linked to its turn. So migration 110
+lets `thalamus_payer_call_identity` accept a row after the link while its event is
+not recorded. Recording the event then queues its run and its hour. A row for an
+event that is already recorded stays refused, since nothing would queue them. Test:
+`migration_110_accepts_an_identity_after_the_link_until_its_event_is_recorded`.

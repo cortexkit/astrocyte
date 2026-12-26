@@ -47,6 +47,7 @@ pub const HISTORY_ONLY_HARNESSES: [&str; 1] = [MODEL_RUNNER];
 /// that module as the producer (see `payer_step_sql!`).
 const ANTIGRAVITY: &str = "antigravity";
 const OPENCODE: &str = "opencode";
+const CLAUDE_CODE: &str = crate::claude_part::PRODUCER;
 const KIMI: &str = "kimi";
 const OMP: &str = "omp";
 const PI: &str = "pi";
@@ -818,7 +819,8 @@ macro_rules! session_sql {
 }
 
 const PRODUCER_SQL: SessionSql = session_sql!(producer, step_row);
-/// Some harnesses ask a model for a title or a summary, or keep a cache alive.
+/// Some harnesses ask a model for a title or a summary, or keep a cache alive, and
+/// a Claude Code response can hold calls of its own (see [`crate::claude_part`]).
 /// Such a call is spending of the session but no step of the chat: it reads
 /// another prompt, so it would look like a lost cache, and the next reply would be
 /// judged against it.
@@ -834,14 +836,14 @@ fn session_sql(harness: &str) -> &'static SessionSql {
     #[cfg(test)]
     if tests::LEDGER_WALK.with(std::cell::Cell::get) {
         return match harness {
-            OPENCODE | KIMI | OMP | PI => &tests::SIDE_CALLS_WALK_SQL,
+            CLAUDE_CODE | OPENCODE | KIMI | OMP | PI => &tests::SIDE_CALLS_WALK_SQL,
             ANTIGRAVITY => &tests::PAYER_WALK_SQL,
             MODEL_RUNNER => &tests::ATTEMPT_WALK_SQL,
             _ => &tests::PRODUCER_WALK_SQL,
         };
     }
     match harness {
-        OPENCODE | KIMI | OMP | PI => &SIDE_CALLS_SQL,
+        CLAUDE_CODE | OPENCODE | KIMI | OMP | PI => &SIDE_CALLS_SQL,
         ANTIGRAVITY => &PAYER_SQL,
         MODEL_RUNNER => &ATTEMPT_SQL,
         _ => &PRODUCER_SQL,
@@ -3022,6 +3024,8 @@ mod tests {
         Step {
             step_ref: match harness {
                 OPENCODE => crate::opencode_compaction::reference(&id),
+                CLAUDE_CODE if index.is_multiple_of(2) => format!("{id}:advisor:1"),
+                CLAUDE_CODE => format!("{id}:compaction:1"),
                 _ => format!("{harness}:operation:{id}"),
             },
             ..step(harness, session, index, Some(at), counts)
@@ -3044,7 +3048,7 @@ mod tests {
     /// from the cache.
     #[test]
     fn steps_do_not_depend_on_calls_beside_the_chat() {
-        for harness in [OPENCODE, PI, OMP, KIMI] {
+        for harness in [OPENCODE, PI, OMP, KIMI, CLAUDE_CODE] {
             steps_ignore_side_calls(harness);
         }
     }
@@ -3708,8 +3712,8 @@ mod tests {
                     (ANTIGRAVITY, Some(at)) if index % 4 == 1 => {
                         payer_call("pi", "keep_warm", session, index, at, counts)
                     }
-                    (OPENCODE, Some(at)) if index.is_multiple_of(8) => {
-                        side_call(OPENCODE, session, index, at, counts)
+                    (OPENCODE | CLAUDE_CODE, Some(at)) if index.is_multiple_of(8) => {
+                        side_call(producer, session, index, at, counts)
                     }
                     // A payer record always has a time.
                     (ANTIGRAVITY, None) => {

@@ -620,3 +620,30 @@ fn thalamus_payer_rowless_estimates_preserve_unmarked_opencode_usage() {
     .collect::<Vec<_>>();
     assert_eq!(rowless_measurements(&state), expected);
 }
+
+/// The lookup runs for every linked Claude Code response, so it must seek the few
+/// calls inside this one, whatever the number of the producer's calls.
+#[test]
+fn the_calls_inside_a_response_are_found_by_one_seek() {
+    let state = test_state();
+    let plan = rows(
+        &state,
+        &format!(
+            "EXPLAIN QUERY PLAN {}",
+            super::RECORDED_PARTS_SQL.replace("?1", "'req'")
+        ),
+    );
+    let [step] = &plan[..] else {
+        panic!("more than one step: {plan:?}");
+    };
+    let rusqlite::types::Value::Text(step) = &step[3] else {
+        panic!("a plan step is text: {step:?}");
+    };
+    assert!(
+        step.contains("USING COVERING INDEX sqlite_autoindex_usage_event_")
+            && step.ends_with(
+                "(producer=? AND producer_lineage=? AND producer_ref>? AND producer_ref<?)"
+            ),
+        "{step}"
+    );
+}

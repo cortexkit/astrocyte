@@ -23,6 +23,8 @@ macro_rules! side_call_sql {
             "pi" => "pi:operation:*",
             "omp" => "omp:operation:*",
             "kimi" => "kimi:operation:*",
+            "claude-code" => "*:advisor:*",
+            "claude-code" => "*:compaction:*",
         )
     };
     ($event:literal, $($producer:literal => $pattern:literal,)+) => {

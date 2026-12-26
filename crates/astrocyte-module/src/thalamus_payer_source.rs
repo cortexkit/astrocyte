@@ -10,6 +10,7 @@ use std::time::SystemTime;
 
 use astrocyte_core::{
     attempt_usage::{decode_attempt_usage, decode_stopped_attempt_usage, StoppedAttemptUsage},
+    claude_part,
     fact::{event_id, ChargeBasis},
     ingest::{EventRecordRequest, StepDetail},
     opencode_provider,
@@ -536,6 +537,12 @@ fn record_run_link(tx: &Transaction<'_>, record: &Record) -> Result<(), String> 
                 // Pi and Claude can store the owner's session on the event,
                 // so the stable producer step identifies the transcript call.
                 add_identity(&harness, None, step)?;
+                if harness == claude_part::PRODUCER {
+                    // Calls inside the response that were recorded before this link.
+                    for part in recorded_parts(tx, step)? {
+                        add_identity(&harness, None, &part)?;
+                    }
+                }
             }
         } else if rowless && step.is_none() && !record.attempt_id.is_empty() {
             if let Some(decoded) = usage.and_then(|usage| decode_attempt_usage(&usage, &model).ok())
@@ -557,6 +564,64 @@ fn record_run_link(tx: &Transaction<'_>, record: &Record) -> Result<(), String> 
         crate::state::now_ms(),
         &record.attempt_id,
     )
+    .map_err(sql)?;
+    Ok(())
+}
+
+/// The recorded calls whose reference begins with a response's reference and a
+/// colon (`;` is the character after it). One seek in the ledger's natural key.
+const RECORDED_PARTS_SQL: &str = "SELECT producer_ref FROM usage_event
+     WHERE producer='claude-code' AND producer_lineage IS NULL
+       AND producer_ref>?1||':' AND producer_ref<?1||';'";
+
+/// The references of the recorded calls that were made inside the Claude Code
+/// response `step`.
+fn recorded_parts(tx: &Transaction<'_>, step: &str) -> Result<Vec<String>, String> {
+    let mut parts = tx
+        .prepare_cached(RECORDED_PARTS_SQL)
+        .map_err(sql)?
+        .query_map([step], |row| row.get::<_, String>(0))
+        .map_err(sql)?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(sql)?;
+    parts.retain(|part| claude_part::response_of(claude_part::PRODUCER, part) == Some(step));
+    Ok(parts)
+}
+
+/// Give a call that was made inside a Claude Code response the payer attempts of
+/// that response, so that Runs shows it in the response's run. Does nothing for
+/// any other call.
+///
+/// Call it just before the call is recorded, in the same transaction. A payer
+/// record is mostly read before the transcript, when nobody knows yet which calls
+/// the response will have. The store accepts an identity after its attempt's link
+/// only as long as the event isn't recorded: recording the event is what queues
+/// its run and its hour, and it does so through the identities that exist then.
+pub(crate) fn link_part_to_run(
+    tx: &Transaction<'_>,
+    request: &EventRecordRequest,
+) -> Result<(), String> {
+    let Some(response) = claude_part::response_of(&request.producer, &request.producer_ref) else {
+        return Ok(());
+    };
+    let identity = |reference: &str| {
+        event_id(
+            &request.producer,
+            request.producer_lineage.as_deref(),
+            reference,
+        )
+        .map_err(|error| format!("derive the identity of a call inside a response: {error:?}"))
+    };
+    tx.prepare_cached(
+        "INSERT INTO thalamus_payer_call_identity(attempt_id,event_id)
+         SELECT i.attempt_id,?2 FROM thalamus_payer_call_identity i WHERE i.event_id=?1
+           AND NOT EXISTS (SELECT 1 FROM usage_event WHERE event_id=?2)",
+    )
+    .map_err(sql)?
+    .execute(params![
+        identity(response)?,
+        identity(&request.producer_ref)?
+    ])
     .map_err(sql)?;
     Ok(())
 }

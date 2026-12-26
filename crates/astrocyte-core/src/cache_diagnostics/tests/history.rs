@@ -561,7 +561,7 @@ fn a_model_runner_page_costs_the_same_whatever_the_chats_length() {
 /// The other harnesses' chats cost the same to go back through, too.
 #[test]
 fn a_middle_page_costs_the_same_whatever_the_chats_length() {
-    for (harness, sql) in [("claude-code", &PRODUCER_SQL), (ANTIGRAVITY, &PAYER_SQL)] {
+    for (harness, sql) in [(CLAUDE_CODE, &OPENCODE_SQL), (ANTIGRAVITY, &PAYER_SQL)] {
         let cost = |length: u64| {
             let mut conn = conn();
             let steps = (0..length)

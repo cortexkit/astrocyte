@@ -172,3 +172,45 @@ fn migration_110_drops_the_unread_copy_of_a_runs_calls_and_keeps_its_revision() 
         })
         .unwrap();
 }
+
+/// Who paid for a call inside a Claude Code response is known only after the
+/// response's payer was linked to its turn.
+#[test]
+fn migration_110_accepts_an_identity_after_the_link_until_its_event_is_recorded() {
+    let conn = crate::test_support::conn();
+    conn.execute_batch(
+        "INSERT INTO thalamus_payer_record(attempt_id,seq,incarnation,harness,session,request_kind,recorded_at_ms,provider,model,auth_selection)
+           VALUES('attempt',1,'fixture','claude-code','native','main',10,'provider','model','selected');
+         BEGIN;
+         INSERT INTO thalamus_payer_call_identity VALUES('attempt','response');
+         INSERT INTO thalamus_payer_run_link VALUES('attempt','turn',NULL);
+         COMMIT;
+         INSERT INTO usage_event(event_id,producer,producer_ref,runner,occurred_at_ms,recorded_at_ms,charge_basis)
+           VALUES('late','claude-code','late','thalamus',1,1,'unknown');
+         DELETE FROM execution_dirty_atom;
+         DELETE FROM valuation_run_dirty_hour;",
+    )
+    .unwrap();
+    let count = |sql: &str| conn.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap();
+    const TURNS: &str = "SELECT count(*) FROM execution_call_atom WHERE atom='thalamus:turn'";
+    const QUEUED: &str = "SELECT (SELECT count(*) FROM execution_dirty_atom WHERE runner='thalamus' AND atom='turn')
+        +10*(SELECT count(*) FROM valuation_run_dirty_hour WHERE kind=0 AND hour_number=2)";
+
+    // Its run would change with nothing queued to show it.
+    let refused = conn
+        .execute("INSERT INTO thalamus_payer_call_identity VALUES('attempt','late')", [])
+        .unwrap_err();
+    assert!(refused.to_string().contains("append-only"), "{refused}");
+    assert_eq!((count(TURNS), count(QUEUED)), (0, 0));
+
+    conn.execute("INSERT INTO thalamus_payer_call_identity VALUES('attempt','part')", [])
+        .unwrap();
+    assert_eq!((count(TURNS), count(QUEUED)), (0, 0));
+    conn.execute(
+        "INSERT INTO usage_event(event_id,producer,producer_ref,runner,occurred_at_ms,recorded_at_ms,charge_basis)
+         VALUES('part','claude-code','part','thalamus',7200000,1,'unknown')",
+        [],
+    )
+    .unwrap();
+    assert_eq!((count(TURNS), count(QUEUED)), (1, 11));
+}

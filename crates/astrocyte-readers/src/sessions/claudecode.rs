@@ -29,7 +29,9 @@
 //! usage of the WHOLE response. The records of one call share a `requestId`.
 //! This reader folds them back into one [`ClaudeCodeCall`] per `requestId`,
 //! or per `message.id` for a billed call whose transcript entry has no
-//! `requestId` (see [`ClaudeCodeCall::call_key`]).
+//! `requestId` (see [`ClaudeCodeCall::call_key`]). A call that another model
+//! made inside a response is a [`ClaudeCodeCall`] of its own (see
+//! [`ClaudeCodeCall::part_of`]).
 
 use super::jsonl_resume::{JsonlResumePoint, PartLimit, PrefixCheck, PREFIX_WINDOW_BYTES};
 use super::normalize_workspace_key;
@@ -42,6 +44,11 @@ use std::path::Path;
 mod finished;
 
 use finished::{FinishedCalls, Recalled};
+
+#[path = "claudecode_parts.rs"]
+mod parts;
+
+use parts::{PartKind, ResponseParts};
 
 /// How long a file must go without growing before a call that never got a
 /// `stop_reason` is ingested as interrupted.
@@ -133,6 +140,9 @@ struct ClaudeUsage {
     /// not make a call's token counts unreadable.
     #[serde(default, deserialize_with = "super::lenient::string")]
     speed: Option<String>,
+    /// The calls inside the response, as they stand: see [`ResponseParts`].
+    #[serde(default)]
+    iterations: serde_json::Value,
 }
 
 #[derive(Debug, Deserialize)]
@@ -265,8 +275,15 @@ pub struct ClaudeCodeCall {
     /// request id, so the two still meet. Anthropic request ids start `req_`
     /// and message ids `msg_`, so the two kinds of key never name the same
     /// string; if they ever do, the call is refused rather than merged.
+    ///
+    /// A call inside a response is keyed `<call key of the response>:advisor:<n>`
+    /// or `:compaction:<n>`, with `n` from 1 among the calls of its kind.
     pub call_key: String,
-    /// `requestId` verbatim, or `None` for a call keyed by its message id.
+    /// The key of the response this call was made in: the advisor's answer, or
+    /// the summary of the conversation. `None` for a response itself.
+    pub part_of: Option<String>,
+    /// `requestId` verbatim, or `None` for a call keyed by its message id and for
+    /// a call inside a response.
     pub request_id: Option<String>,
     pub message_id: Option<String>,
     pub session_id: Option<String>,
@@ -537,6 +554,7 @@ impl ClaudeParseState {
                     call: ClaudeCodeCall {
                         source_line: self.lines,
                         call_key: record.key,
+                        part_of: record.part_of,
                         request_id: record.request_id,
                         message_id: record.message_id,
                         session_id: record.session_id,
@@ -574,6 +592,29 @@ impl ClaudeParseState {
                 self.dirty.remove(&record.key);
                 history.calls.remove(&record.key);
                 history.refused.insert(record.key);
+            }
+        }
+    }
+
+    /// [`Self::observe`] for a call inside the response that was just observed.
+    /// The call has the response's time, which an earlier line can have given.
+    fn observe_part(&mut self, part: UsageRecord, counts: &mut ClaudeParseCounts) {
+        let (key, response) = (part.key.clone(), part.part_of.clone());
+        // The line itself is already counted, as one of the response.
+        let mut found = ClaudeParseCounts::default();
+        self.observe(part, &mut found);
+        counts.calls_refused += found.calls_refused;
+        counts.calls_refused_after_emission += found.calls_refused_after_emission;
+        let mut history = self
+            .history
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let started = response
+            .and_then(|response| history.calls.get(&response))
+            .and_then(|response| response.call.occurred_at_ms);
+        if let (Some(started), Some(part)) = (started, history.calls.get_mut(&key)) {
+            if part.call.occurred_at_ms.is_none_or(|held| started < held) {
+                part.call.occurred_at_ms = Some(started);
             }
         }
     }
@@ -686,6 +727,8 @@ fn merge_speed(held: &mut Option<String>, next: &Option<String>) {
 struct UsageRecord {
     /// The call key: `requestId`, or `message.id` when there is none.
     key: String,
+    /// Set for a call inside a response: see [`ClaudeCodeCall::part_of`].
+    part_of: Option<String>,
     request_id: Option<String>,
     message_id: Option<String>,
     session_id: Option<String>,
@@ -710,9 +753,10 @@ impl UsageRecord {
     /// keeps. Each copied assistant record carries the original `requestId`,
     /// message id, content, model, stop_reason and timestamp, a new `uuid`,
     /// the original `cache_creation` split, and ZERO in all four flat
-    /// counters (the true counters survive only in `usage.iterations`, which
-    /// this reader does not read). Read as a later snapshot, it would look
-    /// like every counter decreased and the call would be refused.
+    /// counters (the true counters survive only in `usage.iterations`). Read as a
+    /// later snapshot, it would look like every counter decreased and the call
+    /// would be refused. The calls inside a copied response are copies too, so
+    /// they take the flat counters' test from it.
     ///
     /// The test is: flat counters all zero, and a timestamp strictly before
     /// the latest `compact_boundary` already read, which a record written
@@ -787,6 +831,12 @@ pub struct ClaudeParseCounts {
     /// they are not emitted; the calls happened, but this reader cannot say
     /// what they used.
     pub replay_only_calls: u64,
+    /// Entries of `usage.iterations` of a type this version doesn't know, on
+    /// every line read: the lines of one response repeat them.
+    pub unknown_parts: u64,
+    /// Entries of `usage.iterations` for a call inside a response whose counts
+    /// can't be read, on every line read.
+    pub unreadable_parts: u64,
 }
 
 /// Parser state carried between resumed reads, plus when, on the caller's
@@ -994,8 +1044,11 @@ fn parse_line(
         }
     };
     counts.usage_records += 1;
+    let parts = ResponseParts::read(&usage.iterations);
+    counts.unknown_parts += parts.unknown;
     let record = UsageRecord {
         key,
+        part_of: None,
         request_id,
         message_id: message.id,
         session_id: entry.session_id,
@@ -1014,7 +1067,37 @@ fn parse_line(
         .iter()
         .all(|counter| *counter == Some(0)),
     };
+    let mut inside = Vec::with_capacity(parts.calls.len());
+    for part in parts.calls {
+        let key = part.key(&record.key);
+        let Some(usage) = part.usage else {
+            counts.unreadable_parts += 1;
+            continue;
+        };
+        inside.push(UsageRecord {
+            key,
+            part_of: Some(record.key.clone()),
+            // Both ids belong to the response, and one call has each of them.
+            request_id: None,
+            message_id: None,
+            session_id: record.session_id.clone(),
+            project_root: record.project_root.clone(),
+            model: match part.kind {
+                PartKind::Advisor => part.model,
+                PartKind::Compaction => record.model.clone(),
+            },
+            timestamp_ms: record.timestamp_ms,
+            // Says that the response is complete, and with it this call.
+            stop_reason: record.stop_reason.clone(),
+            usage,
+            speed: None,
+            flat_counters_zero: record.flat_counters_zero,
+        });
+    }
     state.observe(record, counts);
+    for part in inside {
+        state.observe_part(part, counts);
+    }
 }
 
 /// Parses a Claude Code session file, continuing from `previous` when the
@@ -1217,6 +1300,7 @@ pub fn parse_claude_file_part(
             };
             let skipped = counts.skipped_lines;
             let unidentified = counts.records_with_unidentified_usage;
+            let unreadable_parts = counts.unreadable_parts;
             parse_line(payload, &mut buffer, &mut state.parse, &mut counts, copied);
             if counts.records_with_unidentified_usage > unidentified {
                 set_aside.push((
@@ -1229,6 +1313,13 @@ pub fn parse_claude_file_part(
                 set_aside.push((
                     state.parse.lines,
                     "Claude Code record could not be decoded".into(),
+                ));
+            }
+            if counts.unreadable_parts > unreadable_parts {
+                set_aside.push((
+                    state.parse.lines,
+                    "Claude Code record names an advisor or compaction call with unreadable counts"
+                        .into(),
                 ));
             }
             collected.set(state.parse.dirty.len().saturating_sub(waiting) + set_aside.len());

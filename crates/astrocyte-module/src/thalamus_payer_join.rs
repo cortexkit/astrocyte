@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use astrocyte_core::{
+    claude_part,
     fact::{event_id, ChargeBasis},
     ingest::{EventRecordRequest, PI_CACHE_WRITE},
 };
@@ -359,7 +360,24 @@ impl WaitQueue {
             if ready.work_class.is_none() {
                 ready.work_class = owner;
             }
-            match payer_match(tx, harness, native_session, &request.producer_ref)? {
+            // No payer record names a call that was made inside a response: it
+            // was paid by whoever paid for the response, so that record decides
+            // and both calls wait for it.
+            let response = claude_part::response_of(&request.producer, &request.producer_ref);
+            let step = response.unwrap_or(&request.producer_ref);
+            match payer_match(tx, harness, native_session, step)? {
+                // The rest of the record describes the response, not this call:
+                // its counts, its model, its speed and its budget hold.
+                PayerMatch::Found {
+                    basis,
+                    auth,
+                    account,
+                    ..
+                } if response.is_some() => {
+                    ready.charge_basis = basis;
+                    ready.auth_selection = Some(auth);
+                    ready.account_ref = account;
+                }
                 PayerMatch::Found {
                     basis,
                     auth,
@@ -397,7 +415,7 @@ impl WaitQueue {
                     }
                 }
                 PayerMatch::Conflict => {
-                    mark_conflicts(tx, harness, native_session, &request.producer_ref, now_ms)?;
+                    mark_conflicts(tx, harness, native_session, step, now_ms)?;
                     unknown(&mut ready);
                 }
                 PayerMatch::Missing => {

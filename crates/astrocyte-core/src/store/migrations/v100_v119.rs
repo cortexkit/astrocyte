@@ -487,4 +487,17 @@ UPDATE valuation_hour SET state='dirty',revision=revision+1
 INSERT INTO valuation_run_dirty_hour
     SELECT kind,hour_number FROM valuation_run_hour WHERE kind=0 AND NOT valued
     ON CONFLICT DO NOTHING;
+
+-- A call inside a Claude Code response has no payer record of its own. It takes
+-- the identities of its response, and these are known only after the attempt was
+-- linked to its turn. So accept an identity after the link as long as its event
+-- isn't recorded yet. The order matters: recording the event is then what queues
+-- the run and the hour (execution_thalamus_call and summary_event_insert). An
+-- identity for an event that is already recorded would change its run with
+-- nothing queued, and stays refused.
+DROP TRIGGER thalamus_payer_call_identity_before_link;
+CREATE TRIGGER thalamus_payer_call_identity_before_link BEFORE INSERT ON thalamus_payer_call_identity
+    WHEN EXISTS (SELECT 1 FROM thalamus_payer_run_link WHERE attempt_id=NEW.attempt_id)
+        AND EXISTS (SELECT 1 FROM usage_event WHERE event_id=NEW.event_id)
+    BEGIN SELECT RAISE(ABORT,'thalamus_payer_call_identity is append-only'); END;
 "#;
