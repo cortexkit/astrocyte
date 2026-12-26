@@ -462,10 +462,6 @@ impl SharedState {
     pub(crate) fn load_budget(&self) {
         let started = Instant::now();
         self.reconcile_budget();
-        // A stop can fall between saving new settings and withdrawing a card.
-        // Compare only after restoring the totals and their calendar, before
-        // the first verdict or request to Approvals.
-        self.retire_changed_questions(&self.desired_config().spend_limits, now_ms());
         let reads = self
             .0
             .budget

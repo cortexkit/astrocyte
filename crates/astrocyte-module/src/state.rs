@@ -828,6 +828,10 @@ impl SharedState {
 
     /// Release attested consumers only after the daemon accepts this module's HELLO.
     pub fn acknowledge_module_hello(&self) {
+        // A stop can fall between saving settings and retiring a card under
+        // those settings. Finish that work before the first verdict or request
+        // to Approvals, but after checking the ledger's previous computer.
+        self.retire_changed_questions(&self.desired_config().spend_limits, now_ms());
         self.0.quota_bus.acknowledge_hello();
     }
 

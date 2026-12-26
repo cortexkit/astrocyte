@@ -414,6 +414,8 @@ async fn budget_card_startup_recovers_an_interrupted_settings_change() {
     let state = leased_test_state(&temp);
     state.with_budget_ledger(|ledger, _, _| assert_eq!(ledger.cards()[id].state, "pending"));
     crate::hydrate_startup(&state);
+    state.with_budget_ledger(|ledger, _, _| assert_eq!(ledger.cards()[id].state, "pending"));
+    state.acknowledge_module_hello();
     state.with_budget_ledger(|ledger, _, _| assert_eq!(ledger.cards()[id].state, "abandoned"));
 }
 

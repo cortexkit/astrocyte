@@ -715,11 +715,22 @@ impl SharedState {
                 .desired
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            self.0
+            let mut published = self
+                .0
                 .budget
                 .published
                 .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if computer.as_ref().is_some_and(|id| {
+                published
+                    .fleet
+                    .history
+                    .last()
+                    .is_some_and(|entry| entry.computer != id.as_str())
+            }) {
+                published.ledger.retire_copied_cards(now);
+            }
+            published
                 .fleet
                 .identify(computer, now, &desired.config.spend_limits)
         };

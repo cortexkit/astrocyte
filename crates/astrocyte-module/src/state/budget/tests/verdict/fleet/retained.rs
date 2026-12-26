@@ -310,6 +310,7 @@ fn budget_fleet_restored_computer_ignores_its_earlier_computers_hub_record() {
     let dir = tempfile::tempdir().unwrap();
     let c = moved_ledger(&dir);
     assert!(receive(&c, &peer_record(OWN, NOW, 10), NOW + 2).unwrap());
+    assert!(receive(&c, &peer_record(PEER, NOW, 4), NOW + 2).unwrap());
     assert_eq!(
         verdict(&c, request("not-double-counted", 1), NOW + 2)["decision"],
         "allow"
@@ -317,6 +318,13 @@ fn budget_fleet_restored_computer_ignores_its_earlier_computers_hub_record() {
     assert!(status(&c, NOW + 2)["overall"]["month"]["by_computer"]
         .get(OWN)
         .is_none());
+    c.save_fleet_totals(NOW + 2).unwrap();
+    drop(c);
+    let c = leased_test_state(&dir);
+    configure(&c, OTHER, "keep_going", NOW + 3);
+    let by_computer = &status(&c, NOW + 3)["overall"]["month"]["by_computer"];
+    assert!(by_computer.get(OWN).is_none());
+    assert_eq!(by_computer[PEER], amounts(4, 0, 0));
 }
 
 #[test]
