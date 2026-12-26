@@ -124,6 +124,7 @@ impl KimiSource {
             KIMI_SOURCE_KEY,
             "Kimi CLI",
             &self.root,
+            &[],
             &self.cache,
             &self.pass,
             recorded_at_ms,

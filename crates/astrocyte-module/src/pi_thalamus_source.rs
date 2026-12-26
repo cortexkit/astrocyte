@@ -16,7 +16,7 @@ use super::harness_drain::{self, DrainHealth, HarnessSource};
 use super::pi_source::{self, PiDrainOutcome, PiFileState};
 use super::thalamus_payer_join::{WaitQueue, WaitingCall};
 use super::SourceDrainError;
-use crate::harness_paths::ClaudeSessionPaths;
+use crate::harness_paths::{ClaudeSessionPaths, PiSettings};
 use crate::state::SharedState;
 
 pub(crate) const SOURCE_KEY: &str = "pi-thalamus";
@@ -75,6 +75,7 @@ impl Cache {
 pub(crate) struct PiThalamusSource {
     paths: Result<ClaudeSessionPaths, String>,
     normal_root: Result<PathBuf, String>,
+    normal_settings: Option<PiSettings>,
     cache: Mutex<Cache>,
 }
 
@@ -84,6 +85,7 @@ impl PiThalamusSource {
             paths: crate::harness_paths::pi_sessions(home),
             normal_root: crate::harness_paths::pi(&cortexkit_paths::SystemEnv)
                 .map_err(|e| e.to_string()),
+            normal_settings: crate::harness_paths::pi_settings(&cortexkit_paths::SystemEnv),
             cache: Mutex::new(Cache::default()),
         }
     }
@@ -195,11 +197,19 @@ impl PiThalamusSource {
             .normal_root
             .as_ref()
             .map_err(|e| SourceDrainError::Failed(e.clone()))?;
-        let normal_root = match fs::canonicalize(normal_root) {
-            Ok(path) => Some(path),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => return Err(format!("resolve normal Pi session root: {e}").into()),
+        // Pi's own source reads both, so neither may hold a declared folder.
+        let named = match &self.normal_settings {
+            Some(settings) => settings.session_dir()?,
+            None => None,
         };
+        let mut normal_roots = Vec::new();
+        for root in std::iter::once(normal_root).chain(&named) {
+            match fs::canonicalize(root) {
+                Ok(path) => normal_roots.push(path),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("resolve normal Pi session root: {e}").into()),
+            }
+        }
         let mut owners = HashMap::new();
         let mut folders = HashMap::new();
         let mut resolved = Vec::new();
@@ -248,9 +258,9 @@ impl PiThalamusSource {
                     continue;
                 }
             };
-            if normal_root
-                .as_ref()
-                .is_some_and(|normal| canonical.starts_with(normal))
+            if normal_roots
+                .iter()
+                .any(|normal| canonical.starts_with(normal))
             {
                 problems.push(format!(
                     "refuse Pi folder {} inside Pi's own session root",

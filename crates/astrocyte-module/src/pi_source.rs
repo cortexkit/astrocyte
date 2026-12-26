@@ -1,6 +1,6 @@
 //! Pi's on-disk session producer and `UnifiedMessage` ingest mapping.
 
-use super::harness_drain::{read_error_reason, Coverage, DrainMode, ResumeCache};
+use super::harness_drain::{files_in, read_error_reason, Coverage, DrainMode, ResumeCache};
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 #[cfg(any(test, feature = "test-support"))]
@@ -30,6 +30,7 @@ use rusqlite::OptionalExtension;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
+use crate::harness_paths::{session_folders, PiSettings};
 use crate::refresher::harness_drain::read_batches::{
     read_in_batches, retain_paths, with_cache, BatchReader, FilePart, Lane, ReadPass, StagedFiles,
 };
@@ -344,6 +345,8 @@ enum PiRoot {
 /// boundary, so a restart may safely read every file again.
 pub(crate) struct PiSource {
     root: PiRoot,
+    /// Can name a second folder. `None` when the environment names the root.
+    settings: Option<PiSettings>,
     cache: Mutex<PiCache>,
     pub(crate) pass: ReadPass<PiDrainOutcome>,
 }
@@ -367,6 +370,7 @@ impl PiSource {
         };
         Self {
             root,
+            settings: crate::harness_paths::pi_settings(env),
             cache: Mutex::new(PiCache::default()),
             pass: ReadPass::default(),
         }
@@ -389,6 +393,7 @@ impl PiSource {
         };
         Self {
             root,
+            settings: None,
             cache: Mutex::new(PiCache::default()),
             pass: ReadPass::default(),
         }
@@ -398,6 +403,7 @@ impl PiSource {
     pub(crate) fn at(root: impl Into<PathBuf>) -> Self {
         Self {
             root: PiRoot::Path(root.into()),
+            settings: None,
             cache: Mutex::new(PiCache::default()),
             pass: ReadPass::default(),
         }
@@ -434,6 +440,22 @@ impl PiSource {
                 return Err(reason.clone().into());
             }
         };
+        // The settings are read on every full drain, since they can change. The
+        // usual folder is read as well: it keeps the sessions from before
+        // `sessionDir` was set.
+        let folders = if mode.is_full() {
+            match self.settings.as_ref().map(PiSettings::session_dir) {
+                Some(Err(reason)) => {
+                    mode.ensure_runtime(state, PI_SOURCE_KEY)?;
+                    return Err(reason.into());
+                }
+                Some(Ok(named)) => session_folders(root, named.into_iter().collect()),
+                None => vec![root.clone()],
+            }
+        } else {
+            Vec::new()
+        };
+        let root = folders.first().unwrap_or(root);
 
         if mode.is_full() {
             match astrocyte_readers::read_io::metadata(root) {
@@ -483,7 +505,12 @@ impl PiSource {
         let pass = (mode.is_full() && resumable).then_some(&self.pass);
         with_cache(&self.cache, "Pi", |cache| {
             let files = mode
-                .files(&cache.files.windows, recorded_at_ms, || jsonl_files(root))
+                .files(&cache.files.windows, recorded_at_ms, || {
+                    files_in(&folders, &|path| {
+                        path.extension()
+                            .is_some_and(|extension| extension == "jsonl")
+                    })
+                })
                 .map_err(|error| format!("read Pi session root {}: {error}", root.display()))?;
             // The fast lane only follows files that grow and writes once, so it
             // needs no order between files and opens none to find one.
@@ -1011,6 +1038,7 @@ impl BatchReader for PiFiles<'_> {
     }
 }
 
+#[cfg(test)]
 fn jsonl_files(root: &Path) -> std::io::Result<Vec<PathBuf>> {
     crate::refresher::harness_drain::jsonl_files(root)
 }
@@ -2414,6 +2442,74 @@ mod tests {
             .unwrap();
         assert_eq!(recorded, (1, 5));
         assert!(state.producer_degraded_reason("pi").is_none());
+    }
+
+    /// `sessionDir` counts from the next full drain. The usual folder stays read,
+    /// and a session that lies in both counts once.
+    #[test]
+    fn pi_sessions_are_read_from_the_folder_in_the_settings_too() {
+        let temp = TempDir::new().unwrap();
+        let agent = temp.path().join(".pi/agent");
+        let old = fixture("old", "/repo", Some("old"));
+        write_fixture(&agent.join("sessions"), "project", &old);
+        let env = crate::harness_paths::TestEnv::default()
+            .set("HOME", temp.path().as_os_str())
+            .set("USERPROFILE", temp.path().as_os_str());
+        let source = PiSource::from_env(&env);
+        let state = test_state();
+        assert_eq!(
+            source
+                .drain(&state, 100, &NEVER_STOP)
+                .unwrap()
+                .rows_recorded,
+            1
+        );
+
+        let moved = temp.path().join("moved");
+        // Pi writes straight into a folder named by the setting.
+        write_fixture(&moved, "", &fixture("new", "/repo", Some("new")));
+        write_fixture(&moved, "copy", &old);
+        fs::write(agent.join("settings.json"), r#"{"sessionDir":"~/moved"}"#).unwrap();
+        let outcome = source.drain(&state, 200, &NEVER_STOP).unwrap();
+        assert_eq!(outcome.rows_recorded, 1);
+        assert_eq!(table_count(&state, "usage_event"), 2);
+        assert_eq!(table_count(&state, "rejected_delivery"), 0);
+        assert!(outcome.read_errors.is_empty(), "{:?}", outcome.read_errors);
+
+        // The variable wins over the settings.
+        let variable = temp.path().join("variable");
+        fs::create_dir(&variable).unwrap();
+        let env = env.set("PI_CODING_AGENT_SESSION_DIR", variable.as_os_str());
+        let outcome = PiSource::from_env(&env)
+            .drain(&state, 300, &NEVER_STOP)
+            .unwrap();
+        assert_eq!((outcome.root_absent, outcome.files_read), (false, 0));
+    }
+
+    #[test]
+    fn a_relative_pi_session_dir_is_refused() {
+        let temp = TempDir::new().unwrap();
+        let agent = temp.path().join(".pi/agent");
+        write_fixture(
+            &agent.join("sessions"),
+            "project",
+            &fixture("s", "/repo", None),
+        );
+        fs::write(agent.join("settings.json"), r#"{"sessionDir":"sessions"}"#).unwrap();
+        let env = crate::harness_paths::TestEnv::default()
+            .set("HOME", temp.path().as_os_str())
+            .set("USERPROFILE", temp.path().as_os_str());
+        let state = test_state();
+        clear_runtime(&state);
+        let error = PiSource::from_env(&env)
+            .drain(&state, 100, &NEVER_STOP)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("sessionDir in") && error.contains("must be absolute"),
+            "{error}"
+        );
+        assert_cold_pi_runtime_degrades(&state);
     }
 
     fn clear_runtime(state: &SharedState) {

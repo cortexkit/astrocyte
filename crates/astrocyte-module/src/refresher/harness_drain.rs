@@ -595,6 +595,22 @@ fn matching_files<T: Ord>(
     Ok(files)
 }
 
+/// `files_below` over several folders, none of which lies in another. An error
+/// names the folder it is about.
+pub(crate) fn files_in(
+    folders: &[PathBuf],
+    keep: &dyn Fn(&Path) -> bool,
+) -> std::io::Result<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    for folder in folders {
+        files.extend(files_below(folder, keep).map_err(|error| {
+            std::io::Error::new(error.kind(), format!("{}: {error}", folder.display()))
+        })?);
+    }
+    files.sort();
+    Ok(files)
+}
+
 pub(crate) fn jsonl_files(root: &Path) -> std::io::Result<Vec<PathBuf>> {
     files_below(root, &|path| {
         path.extension()
@@ -1283,6 +1299,8 @@ pub(crate) fn drain_jsonl<P, C: Clone + Default, Call>(
     key: &str,
     label: &str,
     root: &SourceRoot,
+    // Existing folders that are read together with the root.
+    also: &[PathBuf],
     cache: &std::sync::Mutex<ResumeCache<P>>,
     pass: &ReadPass<JsonlDrainOutcome<C>>,
     recorded_at_ms: i64,
@@ -1309,7 +1327,14 @@ pub(crate) fn drain_jsonl<P, C: Clone + Default, Call>(
     };
     with_cache(cache, label, |cache| {
         let files = mode
-            .files(&cache.windows, recorded_at_ms, || files_below(root, keep))
+            .files(&cache.windows, recorded_at_ms, || {
+                let mut files = files_below(root, keep)?;
+                if !also.is_empty() {
+                    files.extend(files_in(also, keep)?);
+                    files.sort();
+                }
+                Ok(files)
+            })
             .map_err(|error| format!("read {root_label} root {}: {error}", root.display()))?;
         let mut reader = JsonlFiles {
             state,
@@ -1354,6 +1379,7 @@ mod tests {
             key,
             "Oh My Pi",
             &SourceRoot::Path(root.path().to_path_buf()),
+            &[],
             &std::sync::Mutex::new(ResumeCache::<u64>::default()),
             &ReadPass::default(),
             200,

@@ -1,11 +1,12 @@
 //! Oh My Pi's on-disk session producer and ledger ingest mapping.
 //!
-//! Reads every `.jsonl` below `~/.omp/agent/sessions/` at any depth: top-level
-//! sessions and their subagent and advisor files, each a complete session
-//! with its own header. Each assistant message with usage is one response;
-//! the reader is `astrocyte_readers::sessions::omp`. The root is fixed and
-//! not taken from `PI_CODING_AGENT_DIR`: Pi reads that same variable, so
-//! honouring it here could point both sources at one tree.
+//! Reads every `.jsonl` below `~/.omp/agent/sessions/` and the session folders of
+//! profiles and of `$XDG_DATA_HOME/omp`, at any depth: top-level sessions and
+//! their subagent and advisor files, each a complete session with its own header.
+//! Each assistant message with usage is one response; the reader is
+//! `astrocyte_readers::sessions::omp`. No folder is taken from
+//! `PI_CODING_AGENT_DIR`: Pi reads that same variable, so honouring it here could
+//! point both sources at one tree.
 
 use super::forked_copies::CopyRule;
 use super::harness_drain::DrainMode;
@@ -29,6 +30,7 @@ use astrocyte_readers::sessions::omp::{
     try_parse_omp_file_resumable, OmpCall, OmpOutput, OmpParseCounts, OmpResumePoint,
 };
 
+use crate::harness_paths::{session_folders, OmpFolders};
 use crate::refresher::harness_drain::read_batches::ReadPass;
 use crate::refresher::harness_drain::{
     derived_measurement, drain_jsonl, health_reason, verbatim_measurement, HarnessSource,
@@ -44,6 +46,8 @@ pub(crate) type OmpDrainOutcome = JsonlDrainOutcome<OmpParseCounts>;
 /// A process-local incremental view over Oh My Pi's session files.
 pub(crate) struct OmpSource {
     root: OmpRoot,
+    /// Where sessions can be besides the root; `None` in fixtures of one folder.
+    folders: Option<OmpFolders>,
     cache: Mutex<ResumeCache<OmpResumePoint>>,
     pub(crate) pass: ReadPass<OmpDrainOutcome>,
 }
@@ -61,12 +65,15 @@ impl OmpSource {
     }
 
     pub(crate) fn from_env(env: &impl cortexkit_paths::EnvSource) -> Self {
-        let root = match crate::harness_paths::omp(env) {
-            Ok(path) => OmpRoot::Path(path),
-            Err(error) => OmpRoot::Unresolved(error.to_string()),
+        let paths = crate::harness_paths::omp(env)
+            .and_then(|sessions| Ok((sessions, crate::harness_paths::omp_folders(env)?)));
+        let (root, folders) = match paths {
+            Ok((sessions, folders)) => (OmpRoot::Path(sessions), Some(folders)),
+            Err(error) => (OmpRoot::Unresolved(error.to_string()), None),
         };
         Self {
             root,
+            folders,
             cache: Mutex::new(ResumeCache::default()),
             pass: ReadPass::default(),
         }
@@ -92,6 +99,7 @@ impl OmpSource {
         };
         Self {
             root,
+            folders: None,
             cache: Mutex::new(ResumeCache::default()),
             pass: ReadPass::default(),
         }
@@ -102,6 +110,7 @@ impl OmpSource {
     pub(crate) fn at(sessions_root: impl Into<PathBuf>) -> Self {
         Self {
             root: OmpRoot::Path(sessions_root.into()),
+            folders: None,
             cache: Mutex::new(ResumeCache::default()),
             pass: ReadPass::default(),
         }
@@ -125,11 +134,27 @@ impl OmpSource {
         stop: &AtomicBool,
         mode: DrainMode,
     ) -> Result<OmpDrainOutcome, SourceDrainError> {
+        // Listed again on every full drain, since a profile can be new.
+        let mut present = Vec::new();
+        if let (true, OmpRoot::Path(usual), Some(folders)) =
+            (mode.is_full(), &self.root, &self.folders)
+        {
+            let others = match folders.sessions() {
+                Ok(others) => others,
+                Err(reason) => {
+                    mode.ensure_runtime(state, OMP_SOURCE_KEY)?;
+                    return Err(reason.into());
+                }
+            };
+            present = session_folders(usual, others);
+        }
+        let first = present.first().cloned().map(OmpRoot::Path);
         drain_jsonl(
             state,
             OMP_SOURCE_KEY,
             "Oh My Pi",
-            &self.root,
+            first.as_ref().unwrap_or(&self.root),
+            present.get(1..).unwrap_or_default(),
             &self.cache,
             &self.pass,
             recorded_at_ms,
@@ -581,6 +606,61 @@ mod tests {
             ),
             (SESSION, "/work/p", "toolUse", "resp_a1")
         );
+    }
+
+    /// Profiles and, on macOS and Linux, the XDG data folder hold sessions of
+    /// their own. A session that lies in two folders counts once, whether it was
+    /// copied or a link leads to it twice.
+    #[test]
+    fn omp_profiles_and_the_xdg_folder_are_read_and_a_shared_session_counts_once() {
+        let temp = TempDir::new().unwrap();
+        let (home, data) = (temp.path().join("home"), temp.path().join("data"));
+        let env = crate::harness_paths::TestEnv::default()
+            .set("HOME", home.as_os_str())
+            .set("USERPROFILE", home.as_os_str())
+            .set("XDG_DATA_HOME", data.as_os_str());
+        let other = |mark: &str| {
+            session()
+                .replace(
+                    SESSION,
+                    &format!("019f6989-7600-7000-a3a3-00000000000{mark}"),
+                )
+                .replace("a1", &format!("{mark}1"))
+                .replace("a2", &format!("{mark}2"))
+        };
+        write_file(
+            &home,
+            &format!(".omp/profiles/work/agent/sessions/{FILE}"),
+            &other("b"),
+        );
+        write_file(&home, ".omp/profiles/.DS_Store", "");
+        let state = test_state();
+        let source = OmpSource::from_env(&env);
+        // The usual folder doesn't exist yet.
+        let first = drain(&source, &state, 1);
+        assert_eq!((first.root_absent, first.rows_recorded), (false, 2));
+
+        write_file(&home, &format!(".omp/agent/sessions/{FILE}"), &session());
+        write_file(
+            &home,
+            &format!(".omp/profiles/copy/agent/sessions/{FILE}"),
+            &session(),
+        );
+        write_file(&data, &format!("omp/sessions/{FILE}"), &other("c"));
+        write_file(
+            &data,
+            &format!("omp/profiles/work/sessions/{FILE}"),
+            &other("d"),
+        );
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(home.join(".omp"), home.join(".omp/profiles/linked")).unwrap();
+        let xdg = cfg!(any(target_os = "macos", target_os = "linux"));
+        let (files, calls) = if xdg { (5, 6) } else { (3, 2) };
+        let source = OmpSource::from_env(&env);
+        let second = drain(&source, &state, 2);
+        assert_eq!((second.files_read, second.rows_recorded), (files, calls));
+        assert_eq!(second.quarantined_redeliveries, 0);
+        assert_eq!(recorded(&state)[0], 2 + i64::try_from(calls).unwrap());
     }
 
     /// Re-reading from scratch writes no rows and no redelivery rows; an

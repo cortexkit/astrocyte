@@ -1,7 +1,9 @@
 //! Harness-owned layouts, deliberately separate from Astrocyte's own directories.
 
-use std::path::PathBuf;
+use std::io::ErrorKind;
+use std::path::{is_separator, Path, PathBuf};
 
+use astrocyte_readers::read_io;
 use cortexkit_paths::{env_absolute_path, with_env, EnvSource, PathsError};
 
 pub(crate) struct ClaudeSessionPaths {
@@ -68,18 +70,110 @@ pub(crate) fn opencode(env: &impl EnvSource) -> Result<PathBuf, PathsError> {
 // Pi writes transcripts to `PI_CODING_AGENT_SESSION_DIR` when set; otherwise to
 // `sessions` inside its agent directory, which is `PI_CODING_AGENT_DIR` or
 // `<home>/.pi/agent`. The session variable names the transcript directory
-// itself, so nothing is appended to it. Sources: config.ts:584-610,648-650 and
-// main.ts:690-694 in
-// https://github.com/badlogic/pi-mono/tree/main/packages/coding-agent/src.
+// itself, so nothing is appended to it. Without it, `sessionDir` in the settings
+// counts first (see `PiSettings`). Sources: config.ts:610-650,680-682 and
+// main.ts:745-750 in https://github.com/earendil-works/pi at commit
+// 99807607b652a36197568751315ed14405b5c9d4, packages/coding-agent/src.
 pub(crate) fn pi(env: &impl EnvSource) -> Result<PathBuf, PathsError> {
-    if let Some(path) = env_absolute_path(env, "PI_CODING_AGENT_SESSION_DIR")? {
+    if let Some(path) = env_absolute_path(env, PI_SESSION_VARIABLE)? {
         return Ok(path);
     }
-    let agent = match env_absolute_path(env, "PI_CODING_AGENT_DIR")? {
+    Ok(pi_agent(env)?.join("sessions"))
+}
+
+const PI_SESSION_VARIABLE: &str = "PI_CODING_AGENT_SESSION_DIR";
+
+fn pi_agent(env: &impl EnvSource) -> Result<PathBuf, PathsError> {
+    Ok(match env_absolute_path(env, "PI_CODING_AGENT_DIR")? {
         Some(path) => path,
         None => with_env(env).home()?.join(".pi").join("agent"),
+    })
+}
+
+/// Pi's global settings file, whose `sessionDir` names the folder for new sessions
+/// when no variable does. A project's own settings can name another one; those
+/// aren't read, since Pi keeps no list of its projects.
+pub(crate) struct PiSettings {
+    file: PathBuf,
+    /// What `~` stands for.
+    home: Option<PathBuf>,
+}
+
+/// `None` when the environment names the session folder, or no folder at all.
+pub(crate) fn pi_settings(env: &impl EnvSource) -> Option<PiSettings> {
+    if !matches!(env_absolute_path(env, PI_SESSION_VARIABLE), Ok(None)) {
+        return None;
+    }
+    Some(PiSettings {
+        file: pi_agent(env).ok()?.join("settings.json"),
+        home: with_env(env).home().ok(),
+    })
+}
+
+impl PiSettings {
+    /// The folder that `sessionDir` names now. Pi uses its usual folder when the
+    /// file is missing or isn't valid JSON.
+    pub(crate) fn session_dir(&self) -> Result<Option<PathBuf>, String> {
+        let Ok(text) = std::fs::read_to_string(&self.file) else {
+            return Ok(None);
+        };
+        session_dir_in(&text, self.home.as_deref())
+            .map_err(|reason| format!("sessionDir in {} {reason}", self.file.display()))
+    }
+}
+
+/// Pi expands `~` and, on Windows, the drive paths of Unix shells (`normalizePath`
+/// in utils/paths.ts). It would take a relative folder from wherever it was
+/// started, which nobody can know here. It also takes a `file:` address, which is
+/// refused in the same way.
+fn session_dir_in(settings: &str, home: Option<&Path>) -> Result<Option<PathBuf>, String> {
+    let text = settings.strip_prefix('\u{feff}').unwrap_or(settings);
+    let settings: Option<serde_json::Value> = serde_json::from_str(text).ok();
+    let Some(named) = settings
+        .as_ref()
+        .and_then(|settings| settings.get("sessionDir")?.as_str())
+        .filter(|named| !named.is_empty())
+    else {
+        return Ok(None);
     };
-    Ok(agent.join("sessions"))
+    #[cfg(windows)]
+    let from_shell = windows_shell_path(named);
+    #[cfg(windows)]
+    let named = from_shell.as_deref().unwrap_or(named);
+    let in_home = named
+        .strip_prefix('~')
+        .filter(|rest| rest.is_empty() || rest.starts_with(is_separator));
+    let folder = match in_home {
+        Some(rest) => home
+            .ok_or("needs a home folder, and none is known")?
+            .join(rest.trim_start_matches(is_separator)),
+        None => PathBuf::from(named),
+    };
+    if folder.is_absolute() {
+        Ok(Some(folder))
+    } else {
+        Err(format!("must be absolute, got {named}"))
+    }
+}
+
+/// `C:\x` for the `/c/x` of Git Bash, `/mnt/c/x` of WSL and `/cygdrive/c/x` of
+/// Cygwin.
+#[cfg(any(windows, test))]
+fn windows_shell_path(path: &str) -> Option<String> {
+    let rest = path.strip_prefix('/').filter(|_| !path.contains('\\'))?;
+    let lower = rest.to_ascii_lowercase();
+    let mount = ["mnt/", "cygdrive/"]
+        .into_iter()
+        .find(|mount| lower.starts_with(*mount))
+        .map_or(0, str::len);
+    let mut rest = rest[mount..].chars();
+    let drive = rest.next().filter(char::is_ascii_alphabetic)?;
+    let tail = rest.as_str();
+    if !tail.is_empty() && !tail.starts_with('/') {
+        return None;
+    }
+    let tail = tail.get(1..).unwrap_or_default().replace('/', "\\");
+    Some(format!("{}:\\{tail}", drive.to_ascii_uppercase()))
 }
 
 // Claude Code keeps per-project transcripts in `projects` inside its config
@@ -155,18 +249,107 @@ pub(crate) fn goose(env: &impl EnvSource) -> Result<PathBuf, PathsError> {
     Ok(data.join("sessions").join("sessions.db"))
 }
 
-// Oh My Pi writes transcripts to `<home>/.omp/agent/sessions`. It also reads
-// Pi's `PI_CODING_AGENT_DIR` and `PI_CODING_AGENT_SESSION_DIR`, but when those
-// are set they point at Pi's own transcripts, which the Pi reader already
-// ingests; following them here would record every one of those calls twice, so
-// this keeps the default only. Source:
-// https://github.com/can1357/oh-my-pi/blob/main/packages/utils/src/dirs.ts#L966-L969
+// Oh My Pi writes transcripts to `<home>/.omp/agent/sessions`, or to one of the
+// folders of `OmpFolders`. It also reads Pi's `PI_CODING_AGENT_DIR`, but when that
+// is set it points at Pi's own transcripts, which the Pi reader already ingests;
+// following it here would record every one of those calls twice, so it is left
+// out. Source: packages/utils/src/dirs.ts:136-151,425-515,1265-1268 in
+// https://github.com/can1357/oh-my-pi at commit
+// af39403e89fc21250eee47f11e692aab788a7b06.
 pub(crate) fn omp(env: &impl EnvSource) -> Result<PathBuf, PathsError> {
     Ok(with_env(env)
         .home()?
         .join(".omp")
         .join("agent")
         .join("sessions"))
+}
+
+/// Where Oh My Pi's sessions can be besides `omp`. `OMP_PROFILE`, or `--profile`
+/// for a single start, gives a profile folders of its own. On macOS and Linux both
+/// kinds move to `$XDG_DATA_HOME/omp` once their folder exists there. Which of
+/// them a start used isn't recorded, so all are read.
+pub(crate) struct OmpFolders {
+    profiles: PathBuf,
+    data: Option<PathBuf>,
+}
+
+pub(crate) fn omp_folders(env: &impl EnvSource) -> Result<OmpFolders, PathsError> {
+    let data = if cfg!(any(target_os = "macos", target_os = "linux")) {
+        env_absolute_path(env, "XDG_DATA_HOME")?
+    } else {
+        None
+    };
+    Ok(OmpFolders {
+        profiles: with_env(env).home()?.join(".omp").join("profiles"),
+        data: data.map(|data| data.join("omp")),
+    })
+}
+
+impl OmpFolders {
+    /// The session folders these make possible now. They need not exist.
+    pub(crate) fn sessions(&self) -> Result<Vec<PathBuf>, String> {
+        let mut folders: Vec<_> = entries(&self.profiles)?
+            .into_iter()
+            .map(|profile| profile.join("agent").join("sessions"))
+            .collect();
+        if let Some(data) = &self.data {
+            // Oh My Pi leaves out `agent` here.
+            folders.push(data.join("sessions"));
+            let profiles = entries(&data.join("profiles"))?;
+            folders.extend(profiles.into_iter().map(|profile| profile.join("sessions")));
+        }
+        Ok(folders)
+    }
+}
+
+/// Everything in `folder`, sorted, or nothing when there is no such folder.
+fn entries(folder: &Path) -> Result<Vec<PathBuf>, String> {
+    let failed = |error| format!("list {}: {error}", folder.display());
+    let listing = match read_io::read_dir(folder) {
+        Ok(listing) => listing,
+        Err(error) if is_missing(&error) => return Ok(Vec::new()),
+        Err(error) => return Err(failed(error)),
+    };
+    let mut entries = listing
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect::<std::io::Result<Vec<_>>>()
+        .map_err(failed)?;
+    entries.sort();
+    Ok(entries)
+}
+
+/// Below a file Unix says "not a directory", and Windows says "not found".
+fn is_missing(error: &std::io::Error) -> bool {
+    matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
+}
+
+/// The folders to read a harness's sessions from: its usual one and the `others`,
+/// as far as they exist. A folder that lies in another, or is the same one under
+/// another name, is left out, so that each file is found once. When none exists,
+/// the usual one is returned for the caller to report.
+pub(crate) fn session_folders(usual: &Path, others: Vec<PathBuf>) -> Vec<PathBuf> {
+    if others.is_empty() {
+        return vec![usual.to_path_buf()];
+    }
+    // Each folder with its real path.
+    let mut found: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for folder in std::iter::once(usual.to_path_buf()).chain(others) {
+        // A folder that can't be inspected is kept, so that reading it fails
+        // visibly.
+        if read_io::metadata(&folder).is_err_and(|error| is_missing(&error)) {
+            continue;
+        }
+        let real = std::fs::canonicalize(&folder).unwrap_or_else(|_| folder.clone());
+        if found.iter().any(|(outer, _)| real.starts_with(outer)) {
+            continue;
+        }
+        found.retain(|(inner, _)| !inner.starts_with(&real));
+        found.push((real, folder));
+    }
+    if found.is_empty() {
+        return vec![usual.to_path_buf()];
+    }
+    found.into_iter().map(|(_, folder)| folder).collect()
 }
 
 // Kimi: https://github.com/MoonshotAI/kimi-cli/blob/main/src/kimi_cli/share.py#L7-L14
@@ -205,7 +388,6 @@ impl EnvSource for TestEnv {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::Path;
 
     fn absolute_root() -> PathBuf {
         if cfg!(windows) {
@@ -369,6 +551,113 @@ mod tests {
             .set("PI_CODING_AGENT_SESSION_DIR", root.as_os_str())
             .set("PI_CODING_AGENT_DIR", "relative-agent");
         assert_eq!(pi(&env).unwrap(), root);
+    }
+
+    #[test]
+    fn pi_session_dir_is_read_as_pi_reads_it() {
+        let home = absolute_root();
+        let absolute = home.join("moved");
+        let named =
+            |value: &serde_json::Value| serde_json::json!({ "sessionDir": value }).to_string();
+        let read = |settings: &str| session_dir_in(settings, Some(&home));
+        for (value, expected) in [
+            (serde_json::json!(absolute), Some(absolute.clone())),
+            (
+                serde_json::json!("~/pi/sessions"),
+                Some(home.join("pi/sessions")),
+            ),
+            (serde_json::json!("~"), Some(home.clone())),
+            (serde_json::json!(""), None),
+            (serde_json::json!(null), None),
+        ] {
+            assert_eq!(read(&named(&value)), Ok(expected), "{value}");
+        }
+        let marked = format!("\u{feff}{}", named(&serde_json::json!(absolute)));
+        assert_eq!(read(&marked), Ok(Some(absolute)));
+        for settings in ["", "{}", "[]", "{not json"] {
+            assert_eq!(read(settings), Ok(None), "{settings}");
+        }
+        for relative in ["sessions", "./sessions", "~other/sessions", "file:///moved"] {
+            let error = read(&named(&serde_json::json!(relative))).unwrap_err();
+            assert_eq!(error, format!("must be absolute, got {relative}"));
+        }
+        assert!(session_dir_in(&named(&serde_json::json!("~/pi")), None).is_err());
+    }
+
+    #[test]
+    fn pi_settings_count_only_without_a_session_variable() {
+        let home = absolute_root();
+        let env = || TestEnv::default().set("HOME", home.as_os_str());
+        assert_eq!(
+            pi_settings(&env()).unwrap().file,
+            join(&home, &[".pi", "agent", "settings.json"])
+        );
+        let agent = home.join("other-agent");
+        let moved = env().set("PI_CODING_AGENT_DIR", agent.as_os_str());
+        assert_eq!(
+            pi_settings(&moved).unwrap().file,
+            agent.join("settings.json")
+        );
+        for value in [home.join("sessions"), PathBuf::from("relative")] {
+            let env = env().set(PI_SESSION_VARIABLE, value.as_os_str());
+            assert!(pi_settings(&env).is_none());
+        }
+    }
+
+    #[test]
+    fn drive_paths_of_unix_shells_become_windows_paths() {
+        for (shell, windows) in [
+            ("/c/Users/me/pi", Some(r"C:\Users\me\pi")),
+            ("/mnt/d/pi", Some(r"D:\pi")),
+            ("/cygdrive/e", Some(r"E:\")),
+            ("/home/me", None),
+            ("/mnt/data/pi", None),
+            ("//server/share", None),
+            (r"/c\pi", None),
+            ("C:/pi", None),
+        ] {
+            assert_eq!(windows_shell_path(shell).as_deref(), windows, "{shell}");
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn omp_relative_xdg_refuses_instead_of_falling_back() {
+        let env = TestEnv::default()
+            .set("HOME", absolute_root().as_os_str())
+            .set("XDG_DATA_HOME", "relative-data");
+        let error = omp_folders(&env).err().unwrap().to_string();
+        assert!(error.contains("XDG_DATA_HOME"), "{error}");
+    }
+
+    #[test]
+    fn session_folders_leave_out_missing_nested_and_repeated_ones() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let at = |name: &str| temp.path().join(name);
+        let (usual, inner, outer) = (
+            at("agent/sessions"),
+            at("agent/sessions/inner"),
+            at("agent"),
+        );
+        let other = at("other");
+        for folder in [&inner, &other] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        std::fs::write(at("file"), "").unwrap();
+        let missing = [at("missing"), at("file/agent/sessions")];
+        let folders = |others: &[&PathBuf]| {
+            let others = others.iter().copied().chain(&missing).cloned();
+            session_folders(&usual, others.collect())
+        };
+        assert_eq!(folders(&[]), [usual.clone()]);
+        assert_eq!(folders(&[&inner, &usual]), [usual.clone()]);
+        assert_eq!(folders(&[&outer]), [outer.clone()]);
+        assert_eq!(folders(&[&other, &other]), [usual.clone(), other.clone()]);
+        assert_eq!(session_folders(&missing[0], vec![other.clone()]), [other]);
+        assert_eq!(
+            session_folders(&missing[0], vec![missing[1].clone()]),
+            [missing[0].clone()]
+        );
     }
 
     #[test]

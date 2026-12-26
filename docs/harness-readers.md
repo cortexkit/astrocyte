@@ -474,11 +474,11 @@ The `thalamus-payer` source records row-less calls as producer `thalamus-harness
 | `opencode` | OpenCode | `OPENCODE_DB`, else `<XDG data home>/opencode/opencode.db`, tables `message` and `session_message` |
 | `opencode-thalamus` | OpenCode sessions declared by thalamus-harness | `<path>/opencode.db` for each declared folder, both OpenCode layouts |
 | `thalamus-payer` | THALAMUS payer facts and calls absent from transcripts | `<data home>/cortexkit/thalamus-harness/payer/payer.db` |
-| `pi` | Pi | `PI_CODING_AGENT_SESSION_DIR`, else `<PI_CODING_AGENT_DIR or ~/.pi/agent>/sessions/**/*.jsonl` |
+| `pi` | Pi | `PI_CODING_AGENT_SESSION_DIR`, else `sessions` in the agent folder (`PI_CODING_AGENT_DIR` or `~/.pi/agent`) and the `sessionDir` of its `settings.json`, `**/*.jsonl` |
 | `pi-thalamus` | Pi sessions declared by thalamus-harness | Every `*.jsonl` under each declared private Pi session folder |
 | `gemini` | Gemini CLI | `<GEMINI_CLI_HOME or ~>/.gemini/tmp/`, `session-*.json(l)`, files in `chats/`, and subagents' files in `chats/<session>/` |
 | `goose` | Goose | `GOOSE_PATH_ROOT/data/`, else the platform data directory, `sessions/sessions.db`, tables `usage_ledger` and `sessions` |
-| `omp` | Oh My Pi | `~/.omp/agent/sessions/**/*.jsonl` |
+| `omp` | Oh My Pi | `sessions/**/*.jsonl` in `~/.omp/agent`, each `~/.omp/profiles/*/agent` and, on macOS and Linux, `$XDG_DATA_HOME/omp` and each `$XDG_DATA_HOME/omp/profiles/*` |
 | `kimi` | Kimi CLI | `<KIMI_SHARE_DIR or ~/.kimi>/sessions/<group>/<session>/wire.jsonl` |
 | `broca` | broca | `<data home>/cortexkit/broca/run-index.db`, table `export_facts` |
 
@@ -496,8 +496,23 @@ Each source resolves its store path by these rules, implemented in
   `opencode_relative_xdg_refuses_instead_of_falling_back`.
 - Goose's platform data directory is `<XDG data home>/goose` on Unix and
   `%APPDATA%\Block\goose\data` on Windows (test: `goose_windows_default`).
-- Oh My Pi has no override. It does not read `PI_CODING_AGENT_DIR`, which
-  belongs to Pi, so the two sources never read one tree.
+- Pi's `sessionDir` counts only when `PI_CODING_AGENT_SESSION_DIR` isn't set. It is
+  looked up again on every full drain. `~` is expanded, and on Windows so are the
+  drive paths of Unix shells, as Pi does. A relative folder or a `file:` address
+  is refused like a relative variable. The usual folder is still read beside it,
+  because it keeps the older sessions. Pi's settings inside a project can also name
+  a `sessionDir`; they are not read, so such sessions aren't counted. Neither are
+  sessions of a single start with `--session-dir`.
+- Oh My Pi keeps the sessions of a profile (`OMP_PROFILE`) in that profile's
+  folder, and on macOS and Linux moves to `$XDG_DATA_HOME/omp` when that folder
+  exists. All these folders are read. Two overrides are not followed:
+  `PI_CODING_AGENT_DIR`, which belongs to Pi, so that the two sources never read
+  one tree, and `PI_CONFIG_DIR`, which renames `.omp`.
+- A folder that lies in another one of the same source, or is a link to it, is read
+  once. A session copied from one folder to another is counted once, because its
+  calls keep their identity. Tests:
+  `pi_sessions_are_read_from_the_folder_in_the_settings_too`,
+  `omp_profiles_and_the_xdg_folder_are_read_and_a_shared_session_counts_once`.
 - The OpenCode session folders come from
   `<data home>/cortexkit/thalamus-harness/opencode-sessions/roots.json`. The
   folders may be inside `opencode-sessions/` or at the sibling
