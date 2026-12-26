@@ -2120,10 +2120,13 @@ zero:
   [status](#status-events-and-watch) for holds that expire with an unknown cost.
 - `max_cost_nanos` or `media` beside a missing estimate, and a `null`
   estimate, are refused `malformed` with the member in `detail.field`.
-- Asking again with the same `request_id` returns the same hold or open card. Once
-  a hold or an active card exists, adding an estimate is refused `malformed` with
-  `detail.field` `est_cost_nanos`, also after a restart. After a `refuse` or an
-  `allow` without a hold, the request is checked fresh.
+- After `budget.release`, if no usage was recorded for the hold, asking again with
+  the same `request_id` is checked fresh, with the sign-in and estimate it names
+  then. An `allow` places a new hold with a new `hold_id`.
+- Otherwise, asking again with the same `request_id` returns the same hold or open
+  card. Once a hold or an active card exists, adding an estimate is refused
+  `malformed` with `detail.field` `est_cost_nanos`, also after a restart. After a
+  `refuse` or an `allow` without a hold, the request is checked fresh.
 - A repeat of a granted extension returns the existing hold with its current
   expiry and adds nothing. An extension that first carried an estimate can't
   drop it on a repeat of a grant or an active card. The refusal is `malformed`

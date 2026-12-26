@@ -42,6 +42,12 @@ fn decode<T: DeserializeOwned>(
 
 /// Save one hold and its grants in the caller's write transaction.
 pub fn save_hold(tx: &Transaction<'_>, hold: &Hold) -> rusqlite::Result<()> {
+    // An earlier hold of this request was given back unspent. Its grants go with
+    // it, so that a restart doesn't add them to this one's.
+    tx.execute(
+        "DELETE FROM budget_hold WHERE request_id=?1 AND hold_id<>?2",
+        params![hold.request_id, hold.hold_id],
+    )?;
     tx.execute(
         "INSERT INTO budget_hold(request_id,hold_id,agent_id,project_id,credential_id,
               placed_at_ms,last_granted_at_ms,released_at_ms,allowance_epoch) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)

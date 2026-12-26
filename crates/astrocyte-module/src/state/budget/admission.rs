@@ -123,6 +123,12 @@ impl SharedState {
         {
             return Err(malformed("hold_id"));
         }
+        // A spender that gave its hold back without spending asks again when its
+        // plan changed, perhaps for another sign-in. The old hold reserves nothing
+        // more, so returning it would let the request pass unchecked.
+        if request.hold_id.is_none() && !published.matched.contains_key(&request.request_id) {
+            published.ledger.holds.forget_released(&request.request_id);
+        }
         if let Some(hold) = published.ledger.holds.by_increment(&request.request_id) {
             let estimate = hold.original_estimate(&request.request_id);
             if request.hold_id.is_some() || hold.request_id() != request.request_id {

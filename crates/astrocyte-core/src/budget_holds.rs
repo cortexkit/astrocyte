@@ -328,6 +328,15 @@ impl HoldIndex {
         self.by_request(self.by_increment.get(request_id)?)
     }
 
+    /// Forget a placement that its spender gave back unspent, so that the same
+    /// request can be judged and placed again. The saved hold goes when the next
+    /// one is saved under this request.
+    pub fn forget_released(&mut self, request_id: &str) {
+        if self.by_request(request_id).is_some_and(Hold::is_released) {
+            self.remove(request_id);
+        }
+    }
+
     pub fn place(
         &mut self,
         hold_id: String,

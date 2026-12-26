@@ -418,6 +418,74 @@ fn budget_verdict_release_keeps_only_the_unsettled_reservation_until_grace_ends(
     hold(&verdict(&state, params, release_at + 120_000));
 }
 
+/// Routing gives a hold back when the chosen sign-in changes before the run starts,
+/// and asks again under the same request.
+#[test]
+fn budget_verdict_judges_a_request_afresh_after_its_hold_was_given_back() {
+    let state = test_state();
+    limits(
+        &state,
+        json!({"sign_in": {"full": {"day_usd": 1}}, "overall": {"day_usd": 10}}),
+    );
+    state.reconcile_budget_at(NOW, zone("UTC"));
+    let ask = |sign_in: &str, dollars| {
+        let mut params = request("run", dollars);
+        params["credential_id"] = json!(sign_in);
+        verdict(&state, params, NOW)
+    };
+    let release = |id: &str| {
+        dispatch_with_clock(&state, "budget.release", json!({"hold_id": id}), || NOW).unwrap()
+    };
+    let first = ask("free", 7);
+    let first = hold(&first);
+    assert_eq!(release(first), json!({"released": true}));
+
+    let refused = ask("full", 7);
+    assert_eq!(refused["decision"], "refuse", "{refused}");
+    assert_eq!(refused["limit"]["id"], "full");
+    let second = ask("other", 6);
+    let second = hold(&second);
+    assert_ne!(second, first);
+    // A late repeat of the first release doesn't take the new hold away.
+    assert_eq!(release(first), json!({"released": false}));
+
+    let held = |holds: &astrocyte_core::budget_holds::HoldIndex| {
+        let hold = holds.by_request("run").unwrap();
+        assert_eq!(hold.hold_id(), second);
+        assert!(!hold.is_released());
+        assert_eq!(hold.sign_ins(), std::collections::BTreeSet::from(["other"]));
+        assert_eq!(hold.reservation(Default::default()), Ok(6 * 1_000_000_000));
+    };
+    state.with_budget_ledger(|ledger, _, _| held(&ledger.holds));
+    while state.flush_budget_mirror().unwrap() {}
+    state
+        .with_conn(|conn| {
+            held(&astrocyte_core::budget_holds::store::load_holds(conn).unwrap());
+            Ok(())
+        })
+        .unwrap();
+}
+
+/// Once a call was linked to the hold, its spender did spend, and a repeat only
+/// asks for the same hold again.
+#[test]
+fn budget_verdict_returns_a_released_hold_that_was_spent_on() {
+    let state = test_state();
+    limits(&state, json!({"overall": {"day_usd": 10}}));
+    state.reconcile_budget_at(NOW, zone("UTC"));
+    let placed = verdict(&state, request("run", 7), NOW);
+    let event = dispatch(&state, OP_EVENT_INGEST, json!({
+        "producer":"fixture", "producer_ref":"call", "budget_request_id":"run",
+        "occurred_at_ms":NOW, "charge_basis":"metered_api",
+        "measurements":[{"role":"input","unit":"token","kind":"billed","source":"fixture","quantity_units":1,"quantity_exponent":0}]
+    })).unwrap();
+    price_amount(&state, event["event_id"].as_str().unwrap(), 3_000_000_000);
+    state.reconcile_budget_at(NOW + 1, zone("UTC"));
+    assert!(state.budget_release(hold(&placed), NOW + 2));
+    let repeated = verdict(&state, request("run", 7), NOW + 3);
+    assert_eq!(hold(&repeated), hold(&placed));
+}
+
 #[test]
 fn budget_verdict_overflow_or_out_of_wire_range_names_the_first_set_limit() {
     use cortexkit_role_budget::MAX_NANOS;
