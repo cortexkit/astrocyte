@@ -604,8 +604,8 @@ INSERT INTO payer_meta VALUES('schema_version','1'),('incarnation','idle-fixture
         );
         assert_eq!(
             counts.metadata_calls,
-            hot_files + 2,
-            "each hot file and the payer database/WAL are statted once: {counts:?}"
+            hot_files + 3,
+            "each hot file, BROCA's store and the payer database/WAL are statted once: {counts:?}"
         );
     }
     assert_eq!(runtime(&state), health);
@@ -801,13 +801,8 @@ fn hot_files_expire_but_growth_keeps_them_hot_and_new_files_wait_for_full_tick()
         .unwrap();
     run_fast_lane(&state, &corpus.producers, &corpus.files, at, &corpus.stop);
     read_io::reset_counts();
-    run_fast_lane(
-        &state,
-        &corpus.producers,
-        &corpus.files,
-        at + 300_001,
-        &corpus.stop,
-    );
+    // Without BROCA, whose store is statted on every pass where its connection is kept.
+    run_fast_lane(&state, &[], &corpus.files, at + 300_001, &corpus.stop);
     assert_eq!(
         read_io::counts().metadata_calls,
         0,
@@ -823,13 +818,7 @@ fn hot_files_expire_but_growth_keeps_them_hot_and_new_files_wait_for_full_tick()
         &corpus.stop,
     );
     read_io::reset_counts();
-    run_fast_lane(
-        &state,
-        &corpus.producers,
-        &corpus.files,
-        at + 4000,
-        &corpus.stop,
-    );
+    run_fast_lane(&state, &[], &corpus.files, at + 4000, &corpus.stop);
     assert_eq!(read_io::counts().metadata_calls, 1);
     assert_eq!(rows(&state, "usage_event").len(), 3);
     corpus.append_pi(3);

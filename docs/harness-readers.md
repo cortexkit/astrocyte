@@ -1030,11 +1030,14 @@ Rules that affect what is recorded:
   below the cursor. A store of the same instance that ends before the cursor, or
   has a lower epoch, is therefore read again from its first fact, with one warning
   in the log. A fact keeps its ID, so facts read before are recorded only once. This works
-  only if the reader sees the copy before it has grown past the cursor, which is
-  not so if Spending Tracker was stopped meanwhile. A position can then name
-  another fact than before. An unreadable fact at a position that is already
+  only if the reader sees the copy before it has grown past the cursor. The quick
+  read every few seconds looks for a replaced file too. A copy that grows past the
+  cursor between two reads, for example while Spending Tracker is stopped, isn't
+  noticed: the facts it added up to the cursor are never read, and the log doesn't
+  say so. A position can name another fact than before. An unreadable fact at a position that is already
   taken in `set_aside_record` gets a row under its position and fact ID. Tests:
   `a_restored_older_copy_of_the_same_store_is_read_from_its_first_fact`,
+  `a_quick_read_sees_an_older_copy_before_it_grows_past_the_cursor`,
   `an_unreadable_fact_at_a_position_used_before_is_not_lost`,
   `a_position_that_names_another_fact_after_a_restore_records_it_once`.
 

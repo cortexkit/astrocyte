@@ -5,8 +5,19 @@ use std::fs::{File, Metadata};
 /// Device and inode on Unix, or volume serial and file index on Windows.
 #[cfg(unix)]
 pub fn file_identity(_file: &File, metadata: &Metadata) -> Option<(u64, u64)> {
+    metadata_identity(metadata)
+}
+
+/// The same identity without the opened file, where metadata alone states it.
+#[cfg(unix)]
+pub fn metadata_identity(metadata: &Metadata) -> Option<(u64, u64)> {
     use std::os::unix::fs::MetadataExt;
     Some((metadata.dev(), metadata.ino()))
+}
+
+#[cfg(not(unix))]
+pub fn metadata_identity(_metadata: &Metadata) -> Option<(u64, u64)> {
+    None
 }
 
 #[cfg(windows)]

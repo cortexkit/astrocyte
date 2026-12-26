@@ -29,7 +29,7 @@ use std::sync::{Arc, Mutex};
 use astrocyte_core::broca::{Attempt, CallKind, MarkedSegment, ScopeStamp};
 use astrocyte_core::ingest::EventRecordRequest;
 use astrocyte_readers::{
-    file_identity::{file_identity, same_identity},
+    file_identity::{file_identity, metadata_identity, same_identity},
     read_io,
 };
 use rusqlite::types::ValueRef;
@@ -88,7 +88,16 @@ struct BrocaCache {
     /// The last page ended below BROCA's newest fact.
     behind: bool,
     connection: Option<Connection>,
-    signature: Option<(Option<(u64, u64)>, u64)>,
+    signature: Option<Signature>,
+}
+
+/// The store file's identity and length.
+type Signature = (Option<(u64, u64)>, u64);
+
+/// Whether a connection to the file with the signature `kept` no longer reads the
+/// one that is there `now`.
+fn is_replaced(kept: Signature, now: Signature) -> bool {
+    !same_identity(now.0, kept.0) || now.1 < kept.1
 }
 
 impl BrocaSource {
@@ -167,12 +176,27 @@ impl BrocaSource {
                 PullError::Unavailable(error.to_string())
             })?;
             let signature = (file_identity(&file, &metadata), metadata.len());
-            if cache.signature.is_some_and(|previous| {
-                !same_identity(signature.0, previous.0) || signature.1 < previous.1
-            }) {
+            if cache
+                .signature
+                .is_some_and(|kept| is_replaced(kept, signature))
+            {
                 cache.connection = None;
             }
             cache.signature = Some(signature);
+        } else if cache.connection.is_some() {
+            // Only a full read opens the file to inspect it. If the path can't be
+            // inspected here, opening the store again states why.
+            let now = read_io::metadata(path)
+                .ok()
+                .map(|metadata| (metadata_identity(&metadata), metadata.len()));
+            let same = cache
+                .signature
+                .zip(now)
+                .is_some_and(|(kept, now)| !is_replaced(kept, now));
+            if !same {
+                cache.connection = None;
+                cache.signature = now;
+            }
         }
         if self.stop.load(Ordering::Relaxed) {
             cache.connection = None;
@@ -273,8 +297,10 @@ fn decode_lineage(lineage: &str) -> Option<(&str, i64)> {
 /// older copy put back. It numbers its next facts below the cursor, so they would
 /// never be read, and is therefore read again from its first fact.
 ///
-/// Such a copy can only be told apart until it has grown past the cursor. The
-/// reader looks every few seconds, but not while Spending Tracker is stopped.
+/// Such a copy can only be told apart until it has grown past the cursor. Every
+/// read looks for it, also the quick one every few seconds. If the copy grows past
+/// the cursor between two reads, for example while Spending Tracker is stopped, the
+/// facts that it numbered up to the cursor since are never read.
 pub(crate) fn is_behind(newest: &SourceCursor, cursor: &SourceCursor) -> bool {
     let (Some((instance, epoch)), Some((read_instance, read_epoch))) = (
         decode_lineage(&newest.lineage),
@@ -1066,6 +1092,49 @@ pub(crate) mod tests {
         for table in ["rejected_delivery", "quarantine_evidence", "redelivery_log"] {
             assert_eq!(count(&state, table), 0, "{table}");
         }
+    }
+
+    /// The quick read looks for a replaced file as well. Until the next full read
+    /// the copy could grow past the cursor, and its facts below would be lost.
+    #[test]
+    fn a_quick_read_sees_an_older_copy_before_it_grows_past_the_cursor() {
+        use crate::refresher::{drain_once_in_lane, harness_drain::DrainMode};
+        let directory = TempDir::new().unwrap();
+        let path = directory.path().join("run-index.db");
+        create_store(&path, "instance-a", 1);
+        for (seq, fact) in [(1, "f1"), (2, "f2"), (3, "f3")] {
+            add_fact(&path, seq, fact);
+        }
+        let state = test_state();
+        let reader = source(&path);
+        drain_once(&state, &reader, BROCA_SOURCE_KEY, PAGE_LIMIT, 100).unwrap();
+
+        std::fs::remove_file(&path).unwrap();
+        create_store(&path, "instance-a", 1);
+        add_fact(&path, 1, "f1");
+        add_fact(&path, 2, "g2");
+        let quick = |at| {
+            drain_once_in_lane(
+                &state,
+                &reader,
+                BROCA_SOURCE_KEY,
+                PAGE_LIMIT,
+                at,
+                DrainMode::Fast,
+            )
+            .unwrap()
+        };
+        assert_eq!(quick(102).consumed_ordinal, Some(2));
+
+        for (seq, fact) in [(3, "g3"), (4, "g4")] {
+            add_fact(&path, seq, fact);
+        }
+        assert_eq!(quick(104).events_recorded, 2);
+        let recorded: Vec<String> = stored_events(&state)
+            .into_iter()
+            .map(|event| event.0)
+            .collect();
+        assert_eq!(recorded, ["f1", "f2", "f3", "g2", "g3", "g4"]);
     }
 
     /// In a copy put back, a position can name another fact than the one set
