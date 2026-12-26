@@ -12,6 +12,8 @@ const FIRST: &str = "00000000000000000000000000000001";
 const SECOND: &str = "00000000000000000000000000000002";
 const NOW: i64 = 1_767_355_200_000;
 const DOLLAR: u64 = 1_000_000_000;
+/// A broker user who can write records but not read one back.
+const CANNOT_READ: &str = "cannot-read";
 
 fn state(id: &str) -> SharedState {
     let state = test_state();
@@ -88,7 +90,7 @@ fn server_config() -> String {
             json!(grant.subscribe)
         )
     };
-    format!("jetstream {{ domain: hub }}\nmappings {{ \"{HUB_API_PREFIX}.$KV.{SPEND_TOTALS_BUCKET}.>\": \"$KV.{SPEND_TOTALS_BUCKET}.>\" }}\nauthorization {{ users: [{{user: admin, password: fixture}}, {}, {}] }}",
+    format!("jetstream {{ domain: hub }}\nmappings {{ \"{HUB_API_PREFIX}.$KV.{SPEND_TOTALS_BUCKET}.>\": \"$KV.{SPEND_TOTALS_BUCKET}.>\" }}\nauthorization {{ users: [{{user: admin, password: fixture}}, {{user: {CANNOT_READ:?}, password: fixture, permissions: {{publish: {{deny: [\"{HUB_API_PREFIX}.DIRECT.GET.>\", \"$JS.API.DIRECT.GET.>\"]}}}}}}, {}, {}] }}",
         user(FIRST), user(SECOND))
 }
 
@@ -273,6 +275,98 @@ async fn budget_fleet_real_nats_counts_both_computers_and_observes_publish_spaci
         status(&a, stale_at)["overall"]["day"]["by_computer"][SECOND]["held_nanos"],
         4 * DOLLAR
     );
+}
+
+async fn publish_at(writer: &mut Publisher, state: &SharedState, bucket: &kv::Store, now: i64) {
+    // Its own time, so that neither the spacing nor an idle publisher's minute
+    // holds the record back.
+    let time = Instant::now();
+    writer.last_attempt = None;
+    writer
+        .publish(state, bucket, async { None }, || now, || time)
+        .await
+        .unwrap();
+}
+
+/// The first computer's clock ran half an hour ahead and is set right, after
+/// which it spends its limit. The other one must count that at once, also when
+/// Spending Tracker was started again in between.
+#[tokio::test]
+async fn budget_fleet_counts_what_a_computer_spends_after_its_clock_was_set_back() {
+    let Some(server) = NatsServer::start_with_config(&server_config()) else {
+        return;
+    };
+    let all = provision_bucket(&server).await;
+    let first = nats(&server, FIRST).await;
+    let bucket = first.get_key_value(SPEND_TOTALS_BUCKET).await.unwrap();
+    let ahead = NOW + 30 * 60_000;
+    let corrected = NOW + 60_000;
+    for restarted in [false, true] {
+        let a = state(FIRST);
+        let b = state(SECOND);
+        let mut reader = Reader::new(MachineId::parse(SECOND).unwrap());
+        let mut deliver = |value: &[u8]| {
+            let item = BucketItem::Put {
+                key: FIRST.into(),
+                revision: 1,
+                value: value.to_vec().into(),
+            };
+            reader.delivery(&b, item, corrected);
+            status(&b, corrected)["overall"]["day"]["by_computer"][FIRST]["held_nanos"].clone()
+        };
+
+        let mut writer = Publisher::default();
+        publish_at(&mut writer, &a, &bucket, ahead).await;
+        let before = all.get(FIRST).await.unwrap().unwrap();
+        assert!(Record::decode(&before).unwrap().written_at_ms >= ahead);
+        deliver(&before);
+
+        if restarted {
+            writer = Publisher::default();
+        }
+        assert!(verdict(&a, "spend-it-all", 10, corrected)["hold_id"].is_string());
+        publish_at(&mut writer, &a, &bucket, corrected).await;
+        let after = all.get(FIRST).await.unwrap().unwrap();
+        assert_eq!(
+            Record::decode(&after).unwrap().written_at_ms,
+            Record::decode(&before).unwrap().written_at_ms + 1,
+            "restarted: {restarted}"
+        );
+        assert_eq!(deliver(&after), json!(10 * DOLLAR));
+        // The old record comes again and changes nothing.
+        assert_eq!(deliver(&before), json!(10 * DOLLAR));
+        let reply = verdict(&b, "over", 1, corrected);
+        assert_eq!(reply["decision"], "refuse", "restarted: {restarted}");
+        assert_eq!(reply["limit"]["spent_nanos"], 10 * DOLLAR);
+    }
+}
+
+/// Without its own last record the publisher can't know which time is late
+/// enough, so it writes nothing and looks again the next time.
+#[tokio::test]
+async fn budget_fleet_publishes_nothing_until_its_own_record_was_read() {
+    let Some(server) = NatsServer::start_with_config(&server_config()) else {
+        return;
+    };
+    let all = provision_bucket(&server).await;
+    let blind = nats(&server, CANNOT_READ).await;
+    let first = nats(&server, FIRST).await;
+    let bucket = blind.get_key_value(SPEND_TOTALS_BUCKET).await.unwrap();
+    let state = state(FIRST);
+    let mut writer = Publisher::default();
+    let time = Instant::now();
+    assert_eq!(
+        writer
+            .publish(&state, &bucket, async { None }, || NOW, || time)
+            .await,
+        Err(())
+    );
+    assert!(all.get(FIRST).await.unwrap().is_none());
+
+    let bucket = first.get_key_value(SPEND_TOTALS_BUCKET).await.unwrap();
+    publish_at(&mut writer, &state, &bucket, NOW).await;
+    let written = all.get(FIRST).await.unwrap().unwrap();
+    assert_eq!(Record::decode(&written).unwrap().written_at_ms, NOW);
 }
 
 #[test]

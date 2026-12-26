@@ -2029,7 +2029,10 @@ earlier IDs with `computer` and `until_ms`. A reader leaves another computer's
 record out of totals, computer lists and missing-allowance checks when its local
 ledger or a record from a different computer names that ID and `until_ms` is
 at least the record's `written_at_ms`. If the old computer publishes a record
-with a later timestamp, it counts again. Records with no earlier IDs omit
+with a later timestamp, it counts again. A computer's records never go back in
+time: when its clock was set back, each new record is dated one millisecond after
+the last one until the clock has caught up. Readers ignore a record older than
+the one they hold. Records with no earlier IDs omit
 `replaces`, and a reader skips malformed entries without dropping the record.
 The computers can run different versions, so a Tracker ignores members and scope
 kinds that it doesn't know in another computer's totals record or

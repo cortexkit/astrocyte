@@ -69,6 +69,7 @@ impl SharedState {
                     }
                     // A replacement may need a fresh seed even if nothing changed locally.
                     writer.last_record = None;
+                    writer.own_record_read = false;
                     let sync = async {
                         if let Ok(js) = hub.jetstream() {
                             tokio::join!(
@@ -146,10 +147,24 @@ async fn account_name_within(
         .map(str::to_owned)
 }
 
+/// The `written_at_ms` of a published record. It reads only that member, so that
+/// a record which this version can't read, such as a newer one's, still counts.
+fn published_time(record: &[u8]) -> Option<i64> {
+    serde_json::from_slice::<serde_json::Value>(record)
+        .ok()?
+        .get("written_at_ms")?
+        .as_i64()
+}
+
 #[derive(Default)]
 struct Publisher {
     last_attempt: Option<Instant>,
     last_record: Option<(Instant, Record)>,
+    /// The latest `written_at_ms` that another computer can hold from this one.
+    last_written_ms: Option<i64>,
+    /// Whether this computer's own record was read from the hub since the
+    /// connection was made. `Reader` skips it.
+    own_record_read: bool,
     last_name_read: Option<(Instant, Option<String>)>,
 }
 
@@ -217,6 +232,24 @@ impl Publisher {
         {
             return Ok(());
         }
+        if !self.own_record_read {
+            // An earlier run of this program may have published under a clock
+            // that was ahead.
+            let stored = timeout(IO_TIMEOUT, bucket.get(record.computer.as_str()))
+                .await
+                .map_err(|_| ())?
+                .map_err(|_| ())?;
+            self.last_written_ms = self
+                .last_written_ms
+                .max(stored.and_then(|bytes| published_time(&bytes)));
+            self.own_record_read = true;
+        }
+        // Other computers ignore a record older than the one they hold. Without
+        // this, they would miss everything spent after this computer's clock was
+        // set back, until it reached the old time again.
+        if let Some(last) = self.last_written_ms {
+            record.written_at_ms = record.written_at_ms.max(last.saturating_add(1));
+        }
         // Cache a missing name too, so changes in local spend do not trigger
         // repeated reads when Connected Devices cannot supply a name.
         if self
@@ -236,6 +269,8 @@ impl Publisher {
         };
         let at = time();
         self.last_attempt = Some(at);
+        // Set before the write, which can arrive although its answer doesn't.
+        self.last_written_ms = Some(record.written_at_ms);
         timeout(
             IO_TIMEOUT,
             bucket.put(record.computer.as_str(), bytes.into()),
