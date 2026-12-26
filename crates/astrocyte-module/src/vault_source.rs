@@ -29,6 +29,7 @@ use crate::state::SharedState;
 const BUDGET: Duration = Duration::from_secs(10);
 const DAY_MS: i64 = 86_400_000;
 const UNPRICED_RETRY_MS: i64 = 3_600_000;
+const NO_PRICES_RETRY_MS: i64 = 60_000;
 type Snapshot = Result<Listing, String>;
 
 #[derive(Debug)]
@@ -532,6 +533,9 @@ pub(crate) struct Stage {
     last_reconcile_ms: Option<i64>,
     last_mismatch_ms: Option<i64>,
     diagnostics: vault_plan::Diagnostics,
+    /// The newest call when the waiting plans of `diagnostics` were looked up, or
+    /// the last one compared with them since.
+    calls_seen: i64,
     price_available: bool,
     invalid_plan_tier_since: Vec<InvalidPlanTierSince>,
     warned_invalid_allowances: BTreeSet<String>,
@@ -552,6 +556,7 @@ impl Stage {
             last_reconcile_ms: None,
             last_mismatch_ms: None,
             diagnostics: vault_plan::Diagnostics::default(),
+            calls_seen: 0,
             price_available: false,
             invalid_plan_tier_since: Vec::new(),
             warned_invalid_allowances: BTreeSet::new(),
@@ -757,15 +762,19 @@ impl Stage {
     ) -> Result<bool, String> {
         let interval = if self.diagnostics.unpriced_plans.is_empty() {
             DAY_MS
-        } else {
+        } else if self.price_available {
             UNPRICED_RETRY_MS
+        } else {
+            // The catalog didn't answer. It may just not be ready yet.
+            NO_PRICES_RETRY_MS
         };
         let reconcile = changes.history
             || changes.presence
             || changes.seed_confirmed
             || self
                 .last_reconcile_ms
-                .is_none_or(|at| now.saturating_sub(at) >= interval);
+                .is_none_or(|at| now.saturating_sub(at) >= interval)
+            || self.first_call_arrived(state)?;
         let mismatches = changes.history
             || self
                 .last_mismatch_ms
@@ -776,16 +785,35 @@ impl Stage {
         let plans = state.with_conn(|conn| {
             vault_plan::at(conn, now.saturating_add(1)).map_err(|error| error.to_string())
         })?;
+        // `changes` is gone after this call. If the work fails, a missing time
+        // makes the next full tick do it again.
         if mismatches {
-            self.last_mismatch_ms = Some(now);
+            self.last_mismatch_ms = None;
             self.diagnostics.chatgpt_account_mismatches = read(state, |conn| {
                 vault_plan::chatgpt_account_mismatches(conn, &plans)
             })?;
+            self.last_mismatch_ms = Some(now);
         }
         if reconcile {
+            self.last_reconcile_ms = None;
             self.reconcile(state, &plans, source, now)?;
+            self.last_reconcile_ms = Some(now);
         }
         Ok(true)
+    }
+
+    /// Whether a plan that waited for its first call has one now. Somebody who
+    /// signs in makes that call a moment later, and nothing else would bring the
+    /// plan into the ledger before the next day.
+    fn first_call_arrived(&mut self, state: &SharedState) -> Result<bool, String> {
+        let waiting = &self.diagnostics.waiting_plans;
+        if waiting.is_empty() {
+            return Ok(false);
+        }
+        let seen = &mut self.calls_seen;
+        read(state, |conn| {
+            vault_plan::first_call_arrived(conn, waiting, seen).map_err(|error| error.to_string())
+        })
     }
 
     fn reconcile(
@@ -795,7 +823,11 @@ impl Stage {
         source: Option<&dyn PlanPriceSource>,
         now: i64,
     ) -> Result<(), String> {
-        self.last_reconcile_ms = Some(now);
+        // Before the plans are looked up: a call recorded in between is then seen
+        // here or compared with the waiting plans later.
+        let newest_call = read(state, |conn| {
+            vault_plan::newest_call(conn).map_err(|error| error.to_string())
+        })?;
         // Only reconciliation asks the plan-price source (Fusiform's
         // `plan.prices`), and it does so before any writer
         // transaction starts. Plans it can't price stay listed as unpriced
@@ -840,6 +872,7 @@ impl Stage {
         };
         report.chatgpt_account_mismatches = self.diagnostics.chatgpt_account_mismatches.clone();
         self.diagnostics = report;
+        self.calls_seen = newest_call;
         Ok(())
     }
 

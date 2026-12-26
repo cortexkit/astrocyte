@@ -31,6 +31,7 @@ fn stage() -> Stage {
         last_reconcile_ms: None,
         last_mismatch_ms: None,
         diagnostics: vault_plan::Diagnostics::default(),
+        calls_seen: 0,
         price_available: false,
         invalid_plan_tier_since: Vec::new(),
         warned_invalid_allowances: BTreeSet::new(),
@@ -367,6 +368,22 @@ fn ingest(state: &SharedState, at: i64) -> String {
     })).unwrap()["event_id"].as_str().unwrap().into()
 }
 
+/// A call with one token. An empty name is left out.
+fn ingest_other(state: &SharedState, provider: &str, sign_in: &str, account: &str, at: i64) {
+    let mut call = json!({
+        "producer":"broca","producer_lineage":"lineage","producer_ref":format!("other-{at}"),
+        "provider":provider,"occurred_at_ms":at,"charge_basis":"subscription_included",
+        "measurements":[{"role":"input","unit":"token","kind":"raw","source":"usage",
+            "quantity_units":1,"quantity_exponent":0}]
+    });
+    for (member, name) in [("auth_selection", sign_in), ("account_ref", account)] {
+        if !name.is_empty() {
+            call[member] = json!(name);
+        }
+    }
+    ops::dispatch(state, ops::OP_EVENT_INGEST, call).unwrap();
+}
+
 type LedgerRow = (String, i64, Option<i64>, i64, Option<String>);
 
 fn rows(state: &SharedState) -> Vec<LedgerRow> {
@@ -499,6 +516,116 @@ fn vault_unpriced_retry_waits_an_hour_then_applies_new_price() {
         2,
         "a priced key returns to the daily backstop"
     );
+}
+
+/// Somebody signs in and makes the first call a moment later. The plan must not
+/// wait for the next daily look.
+#[test]
+fn vault_plan_opens_with_its_first_call_after_the_sign_in() {
+    let state = test_state();
+    let source = CountingPrices {
+        calls: 0.into(),
+        priced: AtomicBool::new(true),
+    };
+    let mut stage = stage();
+    stage.apply(&state, vec![snapshot("pro_200", 100)], Some(&source), 101);
+    ingest_other(&state, "anthropic", "oauth:login", "acct", 150);
+    ingest_other(&state, "openai", "oauth:other", "other", 160);
+    for now in [30_101, 60_101] {
+        stage.tick(&state, Some(&source), now);
+        assert!(rows(&state).is_empty(), "no call has named the plan yet");
+        assert_eq!(source.calls.load(Ordering::Relaxed), 1);
+    }
+
+    let id = ingest(&state, 200);
+    refresher::run_pricing_pass(&state, 500, &AtomicBool::new(false)).unwrap();
+    assert_eq!(head(&state, &id).0, "unpriced");
+    stage.tick(&state, Some(&source), 90_101);
+    assert_eq!(
+        rows(&state),
+        vec![(
+            "openai/pro_200".into(),
+            200,
+            None,
+            20_000,
+            Some("vault".into())
+        )]
+    );
+    refresher::run_pricing_pass(&state, 500, &AtomicBool::new(false)).unwrap();
+    assert_eq!(head(&state, &id).0, "covered");
+
+    ingest(&state, 300);
+    stage.tick(&state, Some(&source), 120_101);
+    assert_eq!(
+        source.calls.load(Ordering::Relaxed),
+        2,
+        "an open plan waits for nothing"
+    );
+}
+
+/// A call names either the sign-in or the account of the plan, and it can name an
+/// account that the sign-in had before.
+#[test]
+fn vault_plan_opens_for_a_call_that_names_only_one_of_its_names() {
+    for (sign_in, account) in [("oauth:login", "elsewhere"), ("", "acct"), ("", "earlier")] {
+        let state = test_state();
+        let prices = Prices(vec![("pro_200", 20_000)]);
+        let mut stage = stage();
+        let mut earlier = listing(&["openai"], Some("pro_200"), Some(50));
+        earlier["result"]["credentials"][0]["account_id"] = json!("earlier");
+        let earlier = decode_listing(earlier, 51);
+        stage.apply(&state, vec![earlier], Some(&prices), 51);
+        stage.apply(&state, vec![snapshot("pro_200", 100)], Some(&prices), 101);
+        ingest_other(&state, "openai", sign_in, account, 200);
+        stage.tick(&state, Some(&prices), 30_101);
+        assert_eq!(rows(&state).len(), 1, "{sign_in:?} {account:?}");
+        assert_eq!(rows(&state)[0].1, 200);
+    }
+}
+
+/// The catalog can be a moment later than the vault at a start.
+#[test]
+fn vault_asks_again_soon_for_prices_when_the_catalog_did_not_answer() {
+    let state = test_state();
+    ingest(&state, 10);
+    let mut stage = stage();
+    stage.apply(&state, vec![snapshot("pro_200", 100)], None, 101);
+    assert_eq!(report(&state)["plan_price_status"], "unavailable");
+    let prices = Prices(vec![("pro_200", 20_000)]);
+    stage.tick(&state, Some(&prices), 30_101);
+    assert!(rows(&state).is_empty(), "at most once a minute");
+    stage.tick(&state, Some(&prices), 60_101);
+    assert_eq!(rows(&state).len(), 1);
+    assert_eq!(report(&state)["plan_price_status"], "available");
+}
+
+/// The listing that brought the change is gone when the write fails, so the next
+/// tick has to do the work without one.
+#[test]
+fn vault_plan_change_is_made_up_for_after_a_failed_write() {
+    let state = test_state();
+    ingest(&state, 10);
+    let prices = Prices(vec![("pro_200", 20_000), ("plus", 2_000)]);
+    let mut stage = stage();
+    stage.apply(&state, vec![snapshot("pro_200", 100)], Some(&prices), 101);
+    let sql = |sql: &str| {
+        state
+            .with_conn(|conn| conn.execute_batch(sql).map_err(|error| error.to_string()))
+            .unwrap();
+    };
+    sql(
+        "CREATE TRIGGER no_plan BEFORE INSERT ON credential_subscription
+         BEGIN SELECT RAISE(FAIL,'no room'); END;",
+    );
+    stage.apply(&state, vec![snapshot("plus", 200)], Some(&prices), 201);
+    assert_eq!(rows(&state).len(), 1);
+    assert_eq!(report(&state)["vault_read_status"]["status"], "unavailable");
+
+    sql("DROP TRIGGER no_plan;");
+    stage.tick(&state, Some(&prices), 30_201);
+    assert_eq!(rows(&state)[1].0, "openai/plus");
+    assert_eq!(rows(&state)[1].1, 200);
+    assert_eq!(report(&state)["vault_read_status"]["status"], "available");
 }
 
 #[test]

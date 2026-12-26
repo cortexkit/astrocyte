@@ -102,9 +102,19 @@ record subscription costs.
 
 Ledger reconciliation runs once after the first successful startup list, when
 a snapshot appends history or first confirms a credential-only seed without a
-start date, and on a scheduled retry. Unpriced keys retry at most hourly;
-otherwise the backstop is daily. Only those reconciles ask
+start date, and on a scheduled retry. Unpriced keys retry at most hourly, or
+after a minute if Fusiform didn't answer; otherwise the backstop is daily. A
+reconcile that failed runs again on the next full tick. Only those reconciles ask
 Fusiform for prices, and only ledger changes enter a writer transaction.
+
+A plan's fee starts at the first call that names its sign-in or account. Somebody
+who signs in makes that call later. While a priced plan waits for it, each full
+tick compares the calls recorded since the last one with the plan, and reconciles
+when one is the plan's. Tests: `vault_plan_opens_with_its_first_call_after_the_sign_in`,
+`vault_plan_opens_for_a_call_that_names_only_one_of_its_names`,
+`vault_asks_again_soon_for_prices_when_the_catalog_did_not_answer`,
+`vault_plan_change_is_made_up_for_after_a_failed_write`.
+
 Diagnostics are cached between reconciles. ChatGPT mismatches refresh on a
 changed snapshot or daily; their query is not part of an idle tick or an hourly price retry.
 

@@ -25,6 +25,18 @@ pub struct Diagnostics {
     pub chatgpt_account_mismatches: Vec<AccountMismatch>,
     pub vault_record_differences: Vec<RecordDifference>,
     pub reconciliation_refusals: Vec<ReconciliationRefusal>,
+    /// Plans with a price that aren't in the ledger yet, because no call has
+    /// named them.
+    pub waiting_plans: Vec<WaitingPlan>,
+}
+
+/// A plan whose fee has no start yet: it starts at the plan's first call.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct WaitingPlan {
+    provider: String,
+    /// A call is the plan's if it names one of these sign-ins or accounts.
+    sign_ins: BTreeSet<String>,
+    accounts: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -469,6 +481,9 @@ fn reconcile_key(
     }
     .map_err(|error| error.to_string())?;
     let Some(first_call) = first_call else {
+        diagnostics.waiting_plans.push(
+            waiting_plan(conn, provider, key, plan, seat).map_err(|error| error.to_string())?,
+        );
         return Ok(());
     };
     let from = if has_history {
@@ -482,6 +497,75 @@ fn reconcile_key(
         plan.account_id.clone(),
     ));
     Ok(())
+}
+
+/// What a call must name to be the first one of a plan: the same as in
+/// [`first_paid_call`] for a seat of a shared account, and otherwise as in
+/// [`first_account_call`].
+fn waiting_plan(
+    conn: &Connection,
+    provider: &str,
+    key: &str,
+    plan: &VaultPlan,
+    seat: Option<&[&str]>,
+) -> rusqlite::Result<WaitingPlan> {
+    let (sign_ins, accounts) = if let Some(sign_ins) = seat {
+        let sign_ins = sign_ins.iter().map(|&sign_in| sign_in.to_string());
+        (sign_ins.collect(), BTreeSet::new())
+    } else {
+        let mut accounts: BTreeSet<String> = conn
+            .prepare_cached(
+                "SELECT DISTINCT account_id FROM vault_plan_history
+                 WHERE (provider=?1 OR provider IS NULL) AND credential_id=?2
+                   AND source<>'config' AND account_id IS NOT NULL",
+            )?
+            .query_map(params![provider, key], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        accounts.extend(plan.account_id.clone());
+        (BTreeSet::from([key.to_string()]), accounts)
+    };
+    Ok(WaitingPlan {
+        provider: provider.to_string(),
+        sign_ins,
+        accounts,
+    })
+}
+
+/// The newest call's place in the ledger, or 0 without one.
+pub fn newest_call(conn: &Connection) -> rusqlite::Result<i64> {
+    conn.query_row(
+        "SELECT COALESCE(MAX(event_key),0) FROM usage_event",
+        [],
+        |row| row.get(0),
+    )
+}
+
+/// Whether a call recorded after the place `seen` names one of the waiting plans.
+/// Reads each new call once: `seen` moves on to the last one read.
+pub fn first_call_arrived(
+    conn: &Connection,
+    waiting: &[WaitingPlan],
+    seen: &mut i64,
+) -> rusqlite::Result<bool> {
+    let mut statement = conn.prepare_cached(
+        "SELECT event_key,provider,COALESCE(resolved_credential,auth_selection),account_ref
+         FROM usage_event WHERE event_key>?1 ORDER BY event_key",
+    )?;
+    let mut calls = statement.query([*seen])?;
+    while let Some(call) = calls.next()? {
+        let provider = call.get_ref(1)?.as_str_or_null()?;
+        let sign_in = call.get_ref(2)?.as_str_or_null()?;
+        let account = call.get_ref(3)?.as_str_or_null()?;
+        *seen = call.get(0)?;
+        if waiting.iter().any(|plan| {
+            provider == Some(plan.provider.as_str())
+                && (sign_in.is_some_and(|name| plan.sign_ins.contains(name))
+                    || account.is_some_and(|name| plan.accounts.contains(name)))
+        }) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// The first call that names the plan's sign-in or its account.
