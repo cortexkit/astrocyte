@@ -31,6 +31,8 @@ pub struct MarkedSegment {
     pub fact_id: String,
     pub run_id: String,
     pub measurements: Vec<ingest::MeasurementInput>,
+    /// When and how the run ended. Only its last segment says so.
+    pub end: Option<(i64, String)>,
 }
 
 #[derive(Debug, Clone)]
@@ -586,6 +588,7 @@ mod tests {
                 fact_id: fact_id.into(),
                 run_id: "run".into(),
                 measurements: vec![measurement("input", Some(42))],
+                end: None,
             };
             record_segment_in_tx(&tx, &segment, 1).unwrap();
         }

@@ -223,7 +223,7 @@ fn write_row(
         .filter(|_| !is_job)
     {
         (
-            Some(end.at),
+            end.at,
             end.terminal.as_deref(),
             end.error_class.as_deref(),
             true,

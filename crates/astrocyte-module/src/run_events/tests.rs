@@ -614,11 +614,11 @@ async fn execution_status_tick_tracks_run_stream_expiry_idle_recovery_and_activi
 
     assert_eq!(bus.tick(&state, &runs, &fetcher).await, IDLE_POLL);
     check(121_000, Status::Running, 3);
-    advance(Duration::from_millis(7_199_999 - 121_000)).await;
+    advance(Duration::from_millis(604_799_999 - 121_000)).await;
     assert_eq!(bus.tick(&state, &runs, &fetcher).await, IDLE_POLL);
-    check(7_199_999, Status::Running, 3);
-    check(7_200_000, Status::Unknown, 4);
-    check(7_230_000, Status::Unknown, 4);
+    check(604_799_999, Status::Running, 3);
+    check(604_800_000, Status::Unknown, 4);
+    check(604_830_000, Status::Unknown, 4);
     assert_eq!(fetcher.calls.lock().unwrap().len(), 1);
 }
 

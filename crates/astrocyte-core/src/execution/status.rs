@@ -2,7 +2,10 @@ use super::{sql, Revision};
 use rusqlite::{params, Connection, Transaction};
 use serde::{Deserialize, Serialize};
 
-const ACTIVE_FOR_MS: i64 = 2 * 60 * 60 * 1000;
+/// How long an open run without a sign of life still counts as running. A run can wait
+/// for an approval, a long build or an account's reset for days, and its runner reports
+/// every end, also after a crash. So this is only for an end that never reached us.
+const ACTIVE_FOR_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -102,7 +105,7 @@ pub struct StatusSnapshot {
 
 impl StatusSnapshot {
     pub fn new(now_ms: i64, runs_current: bool, prefrontal_current: bool) -> Self {
-        // The row stops running at exactly two hours, even at millisecond resolution.
+        // The row stops running at exactly that age, even at millisecond resolution.
         let first = now_ms.saturating_sub(ACTIVE_FOR_MS - 1);
         Self {
             runs_first: runs_current.then_some(first),

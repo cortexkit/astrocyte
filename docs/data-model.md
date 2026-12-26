@@ -116,6 +116,7 @@ of one.
 | `attribution_parent_session_ref` | Each row indexes the computed `session_ref` of a fact's session parent, so linking a parent alias invalidates cached child attribution. Migration 66 backfills the references in Rust and marks child attribution hours affected by existing computed aliases for rebuild, in the same transaction that creates the table. | insert only, beside its fact |
 | `session_alias` | Each row preserves a runner/harness-qualified pair of a ledger's recorded session and another published name for it. | insert only |
 | `run_event` | Each row preserves a fetched runner lifecycle event and its runner, handle, session, time and terminal evidence. | insert only, once per event key |
+| `run_end_learned` | How a Model Runner run ended, from the last segment of its usage, while its end event is missing (migration 110). | upsert by a later segment; deleted when the end event is recorded |
 | `execution_local_id` | Each row maps a local execution or runner atom's text kind and name to a positive integer. Reserved nonpositive IDs identify ungrouped call categories and population totals. | insert only; atom identity does not depend on execution membership |
 | `execution_key` | Each row preserves an execution's fixed sort time, its current or retired state, and any replacement and state revision. It uses local integer IDs for both the execution and its replacement. | preserve the sort pair; update state on regrouping |
 | `execution_revision` | The singleton records the revision served by Runs v2. | advances on projection and derived status changes |
@@ -1143,8 +1144,14 @@ the key was first listed. The projection uses integer local IDs, but cursors
 still break timestamp ties by the text kind and name in `execution_local_id`.
 A cursor walk never repeats a key or skips one that
 existed at the start and kept matching throughout. Newly listed rows above the
-cursor require a fresh first page. Status is derived at read time. A silent
-runner death can leave a row running for up to two hours after its last activity.
+cursor require a fresh first page. Status is derived at read time. An open row
+counts as running for a week after its last activity.
+A missing end is learned in two other ways. `run_end_learned` keeps what the last
+segment of a Model Runner run says, until the end event arrives. A Thalamus turn is
+over once a later turn of its chat has ended; that is looked up in `run_event`, not
+stored. Tests: `execution_status_the_last_segment_ends_a_run_without_an_end`,
+`broca_last_segment_of_a_run_says_how_it_ended`,
+`execution_status_a_later_turn_of_the_chat_ends_one_without_an_end`.
 If the Runs stream (for a lone run) or the Prefrontal job fact reader (for a job)
 is no longer current, the row becomes unknown sooner.
 

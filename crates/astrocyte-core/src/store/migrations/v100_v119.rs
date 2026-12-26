@@ -560,4 +560,17 @@ CREATE TABLE fleet_unreadable_record (
     digest TEXT NOT NULL CHECK(digest<>''),
     seen_at_ms INTEGER NOT NULL CHECK(seen_at_ms>=0)
 ) STRICT, WITHOUT ROWID;
+
+-- How a Model Runner run ended, from the last segment of its usage, while its end event
+-- is missing. The event deletes the row.
+CREATE TABLE run_end_learned (
+    run_id TEXT PRIMARY KEY CHECK(run_id<>''),
+    at_ms INTEGER NOT NULL,
+    terminal TEXT NOT NULL CHECK(terminal<>'')
+) STRICT, WITHOUT ROWID;
+
+-- The turns of one hosted chat in their order. A later turn that has ended shows that
+-- an earlier one without an end event is over.
+CREATE INDEX run_event_thalamus_chat ON run_event(session_ref,at_ms)
+    WHERE runner='thalamus' AND kind='started';
 "#;

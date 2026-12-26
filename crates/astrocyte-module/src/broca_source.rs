@@ -1550,6 +1550,54 @@ pub(crate) mod tests {
     /// by one drain: a batch fact under its `fact_id`, with its run or flow
     /// and no session, harness or project, and a measurement for each count
     /// it reported and none for a count it did not.
+    /// Two recorded runs: one whose requests are billed singly, with a segment before
+    /// its last one, and one that is billed by its segment. A batch call isn't a run.
+    #[test]
+    fn broca_last_segment_of_a_run_says_how_it_ended() {
+        let directory = TempDir::new().unwrap();
+        let path = directory.path().join("run-index.db");
+        create_store(&path, "instance-a", 1);
+        let samples = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/vectors/broca-attempt-facts-1119");
+        let mut facts = Vec::new();
+        for (file, run) in [
+            ("handed-on-inside-one-request.jsonl", "singly"),
+            (
+                "no-attempt-before-the-usage-so-unmarked.jsonl",
+                "by-segment",
+            ),
+        ] {
+            for line in std::fs::read_to_string(samples.join(file)).unwrap().lines() {
+                let mut fact: Value = serde_json::from_str(line).unwrap();
+                fact["run_id"] = run.into();
+                facts.push(fact);
+            }
+        }
+        let mut batch = crate::wire_map::system_one_fixture();
+        batch["terminal_reason"] = "completed".into();
+        facts.push(batch);
+        for (seq, fact) in (1..).zip(&facts) {
+            let id = fact["fact_id"].as_str().unwrap();
+            add_segment(&path, seq, id, &fact.to_string());
+        }
+        let state = test_state();
+        drain_once(&state, &source(&path), BROCA_SOURCE_KEY, PAGE_LIMIT, 100).unwrap();
+        assert!(set_aside_rows(&state).is_empty());
+
+        let ends: Vec<(String, i64, String)> = state
+            .with_conn(|conn| {
+                conn.prepare("SELECT run_id,at_ms,terminal FROM run_end_learned ORDER BY run_id")
+                    .and_then(|mut rows| {
+                        rows.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+                            .collect()
+                    })
+                    .map_err(|error| error.to_string())
+            })
+            .unwrap();
+        let end = |run: &str| (run.to_owned(), 200, "completed".to_owned());
+        assert_eq!(ends, [end("by-segment"), end("singly")]);
+    }
+
     #[test]
     fn session_and_system_one_facts_in_one_store_are_both_recorded() {
         let directory = TempDir::new().unwrap();

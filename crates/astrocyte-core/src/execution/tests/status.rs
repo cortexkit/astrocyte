@@ -209,3 +209,115 @@ fn execution_status_revision_advances_on_title_and_attribution_without_moving_th
     facts(&conn, vec![job]);
     assert_eq!(revision(&conn).unwrap(), first_revision + 2);
 }
+
+fn turn(conn: &Connection, turn_id: &str, chat: &str, kind: Kind, at: i64) {
+    let key = format!("{turn_id}-{kind:?}");
+    write(conn, |tx| {
+        let event = RunEvent {
+            event_key: &key,
+            runner: Runner::Thalamus {
+                turn_id,
+                harness: "thalamus",
+                ended_at_ms: None,
+            },
+            kind,
+            session_ref: chat,
+            epoch: None,
+            seq: None,
+            at_ms: at,
+            terminal: (kind == Kind::Ended).then_some("cancelled"),
+            error_class: None,
+            body: b"fixture",
+        };
+        record_run_event(tx, &event, &key, at).unwrap();
+    });
+}
+
+fn ends(conn: &Connection) -> Vec<String> {
+    text(
+        conn,
+        "SELECT json_array(id,ended,ended_at_ms,terminal) FROM execution ORDER BY sort_start_ms",
+    )
+}
+
+/// Only a later turn of the same chat that has ended itself shows that a turn is over.
+/// The turn's own end event still has the last word.
+#[test]
+fn execution_status_a_later_turn_of_the_chat_ends_one_without_an_end() {
+    let conn = test_support::conn();
+    let status_of = |turn: &str| {
+        status(
+            &conn,
+            StatusSnapshot::new(100, true, true),
+            GoverningInput::Runs,
+            turn,
+        )
+    };
+    turn(&conn, "lost", "chat", Kind::Started, 10);
+    turn(&conn, "elsewhere", "other", Kind::Started, 20);
+    turn(&conn, "elsewhere", "other", Kind::Ended, 21);
+    turn(&conn, "next", "chat", Kind::Started, 30);
+    assert_eq!(status_of("lost"), Status::Running);
+
+    let before = revision(&conn).unwrap();
+    turn(&conn, "next", "chat", Kind::Ended, 40);
+    assert_eq!(status_of("lost"), Status::CompletedUnclassified);
+    assert!(revision(&conn).unwrap() > before);
+    assert_eq!(
+        ends(&conn),
+        [
+            r#"["lost",1,null,null]"#,
+            r#"["elsewhere",1,21,"cancelled"]"#,
+            r#"["next",1,40,"cancelled"]"#
+        ]
+    );
+    let projected = snapshot(&conn);
+    write(&conn, |tx| rebuild(tx).unwrap());
+    assert_eq!(snapshot(&conn), projected);
+
+    turn(&conn, "lost", "chat", Kind::Ended, 29);
+    assert_eq!(status_of("lost"), Status::Stopped);
+    assert_eq!(ends(&conn)[0], r#"["lost",1,29,"cancelled"]"#);
+}
+
+/// The last segment of a Model Runner run says how it ended. That counts while the end
+/// event is missing, and is dropped once it is there.
+#[test]
+fn execution_status_the_last_segment_ends_a_run_without_an_end() {
+    let conn = test_support::conn();
+    let learn = |run: &str, at, terminal| {
+        write(&conn, |tx| {
+            crate::run_event::learn_run_end(tx, run, at, terminal).unwrap();
+            drain(tx).unwrap();
+        });
+    };
+    let learned = || -> i64 {
+        conn.query_row("SELECT count(*) FROM run_end_learned", [], |row| row.get(0))
+            .unwrap()
+    };
+    record(&conn, "start", "lost", "session", Kind::Started, 10);
+    learn("lost", 20, "error");
+    // A run that went on has a later last segment.
+    learn("lost", 30, "completed");
+    learn("lost", 25, "error");
+    assert_eq!(ends(&conn), [r#"["lost",1,30,"completed"]"#]);
+    assert_eq!(
+        status(
+            &conn,
+            StatusSnapshot::new(100, true, true),
+            GoverningInput::Runs,
+            "lost"
+        ),
+        Status::Succeeded
+    );
+    let projected = snapshot(&conn);
+    write(&conn, |tx| rebuild(tx).unwrap());
+    assert_eq!(snapshot(&conn), projected);
+
+    record(&conn, "end", "lost", "session", Kind::Ended, 31);
+    assert_eq!(ends(&conn), [r#"["lost",1,31,"cancelled"]"#]);
+    assert_eq!(learned(), 0);
+    learn("lost", 40, "completed");
+    assert_eq!(learned(), 0);
+    assert_eq!(ends(&conn), [r#"["lost",1,31,"cancelled"]"#]);
+}

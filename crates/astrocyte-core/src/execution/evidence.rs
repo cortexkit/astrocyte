@@ -1,6 +1,6 @@
 use super::{sql, Local};
 use crate::attribution::{JobKey, MemberAttribution, MemberSubject, Resolver};
-use rusqlite::{Connection, OptionalExtension, Params};
+use rusqlite::{params, Connection, OptionalExtension, Params};
 use std::collections::BTreeSet;
 
 const BROCA_EVENTS: &str = "SELECT kind,at_ms,terminal,error_class,session_ref,session
@@ -27,8 +27,22 @@ const THALAMUS_CALLS: &str = "SELECT coalesce(e.occurred_at_ms,e.recorded_at_ms)
         WHERE oi.event_id=e.event_id AND ol.turn_id<>?1
     ) ORDER BY coalesce(e.occurred_at_ms,e.recorded_at_ms),e.event_key,l.attempt_id";
 
+// When Model Runner's own end event didn't reach us, the last segment of the run says
+// how it ended.
+const LEARNED_END: &str = "SELECT at_ms,terminal FROM run_end_learned WHERE run_id=?1";
+
+// A chat runs one turn at a time. So a turn is over once a turn that started after it on
+// the same chat has ended, even if its own end event didn't reach us.
+const LATER_TURN_ENDED: &str = "SELECT EXISTS (
+    SELECT 1 FROM run_event later INDEXED BY run_event_thalamus_chat
+    WHERE later.runner='thalamus' AND later.kind='started' AND later.session_ref=?1
+      AND later.at_ms>?2 AND later.turn_id<>?3
+      AND EXISTS (SELECT 1 FROM run_event e WHERE e.runner='thalamus' AND e.kind='ended'
+                  AND e.turn_id=later.turn_id))";
+
 pub(super) struct End {
-    pub at: i64,
+    /// `None` if only a later turn shows that this one is over.
+    pub at: Option<i64>,
     pub terminal: Option<String>,
     pub error_class: Option<String>,
 }
@@ -91,7 +105,7 @@ impl Atom {
                 atom.start.get_or_insert(at);
             } else {
                 atom.end = Some(End {
-                    at,
+                    at: Some(at),
                     terminal: sql(event.get(2))?,
                     error_class: sql(event.get(3))?,
                 });
@@ -102,6 +116,9 @@ impl Atom {
             if atom.session.is_none() {
                 atom.session = sql(event.get(5))?;
             }
+        }
+        if atom.end.is_none() {
+            atom.end = atom.end_without_event(conn)?;
         }
 
         let mut calls = sql(conn.prepare_cached(if broca { BROCA_CALLS } else { THALAMUS_CALLS }))?;
@@ -128,6 +145,28 @@ impl Atom {
             (atom.start.is_some() || atom.end.is_some() || atom.first_call.is_some())
                 .then_some(atom),
         )
+    }
+
+    /// How the run ended if its runner's end event is missing here.
+    fn end_without_event(&self, conn: &Connection) -> Result<Option<End>, String> {
+        let end = |at, terminal| End {
+            at,
+            terminal,
+            error_class: None,
+        };
+        if self.key.kind == "broca" {
+            return opt(conn, LEARNED_END, [&self.key.id], |row| {
+                Ok(end(row.get(0)?, row.get(1)?))
+            });
+        }
+        let (Some(start), Some(chat)) = (self.start, &self.session_ref) else {
+            return Ok(None);
+        };
+        let over = sql(sql(conn.prepare_cached(LATER_TURN_ENDED))?
+            .query_row(params![chat, start, self.key.id], |row| {
+                row.get::<_, bool>(0)
+            }))?;
+        Ok(over.then(|| end(None, None)))
     }
 
     fn observe(&mut self, at: i64) {

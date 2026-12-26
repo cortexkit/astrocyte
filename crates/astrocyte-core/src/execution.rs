@@ -269,6 +269,7 @@ pub fn rebuild(tx: &Transaction<'_>) -> Result<(), String> {
         tx,
         "SELECT 'broca',run_id FROM run_event WHERE runner='broca'
         UNION SELECT 'thalamus',turn_id FROM run_event WHERE runner='thalamus'
+        UNION SELECT 'broca',run_id FROM run_end_learned
         UNION SELECT 'broca',run_ref FROM usage_event WHERE run_ref IS NOT NULL AND run_ref<>''
             AND (runner='broca' OR (runner IS NULL AND producer='broca'))
         UNION SELECT 'thalamus',turn_id FROM thalamus_payer_call_run",

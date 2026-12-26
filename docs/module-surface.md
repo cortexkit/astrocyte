@@ -1780,10 +1780,17 @@ detail's items stay at full price. Tests:
 `allowance_run_figures_are_rounded_once`,
 `allowance_whole_run_uses_the_months_of_all_its_calls`.
 
-Start evidence, current input and activity in the last two hours are required
-for `running`. A silent runner death can leave a row running for up to two hours
-after its last activity. The lifecycle reader fetches and records Thalamus turn
-start and end events. A standalone Thalamus turn with linked payer calls but no
+A row is `running` from its start until its end is known. Silence doesn't end it: a
+run can wait for an approval, a build or an account's reset for days, and both runners
+report every end, also after a crash. If an end event never reaches the Tracker,
+the end comes from elsewhere. For a Model Runner run it is the last segment of its usage, with
+its `terminal_reason` and time. For a Thalamus turn it is a later turn of the same chat
+that has ended; the row is then `completed_unclassified` without `ended_at_ms`, because
+nothing says how or when. An end event that arrives later replaces both. A row is
+`unknown` instead of `running` if it has no start event, while the Tracker isn't
+current with the runners' events, and after a week without activity. A job follows its
+own start and end facts in the same way. The lifecycle reader fetches and records
+Thalamus turn start and end events. A standalone Thalamus turn with linked payer calls but no
 start event has `start_source: "first_call"` and cannot be `running`.
 An event set aside by the lifecycle reader is lost to the projection and is
 visible only as a set-aside record.

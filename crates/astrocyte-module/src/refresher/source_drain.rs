@@ -4,6 +4,7 @@ use super::*;
 use astrocyte_core::{
     broca::{self, CallKind},
     ingest::{DeliveryPath, RecordDisposition},
+    run_event::learn_run_end,
 };
 
 pub fn drain_once(
@@ -223,6 +224,10 @@ pub(crate) fn record_broca_facts(
                         spending_missing: false,
                     });
                 }
+                if let Some((at_ms, terminal)) = segment.end.as_ref().filter(|_| accepted) {
+                    learn_run_end(tx, &segment.run_id, *at_ms, terminal)
+                        .map_err(|error| format!("keep the end of a run: {error}"))?;
+                }
                 accepted
             }
             broca_source::BrocaFact::Event(event, kind, _) => {
@@ -241,6 +246,16 @@ pub(crate) fn record_broca_facts(
                     recorded.new_calls += usize::from(disposition == RecordDisposition::Recorded);
                     recorded.quarantined += usize::from(quarantined);
                     recorded.events += 1;
+                    if let (CallKind::Segment, false, Some(run), Some(at_ms), Some(terminal)) = (
+                        kind,
+                        quarantined,
+                        &event.run_ref,
+                        event.occurred_at_ms,
+                        &event.terminal_status,
+                    ) {
+                        learn_run_end(tx, run, at_ms, terminal)
+                            .map_err(|error| format!("keep the end of a run: {error}"))?;
+                    }
                     !quarantined
                 }
             }

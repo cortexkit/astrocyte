@@ -321,7 +321,9 @@ pub(crate) fn map_marked_segment(
     wire: WireSpendSegmentFact,
 ) -> Result<astrocyte_core::broca::MarkedSegment, String> {
     let measurements = usage_measurements(&wire.usage, reasoning_is_inside_output(&wire))?;
+    let ended_at = wire.occurred_at_ms.map(stored_occurred_at).transpose()?;
     Ok(astrocyte_core::broca::MarkedSegment {
+        end: ended_at.zip(wire.terminal_reason),
         fact_id: wire.fact_id,
         run_id: wire.run_id,
         measurements,

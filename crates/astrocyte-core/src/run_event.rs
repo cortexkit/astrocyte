@@ -119,14 +119,77 @@ pub fn record_run_event(
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
             )?
             .execute(values)?;
-            crate::execution::event(tx, runner, run_id.or(turn_id).unwrap_or_default()).map_err(
-                |error| {
+            let refresh = |id: &str| {
+                crate::execution::event(tx, runner, id).map_err(|error| {
                     rusqlite::Error::ToSqlConversionFailure(std::io::Error::other(error).into())
-                },
-            )?;
+                })
+            };
+            if let (Kind::Ended, Some(run_id)) = (event.kind, run_id) {
+                // The runner's own word replaces what its last segment said.
+                tx.prepare_cached("DELETE FROM run_end_learned WHERE run_id=?1")?
+                    .execute([run_id])?;
+            }
+            refresh(run_id.or(turn_id).unwrap_or_default())?;
+            if let (Kind::Ended, Some(turn_id)) = (event.kind, turn_id) {
+                if let Some(earlier) = open_turn_before(tx, turn_id)? {
+                    refresh(&earlier)?;
+                }
+            }
             Ok(RecordOutcome::Inserted)
         }
     }
+}
+
+/// The turn before this one on the same chat if its end is missing here.
+fn open_turn_before(tx: &Transaction<'_>, turn_id: &str) -> rusqlite::Result<Option<String>> {
+    tx.prepare_cached(
+        "SELECT earlier.turn_id FROM run_event this
+         CROSS JOIN run_event earlier INDEXED BY run_event_thalamus_chat
+         WHERE this.runner='thalamus' AND this.kind='started' AND this.turn_id=?1
+           AND earlier.runner='thalamus' AND earlier.kind='started'
+           AND earlier.session_ref=this.session_ref AND earlier.at_ms<this.at_ms
+           AND earlier.turn_id<>?1
+         ORDER BY earlier.at_ms DESC LIMIT 1",
+    )?
+    .query_row([turn_id], |row| row.get::<_, String>(0))
+    .optional()?
+    .map(|earlier| {
+        let ended: bool = tx
+            .prepare_cached(
+                "SELECT EXISTS (SELECT 1 FROM run_event
+                 WHERE runner='thalamus' AND kind='ended' AND turn_id=?1)",
+            )?
+            .query_row([&earlier], |row| row.get(0))?;
+        Ok((!ended).then_some(earlier))
+    })
+    .transpose()
+    .map(Option::flatten)
+}
+
+/// Keep how a Model Runner run ended, as the last segment of its usage says it. This is
+/// for a run whose end event never arrives; [`record_run_event`] drops it otherwise.
+pub fn learn_run_end(
+    tx: &Transaction<'_>,
+    run_id: &str,
+    at_ms: i64,
+    terminal: &str,
+) -> rusqlite::Result<()> {
+    let learned = tx
+        .prepare_cached(
+            "INSERT INTO run_end_learned(run_id,at_ms,terminal)
+             SELECT ?1,?2,?3 WHERE NOT EXISTS (
+                 SELECT 1 FROM run_event WHERE runner='broca' AND kind='ended' AND run_id=?1)
+             ON CONFLICT(run_id) DO UPDATE SET at_ms=excluded.at_ms,terminal=excluded.terminal
+             WHERE excluded.at_ms>at_ms",
+        )?
+        .execute(params![run_id, at_ms, terminal])?;
+    if learned != 0 {
+        tx.prepare_cached(
+            "INSERT OR IGNORE INTO execution_dirty_atom(runner,atom) VALUES('broca',?1)",
+        )?
+        .execute([run_id])?;
+    }
+    Ok(())
 }
 
 /// Keeps the first set-aside reason at a delivery's location. Retrying the
