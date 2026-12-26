@@ -293,7 +293,7 @@ fn budget_second_admission_a_cache_refresh_uses_its_own_hold() {
     let question = read("allowed.json");
     let refresh = question["request_id"].as_str().unwrap();
     let reply = ask(&state, "allowed.json");
-    assert_eq!(reply["verdict"], "allow");
+    assert_eq!(reply["decision"], "allow");
     hold(&reply);
     assert_eq!(reserved(&state, refresh), Some(50_000));
     for time in ["occurred_at_ms", "pricing_at_ms"] {
@@ -318,7 +318,7 @@ fn budget_second_admission_a_cache_refresh_uses_its_own_hold() {
     state.reconcile_budget_at(NOW, zone("UTC"));
     for name in ["refused.json", "unpriced.json"] {
         let reply = ask(&state, name);
-        assert_eq!(reply["verdict"], "refuse", "{name}: {reply}");
+        assert_eq!(reply["decision"], "refuse", "{name}: {reply}");
     }
 }
 
