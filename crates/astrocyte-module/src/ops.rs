@@ -952,14 +952,17 @@ fn op_statement_import(state: &SharedState, params: Value) -> OpResult {
     let request: astrocyte_core::statement_import::StatementImportRequest =
         serde_json::from_value(params)
             .map_err(|error| ("malformed".into(), format!("statement params: {error}")))?;
-    // Read the file before taking the writer lock. The database transaction is
-    // never held across filesystem or network I/O.
+    // Read and parse the file before taking the writer lock: every call the
+    // ledger records waits for that lock, and a large file takes seconds.
     let bytes = read_statement_file(state, &request.path)?;
+    let prepared =
+        astrocyte_core::statement_import::PreparedStatementImport::prepare(request, &bytes)
+            .map_err(map_statement_error)?;
+    drop(bytes);
     state.ordered_op_write(|tx| {
-        let outcome = astrocyte_core::statement_import::import_statement_in_tx(
+        let outcome = astrocyte_core::statement_import::import_prepared_statement_in_tx(
             tx,
-            &request,
-            &bytes,
+            &prepared,
             None,
             now_ms(),
         )
@@ -3552,6 +3555,94 @@ mod import_boundary_tests {
                 .0,
             "invalid_request"
         );
+    }
+
+    /// A statement is parsed while another operation holds the writer lock: the
+    /// file with a bad header is refused before that writer finishes. A valid
+    /// import that waits for the lock commits after it.
+    #[test]
+    fn statement_import_is_parsed_without_the_writer_lock() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let (_directory, state, folder) = import_fixture();
+        let malformed = folder.join("malformed.csv");
+        std::fs::write(&malformed, STATEMENT_CSV.replace("amount_minor", "amount")).unwrap();
+        let valid = folder.join("statement.csv");
+        write_statement(&valid);
+
+        let (held_tx, held_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let writing = state.clone();
+        let writer = std::thread::spawn(move || {
+            writing.ordered_write(|tx| {
+                held_tx.send(()).unwrap();
+                // Bounded so a failing test cannot leave this thread parked.
+                let _ = release_rx.recv_timeout(Duration::from_secs(30));
+                tx.execute(
+                    "INSERT INTO usage_event (event_id,producer,producer_lineage,producer_ref,
+                         occurred_at_ms,recorded_at_ms,provider,account_ref,charge_basis,
+                         pricing_generation,currency)
+                     VALUES ('call','producer','lineage','ref',1,1,'vendor','acct',
+                         'metered_api',0,NULL)",
+                    [],
+                )
+                .map_err(|error| error.to_string())?;
+                let imports = tx
+                    .query_row("SELECT count(*) FROM statement_import", [], |row| {
+                        row.get::<_, i64>(0)
+                    })
+                    .map_err(|error| error.to_string())?;
+                Ok((imports, false))
+            })
+        });
+        held_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the writer never took the lock");
+
+        let import = |path: PathBuf| {
+            let state = state.clone();
+            let (done_tx, done_rx) = mpsc::channel();
+            let thread = std::thread::spawn(move || {
+                let _ = done_tx.send(dispatch(&state, OP_STATEMENT_IMPORT, import_params(&path)));
+            });
+            (thread, done_rx)
+        };
+        let (refusing, refused_rx) = import(malformed);
+        let refused = refused_rx.recv_timeout(Duration::from_secs(10));
+        let (importing, imported_rx) = import(valid);
+        // Release the writer and join every thread before asserting, so a
+        // failed assertion leaves nothing running.
+        let _ = release_tx.send(());
+        let imports_seen_by_writer = crate::test_support::join_within(writer, "the writer thread");
+        crate::test_support::join_within(refusing, "the refused import");
+        crate::test_support::join_within(importing, "the valid import");
+
+        let refusal = refused
+            .expect("a malformed statement waited for the writer lock")
+            .unwrap_err();
+        assert_eq!(refusal.0, "malformed", "{refusal:?}");
+        assert!(refusal.1.contains("amount_minor"), "{refusal:?}");
+        assert_eq!(imports_seen_by_writer.unwrap(), 0);
+        let imported = imported_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the valid import finished")
+            .unwrap();
+        assert_eq!(imported["lines_created"], 1);
+        // Only the valid statement left a receipt and lines.
+        let rows: (i64, i64, i64) = state
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT (SELECT count(*) FROM statement_import),
+                            (SELECT count(*) FROM statement_line),
+                            (SELECT count(*) FROM usage_event)",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .map_err(|error| error.to_string())
+            })
+            .unwrap();
+        assert_eq!(rows, (1, 1, 1));
     }
 
     #[test]

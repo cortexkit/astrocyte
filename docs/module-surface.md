@@ -289,8 +289,9 @@ Imports a vendor statement CSV from `path` and matches its lines against the
 ledger. The import folder is `statements/` beside astrocyte's `store.db`; create
 it before importing. A relative `path` resolves inside that folder. The folder
 and the requested file are each fully resolved, including all symlinks, and the
-resolved file must remain inside the resolved folder. The file is read before
-the write transaction. Reply: `statement_id`, `import_id`, `content_outcome`
+resolved file must remain inside the resolved folder. The file is read, parsed and
+checked before the write transaction, so a large or malformed file doesn't hold
+up other writes. Reply: `statement_id`, `import_id`, `content_outcome`
 (`created` or `no_op`), `lines_created`, `lines_skipped`, `matching`.
 
 | Code | Condition |

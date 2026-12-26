@@ -316,7 +316,9 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::statement_import::{import_statement_in_tx, StatementImportRequest};
+    use crate::statement_import::{
+        import_prepared_statement_in_tx, PreparedStatementImport, StatementImportRequest,
+    };
     use crate::test_support::conn;
 
     fn stored_state(conn: &Connection) -> (i64, i64, i64, i64, i64) {
@@ -452,8 +454,9 @@ mod tests {
             currency: "JPY".into(),
         };
         let bytes = b"line_id,occurred_at,description,quantity,unit,amount_minor,currency,correlation_ref\nline-1,150,vendor charge,1,request,2,JPY,event-1\n";
+        let prepared = PreparedStatementImport::prepare(request, bytes).unwrap();
         let tx = conn.transaction().unwrap();
-        let imported = import_statement_in_tx(&tx, &request, bytes, None, 300).unwrap();
+        let imported = import_prepared_statement_in_tx(&tx, &prepared, None, 300).unwrap();
         tx.commit().unwrap();
         let current_ledger: i64 = conn
             .query_row(

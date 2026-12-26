@@ -57,72 +57,66 @@ impl StatementImportOutcome {
     }
 }
 
-pub fn import_statement_in_tx(
-    tx: &Transaction<'_>,
-    request: &StatementImportRequest,
-    file_bytes: &[u8],
-    operator: Option<&str>,
-    imported_at_ms: i64,
-) -> Result<StatementImportOutcome, StatementError> {
-    let parsed = parse_and_validate(request, file_bytes, imported_at_ms)?;
-    import_statement_in_tx_parsed(tx, request, &parsed, operator, imported_at_ms)
-}
-
-struct ParsedImport {
+/// A statement file that has been read and checked as far as possible without
+/// the database. Parsing up to 64 MiB of CSV is slow, so it happens before the
+/// writer lock is taken. The fields are private so that the only way to import
+/// a statement is through these checks.
+pub struct PreparedStatementImport {
+    request: StatementImportRequest,
     identity: StatementIdentity,
     statement_id: String,
     lines: Vec<StatementLineInput>,
     file_sha256: String,
 }
 
-fn parse_and_validate(
-    request: &StatementImportRequest,
-    file_bytes: &[u8],
-    imported_at_ms: i64,
-) -> Result<ParsedImport, StatementError> {
-    if request.path.is_empty() {
-        return malformed(None, "path", "source path is required");
-    }
-    if request.provider.is_empty() {
-        return malformed(None, "provider", "provider is required");
-    }
-    if request.account_ref.is_empty() {
-        return malformed(None, "account_ref", "account reference is required");
-    }
-    if request.currency.is_empty() {
-        return malformed(None, "currency", "statement currency is required");
-    }
-    if imported_at_ms < 0 {
-        return malformed(None, "imported_at_ms", "import instant cannot be negative");
-    }
-    if request.period_start < 0 || request.period_start >= request.period_end {
-        return Err(StatementError::Refused(StatementRefusal::InvalidPeriod));
-    }
-    if request.amount_exponent > 9 {
-        return malformed(
-            None,
-            "amount_exponent",
-            "amount exponent must be between 0 and 9",
-        );
-    }
+impl PreparedStatementImport {
+    /// Parse the CSV, check it against the request and hash its original bytes.
+    pub fn prepare(
+        request: StatementImportRequest,
+        file_bytes: &[u8],
+    ) -> Result<Self, StatementError> {
+        if request.path.is_empty() {
+            return malformed(None, "path", "source path is required");
+        }
+        if request.provider.is_empty() {
+            return malformed(None, "provider", "provider is required");
+        }
+        if request.account_ref.is_empty() {
+            return malformed(None, "account_ref", "account reference is required");
+        }
+        if request.currency.is_empty() {
+            return malformed(None, "currency", "statement currency is required");
+        }
+        if request.period_start < 0 || request.period_start >= request.period_end {
+            return Err(StatementError::Refused(StatementRefusal::InvalidPeriod));
+        }
+        if request.amount_exponent > 9 {
+            return malformed(
+                None,
+                "amount_exponent",
+                "amount exponent must be between 0 and 9",
+            );
+        }
 
-    let identity = StatementIdentity {
-        provider: request.provider.clone(),
-        account_ref: request.account_ref.clone(),
-        period_start_ms: request.period_start,
-        period_end_ms: request.period_end,
-    };
-    let statement_id = statement_id(&identity)?;
-    let records = parse_csv(file_bytes)?;
-    let lines = parse_lines(request, records)?;
-    let mut hasher = Sha256::new();
-    hasher.update(file_bytes);
-    Ok(ParsedImport {
-        identity,
-        statement_id,
-        lines,
-        file_sha256: hex::encode(hasher.finalize()),
-    })
+        let identity = StatementIdentity {
+            provider: request.provider.clone(),
+            account_ref: request.account_ref.clone(),
+            period_start_ms: request.period_start,
+            period_end_ms: request.period_end,
+        };
+        let statement_id = statement_id(&identity)?;
+        let records = parse_csv(file_bytes)?;
+        let lines = parse_lines(&request, records)?;
+        let mut hasher = Sha256::new();
+        hasher.update(file_bytes);
+        Ok(Self {
+            request,
+            identity,
+            statement_id,
+            lines,
+            file_sha256: hex::encode(hasher.finalize()),
+        })
+    }
 }
 
 /// An import's ordinal is the number of earlier imports of the same statement.
@@ -131,13 +125,18 @@ fn parse_and_validate(
 /// statements' imports.
 const IMPORT_ORDINAL_SQL: &str = "SELECT count(*) FROM statement_import WHERE statement_id=?1";
 
-fn import_statement_in_tx_parsed(
+/// Write a prepared statement: compare it with what is stored, match its lines
+/// against the ledger and record the import, all in the caller's transaction.
+pub fn import_prepared_statement_in_tx(
     tx: &Transaction<'_>,
-    request: &StatementImportRequest,
-    parsed: &ParsedImport,
+    parsed: &PreparedStatementImport,
     operator: Option<&str>,
     imported_at_ms: i64,
 ) -> Result<StatementImportOutcome, StatementError> {
+    if imported_at_ms < 0 {
+        return malformed(None, "imported_at_ms", "import instant cannot be negative");
+    }
+    let request = &parsed.request;
     let existing = tx
         .query_row(
             "SELECT currency,amount_exponent FROM statement WHERE statement_id=?1",
@@ -165,7 +164,7 @@ fn import_statement_in_tx_parsed(
         ensure_equal_content(tx, &parsed.statement_id, &parsed.lines)?;
         StatementContentOutcome::NoOp
     } else {
-        insert_content(tx, request, parsed)?;
+        insert_content(tx, parsed)?;
         StatementContentOutcome::Created
     };
 
@@ -225,8 +224,7 @@ fn import_statement_in_tx_parsed(
 
 fn insert_content(
     tx: &Transaction<'_>,
-    request: &StatementImportRequest,
-    parsed: &ParsedImport,
+    parsed: &PreparedStatementImport,
 ) -> Result<(), StatementError> {
     tx.execute(
         "INSERT INTO statement (
@@ -238,8 +236,8 @@ fn insert_content(
             parsed.identity.account_ref,
             parsed.identity.period_start_ms,
             parsed.identity.period_end_ms,
-            request.currency,
-            request.amount_exponent,
+            parsed.request.currency,
+            parsed.request.amount_exponent,
         ],
     )?;
     for line in &parsed.lines {
@@ -588,8 +586,8 @@ mod tests {
     use crate::statement::MatchOutcome;
     use crate::test_support::conn;
 
-    /// Imports a statement the way the served import operation does: through
-    /// `import_statement_in_tx` inside one transaction that commits on success.
+    /// Imports a statement the way the served import operation does: it is
+    /// prepared first, then written in one transaction that commits on success.
     fn import_statement(
         conn: &mut Connection,
         request: &StatementImportRequest,
@@ -597,8 +595,9 @@ mod tests {
         operator: Option<&str>,
         imported_at_ms: i64,
     ) -> Result<StatementImportOutcome, StatementError> {
+        let prepared = PreparedStatementImport::prepare(request.clone(), file_bytes)?;
         let tx = conn.transaction()?;
-        let outcome = import_statement_in_tx(&tx, request, file_bytes, operator, imported_at_ms)?;
+        let outcome = import_prepared_statement_in_tx(&tx, &prepared, operator, imported_at_ms)?;
         tx.commit()?;
         Ok(outcome)
     }
@@ -957,6 +956,18 @@ mod tests {
             300,
         );
         assert!(matches!(result, Err(StatementError::Refused(_))));
+        assert_eq!(statement_state(&conn), (0, 0, 0, 0, 0, 0));
+    }
+
+    #[test]
+    fn negative_import_instant_refuses_without_stored_state() {
+        let mut conn = conn();
+        let result = import_statement(&mut conn, &request(), &standard_line("ref"), None, -1);
+        assert!(matches!(
+            result,
+            Err(StatementError::Refused(StatementRefusal::Malformed { ref field, .. }))
+                if field == "imported_at_ms"
+        ));
         assert_eq!(statement_state(&conn), (0, 0, 0, 0, 0, 0));
     }
 
@@ -1914,11 +1925,11 @@ mod tests {
                 params![first.statement_id, "0".repeat(64)],
             )
             .unwrap();
+            let prepared =
+                PreparedStatementImport::prepare(request(), &standard_line("missing")).unwrap();
             let tx = conn.transaction().unwrap();
             let counter = crate::store::VmCounter::start(&tx);
-            let outcome =
-                import_statement_in_tx(&tx, &request(), &standard_line("missing"), None, 400)
-                    .unwrap();
+            let outcome = import_prepared_statement_in_tx(&tx, &prepared, None, 400).unwrap();
             steps.push(counter.steps());
             tx.commit().unwrap();
             outcomes.push(format!("{outcome:?}"));
