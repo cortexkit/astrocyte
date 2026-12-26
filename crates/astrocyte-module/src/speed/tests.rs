@@ -232,6 +232,101 @@ fn speed_keeps_recorded_counts_before_the_feed_confirms_them() {
     assert_eq!(minute["models"][0]["model"], "recorded-model");
 }
 
+/// A record's prompt is complete as it is. An event that knows more about the
+/// cache doesn't fill it in, also before the feed has sent the record again.
+#[test]
+fn speed_never_fills_a_recorded_prompt_from_an_event() {
+    let speed = Speed::default();
+    speed.set_now_for_test(NOW - 60_000);
+    let _attached = speed.attach();
+    speed.set_now_for_test(NOW);
+    for (step_ref, counts) in [
+        ("no-cache-report", json!({"input": 10})),
+        ("no-prompt", json!({})),
+    ] {
+        let mut row = json!({"occurred_at_ms": NOW - 5_000, "output": 7});
+        row.as_object_mut()
+            .unwrap()
+            .extend(counts.as_object().unwrap().clone());
+        let recorded = FedStep::decode("pi".into(), step_ref.into(), "file", &row.to_string());
+        speed.fed(&[recorded.unwrap()]);
+        let step = runner_step(step_ref, NOW - 1_000, |body| {
+            body["input_tokens"] = json!(10);
+            body["cached_input_tokens"] = json!(60);
+        });
+        speed.announced(&step, None, true);
+    }
+    let minute = &json!(speed.reply())["windows"][0];
+    assert_eq!(minute["steps"], 2);
+    assert_eq!(minute["input_tokens"], 10);
+    assert_eq!(minute["cached_input_tokens"], 0);
+}
+
+/// Pi can leave out how much of a prompt was cached although the runner reported
+/// it. The record's prompt then stands without a cached part, whichever arrives
+/// first, and the same after a restart.
+#[test]
+fn speed_takes_a_prompt_and_its_cached_part_from_one_source() {
+    let state = test_state();
+    // Feed rows are committed at the real time, so the clock has to be real.
+    let now = now_ms();
+    state.speed().set_now_for_test(now - HOUR_MS);
+    let _attached = state.speed().attach();
+    state.speed().set_now_for_test(now);
+    let counts = |body: &mut Value| {
+        body["input_tokens"] = json!(10);
+        body["cached_input_tokens"] = json!(60);
+        body["output_tokens"] = json!(7);
+    };
+    let time = |at: i64| {
+        chrono::DateTime::from_timestamp_millis(at)
+            .unwrap()
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    };
+    let answer = |id: &str, usage: Value| {
+        let at = now - 5_000;
+        json!({"type": "message", "id": id, "parentId": null, "timestamp": time(at), "message": {
+            "role": "assistant", "api": "anthropic-messages", "provider": "example-ai",
+            "model": "example-large", "responseId": id, "stopReason": "stop", "timestamp": at,
+            "content": [], "usage": usage}})
+    };
+    let journal = [
+        json!({"type": "session", "id": "pi-session", "timestamp": time(now - 6_000), "cwd": "/repo"}),
+        answer("event-first", json!({"input": 10, "output": 7})),
+        answer("file-first", json!({"input": 10, "output": 7})),
+        answer("cached", json!({"input": 10, "output": 7, "cacheRead": 30})),
+    ];
+    let root = tempfile::tempdir().unwrap();
+    let lines: String = journal.iter().map(|entry| format!("{entry}\n")).collect();
+    std::fs::write(root.path().join("session.jsonl"), lines).unwrap();
+
+    announce(&state, "pi:response:event-first", now - 1_000, counts);
+    assert_eq!(read(&state)["windows"][0]["cached_input_tokens"], 60);
+    crate::refresher::pi_source::PiSource::at(root.path())
+        .drain(&state, now, &std::sync::atomic::AtomicBool::new(false))
+        .unwrap();
+    announce(&state, "pi:response:file-first", now - 1_000, counts);
+    announce(&state, "pi:response:cached", now - 1_000, counts);
+
+    let restarted = Speed::default();
+    restarted.set_now_for_test(now);
+    state
+        .with_conn(|conn| restarted.load(conn).map_err(|error| error.to_string()))
+        .unwrap();
+    let _again = restarted.attach();
+    restarted.lock().caught_up = true;
+    let running = read(&state);
+    for reply in [&running, &json!(restarted.reply())] {
+        for window in reply["windows"].as_array().unwrap() {
+            assert_eq!(window["steps"], 3);
+            assert_eq!(window["output_tokens"], 21);
+            assert_eq!(window["input_tokens"], 60);
+            assert_eq!(window["cached_input_tokens"], 30);
+        }
+    }
+    assert_eq!(json!(restarted.reply()), running);
+}
+
 #[test]
 fn speed_leaves_out_warm_ups_in_either_order() {
     let state = test_state();
@@ -488,9 +583,9 @@ fn speed_memory_is_bounded_and_covers_only_what_it_kept() {
     speed.set_now_for_test(NOW - HOUR_MS);
     let _attached = speed.attach();
     let facts = Facts {
+        recorded: true,
         output: Some(1),
-        prompt: None,
-        cached: None,
+        prompt: Prompt::of(StepCounts::default()),
         provider: None,
         model: Some("example-large"),
         level: None,
@@ -501,8 +596,7 @@ fn speed_memory_is_bounded_and_covers_only_what_it_kept() {
     for second in 1..=seconds {
         let now = NOW - (seconds - second) * 1_000;
         for index in 0..per_second {
-            let mut step = memory.new_step(now, &facts);
-            step.recorded = true;
+            let step = memory.new_step(now, &facts);
             let key = (second.unsigned_abs(), u64::try_from(index).unwrap());
             memory.put(key, step, now);
             assert!(memory.steps.len() <= MAX_STEPS);

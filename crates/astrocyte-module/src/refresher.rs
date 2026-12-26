@@ -45,7 +45,7 @@ pub(crate) mod opencode_thalamus_source;
 #[path = "opencode_v2_source.rs"]
 pub(crate) mod opencode_v2_source;
 #[path = "pi_source.rs"]
-mod pi_source;
+pub(crate) mod pi_source;
 #[path = "pi_thalamus_source.rs"]
 mod pi_thalamus_source;
 #[cfg(test)]

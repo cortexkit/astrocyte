@@ -146,14 +146,38 @@ impl From<Option<u64>> for Reported {
     }
 }
 
+/// A prompt and the part of it read from a cache, always as one source reported
+/// both. With the two taken from different sources, the part could be larger than
+/// the whole.
+#[derive(Clone, Copy, Debug)]
+struct Prompt {
+    /// The whole prompt, unknown when no part of it was reported.
+    tokens: Reported,
+    cached: Reported,
+}
+
+impl Prompt {
+    fn of(counts: StepCounts) -> Self {
+        let any_reported =
+            counts.input.is_some() || counts.cache_read.is_some() || counts.cache_write.is_some();
+        Self {
+            tokens: any_reported.then(|| counts.prompt()).into(),
+            cached: counts.cache_read.into(),
+        }
+    }
+
+    fn is_reported(self) -> bool {
+        self.tokens.get().is_some()
+    }
+}
+
 /// One model step. Kept small: an hour can hold a hundred thousand of them.
 #[derive(Clone, Copy, Debug)]
 struct Step {
     /// The moment the step counts at.
     at_ms: i64,
     output: Reported,
-    prompt: Reported,
-    cached: Reported,
+    prompt: Prompt,
     /// From sending the request to the last content. It includes the wait for
     /// the first token, and so also reasoning that is counted as output but
     /// never streamed. The time between the first and the last content would
@@ -224,9 +248,11 @@ fn unusual_level(level: &str) -> Option<String> {
 
 /// What an event or a feed row says about a step.
 struct Facts<'a> {
+    /// The step was read from a harness file. Its counts outrank those of a
+    /// runner's event.
+    recorded: bool,
     output: Option<u64>,
-    prompt: Option<u64>,
-    cached: Option<u64>,
+    prompt: Prompt,
     provider: Option<&'a str>,
     model: Option<&'a str>,
     /// `standard` included.
@@ -252,15 +278,15 @@ struct FeedRow {
 }
 
 impl FeedRow {
-    fn facts(&self) -> Facts<'_> {
+    fn facts(&self, from_file: bool) -> Facts<'_> {
         Facts {
+            recorded: from_file,
             output: self.output,
-            prompt: prompt(StepCounts {
+            prompt: Prompt::of(StepCounts {
                 input: self.input,
                 cache_read: self.cache_read,
                 cache_write: self.cache_write,
             }),
-            cached: self.cache_read,
             provider: self.provider.as_deref(),
             model: self.model.as_deref(),
             level: self
@@ -276,12 +302,6 @@ impl FeedRow {
             .is_some_and(|names| !names.is_empty())
             || self.finish.as_deref().is_some_and(cut_short)
     }
-}
-
-/// The whole prompt, or `None` when no part of it was reported.
-fn prompt(counts: StepCounts) -> Option<u64> {
-    (counts.input.is_some() || counts.cache_read.is_some() || counts.cache_write.is_some())
-        .then(|| counts.prompt())
 }
 
 /// Whether a step with this finish reason was stopped or failed. A runner step
@@ -387,7 +407,9 @@ impl Memory {
     }
 
     /// Add `facts` to a step already counted. Known facts replace the step's
-    /// when `outranks`, and otherwise only fill in missing ones.
+    /// when `outranks`, and otherwise only fill in missing ones. The prompt is
+    /// taken over whole or not at all: from a record always, even where it lacks
+    /// a count, and from an event only while the step has no record.
     fn learn(&mut self, step: &mut Step, facts: &Facts<'_>, outranks: bool) {
         let pick = |new: Option<u64>, old: Reported| {
             if outranks {
@@ -397,8 +419,12 @@ impl Memory {
             }
         };
         step.output = pick(facts.output, step.output);
-        step.prompt = pick(facts.prompt, step.prompt);
-        step.cached = pick(facts.cached, step.cached);
+        let event_counts = !step.recorded
+            && facts.prompt.is_reported()
+            && (outranks || !step.prompt.is_reported());
+        if facts.recorded || event_counts {
+            step.prompt = facts.prompt;
+        }
         step.row = self.rows.moved(step.row, facts, outranks);
     }
 
@@ -406,15 +432,14 @@ impl Memory {
         Step {
             at_ms,
             output: facts.output.into(),
-            prompt: facts.prompt.into(),
-            cached: facts.cached.into(),
+            prompt: facts.prompt,
             answer_ms: Reported::UNKNOWN,
             row: self.rows.id(RowName {
                 provider: facts.provider.map(str::to_owned),
                 model: facts.model.map(str::to_owned),
                 service_tier: facts.level.and_then(unusual_level),
             }),
-            recorded: false,
+            recorded: facts.recorded,
             warm_up: false,
             whole_answer: false,
         }
@@ -497,8 +522,9 @@ struct RowSums {
 impl RowSums {
     fn count(&mut self, step: &Step) {
         self.steps += 1;
-        self.prompt = self.prompt.saturating_add(step.prompt.get().unwrap_or(0));
-        self.cached = self.cached.saturating_add(step.cached.get().unwrap_or(0));
+        let Prompt { tokens, cached } = step.prompt;
+        self.prompt = self.prompt.saturating_add(tokens.get().unwrap_or(0));
+        self.cached = self.cached.saturating_add(cached.get().unwrap_or(0));
         let Some(output) = step.output.get() else {
             self.steps_without_output += 1;
             return;
@@ -646,11 +672,10 @@ impl Speed {
         completed: bool,
     ) {
         let now = self.now();
-        let counts = step.step.counts();
         let facts = Facts {
+            recorded: false,
             output: served_output(step.step.output, step.step.reasoning),
-            prompt: prompt(counts),
-            cached: counts.cache_read,
+            prompt: Prompt::of(step.step.counts()),
             provider: step.step.provider.as_deref(),
             model: step.step.model.as_deref(),
             level: None,
@@ -688,7 +713,7 @@ impl Speed {
         let mut memory = self.lock();
         for step in steps {
             let key = self.key(&step.harness, &step.step_ref);
-            let facts = step.row.facts();
+            let facts = step.row.facts(step.from_file);
             if let Some(mut known) = memory.steps.get(&key).copied() {
                 memory.learn(&mut known, &facts, step.from_file);
                 known.recorded |= step.from_file;
@@ -696,8 +721,7 @@ impl Speed {
                 memory.put(key, known, now);
             } else if step.from_file {
                 let at = memory.recorded_at(step.row.occurred_at_ms, now).min(now);
-                let mut new = memory.new_step(at, &facts);
-                new.recorded = true;
+                let new = memory.new_step(at, &facts);
                 memory.put(key, new, now);
             }
             // A runner's row without an entry is a step that ended too long
@@ -765,9 +789,10 @@ impl Speed {
                 Some(facts) => serde_json::from_str(facts).unwrap_or_default(),
                 None => Evidence::default(),
             };
-            let mut step = memory.new_step(stored.occurred_at_ms.min(now), &stored.facts());
+            let from_file = row.get_ref(2)?.as_str()? == "file";
+            let mut step =
+                memory.new_step(stored.occurred_at_ms.min(now), &stored.facts(from_file));
             step.describe(harness, &evidence, None, stored.occurred_at_ms, now);
-            step.recorded = row.get_ref(2)?.as_str()? == "file";
             step.whole_answer = !stored.cut_short();
             memory.put(key, step, now);
         }
