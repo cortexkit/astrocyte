@@ -10,7 +10,7 @@ Spending Tracker records what every AI call on your computers used and what it c
 - **Tells paid from covered.** A call that CortexKit makes through a pay-per-use key counts as money spent. A call that your subscription covers costs nothing extra, and its value at the provider's list price is shown beside it.
 - **Shows what a subscription is worth.** It compares the quota a plan used with the list price of the same calls. AI Model Routing uses that figure to decide between a subscription and a paid key.
 - **Keeps your limits.** Before paid work starts, the module that wants to spend asks the Spending Tracker. At a limit it refuses, or asks you with a card, as you choose.
-- **Adds up all your computers.** Paired computers share their totals, so a limit for all of them and the Analytics page count everything together.
+- **Adds up spending across computers.** Paired computers share their totals for Analytics and spending limits.
 - **Shows whether prompt caches work.** For each step of a chat it records how much of the prompt came from the provider's cache, and, for chats that CortexKit runs, why a cache was lost.
 
 It works with these modules, and it goes on recording when one of them is missing:
@@ -111,7 +111,7 @@ A limit of 0 stops all paid usage in its scope. When several limits apply, each 
 
 ### `/spend_limits/time_zone`
 
-**Spend limit time zone.** The time zone whose midnight starts a new day and month, such as `Europe/Madrid`. Default: the time zone of the computer. Computers count toward a limit together only while their days start at the same moment, so set it if yours are in different zones.
+**Spend limit time zone.** The time zone whose midnight starts a new day and month, such as `Europe/Madrid`. Each computer uses its own time zone by default. Daily limits combine totals only for days that started at the same moment. Monthly limits do the same for months. Choose one time zone for all computers to make both limits reset together.
 
 ## Commands
 
@@ -127,5 +127,5 @@ Spending Tracker has no `ck` commands of its own. `ck health astrocyte` shows it
 - **A call has no price:** the Model Catalog has none for that model or that kind of usage. Once it has one, new calls are priced; the count on the Budgets page covers this month.
 - **A subscription shows as pay-per-use:** the Credential Vault doesn't know the plan of that sign-in. Set it there.
 - **Paid work was refused although money is left:** the next request may cost more than the remaining amount. Other requests may have reserved part of your budget. Check the limit named in the message: it may be for a project or a sign-in rather than for all spending.
-- **The totals of another computer are missing:** it is off or not connected. Its last known totals still count.
+- **The totals of another computer are missing:** if it is offline, its last totals still count for the same day or month. If you changed the shared time zone while it was off, the limit can leave out its spending until it reconnects and reports totals for the new time zone.
 - **After `ck upgrade --undo` some calls are missing:** the calls since the update are read again from your apps' histories. Those of chats that were deleted in between can't be, nor can media, web searches and embeddings. CortexKit itself deletes the files of its finished jobs after about an hour. **Limits don't count what is missing,** so more can be spent this day and month than you set. Lower a limit by that amount if it matters.
