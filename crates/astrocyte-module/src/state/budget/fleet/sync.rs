@@ -171,11 +171,10 @@ struct Publisher {
 impl Publisher {
     async fn run(&mut self, state: &SharedState, js: &jetstream::Context, access: &PeerAccess) {
         let mut consumer = None;
-        let mut report_bucket_unavailable = true;
+        let mut reported_unavailable = false;
         loop {
             if let Ok(Ok(bucket)) = timeout(IO_TIMEOUT, js.get_key_value(SPEND_TOTALS_BUCKET)).await
             {
-                report_bucket_unavailable = true;
                 loop {
                     let started = Instant::now();
                     state.refresh_allowance_computers(access).await;
@@ -192,15 +191,18 @@ impl Publisher {
                     {
                         break;
                     }
+                    if std::mem::take(&mut reported_unavailable) {
+                        tracing::info!("Spend totals bucket available again");
+                    }
                     let next = self.last_attempt.map_or(started, |last| started.max(last));
                     sleep_until(next + PUT_SPACING).await;
                 }
             }
-            if report_bucket_unavailable {
+            if !reported_unavailable {
                 tracing::info!(
                     "Spend totals bucket unavailable; retaining last known fleet totals"
                 );
-                report_bucket_unavailable = false;
+                reported_unavailable = true;
             }
             sleep(READ_BACKSTOP).await;
         }
