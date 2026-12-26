@@ -347,6 +347,8 @@ pub(crate) struct PiSource {
     root: PiRoot,
     /// Can name a second folder. `None` when the environment names the root.
     settings: Option<PiSettings>,
+    /// Why the folder in the settings can't be followed, as last logged.
+    unfollowed: Mutex<Option<String>>,
     cache: Mutex<PiCache>,
     pub(crate) pass: ReadPass<PiDrainOutcome>,
 }
@@ -371,6 +373,7 @@ impl PiSource {
         Self {
             root,
             settings: crate::harness_paths::pi_settings(env),
+            unfollowed: Mutex::default(),
             cache: Mutex::new(PiCache::default()),
             pass: ReadPass::default(),
         }
@@ -394,6 +397,7 @@ impl PiSource {
         Self {
             root,
             settings: None,
+            unfollowed: Mutex::default(),
             cache: Mutex::new(PiCache::default()),
             pass: ReadPass::default(),
         }
@@ -404,6 +408,7 @@ impl PiSource {
         Self {
             root: PiRoot::Path(root.into()),
             settings: None,
+            unfollowed: Mutex::default(),
             cache: Mutex::new(PiCache::default()),
             pass: ReadPass::default(),
         }
@@ -420,6 +425,27 @@ impl PiSource {
         stop: &AtomicBool,
     ) -> Result<PiDrainOutcome, SourceDrainError> {
         self.drain_inner(state, recorded_at_ms, None, stop, DrainMode::Full)
+    }
+
+    /// The folder that Pi's settings name now. One that can't be followed is
+    /// logged when that begins or its reason changes, not on every drain.
+    fn folder_in_settings(&self) -> Option<PathBuf> {
+        let named = self.settings.as_ref()?.session_dir();
+        let reason = named.as_ref().err().cloned();
+        let mut logged = self
+            .unfollowed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(reason) = reason.as_ref().filter(|_| *logged != reason) {
+            tracing::warn!(
+                target: "drain",
+                source = PI_SOURCE_KEY,
+                %reason,
+                "sessions in the folder that Pi's settings name are not read"
+            );
+        }
+        *logged = reason;
+        named.ok().flatten()
     }
 
     fn drain_inner(
@@ -444,14 +470,7 @@ impl PiSource {
         // usual folder is read as well: it keeps the sessions from before
         // `sessionDir` was set.
         let folders = if mode.is_full() {
-            match self.settings.as_ref().map(PiSettings::session_dir) {
-                Some(Err(reason)) => {
-                    mode.ensure_runtime(state, PI_SOURCE_KEY)?;
-                    return Err(reason.into());
-                }
-                Some(Ok(named)) => session_folders(root, named.into_iter().collect()),
-                None => vec![root.clone()],
-            }
+            session_folders(root, self.folder_in_settings().into_iter().collect())
         } else {
             Vec::new()
         };
@@ -2486,8 +2505,10 @@ mod tests {
         assert_eq!((outcome.root_absent, outcome.files_read), (false, 0));
     }
 
+    /// Pi takes a relative folder from wherever it was started, so those sessions
+    /// can't be found. That must not cost the ones in the usual folder.
     #[test]
-    fn a_relative_pi_session_dir_is_refused() {
+    fn a_relative_pi_session_dir_leaves_the_usual_folder_read() {
         let temp = TempDir::new().unwrap();
         let agent = temp.path().join(".pi/agent");
         write_fixture(
@@ -2500,16 +2521,16 @@ mod tests {
             .set("HOME", temp.path().as_os_str())
             .set("USERPROFILE", temp.path().as_os_str());
         let state = test_state();
-        clear_runtime(&state);
-        let error = PiSource::from_env(&env)
-            .drain(&state, 100, &NEVER_STOP)
-            .unwrap_err()
-            .to_string();
-        assert!(
-            error.contains("sessionDir in") && error.contains("must be absolute"),
-            "{error}"
-        );
-        assert_cold_pi_runtime_degrades(&state);
+        let source = PiSource::from_env(&env);
+        let outcome = source.drain(&state, 100, &NEVER_STOP).unwrap();
+        assert_eq!(outcome.rows_recorded, 1);
+        assert!(outcome.read_errors.is_empty(), "{:?}", outcome.read_errors);
+        let logged = source.unfollowed.lock().unwrap().clone().unwrap();
+        assert!(logged.contains("must be absolute"), "{logged}");
+
+        fs::write(agent.join("settings.json"), "{}").unwrap();
+        source.drain(&state, 200, &NEVER_STOP).unwrap();
+        assert_eq!(*source.unfollowed.lock().unwrap(), None);
     }
 
     fn clear_runtime(state: &SharedState) {

@@ -498,11 +498,13 @@ Each source resolves its store path by these rules, implemented in
   `%APPDATA%\Block\goose\data` on Windows (test: `goose_windows_default`).
 - Pi's `sessionDir` counts only when `PI_CODING_AGENT_SESSION_DIR` isn't set. It is
   looked up again on every full drain. `~` is expanded, and on Windows so are the
-  drive paths of Unix shells, as Pi does. A relative folder or a `file:` address
-  is refused like a relative variable. The usual folder is still read beside it,
-  because it keeps the older sessions. Pi's settings inside a project can also name
-  a `sessionDir`; they are not read, so such sessions aren't counted. Neither are
-  sessions of a single start with `--session-dir`.
+  drive paths of Unix shells, as Pi does. The usual folder is still read beside it,
+  because it keeps the older sessions. Pi takes a relative folder from wherever it
+  was started, so a relative one can't be followed, and neither is a `file:`
+  address: the log says so once, and only the usual folder is read. Pi's settings
+  inside a project can also name a `sessionDir`; they are not read, so such
+  sessions aren't counted. Neither are sessions of a single start with
+  `--session-dir`.
 - Oh My Pi keeps the sessions of a profile (`OMP_PROFILE`) in that profile's
   folder, and on macOS and Linux moves to `$XDG_DATA_HOME/omp` when that folder
   exists. All these folders are read. Two overrides are not followed:
@@ -512,6 +514,7 @@ Each source resolves its store path by these rules, implemented in
   once. A session copied from one folder to another is counted once, because its
   calls keep their identity. Tests:
   `pi_sessions_are_read_from_the_folder_in_the_settings_too`,
+  `a_relative_pi_session_dir_leaves_the_usual_folder_read`,
   `omp_profiles_and_the_xdg_folder_are_read_and_a_shared_session_counts_once`.
 - The OpenCode session folders come from
   `<data home>/cortexkit/thalamus-harness/opencode-sessions/roots.json`. The
