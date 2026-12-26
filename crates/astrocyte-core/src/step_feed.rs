@@ -161,15 +161,19 @@ impl FeedFilter {
     }
 }
 
+// Both page queries leave out expired rows themselves. After the wall clock
+// stepped back, an expired row can follow a live one, beyond the point up to
+// which cursors are refused. The unary plus keeps SQLite from choosing the index
+// on `committed_at_ms`, with which it would sort a whole day for one page.
 const READ_SQL: &str = "SELECT f.feed_cursor,f.row_json FROM step_feed f
-    WHERE f.feed_cursor>?1 AND f.feed_cursor<=?2
+    WHERE f.feed_cursor>?1 AND f.feed_cursor<=?2 AND +f.committed_at_ms>=?4
       AND NOT EXISTS (SELECT 1 FROM step_feed n WHERE n.harness=f.harness
           AND n.step_ref=f.step_ref AND n.feed_cursor>f.feed_cursor AND n.feed_cursor<=?2)
     ORDER BY f.feed_cursor LIMIT ?3";
 
 const FILTERED_READ_SQL: &str = "SELECT f.feed_cursor,f.row_json FROM step_feed f
-    WHERE f.feed_cursor>?1 AND f.feed_cursor<=?2
-      AND f.harness=?4 AND f.session=?5
+    WHERE f.feed_cursor>?1 AND f.feed_cursor<=?2 AND +f.committed_at_ms>=?4
+      AND f.harness=?5 AND f.session=?6
       AND NOT EXISTS (SELECT 1 FROM step_feed n WHERE n.harness=f.harness
           AND n.step_ref=f.step_ref AND n.feed_cursor>f.feed_cursor AND n.feed_cursor<=?2)
     ORDER BY f.feed_cursor LIMIT ?3";
@@ -1071,7 +1075,8 @@ pub fn read(
         ));
     }
     let through = through(conn)?;
-    let expired_through = expired_through(conn, now_ms.saturating_sub(FEED_WINDOW_MS))?;
+    let window_start = now_ms.saturating_sub(FEED_WINDOW_MS);
+    let expired_through = expired_through(conn, window_start)?;
     let after = match request.after.as_deref() {
         None => expired_through,
         Some(text) => match decode_cursor(text) {
@@ -1099,13 +1104,20 @@ pub fn read(
     let mut rows = if let Some(filter) = filter {
         conn.prepare_cached(FILTERED_READ_SQL)?
             .query_map(
-                params![after, through, fetch, filter.harness, filter.session],
+                params![
+                    after,
+                    through,
+                    fetch,
+                    window_start,
+                    filter.harness,
+                    filter.session
+                ],
                 decode_row,
             )?
             .collect::<rusqlite::Result<Vec<_>>>()?
     } else {
         conn.prepare_cached(READ_SQL)?
-            .query_map(params![after, through, fetch], decode_row)?
+            .query_map(params![after, through, fetch, window_start], decode_row)?
             .collect::<rusqlite::Result<Vec<_>>>()?
     };
     let more = rows.len() > usize::try_from(limit).unwrap_or(usize::MAX);
@@ -1953,24 +1965,43 @@ mod tests {
             prune_expired(&tx, at).unwrap();
             tx.commit().unwrap();
         }
-        let page = read(
-            &conn,
-            FEED_WINDOW_MS + 2,
-            FeedReadRequest {
-                after: None,
-                limit: None,
-                harness: None,
-                session: None,
-            },
-        )
-        .unwrap();
-        let steps: Vec<_> = page
-            .rows
-            .iter()
-            .map(|row| row["step_ref"].as_str().unwrap())
-            .collect();
-        assert!(steps.contains(&"live"), "{steps:?}");
-        assert!(steps.contains(&"later"), "{steps:?}");
+        // The expired step between the two live ones is not served, whether
+        // the read selects a session or not. With one row per page it doesn't
+        // take the place of a live one either.
+        let step = runner_step("live", 3_600_000);
+        for session in [None, Some((step.harness, step.session))] {
+            let (harness, session) = session.unzip();
+            for limit in [None, Some(1)] {
+                let mut steps = Vec::new();
+                let mut pages = Vec::new();
+                let mut after = None;
+                loop {
+                    let page = read(
+                        &conn,
+                        FEED_WINDOW_MS + 2,
+                        FeedReadRequest {
+                            after: after.clone(),
+                            limit,
+                            harness: harness.clone(),
+                            session: session.clone(),
+                        },
+                    )
+                    .unwrap();
+                    pages.push(page.rows.len());
+                    steps.extend(
+                        page.rows
+                            .iter()
+                            .map(|row| row["step_ref"].as_str().unwrap().to_owned()),
+                    );
+                    after = page.next;
+                    if after.is_none() {
+                        break;
+                    }
+                }
+                assert_eq!(steps, ["live", "later"], "session {session:?}");
+                assert_eq!(pages, if limit.is_some() { vec![1, 1] } else { vec![2] });
+            }
+        }
         let (pruned, first_live): (i64, i64) = conn.query_row(
             "SELECT pruned_through,(SELECT MIN(feed_cursor) FROM step_feed WHERE step_ref='live') FROM step_feed_state",
             [], |row| Ok((row.get(0)?, row.get(1)?)),
@@ -2080,7 +2111,7 @@ mod tests {
         let plan = conn
             .prepare(&format!("EXPLAIN QUERY PLAN {FILTERED_READ_SQL}"))
             .unwrap()
-            .query_map(params![0, 100, 3, "pi", "chosen"], |row| {
+            .query_map(params![0, 100, 3, 0, "pi", "chosen"], |row| {
                 row.get::<_, String>(3)
             })
             .unwrap()
