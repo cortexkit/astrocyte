@@ -73,6 +73,15 @@ pub(super) fn assemble(
         .collect())
 }
 
+/// The day waits for more of the other computers' days. A later tick asks.
+pub(super) fn collecting_days() -> DayError {
+    (
+        "fleet_days_collecting".to_string(),
+        "collecting fleet multiplier days".to_string(),
+    )
+        .into()
+}
+
 pub(super) struct Peer {
     access: PeerAccess,
     local: String,
@@ -495,11 +504,7 @@ impl Batch {
             collecting,
         } = input.shared.as_ref();
         if *collecting {
-            return Err((
-                "fleet_days_collecting".into(),
-                "collecting fleet multiplier days".into(),
-            )
-                .into());
+            return Err(collecting_days());
         }
         super::wait_for_sources(
             missing,

@@ -22,7 +22,11 @@ Providers that need the same day and plan-change boundaries share the reply.
 A refresher tick asks each peer for at most one missing UTC day, with a
 10-second deadline. It reuses complete, caught-up replies for up to 15 minutes;
 pending replies are asked for again. A peer contributes only when all parts for
-the interval are available. Explicit recompute requests all missing parts in
+the interval are available. Until then the daily stage reads only this
+computer's quota readings and plans, which say what to ask for. It captures the
+provider day, with its calls, when all parts are there or no longer waited for.
+If that capture shows other plan-change boundaries, the day goes on collecting.
+Explicit recompute requests all missing parts in
 one pass, with a 45-second deadline per peer.
 
 ## Account and credential identities

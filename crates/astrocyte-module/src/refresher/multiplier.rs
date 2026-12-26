@@ -198,11 +198,11 @@ impl MultiplierStage {
         self.waits_for_trust
     }
 
-    /// Every attempt at a day re-reads the trailing week of its calls, so a
-    /// day that waits only on another computer (discovery failing, a peer
-    /// asleep or unreachable) is tried again after a minute, doubling up to
-    /// ten minutes, instead of on every tick. Recording the day or an
-    /// operator reopening it clears the wait.
+    /// Every attempt at a day reads its quota readings and asks for plan prices
+    /// and the other computers, so a day that waits only on another computer
+    /// (discovery failing, a peer asleep or unreachable) is tried again after a
+    /// minute, doubling up to ten minutes, instead of on every tick. Recording the
+    /// day or an operator reopening it clears the wait.
     const FLEET_RETRY_FIRST_MS: i64 = 60_000;
     const FLEET_RETRY_MAX_MS: i64 = 10 * 60_000;
 
@@ -364,8 +364,9 @@ impl MultiplierStage {
         }
         self.failure_logged
             .retain(|(_, day, _)| day.as_ref().is_none_or(|day| day >= oldest_day));
-        // Gather all measurable provider-days before opening a peer route, so
-        // every computer spends just one deadline window on the whole tick.
+        // Gather what all measurable provider-days need before opening a peer
+        // route, so every computer spends just one deadline window on the whole
+        // tick.
         let mut queued = Vec::new();
         let mut peer = None;
         'days: for (end_ms, day) in days {
@@ -428,41 +429,40 @@ impl MultiplierStage {
                     }
                 };
                 let mut blocked = false;
-                let inputs = prepare_multiplier_day(
-                    state,
-                    |request| {
-                        read_plan_prices(self.plan_prices.as_deref(), request, |error| {
-                            blocked = DatedPlanBackoff::observe(
-                                &mut self.dated_plan_backoff,
-                                state,
-                                now(),
-                                error,
-                            );
-                        })
-                    },
-                    provider_day,
-                    now_ms,
-                    mode,
-                );
+                let plan_prices = |request| {
+                    read_plan_prices(self.plan_prices.as_deref(), request, |error| {
+                        blocked = DatedPlanBackoff::observe(
+                            &mut self.dated_plan_backoff,
+                            state,
+                            now(),
+                            error,
+                        );
+                    })
+                };
+                let has_peer = peer.get_or_insert_with(|| Peer::new(state)).is_some();
+                let prepared = if has_peer {
+                    prepare_fleet_day(state, plan_prices, provider_day, now_ms, mode)
+                } else {
+                    prepare_multiplier_day(state, plan_prices, provider_day, now_ms, mode)
+                        .map(PreparedDay::Local)
+                };
                 if stop.load(Ordering::Relaxed) {
                     return;
                 }
                 if blocked {
                     break 'days;
                 }
-                let inputs = match inputs {
-                    Ok(inputs) => inputs,
+                let inputs = match prepared {
+                    Ok(PreparedDay::Local(inputs)) => inputs,
+                    Ok(PreparedDay::Fleet { request, served }) => {
+                        queued.push((recorded_key, end_ms, mode, request, served));
+                        continue;
+                    }
                     Err(error) => {
                         self.handle_day_error(provider_day, now_ms, mode, catalog_pending, error);
                         continue;
                     }
                 };
-                if inputs.request.is_some()
-                    && peer.get_or_insert_with(|| Peer::new(state)).is_some()
-                {
-                    queued.push((recorded_key, end_ms, mode, inputs));
-                    continue;
-                }
                 self.finish_day(
                     state,
                     (provider_day, mode, inputs),
@@ -473,10 +473,12 @@ impl MultiplierStage {
                 );
             }
         }
-        let Some(Some(peer)) = peer else { return };
+        let Some(peer) = peer.flatten().filter(|_| !queued.is_empty()) else {
+            return;
+        };
         let requests = queued
             .iter()
-            .filter_map(|(_, _, _, inputs)| inputs.request.clone())
+            .map(|(_, _, _, request, _)| request.clone())
             .collect();
         let batch = match peer.fetch(state, requests, stop, FetchMode::Tick(&mut self.fleet_memo)) {
             Ok(batch) => batch,
@@ -485,7 +487,8 @@ impl MultiplierStage {
                 return;
             }
         };
-        for ((provider, day), end_ms, mode, inputs) in queued {
+        // One day at a time, so only one week of calls is in memory.
+        for ((provider, day), end_ms, mode, request, served) in queued {
             if stop.load(Ordering::Relaxed) {
                 return;
             }
@@ -494,6 +497,18 @@ impl MultiplierStage {
                 day: &day,
                 interval_start_ms: end_ms - MULTIPLIER_INTERVAL_MS,
                 interval_end_ms: end_ms,
+            };
+            // Read this computer's calls only when the other computers' days
+            // are there or no longer waited for.
+            let inputs = batch
+                .inputs(Some(&request), mode)
+                .and_then(|_| capture_fleet_day(state, day, now_ms, mode, Some(&request), served));
+            let inputs = match inputs {
+                Ok(inputs) => inputs,
+                Err(error) => {
+                    self.handle_day_error(day, now_ms, mode, catalog_pending, error);
+                    continue;
+                }
             };
             self.finish_day(
                 state,
@@ -979,17 +994,85 @@ struct DayInputs {
     request: Option<MultiplierHoursRequest>,
 }
 
-/// Capture the whole provider day, then use served plan prices and pool lists
-/// to tell which days can actually use a remote contribution.
-fn prepare_multiplier_day(
+impl DayInputs {
+    /// `inputs` are the captured day and the sources that are behind, or `None`
+    /// for a day without quota readings.
+    fn new(
+        version: provider_day::ProviderDayVersion,
+        inputs: Option<(pools::PoolDayCapture, Vec<String>)>,
+        served: Option<PlanPricesResponse>,
+        snapshot_at_ms: i64,
+    ) -> Self {
+        let Some(((capture, stale_sources), served)) = inputs.zip(served) else {
+            return Self {
+                version,
+                local: None,
+                request: None,
+            };
+        };
+        let request = fleet_request(&capture.readings, &served, snapshot_at_ms);
+        Self {
+            version,
+            local: Some((capture, served, stale_sources)),
+            request,
+        }
+    }
+}
+
+/// What to ask other computers for a provider day, or `None` when no pool can
+/// use their calls. If even a repair no longer has a measurable pool, obsolete
+/// heads are replaced from local facts rather than asking peers for unused
+/// figures.
+fn fleet_request(
+    readings: &pools::PoolReadingCapture,
+    served: &PlanPricesResponse,
+    snapshot_at_ms: i64,
+) -> Option<MultiplierHoursRequest> {
+    pools::plan_pools(readings, &served.quota_pools)
+        .iter()
+        .any(fleet_multiplier::measurable)
+        .then(|| readings.multiplier_hours_request(snapshot_at_ms))
+}
+
+fn plan_prices_request(day: ProviderDay<'_>) -> PlanPricesRequest {
+    PlanPricesRequest {
+        provider_id: None,
+        at_ms: Some(day.interval_end_ms),
+    }
+}
+
+/// Whether a snapshot of a provider day holds the calls of its interval. They
+/// are a week of all providers' calls, and by far the largest part.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Calls {
+    Read,
+    LeaveOut,
+}
+
+/// One snapshot of a provider day.
+struct DayCapture {
+    version: provider_day::ProviderDayVersion,
+    /// The day and the sources that are behind, or `None` when there is nothing
+    /// to measure.
+    inputs: Option<(pools::PoolDayCapture, Vec<String>)>,
+    /// Some pool could use the calls, and they were left out.
+    calls_left_out: bool,
+}
+
+fn capture_multiplier_day(
     state: &SharedState,
-    plan_prices: impl FnOnce(PlanPricesRequest) -> Result<PlanPricesResponse, DayError>,
     day: ProviderDay<'_>,
     snapshot_at_ms: i64,
     mode: DayMode,
-) -> Result<DayInputs, DayError> {
-    let (version, capture, stale_sources) = state
+    calls: Calls,
+) -> Result<DayCapture, DayError> {
+    state
         .with_read_op(|conn| {
+            let nothing = |version| DayCapture {
+                version,
+                inputs: None,
+                calls_left_out: false,
+            };
             let readiness = multiplier_stale_sources(conn, day, snapshot_at_ms, mode);
             let readiness = if matches!(mode, DayMode::SourceRepair) {
                 Ok(readiness?)
@@ -997,11 +1080,7 @@ fn prepare_multiplier_day(
                 readiness
             };
             if !day.has_readings(conn).map_err(multiplier_refusal)? {
-                return Ok((
-                    day.version(conn).map_err(multiplier_refusal)?,
-                    None,
-                    Vec::new(),
-                ));
+                return Ok(nothing(day.version(conn).map_err(multiplier_refusal)?));
             }
             // The first vault list can arrive after stored samples. Until it
             // does, leave the day open and skip reading its full inputs.
@@ -1030,7 +1109,7 @@ fn prepare_multiplier_day(
             .map_err(multiplier_refusal)?;
             let potential_pools = pools::plan_pools(&readings, &[]);
             if potential_pools.is_empty() {
-                return Ok((version, None, Vec::new()));
+                return Ok(nothing(version));
             }
             let might_measure = potential_pools.iter().any(|pool| {
                 matches!(
@@ -1040,42 +1119,111 @@ fn prepare_multiplier_day(
                     )
                 )
             });
-            let (capture, stale_sources) = if might_measure {
-                let stale_sources = readiness?;
+            let stale_sources = if might_measure {
+                readiness?
+            } else {
+                Vec::new()
+            };
+            let capture = if might_measure && calls == Calls::Read {
                 #[cfg(test)]
                 DAY_CAPTURE_COUNT.with(|count| count.set(count.get() + 1));
-                let capture =
-                    pools::capture_pool_calls(conn, readings).map_err(multiplier_refusal)?;
-                (capture, stale_sources)
+                pools::capture_pool_calls(conn, readings).map_err(multiplier_refusal)?
             } else {
-                (pools::PoolDayCapture::without_calls(readings), Vec::new())
+                pools::PoolDayCapture::without_calls(readings)
             };
-            Ok((version, Some(capture), stale_sources))
+            Ok(DayCapture {
+                version,
+                inputs: Some((capture, stale_sources)),
+                calls_left_out: might_measure && calls == Calls::LeaveOut,
+            })
         })
-        .map_err(DayError::from)?;
-    let Some(capture) = capture else {
-        return Ok(DayInputs {
-            version,
-            local: None,
-            request: None,
-        });
-    };
-    let served = plan_prices(PlanPricesRequest {
-        provider_id: None,
-        at_ms: Some(day.interval_end_ms),
-    })?;
-    let planned = pools::plan_pools(&capture.readings, &served.quota_pools);
-    // If even a repair no longer has a measurable pool, replace obsolete
-    // heads from local facts rather than asking peers for unused figures.
-    let request = planned
-        .iter()
-        .any(fleet_multiplier::measurable)
-        .then(|| capture.readings.multiplier_hours_request(snapshot_at_ms));
-    Ok(DayInputs {
+        .map_err(DayError::from)
+}
+
+/// Capture the whole provider day, then use served plan prices and pool lists
+/// to tell which days can actually use a remote contribution.
+fn prepare_multiplier_day(
+    state: &SharedState,
+    plan_prices: impl FnOnce(PlanPricesRequest) -> Result<PlanPricesResponse, DayError>,
+    day: ProviderDay<'_>,
+    snapshot_at_ms: i64,
+    mode: DayMode,
+) -> Result<DayInputs, DayError> {
+    let DayCapture {
+        version, inputs, ..
+    } = capture_multiplier_day(state, day, snapshot_at_ms, mode, Calls::Read)?;
+    let served = inputs
+        .is_some()
+        .then(|| plan_prices(plan_prices_request(day)))
+        .transpose()?;
+    Ok(DayInputs::new(version, inputs, served, snapshot_at_ms))
+}
+
+// One value at a time, on the stack of the stage's loop. A box would save nothing.
+#[allow(clippy::large_enum_variant)]
+enum PreparedDay {
+    /// All that the day needs is here.
+    Local(DayInputs),
+    /// The day needs other computers. Its own calls aren't read yet.
+    Fleet {
+        request: MultiplierHoursRequest,
+        served: PlanPricesResponse,
+    },
+}
+
+/// The first step on a computer with a fleet: find out from the readings alone
+/// what the day needs of the other computers. Collecting that can take many
+/// ticks, and the day's own calls are of no use before.
+fn prepare_fleet_day(
+    state: &SharedState,
+    plan_prices: impl FnOnce(PlanPricesRequest) -> Result<PlanPricesResponse, DayError>,
+    day: ProviderDay<'_>,
+    snapshot_at_ms: i64,
+    mode: DayMode,
+) -> Result<PreparedDay, DayError> {
+    let DayCapture {
         version,
-        local: Some((capture, served, stale_sources)),
-        request,
-    })
+        inputs,
+        calls_left_out,
+    } = capture_multiplier_day(state, day, snapshot_at_ms, mode, Calls::LeaveOut)?;
+    let Some(inputs) = inputs else {
+        let nothing = DayInputs::new(version, None, None, snapshot_at_ms);
+        return Ok(PreparedDay::Local(nothing));
+    };
+    let served = plan_prices(plan_prices_request(day))?;
+    if let Some(request) = fleet_request(&inputs.0.readings, &served, snapshot_at_ms) {
+        return Ok(PreparedDay::Fleet { request, served });
+    }
+    let inputs = if calls_left_out {
+        capture_fleet_day(state, day, snapshot_at_ms, mode, None, served)?
+    } else {
+        DayInputs::new(version, Some(inputs), Some(served), snapshot_at_ms)
+    };
+    Ok(PreparedDay::Local(inputs))
+}
+
+/// The second step, once everything that `collected` asks for is here, or at
+/// once for a day that needs no other computer. Readings, calls and history come
+/// from one snapshot. If that snapshot needs other parts of the other computers'
+/// days than were collected, the day goes on collecting.
+fn capture_fleet_day(
+    state: &SharedState,
+    day: ProviderDay<'_>,
+    snapshot_at_ms: i64,
+    mode: DayMode,
+    collected: Option<&MultiplierHoursRequest>,
+    served: PlanPricesResponse,
+) -> Result<DayInputs, DayError> {
+    let DayCapture {
+        version, inputs, ..
+    } = capture_multiplier_day(state, day, snapshot_at_ms, mode, Calls::Read)?;
+    let inputs = DayInputs::new(version, inputs, Some(served), snapshot_at_ms);
+    if inputs.request.as_ref().is_some_and(|request| {
+        collected.is_none_or(|collected| collected.cuts_ms != request.cuts_ms)
+    }) {
+        return Err(fleet_multiplier::collecting_days());
+    }
+    Ok(inputs)
 }
 
 fn calculate_multiplier_day(

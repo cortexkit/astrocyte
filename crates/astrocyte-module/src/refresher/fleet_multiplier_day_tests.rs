@@ -256,6 +256,146 @@ fn fleet_multiplier_cold_recompute_collects_seven_days_in_one_call() {
     assert_eq!(row["api_nanos"], 80_000_000);
 }
 
+/// A stage for which only the day before `NOW` is still due.
+fn stage_with_one_day_due(fusiform: &Arc<FakeFusiform>) -> MultiplierStage {
+    let mut stage = MultiplierStage::new(Some(fusiform.clone()));
+    for back in 1..7 {
+        let day = multiplier::utc_day(DAY_START - back * DAY_MS).unwrap();
+        stage.recorded.insert(("codex".into(), day));
+    }
+    DAY_CAPTURE_COUNT.with(|count| count.set(0));
+    stage
+}
+
+fn day_captures() -> usize {
+    DAY_CAPTURE_COUNT.with(std::cell::Cell::get)
+}
+
+/// The peer's week arrives one day per tick. This computer's own week of calls
+/// is of no use before the last one is there.
+#[test]
+fn fleet_multiplier_reads_a_stable_weeks_own_calls_once() {
+    let fusiform = FakeFusiform::new(false);
+    let remote = direct_state();
+    remote
+        .ordered_write(|tx| {
+            tx.execute("DELETE FROM source_runtime", []).unwrap();
+            Ok(((), true))
+        })
+        .unwrap();
+    add_stable_usage(&remote);
+    install_catalog(&remote, &fusiform);
+    rate_era_tick(&remote, &mut RateBackoff::default()).unwrap();
+    let asker = || {
+        let state = direct_state();
+        attest(&state);
+        seed_usage(&state);
+        install_catalog(&state, &fusiform);
+        let (daemon, _) = install_peer(&state, RemoteState::Clean, Some(remote.clone()));
+        (state, daemon)
+    };
+
+    let (state, daemon) = asker();
+    let mut stage = stage_with_one_day_due(&fusiform);
+    for tick in 1..=6 {
+        stage.tick(&state, false, NOW);
+        assert_eq!(share_requests(&daemon).len(), tick);
+        assert!(all_rows(&state).is_empty());
+        assert_eq!(day_captures(), 0, "tick {tick}");
+    }
+    stage.tick(&state, false, NOW);
+    assert_eq!(share_requests(&daemon).len(), 7);
+    assert_eq!(day_captures(), 1);
+    stage.tick(&state, false, NOW);
+    assert_eq!(day_captures(), 1, "a recorded day isn't read again");
+
+    // An explicit recompute captures the day first and asks for all days at
+    // once. It must come to the same figures.
+    let (reference, _daemon) = asker();
+    recompute(&reference, &fusiform, DAY, Some("codex"), NOW).unwrap();
+    let (row, expected) = (head(&state), head(&reference));
+    assert_eq!(row["api_nanos"], 80_000_000);
+    for member in [
+        "api_nanos",
+        "subscription_nanos",
+        "delta_percent",
+        "multiplier",
+        "fee_multiplier",
+        "eligibility_reasons",
+        "source_backlog",
+    ] {
+        assert_eq!(row[member], expected[member], "{member}");
+    }
+}
+
+/// The plan changes while the last day is being fetched. The days that are there
+/// don't break at that moment, so they can't be used for the new capture.
+#[test]
+fn fleet_multiplier_goes_on_collecting_when_the_capture_needs_other_cuts() {
+    let cut = DAY_START - 2 * DAY_MS + 123;
+    let fusiform = FakeFusiform::new(false);
+    let state = direct_state();
+    attest(&state);
+    seed_usage(&state);
+    install_catalog(&state, &fusiform);
+    let daemon = Daemon::start({
+        let state = state.clone();
+        let first = Arc::new(AtomicBool::new(true));
+        move |target, request| {
+            let state = state.clone();
+            let first = first.clone();
+            async move {
+                if request["op"] == "route.open" {
+                    return Reply::Invalid;
+                }
+                if target == "callosum" {
+                    return roster(vec![computer(REMOTE, "peer", Value::Null, true, true)]);
+                }
+                if request["params"]["interval_end_ms"] == DAY_START
+                    && first.swap(false, Ordering::SeqCst)
+                {
+                    state
+                        .ordered_write(|tx| {
+                            astrocyte_core::vault_plan::append_in_tx(
+                                tx,
+                                &astrocyte_core::vault_plan::VaultPlan {
+                                    credential_id: "fixture:acct".into(),
+                                    provider: Some("openai".into()),
+                                    account_id: Some("acct".into()),
+                                    person_id: None,
+                                    plan_tier: Some("pro_100".into()),
+                                    plan_key: Some("openai/pro_100".into()),
+                                    source: "detected".into(),
+                                    effective_from_ms: cut,
+                                    observed_at_ms: cut,
+                                },
+                            )
+                            .unwrap();
+                            Ok(((), true))
+                        })
+                        .unwrap();
+                }
+                Reply::Result(json!({"caught_up_at_ms":DAY_START,"slices":[]}))
+            }
+        }
+    });
+    daemon.install(&state);
+    let mut stage = stage_with_one_day_due(&fusiform);
+    for _ in 0..7 {
+        stage.tick(&state, false, NOW);
+    }
+    assert_eq!(share_requests(&daemon).len(), 7);
+    assert_eq!(day_captures(), 1);
+    assert!(all_rows(&state).is_empty());
+
+    stage.tick(&state, false, NOW);
+    let parts = share_requests(&daemon);
+    assert_eq!(parts.len(), 8, "only the day with the cut is asked for again");
+    assert_eq!(parts[7].cuts_ms, [cut]);
+    assert_eq!(day_captures(), 2);
+    assert!(!all_rows(&state).is_empty());
+}
+
 #[test]
 fn fleet_multiplier_deduplicates_days_but_not_different_cuts() {
     let state = direct_state();
