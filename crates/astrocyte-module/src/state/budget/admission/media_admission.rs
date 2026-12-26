@@ -15,6 +15,7 @@ impl Published {
         spender: &str,
         now: i64,
     ) -> VerdictResult {
+        let mut outgrown = None;
         if let Some(card) = self.ledger.active_card(&request.request_id).cloned() {
             let context = card
                 .media_context
@@ -40,9 +41,9 @@ impl Published {
                         .grant_increment(request, owner, None, Some(card), Some(terms), now)
                         .map_err(internal);
                 }
-                // The card said nothing about this limit and didn't ask for the
-                // device check that passing one needs. A new card does both.
-                ControlFlow::Continue(_) => self.ledger.abandon_card(card, now),
+                // The card said nothing about this limit and may not have asked for
+                // the device check that passing one needs. A new card does both.
+                ControlFlow::Continue(_) => outgrown = Some(card),
             }
         }
 
@@ -177,6 +178,9 @@ impl Published {
         let reply = card_reply(&card, &context)?;
         cards::record_filing_request(&mut card, &request, spender);
         cards::finish_media_draft(&mut card, context);
+        if let Some(outgrown) = outgrown {
+            self.ledger.abandon_card(outgrown, now);
+        }
         self.ledger.stage_card(card.clone(), now);
         if let Some((limit, periods)) = ordinary_card {
             self.record_media_ordinary(
@@ -257,12 +261,13 @@ impl Published {
     }
 }
 
-/// Whether the card named each of these limits to the person.
+/// Whether the card named each of these limits to the person, with the same amount
+/// and for the same day or month.
 fn names_limits(context: &CardContext, crossed: &[SpendLimit]) -> bool {
     crossed.iter().all(|limit| {
         let limit = json!(limit);
         context.crossed_ordinary.iter().any(|named| {
-            ["scope", "id", "period"]
+            ["scope", "id", "period", "limit_nanos", "resets_at_ms"]
                 .into_iter()
                 .all(|member| named.get(member) == limit.get(member))
         })

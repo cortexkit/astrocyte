@@ -2168,9 +2168,9 @@ and ordinary limits. The same request ID replays that card until it is approved
 toward every applicable limit. Before the first grant of an approved card, the
 ordinary limits are checked again as for a new request, because other spending
 can have used the room since the card was shown. The approval passes the limits
-that the card named. If a limit that asks is crossed and the card didn't name it,
-the request is asked about again: `ask` or `pending` with a new `card_id`, whose
-card names that limit. A limit that refuses, `totals_unsynced` under `stop`, and
+that the card named, with the same amount and for the same day or month. If
+another limit that asks is crossed, the request is asked about again: `ask` or
+`pending` with a new `card_id`, whose card names that limit. A limit that refuses, `totals_unsynced` under `stop`, and
 totals that don't cover the current period yet return `refuse` without a hold.
 The card then stays approved, and the same request ID is allowed once there is
 room. Media allowances aren't checked again, and a hold that was already granted

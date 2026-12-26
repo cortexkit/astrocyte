@@ -576,6 +576,45 @@ async fn media_rules_a_limit_reached_after_the_approval_is_asked_about() {
     assert_eq!(overall_held(&state, NOW), 2 * DOLLAR);
 }
 
+/// The approval was for the limit of one day. The next day's spending is asked about
+/// again, and the old card is kept until there is a new one.
+#[tokio::test]
+async fn media_rules_an_approval_passes_the_limit_of_its_own_day_only() {
+    let tomorrow = NOW + 24 * 60 * 60_000;
+    let state = prepared_with_presence(true);
+    settings(&state, json!({"overall":{"day_usd":1},"at_limit":"card"}));
+    approved(&state, "today").await;
+    let today = verdict(&state, request("today", "alfonso", DOLLAR), NOW);
+    assert_eq!(today["decision"], "allow", "{today}");
+    let body = request("late", "alfonso", DOLLAR);
+    let ask = verdict(&state, body.clone(), NOW);
+    let card = ask["card_id"].as_str().unwrap();
+    cards::tests::approve_once(&state, card, NOW).await;
+
+    state.reconcile_budget_at(tomorrow, zone("UTC"));
+    let next = request("tomorrow", "alfonso", DOLLAR);
+    let first = verdict(&state, next.clone(), tomorrow);
+    let first = first["card_id"].as_str().unwrap();
+    cards::tests::approve_once_without_presence(&state, first, tomorrow).await;
+    assert_eq!(verdict(&state, next, tomorrow)["decision"], "allow");
+
+    state.publish_card_capabilities(None);
+    assert_eq!(
+        dispatch_with_clock(&state, OP_VERDICT, body.clone(), || tomorrow)
+            .unwrap_err()
+            .0,
+        "unavailable"
+    );
+    assert_still_approved(&state, "late", card);
+    state.publish_card_capabilities(Some(cards::tests::capabilities_with_presence(true)));
+    let again = verdict(&state, body, tomorrow);
+    assert_eq!(again["decision"], "ask", "{again}");
+    assert_ne!(again["card_id"], ask["card_id"]);
+    state.with_budget_ledger(|ledger, _, _| {
+        assert_eq!(ledger.cards()[card].state, "abandoned");
+    });
+}
+
 #[tokio::test]
 async fn media_rules_approved_card_waits_for_current_and_synced_totals() {
     let tomorrow = NOW + 24 * 60 * 60_000;
