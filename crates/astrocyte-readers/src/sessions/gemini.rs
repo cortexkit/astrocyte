@@ -52,7 +52,6 @@ use super::roles::DerivedRole;
 use super::utils::{changed_copy, parse_json_line, parse_rfc3339_millis, short_digest};
 use super::DroppedUsage;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -367,19 +366,15 @@ pub struct GeminiDocumentParse {
     /// Every call in the document, in document order.
     pub calls: Vec<GeminiCall>,
     pub dropped: Vec<DroppedUsage>,
-    /// SHA-256 of the bytes parsed, for telling a later rewrite apart.
-    pub sha256: [u8; 32],
-    /// Bytes read and hashed: the whole document.
+    /// Bytes read: the whole document.
     pub hashed_bytes: u64,
     pub counts: GeminiParseCounts,
 }
 
-/// The bytes of a JSON chat recording and their digest, not decoded yet. Gemini CLI
-/// rewrites the document as the chat grows, so there is no append-only prefix to
-/// resume from; the caller decides from the digest whether a document changed.
+/// The bytes of a JSON chat recording, not decoded yet. Gemini CLI rewrites the
+/// document as the chat grows, so there is no append-only prefix to resume from.
 pub struct GeminiDocument {
     bytes: Vec<u8>,
-    pub sha256: [u8; 32],
 }
 
 impl GeminiDocument {
@@ -387,11 +382,10 @@ impl GeminiDocument {
     pub fn read(mut file: impl std::io::Read) -> std::io::Result<Self> {
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)?;
-        let sha256 = Sha256::digest(&bytes).into();
-        Ok(Self { bytes, sha256 })
+        Ok(Self { bytes })
     }
 
-    /// Bytes read and hashed: the whole document.
+    /// Bytes read: the whole document.
     pub fn hashed_bytes(&self) -> u64 {
         self.bytes.len() as u64
     }
@@ -425,7 +419,6 @@ pub fn parse_gemini_json_document(path: &Path) -> Option<GeminiDocumentParse> {
 
 fn parse_document(document: &GeminiDocument) -> GeminiDocumentParse {
     let mut parse = GeminiDocumentParse {
-        sha256: document.sha256,
         hashed_bytes: document.hashed_bytes(),
         ..GeminiDocumentParse::default()
     };

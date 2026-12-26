@@ -47,6 +47,9 @@ use crate::refresher::{SetAsideRecord, SourceDrainError};
 use crate::state::SharedState;
 
 pub(crate) const GEMINI_SOURCE_KEY: &str = "gemini";
+/// Raise this when the reader learns to take something from files that it has
+/// already read to their end: each of them is then read once more. Without that,
+/// what is new in this version is missing from every old chat.
 const READER_VERSION: i64 = 1;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -83,8 +86,6 @@ struct DocumentMark {
     len: u64,
     modified: Option<SystemTime>,
     inode: Option<(u64, u64)>,
-    sha256: [u8; 32],
-    verified_ms: i64,
 }
 
 #[derive(Debug, Default)]
@@ -402,17 +403,19 @@ impl BatchReader for GeminiFiles<'_> {
             self.read_jsonl(path, part, &mut batch.jsonl, outcome)?
         } else if self.mode.is_full() {
             let previous = self.cache.documents.get(path);
-            let read = read_document(path, previous, self.recorded_at_ms, outcome);
-            let (mark, parsed) = read.map_or((None, None), |(mark, parsed)| (Some(mark), parsed));
-            if mark.is_none() {
-                batch.jsonl.checkpoints.insert(path.to_path_buf(), None);
-                outcome
-                    .read_errors
-                    .push(format!("read Gemini JSON document {}", path.display()));
-            } else if let Some(parsed) = &parsed {
-                let fingerprint = mark
-                    .as_ref()
-                    .and_then(|mark| FileStat::fingerprint_of(mark.len, mark.modified, mark.inode));
+            let (mark, parsed) = match read_document(path, previous, outcome) {
+                Ok((mark, parsed)) => (Some(mark), parsed),
+                Err(error) => {
+                    batch.jsonl.checkpoints.insert(path.to_path_buf(), None);
+                    outcome.read_errors.push(format!(
+                        "read Gemini JSON document {}: {error}",
+                        path.display()
+                    ));
+                    (None, None)
+                }
+            };
+            if let (Some(mark), Some(parsed)) = (&mark, &parsed) {
+                let fingerprint = FileStat::fingerprint_of(mark.len, mark.modified, mark.inode);
                 let checkpoint = fingerprint.filter(|before| {
                     parsed.counts.unreadable_documents == 0
                         && parsed.counts.skipped_lines == 0
@@ -553,65 +556,47 @@ struct DocumentCalls {
     counts: GeminiParseCounts,
 }
 
-const FULL_PREFIX_VERIFY_INTERVAL_MS: i64 = 60 * 60 * 1000;
-
-/// Read one JSON document if it may have changed, and decode it if it did. Returns
-/// the mark to keep and, when the document was decoded, its calls and counts;
-/// `None` when the file could not be read at all (it is read again next drain).
+/// Read and decode one JSON document if it changed. Returns the mark to keep and,
+/// when the document was decoded, its calls and counts. A file that could not be
+/// read is read again at the next drain.
 fn read_document(
     path: &Path,
     previous: Option<&DocumentMark>,
-    recorded_at_ms: i64,
     outcome: &mut GeminiDrainOutcome,
-) -> Option<(DocumentMark, Option<DocumentCalls>)> {
-    let file = astrocyte_readers::read_io::open(path).ok()?;
-    let metadata = file.metadata().ok()?;
+) -> std::io::Result<(DocumentMark, Option<DocumentCalls>)> {
+    let file = astrocyte_readers::read_io::open(path)?;
+    let metadata = file.metadata()?;
     let (len, modified, inode) = (
         metadata.len(),
         metadata.modified().ok(),
         inode_of(&file, &metadata),
     );
-    // The previous mark, if nothing but the contents can have changed since.
-    let same_stat = previous.filter(|previous| {
-        previous.len == len && previous.modified == modified && same_identity(inode, previous.inode)
-    });
-    if let Some(verified) = same_stat.filter(|previous| {
-        !astrocyte_core::clock::due(
-            Some(previous.verified_ms),
-            FULL_PREFIX_VERIFY_INTERVAL_MS,
-            recorded_at_ms,
-        )
+    // Gemini CLI writes the whole document again when the chat grows, which gives
+    // it a new time. A file system without times can't tell, so it is read again.
+    if let Some(unchanged) = previous.filter(|previous| {
+        previous.len == len
+            && modified.is_some()
+            && previous.modified == modified
+            && same_identity(inode, previous.inode)
     }) {
         outcome.documents_unchanged += 1;
-        return Some((verified.clone(), None));
+        return Ok((unchanged.clone(), None));
     }
-    let document = GeminiDocument::read(&file).ok()?;
+    let document = GeminiDocument::read(&file)?;
     outcome.hashed_bytes += document.hashed_bytes();
-    if let Some(unchanged) = same_stat.filter(|previous| previous.sha256 == document.sha256) {
-        outcome.documents_unchanged += 1;
-        return Some((
-            DocumentMark {
-                verified_ms: recorded_at_ms,
-                ..unchanged.clone()
-            },
-            None,
-        ));
-    }
     outcome.documents_parsed += 1;
     let parse = document.parse();
     let mark = DocumentMark {
         len,
         modified,
         inode,
-        sha256: document.sha256,
-        verified_ms: recorded_at_ms,
     };
     let found = DocumentCalls {
         calls: parse.calls,
         dropped: parse.dropped,
         counts: parse.counts,
     };
-    Some((mark, Some(found)))
+    Ok((mark, Some(found)))
 }
 
 impl HarnessSource for GeminiSource {
@@ -1049,10 +1034,10 @@ mod tests {
             &document(&[message("m1", [10, 3, 4, 1, 0])]),
         );
         let mut outcome = GeminiDrainOutcome::default();
-        let (mut mark, calls) = read_document(&path, None, 0, &mut outcome).unwrap();
+        let (mut mark, calls) = read_document(&path, None, &mut outcome).unwrap();
         assert_eq!(calls.unwrap().calls.len(), 1);
         mark.inode = None;
-        let (_, calls) = read_document(&path, Some(&mark), 1, &mut outcome).unwrap();
+        let (_, calls) = read_document(&path, Some(&mark), &mut outcome).unwrap();
         assert_eq!(calls.unwrap().calls.len(), 1);
         assert_eq!(outcome.documents_parsed, 2);
         assert_eq!(outcome.documents_unchanged, 0);
@@ -1088,40 +1073,21 @@ mod tests {
         assert_eq!(rewritten.quarantined_redeliveries, 0);
     }
 
-    /// The hourly verification re-hashes an unchanged document instead of
-    /// trusting its stat forever, and still does not decode it.
+    /// A recording of the older form that did not change is not read again,
+    /// neither after an hour, nor after a day, nor when the clock went back.
     #[test]
-    fn an_unchanged_document_is_re_hashed_on_the_verification_cadence() {
+    fn read_history_once_an_unchanged_gemini_document_stays_closed_book() {
         let temp = TempDir::new().unwrap();
         let contents = document(&[message("m1", [10, 3, 4, 1, 0])]);
         write_file(temp.path(), DOC, &contents);
         let state = test_state();
         let source = GeminiSource::at(temp.path());
-        drain(&source, &state, 0);
-        let decoded = documents_decoded();
-        let due = drain(&source, &state, FULL_PREFIX_VERIFY_INTERVAL_MS);
-        assert_eq!(documents_decoded(), decoded);
-        assert_eq!(due.documents_unchanged, 1);
-        assert_eq!(due.hashed_bytes, contents.len() as u64);
-        assert_eq!(due.rows_recorded + due.exact_redeliveries, 0);
-    }
-
-    #[test]
-    fn gemini_document_checks_contents_when_the_clock_goes_back() {
-        let temp = TempDir::new().unwrap();
-        let contents = document(&[message("m1", [10, 3, 4, 1, 0])]);
-        write_file(temp.path(), DOC, &contents);
-        let state = test_state();
-        let source = GeminiSource::at(temp.path());
-        assert_eq!(drain(&source, &state, 2).rows_recorded, 1);
-
-        let reversed = drain(&source, &state, 1);
-        assert_eq!(
-            reversed.hashed_bytes,
-            u64::try_from(contents.len()).unwrap()
-        );
-        assert_eq!(reversed.documents_unchanged, 1);
-        assert_eq!(reversed.rows_recorded, 0);
+        let read = drain(&source, &state, 10).hashed_bytes;
+        assert_eq!(read, u64::try_from(contents.len()).unwrap());
+        for later in [3_600_010, 86_400_010, 9] {
+            let again = drain(&source, &state, later);
+            assert_eq!((again.documents_unchanged, again.hashed_bytes), (1, 0));
+        }
     }
 
     #[test]
@@ -1147,36 +1113,6 @@ mod tests {
             })
             .unwrap();
         assert_eq!(locator, format!("{path:?}:document"));
-    }
-
-    #[test]
-    fn a_same_stat_rewrite_reads_and_hashes_the_document_once() {
-        let temp = TempDir::new().unwrap();
-        let original = document(&[message("m1", [10, 3, 4, 1, 0])]);
-        let path = write_file(temp.path(), DOC, &original);
-        let state = test_state();
-        let source = GeminiSource::at(temp.path());
-        drain(&source, &state, 0);
-
-        let rewritten = original.replace("\"m1\"", "\"m2\"");
-        assert_eq!(rewritten.len(), original.len());
-        fs::write(&path, rewritten).unwrap();
-        let file = fs::File::open(&path).unwrap();
-        let metadata = file.metadata().unwrap();
-        let mut cache = source.cache.lock().unwrap();
-        let mark = cache.documents.get_mut(&path).unwrap();
-        mark.len = metadata.len();
-        mark.modified = metadata.modified().ok();
-        mark.inode = inode_of(&file, &metadata);
-        drop(cache);
-
-        let decoded = documents_decoded();
-        let outcome = drain(&source, &state, FULL_PREFIX_VERIFY_INTERVAL_MS);
-        assert_eq!(documents_decoded(), decoded + 1);
-        assert_eq!(outcome.documents_parsed, 1);
-        assert_eq!(outcome.rows_recorded, 1);
-        assert_eq!(outcome.calls_emitted, 1);
-        assert_eq!(outcome.hashed_bytes, metadata.len());
     }
 
     /// A JSONL recording resumes: a grown file costs its window plus the

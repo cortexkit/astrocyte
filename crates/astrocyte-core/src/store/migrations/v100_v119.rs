@@ -576,9 +576,11 @@ CREATE INDEX run_event_thalamus_chat ON run_event(session_ref,at_ms)
 "#;
 
 pub(in crate::store) const V111: &str = r#"
--- The metadata of each chat file that was read to a settled end.
+-- The metadata of each chat file that was read to a settled end. Neither table
+-- refers to source_runtime: that row goes when a person switches a source off or
+-- its folder is away for a while, and what was read stays read.
 CREATE TABLE harness_file (
-    source_key TEXT NOT NULL REFERENCES source_runtime(source_key) ON DELETE CASCADE,
+    source_key TEXT NOT NULL,
     path BLOB NOT NULL,
     size_bytes INTEGER NOT NULL CHECK(size_bytes>=0),
     modified_ns INTEGER NOT NULL,
@@ -590,7 +592,7 @@ CREATE TABLE harness_file (
 -- A rebuildable position, not evidence. The Goose reader verifies it in its
 -- own read-only snapshot before using it, and can begin again without it.
 CREATE TABLE goose_position (
-    source_key TEXT PRIMARY KEY REFERENCES source_runtime(source_key) ON DELETE CASCADE,
+    source_key TEXT PRIMARY KEY,
     path BLOB NOT NULL,
     position TEXT NOT NULL CHECK(json_valid(position))
 ) STRICT, WITHOUT ROWID;

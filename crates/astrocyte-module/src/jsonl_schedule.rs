@@ -84,11 +84,14 @@ impl FileStat {
                 .ok()?
                 .checked_neg()?,
         };
-        let (device, index) = identity?;
+        // Not the device: its number can change with a restart of the computer or
+        // a remount, and then every chat would be read again. The same path, file
+        // number, size and time to the nanosecond are the same file.
+        let (_, index) = identity?;
         Some(super::harness_drain::file_history::Fingerprint {
             size_bytes: i64::try_from(len).ok()?,
             modified_ns,
-            identity: format!("{device:016x}:{index:016x}"),
+            identity: format!("{index:016x}"),
         })
     }
 
@@ -642,6 +645,54 @@ mod tests {
                 "{key}"
             );
             assert_eq!(count(&state, "usage_event"), 2, "{key}");
+        }
+    }
+
+    /// Device numbers follow the order in which disks are found, so they can
+    /// change with every start of the computer.
+    #[test]
+    fn read_history_once_another_device_number_is_still_the_same_file() {
+        let at = |seconds| Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds));
+        let read = FileStat::fingerprint_of(10, at(5), Some((1, 7)));
+        assert!(read.is_some());
+        assert_eq!(read, FileStat::fingerprint_of(10, at(5), Some((2, 7))));
+        for other in [
+            FileStat::fingerprint_of(10, at(5), Some((1, 8))),
+            FileStat::fingerprint_of(10, at(6), Some((1, 7))),
+            FileStat::fingerprint_of(11, at(5), Some((1, 7))),
+        ] {
+            assert_ne!(read, other);
+        }
+        assert_eq!(FileStat::fingerprint_of(10, None, Some((1, 7))), None);
+        assert_eq!(FileStat::fingerprint_of(10, at(5), None), None);
+    }
+
+    /// Switching a source off removes its `source_runtime` row, and so does a
+    /// folder on a disk that is not there. Neither makes read chats unread.
+    #[test]
+    fn read_history_once_a_source_that_comes_back_opens_nothing() {
+        let temp = tempfile::tempdir().unwrap();
+        let stop = AtomicBool::new(false);
+        for (reader, path, _) in fixtures(temp.path(), false) {
+            let key = reader.key();
+            let state = test_state();
+            assert_eq!(reader.drain(&state, 10, &stop).unwrap().recorded, 1);
+            crate::refresher::harness_drain::remove_runtime_row(&state, key).unwrap();
+            assert_eq!(count(&state, "harness_file"), 1, "{key}: switched off");
+
+            let root = temp.path().join(match key {
+                "claude-code" => "claude",
+                other => other,
+            });
+            let away = temp.path().join("away");
+            std::fs::rename(&root, &away).unwrap();
+            let restarted = reader.restart(temp.path());
+            assert_eq!(restarted.drain(&state, 11, &stop).unwrap().recorded, 0);
+            std::fs::rename(&away, &root).unwrap();
+            assert!(path.exists());
+            astrocyte_readers::read_io::reset_counts();
+            restarted.drain(&state, 12, &stop).unwrap();
+            assert_eq!(astrocyte_readers::read_io::counts().file_opens, 0, "{key}");
         }
     }
 

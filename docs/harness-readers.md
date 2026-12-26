@@ -162,8 +162,12 @@ Pi, Claude Code, Codex, Oh My Pi, Kimi and Gemini save the size, modification
 time and identity of files they read to a settled end. A file with an unfinished
 line, an open call or a record set aside for an unreadable format does not get
 this mark. At a start, a file with matching metadata and reader version is not
-opened for content. It is read from the beginning if it changes. Declared
-Claude Code and Pi folders still use their own read marks and acknowledgements.
+opened for content. It is read from the beginning if it changes. The saved
+identity leaves out the device or volume, whose number can change with a restart
+of the computer. Each source has a `READER_VERSION`: raise it when a parser learns
+to take something from old files, or it stays missing from every chat that was
+read before. Declared Claude Code and Pi folders still use their own read marks
+and acknowledgements.
 
 Every full drain still discovers and stats every file. After one observed hour
 without change, a complete file with no pending Claude calls may defer its
@@ -199,8 +203,9 @@ usual one (below), and so does any unreadable file in a Claude Code session fold
 that thalamus-harness declared. Tests:
 `unreadable_codex_file_is_reported_and_retried_while_others_record` and
 `unreadable_claude_code_file_is_reported_and_retried_while_others_record`.
-Stopped or rolled back drains do not save end marks. Gemini JSON documents
-retain their separate hourly verification policy. Goose stays on full ticks.
+Stopped or rolled back drains do not save end marks. A Gemini JSON document,
+the older form of its chats, is read again as a whole when its size, time or
+file identity changes, and otherwise never. Goose stays on full ticks.
 
 A full tick reads one page per SQLite store. A new store with a million calls
 needs hundreds of pages, so while a source knows of history it has not read once

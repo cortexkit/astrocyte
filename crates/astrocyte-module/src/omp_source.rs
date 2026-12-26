@@ -41,6 +41,9 @@ use crate::refresher::SourceDrainError;
 use crate::state::SharedState;
 
 pub(crate) const OMP_SOURCE_KEY: &str = "omp";
+/// Raise this when the reader learns to take something from files that it has
+/// already read to their end: each of them is then read once more. Without that,
+/// what is new in this version is missing from every old chat.
 const READER_VERSION: i64 = 1;
 
 pub(crate) type OmpDrainOutcome = JsonlDrainOutcome<OmpParseCounts>;
