@@ -256,25 +256,25 @@ fn a_start_reads_a_store_that_may_have_changed() {
     }
 }
 
-/// An open call, or files written while the pass read them, leave no picture.
+/// An open call that becomes final by time alone, or files written while the pass
+/// read them, leave no picture. In OpenCode 1 a call becomes final only by a write,
+/// and that changes the picture.
 #[test]
 fn a_pass_that_leaves_something_open_leaves_no_picture() {
-    for (layout, table) in [(Layout::One, "message"), (Layout::Two, "session_message")] {
-        let world = World::new(layout);
-        world.call(3, false);
-        // The call was written a moment before the first read, so it is in flight.
-        world.write(&format!(
-            "UPDATE {table} SET time_updated={} WHERE id='call-3'",
-            FIRST - 10_000
-        ));
-        set_modified_ms(&world.path, FIRST - 10_000);
-        world.read();
-        assert_eq!(
-            world.number("SELECT COUNT(*) FROM opencode_store_picture"),
-            0,
-            "{layout:?}: a call in flight"
-        );
-    }
+    let world = World::new(Layout::Two);
+    world.call(3, false);
+    // The call was written a moment before the first read, so it is in flight.
+    world.write(&format!(
+        "UPDATE session_message SET time_updated={} WHERE id='call-3'",
+        FIRST - 10_000
+    ));
+    set_modified_ms(&world.path, FIRST - 10_000);
+    world.read();
+    assert_eq!(
+        world.number("SELECT COUNT(*) FROM opencode_store_picture"),
+        0,
+        "a call in flight"
+    );
 
     for layout in LAYOUTS {
         let world = World::new(layout);
