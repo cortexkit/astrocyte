@@ -1,0 +1,60 @@
+{
+  "cases": [
+    {
+      "caller": "reserved:astrocyte",
+      "name": "modules-not-known",
+      "reply": {
+        "computers": [
+          {
+            "box_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "fingerprint": "11111111111111111111111111111111",
+            "modules": [],
+            "modules_known": false,
+            "name": "Fixture desktop",
+            "reachable": false
+          }
+        ],
+        "version": "1"
+      },
+      "request": {
+        "method": "callosum.remote_providers_read",
+        "params": {}
+      }
+    },
+    {
+      "caller": "reserved:astrocyte",
+      "name": "modules-known-again",
+      "reply": {
+        "computers": [
+          {
+            "box_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "fingerprint": "11111111111111111111111111111111",
+            "modules": [
+              "aft",
+              "occipital"
+            ],
+            "name": "Fixture desktop",
+            "reachable": false
+          }
+        ],
+        "version": "2"
+      },
+      "request": {
+        "method": "callosum.remote_providers_read",
+        "params": {}
+      }
+    },
+    {
+      "caller": "reserved:astrocyte",
+      "name": "not-ready",
+      "refusal": {
+        "code": "fed_not_ready",
+        "message": "the modules of the paired computers aren't known yet"
+      },
+      "request": {
+        "method": "callosum.remote_providers_read",
+        "params": {}
+      }
+    }
+  ]
+}

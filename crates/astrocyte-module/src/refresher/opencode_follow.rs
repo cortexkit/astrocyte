@@ -207,7 +207,8 @@ impl Outcome {
         tracing::debug!(target: "drain", recorded = self.recorded,
             skipped_legacy = self.skipped_legacy, skipped_recorded = self.skipped_recorded,
             skipped_imported = self.skipped_imported, skipped_copies = self.skipped_copies,
-            absent = self.absent, read = self.read, vm_steps = self.cost.vm_steps, "{what}");
+            absent = self.absent, read = self.read, vm_steps = self.cost.vm_steps,
+            operation = what, "OpenCode read complete");
     }
 
     pub(crate) fn health_reason(&self) -> Option<String> {

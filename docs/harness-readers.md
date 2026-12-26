@@ -1335,7 +1335,7 @@ publication limit. If a drain reaches its page or time limit before the feed is
 empty, it schedules another drain without waiting for a fresh notice or backstop.
 Bus bodies are ignored: only `usage.read` supplies evidence.
 
-The reader decodes the published `cortexkit-role-media` 0.1.13 types. The first
+The reader decodes the published `cortexkit-role-media` types. The first
 `usage.read` reply carrying `feed` adopts its `id` without resetting progress from
 the older protocol. After that, a different `id` or a `head_seq` below the saved
 cursor means the sequence numbers have reset, even if the reply is empty. The
@@ -1346,8 +1346,9 @@ the last seen id intact.
 
 Each vendor record uses its `record_id` as the colliculus producer reference, without an instance
 or epoch qualifier. Its one job, stream or call id is the run reference and its
-principal is the work class. API-key vendor work is metered, OAuth vendor work is subscription-included,
-and an absent authentication method leaves the charge basis unknown. Local work
+principal is the work class. The reader proposes metered usage for API keys,
+subscription coverage for OAuth and unknown for an absent sign-in method. The
+Tracker checks the paying credential and the catalog when recording the call. Local work
 is counted as skipped coverage and acknowledged without an event.
 
 Billed quantities are parsed exactly into an integer coefficient and an exponent
@@ -1475,8 +1476,10 @@ Without a matching row, the parsed call waits in the reader's bounded queue unti
 a payer read succeeds that began at least ten minutes after the call completed.
 While the payer store can't be read, it goes on waiting, because nobody could
 look. After a restart nobody has looked yet either. A store that was never there
-counts as read. One that was read before and is gone doesn't: its calls wait until
-it is back. If the payer source is excluded, the ten minutes alone decide. If
+counts as read. If a previously read store disappears, its calls wait until it
+returns or the daemon's complete listing confirms that Third-Party Harnesses
+was removed. Removal does not mark any more sessions as safe to delete. If
+the payer source is excluded, the ten minutes alone decide. If
 completion is undated or in the future,
 the reader uses the persisted first observed time; a later usable completion
 time does not extend the wait. Queues are checked before
@@ -1484,7 +1487,8 @@ new candidates on full and incremental drains, including when no file changed.
 They hold at most 10,000 calls per reader. Beyond the bound, new calls record
 unknown immediately, and a warning says how many. Tests:
 `a_call_waits_for_its_payer_as_long_as_nobody_could_look`,
-`only_a_payer_store_that_was_never_there_counts_as_read_when_it_is_missing`,
+`only_a_payer_store_that_was_never_there_counts_as_read_when_the_module_is_unknown`,
+`a_missing_payer_store_needs_a_complete_module_listing_to_end_a_wait`,
 `payer_wait_queue_bound_records_overflow_unknown_and_says_how_many`.
 
 While a call waits, the reader's deletion acknowledgements and the session source's

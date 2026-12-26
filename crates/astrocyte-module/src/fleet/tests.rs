@@ -272,6 +272,61 @@ async fn fleet_discovery_reads_the_published_callosum_v1_3_roster() {
 }
 
 #[tokio::test]
+async fn fleet_discovery_distinguishes_the_three_published_callosum_v1_4_answers() {
+    use astrocyte_core::fleet_runs::Reason;
+    use sha2::{Digest, Sha256};
+
+    // Connected Devices distinguishes an unknown module list from a known
+    // list without the Tracker. Both can arrive while a computer is offline.
+    // Source: callosum, remote-providers-vectors-v1.4, cases.json.
+    let body = include_bytes!("fixtures/callosum-v1.4.json");
+    assert_eq!(
+        format!("{:x}", Sha256::digest(body)),
+        "5d41474ca60418320888a424d09c8a618bbffb26feb777febeac5092f4d50c74"
+    );
+    let samples: Value = serde_json::from_slice(body).unwrap();
+    for case in samples["cases"].as_array().unwrap() {
+        let sample = case.clone();
+        let daemon = Daemon::start(move |module, request| {
+            let sample = sample.clone();
+            async move {
+                assert_eq!(module, "callosum");
+                if open(&request) {
+                    return Reply::Invalid;
+                }
+                assert_eq!(request, sample["request"]);
+                if let Some(error) = sample.get("refusal") {
+                    assert_eq!(error["code"], "fed_not_ready");
+                    return Reply::Refusal(
+                        "fed_not_ready",
+                        "the modules of the paired computers aren't known yet",
+                    );
+                }
+                Reply::Result(sample["reply"].clone())
+            }
+        });
+        let state = state(LOCAL);
+        daemon.install(&state);
+        let client = state.fleet_client();
+        let access = client.access(&state).unwrap();
+        let answer = client.discover(&access).await;
+        let expected = match case["name"].as_str().unwrap() {
+            "modules-not-known" => Reason::Offline,
+            "modules-known-again" => Reason::NotShared,
+            "not-ready" => {
+                assert!(matches!(answer, Discovery::Transient));
+                continue;
+            }
+            other => panic!("unknown discovery case {other}"),
+        };
+        let Discovery::Roster(roster) = answer else {
+            panic!("expected a roster")
+        };
+        assert_eq!(roster.unavailable(OWNER).unwrap().reason, expected);
+    }
+}
+
+#[tokio::test]
 async fn fleet_discovery_caches_only_successes_for_thirty_seconds() {
     let attempts = Arc::new(AtomicUsize::new(0));
     let asked = attempts.clone();

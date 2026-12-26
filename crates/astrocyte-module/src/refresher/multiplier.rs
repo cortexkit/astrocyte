@@ -518,7 +518,7 @@ impl MultiplierStage {
         let batch = match peer.fetch(state, requests, stop, FetchMode::Tick(&mut self.fleet_memo)) {
             Ok(batch) => batch,
             Err(error) => {
-                tracing::warn!(target: "multiplier", code = %error.code, message = %error.message, "fleet multiplier inputs could not be read");
+                tracing::warn!(target: "multiplier", code = %error.code, reason = %error.message, "fleet multiplier inputs could not be read");
                 return;
             }
         };
