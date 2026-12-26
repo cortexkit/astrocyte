@@ -44,13 +44,30 @@ pub(crate) fn append_history(
             // `settings_at` prefers the entry written last in every month from the
             // entry's own. Under a clock that runs behind, this one would also
             // replace the months before the previous entry.
-            let month = previous
-                .as_ref()
-                .map_or(month, |(_, since)| since.as_str().max(month));
+            let earliest = match previous {
+                Some((_, since)) if since.as_str() > month => match newest_month(tx)? {
+                    // The clock ran ahead when the previous entry was written.
+                    // Waiting for its month could take years.
+                    Some(newest) => since.min(newest),
+                    None => since,
+                },
+                _ => month.to_owned(),
+            };
+            let month = month.max(earliest.as_str());
             insert.execute(params![id, month, amount, unit, listed_at_ms])?;
         }
     }
     Ok(())
+}
+
+/// The month of the newest recorded call, or the next one if the call was made on
+/// the month's last day, where the month may have changed in another time zone.
+fn newest_month(conn: &Connection) -> rusqlite::Result<Option<String>> {
+    conn.query_row(
+        "SELECT strftime('%Y-%m',MAX(occurred_at_ms)/1000+86400,'unixepoch') FROM usage_event",
+        [],
+        |row| row.get(0),
+    )
 }
 
 pub(crate) fn settings_at(
@@ -166,6 +183,38 @@ mod tests {
             ("2025-03", Some("30")),
             ("2025-04", Some("30")),
             ("2025-05", Some("40")),
+        ] {
+            let settings = settings_at(&conn, month).unwrap();
+            let amount = settings.get("key").map(|setting| setting.amount.as_str());
+            assert_eq!(amount, expected, "{month}");
+        }
+    }
+
+    /// The clock ran years ahead when the vault listed an allowance. Later changes
+    /// still count from the month in which they are made.
+    #[test]
+    fn an_allowance_listed_under_a_clock_ahead_does_not_hold_later_ones_back() {
+        let mut conn = crate::test_support::conn();
+        conn.execute(
+            "INSERT INTO usage_event(event_id,producer,producer_ref,occurred_at_ms,recorded_at_ms,charge_basis)
+             VALUES('call','fixture','call',1796428800000,1,'metered_api')", // 5 December 2026
+            [],
+        )
+        .unwrap();
+        for (amount, month, at_ms) in [
+            (Some("10"), "2026-11", 100),
+            (Some("20"), "2035-01", 900),
+            (Some("30"), "2026-12", 200),
+            (None, "2027-02", 300),
+        ] {
+            list(&mut conn, amount, month, at_ms);
+        }
+        for (month, expected) in [
+            ("2026-11", Some("10")),
+            ("2026-12", Some("30")),
+            ("2027-01", Some("30")),
+            ("2027-02", None),
+            ("2035-01", None),
         ] {
             let settings = settings_at(&conn, month).unwrap();
             let amount = settings.get("key").map(|setting| setting.amount.as_str());
