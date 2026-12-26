@@ -978,10 +978,12 @@ priced is reported with its unpriced population, not as a smaller number.
 These two operations serve harness steps per session, with cache verdicts.
 The harnesses are `antigravity` and the producers whose events are one
 model step each: `claude-code`, `codex`, `gemini`, `kimi`, `omp`, `opencode` and
-`pi`. `usage.cache.steps` also serves `broca`, the chats on Model Runner. The
-summaries OpenCode 2 asks a model for are recorded under `opencode` too, but they
-are no steps: neither operation serves them, nor do they count in a verdict. The
-same holds for the calls Kimi Code makes outside a turn, such as summaries and titles.
+`pi`. `usage.cache.steps` also serves `broca`, the chats on Model Runner. Calls
+that a harness makes beside the chat are recorded under its producer too, but they
+are no steps: neither operation serves them, nor do they count in a verdict. They
+are the summaries OpenCode 2 asks a model for, Pi's compactions, branch summaries
+and `cache_warm` requests, Oh My Pi's `model_usage` entries, such as titles, and the
+calls Kimi Code makes outside a turn.
 
 Antigravity keeps no transcript. Its steps are the `main` requests recorded from
 the [payer records](thalamus-payer-records-contract.md) of third-party harnesses,
@@ -1051,7 +1053,7 @@ Each step has these fields:
   it. For Model Runner it can be `standard` where the live row has none.
 - `input`, `cache_read`, `cache_write`, `output` and `reasoning`, each omitted
   when the reader did not store it. `cache_write` sums every cache lifetime
-  Claude Code reports.
+  the harness reports.
 - `estimated` lists the host-harness step counters marked as estimated in the ledger
   and is omitted when none of the served counters are estimated.
 - `output` includes reasoning, the fleet convention: `reasoning` is a
@@ -1773,9 +1775,9 @@ Items are `{step_ref | segment_ref, reply_mid?, occurred_at_ms, provider, model,
 measurements}`, sorted oldest first, with undated (`occurred_at_ms: null`) items
 first and stable ledger order for ties. Missing provider or model identity is
 `null`. `step_ref` is the verbatim producer reference also used by the feed for
-step-based harnesses. The `step_ref` of a summary that OpenCode 2 asked a model
-for starts with `compaction:` and is in no feed; neither is that of a call Kimi Code
-made outside a turn, which starts with `kimi:operation:`. A BROCA attempt's
+step-based harnesses. The `step_ref` of a call that a harness made beside the chat
+starts with `compaction:` (OpenCode 2), `pi:operation:`, `omp:operation:` or
+`kimi:operation:` and is in no feed. A BROCA attempt's
 `step_ref` identifies the attempt share in the ledger, not its live feed step id.
 Other BROCA items carry `segment_ref`, the fact id, instead: they cover a part of
 the run, so clients must not divide their cost over feed calls.

@@ -657,6 +657,7 @@ Each source resolves its store path by these rules, implemented in
 | `goose` | One model request: a `usage_ledger` row, except those with `cost_source='carried_forward'` | `<session_id>:<created_timestamp>:<id>` | `session_id` |
 | `goose` | One chat's accumulated usage without its `usage_ledger` rows, not one call | `sessions.id` | `sessions.id` |
 | `omp` | One assistant message with usage | entry `id` | session header `id` |
+| `omp` | One `model_usage` entry with usage: a call beside the chat | `omp:operation:<entry id>` | session header `id` |
 | `kimi` | Kimi CLI: one `StatusUpdate` record | `payload.message_id` | session directory name |
 | `kimi` | Kimi Code: one `usage.record` line with tokens | `<agent>:<time>:<n>`, with `kimi:operation:` before it if `usageScope` is `session` | session directory name |
 | `broca` | One unmarked session or `system_one` spend fact | `fact_id` | none |
@@ -690,9 +691,7 @@ Rules that affect what is recorded:
   provider and model then stay absent and the call is unpriced. If OpenCode had
   to ask twice for one summary, the row holds the sum, and that sum decides the
   context tier the call is priced in.
-  A compaction is not a step of the chat. Its prompt differs from the replies', so
-  among the steps it would look as if the chat had lost its cache. The step feed
-  and the cache reads therefore leave it out (`cache_diagnostics.rs`).
+  A compaction is a call beside the chat, not a step of it (see below).
   The rows of a declared store are skipped, because the payer records already
   carry its compactions (see the
   [payer-records contract](thalamus-payer-records-contract.md)).
@@ -902,6 +901,33 @@ Rules that affect what is recorded:
   again. These supplementary events never allocate native token-count positions.
 - A Codex file can name its model only in a `world_state` record. That name
   counts until a `turn_context` names one.
+- Some harnesses call a model beside the chat: for a title, a summary, an answer
+  that isn't part of the conversation, or only to keep a cache alive. Such a call
+  belongs to the chat's session and is paid like a reply, but it is not a step.
+  Its prompt differs from the replies', so among the steps it would look as if the
+  chat had lost its cache. The cache reads, the step feed, the speed figures and
+  every count of steps therefore leave it out. The producer reference tells it
+  apart: `compaction:*` for OpenCode 2, `pi:operation:*` for Pi,
+  `omp:operation:*` for Oh My Pi and `kimi:operation:*` for Kimi Code. The list is in
+  `astrocyte-core/src/side_calls.rs`. Earlier versions showed Pi's operations as
+  steps. A Pi `cache_warm` entry has never counted as a use of the cache when the
+  cause of a rewrite is looked for, because its transcript doesn't say when the
+  request started or how long the cache lives. Tests:
+  `steps_do_not_depend_on_calls_beside_the_chat`,
+  `harnesses_with_side_calls_have_the_statements_for_them`,
+  `billed_operations_keep_entry_keys_and_model_less_attribution`.
+- Oh My Pi writes a `model_usage` entry for each call beside the chat: titles,
+  `/btw`, recaps, parts of a compaction, branch summaries, small classifiers and
+  cache refreshes. The entry names its own provider and model. A fork copies these
+  entries too, and they are skipped by the entry id and the token counts. An entry
+  whose usage can't be read is set aside under its file and id, and one without an
+  id degrades health like a message without one. Earlier versions didn't read
+  these entries, so a start adds the ones in the files that still exist. Tests:
+  `model_usage_entries_are_calls_beside_the_chat`,
+  `a_call_beside_the_omp_chat_is_an_event_but_no_step`,
+  `an_omp_fork_counts_each_call_beside_the_chat_once`,
+  `calls_beside_an_omp_chat_are_added_to_a_recorded_one`,
+  `an_unreadable_call_beside_the_omp_chat_is_set_aside`.
 - Of Pi's `usage` entries only kind `cache_warm` is counted. Extensions write the
   other kinds, such as `subagent`, for runs that have a transcript of their own.
 - Pi operations use only their own model and provider, including absence. They

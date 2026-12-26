@@ -3,8 +3,8 @@
 //! Reads every `.jsonl` below `~/.omp/agent/sessions/` and the session folders of
 //! profiles and of `$XDG_DATA_HOME/omp`, at any depth: top-level sessions and
 //! their subagent and advisor files, each a complete session with its own header.
-//! Each assistant message with usage is one response; the reader is
-//! `astrocyte_readers::sessions::omp`. No folder is taken from
+//! Each assistant message with usage is one response, and each `model_usage` entry
+//! one call beside the chat; the reader is `astrocyte_readers::sessions::omp`. No folder is taken from
 //! `PI_CODING_AGENT_DIR`: Pi reads that same variable, so honouring it here could
 //! point both sources at one tree.
 
@@ -247,6 +247,9 @@ impl HarnessSource for OmpSource {
 }
 
 fn map_call(call: OmpCall) -> Result<EventRecordRequest, String> {
+    if let Some(reason) = call.set_aside_reason {
+        return Err(reason);
+    }
     let usage = call.usage;
     let mut measurements = Vec::with_capacity(5);
     measurements.extend(derived_measurement("input", "usage.input", usage.input)?);
@@ -280,7 +283,13 @@ fn map_call(call: OmpCall) -> Result<EventRecordRequest, String> {
         // (measured: 14 distinct entry ids over 14 usage records). A fork copies
         // entries under a new session id; `CopyRule::ResponseId` skips those.
         producer_lineage: Some(call.session_id.clone()),
-        producer_ref: call.entry_id,
+        // The prefix keeps a call beside the chat out of the chat's steps, by the
+        // list in `astrocyte-core/src/side_calls.rs`.
+        producer_ref: if call.beside_chat {
+            format!("omp:operation:{}", call.entry_id)
+        } else {
+            call.entry_id
+        },
         prior_event_ref: None,
         harness: None,
         project_root: call.project_root,
@@ -527,6 +536,125 @@ mod tests {
             .map(with_undivided_cache_write)
             .collect();
         assert_recorded_calls_stay(&OmpSource::at(temp.path()), &earlier);
+    }
+
+    /// A call that Oh My Pi made beside the chat, such as one for a title.
+    fn beside_chat(id: &str, usage: &str) -> String {
+        format!(
+            r#"{{"type":"model_usage","id":"{id}","parentId":"a1","timestamp":"2026-07-16T06:10:30.569Z","provider":"anthropic","model":"title-model","usage":{usage}}}"#
+        ) + "\n"
+    }
+
+    /// Such a call is paid and belongs to the session, but it is no step of the
+    /// chat: neither the cache page nor the live feed shows it.
+    #[test]
+    fn a_call_beside_the_omp_chat_is_an_event_but_no_step() {
+        let temp = TempDir::new().unwrap();
+        // The live feed takes only steps of the last day.
+        let now = chrono::Utc::now().to_rfc3339();
+        let text = (one_call(WRITING) + &beside_chat("t1", WRITING))
+            .replace("2026-07-16T06:10:29.569Z", &now)
+            .replace("2026-07-16T06:10:30.569Z", &now);
+        write_file(temp.path(), FILE, &text);
+        let state = test_state();
+        let at = crate::state::now_ms();
+        assert_eq!(
+            drain(&OmpSource::at(temp.path()), &state, at).rows_recorded,
+            2
+        );
+        let call = state
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT json_array(producer_lineage,session,provider,model,project_root,
+                         vendor_request_id,(SELECT SUM(quantity_units) FROM measurement m
+                             WHERE m.event_key=e.event_key))
+                     FROM usage_event e WHERE producer_ref='omp:operation:t1'",
+                    [],
+                    |row| row.get::<_, String>(0),
+                )
+                .map_err(|error| error.to_string())
+            })
+            .unwrap();
+        let expected = serde_json::json!([
+            SESSION,
+            SESSION,
+            "anthropic",
+            "title-model",
+            "/work/p",
+            null,
+            1015
+        ]);
+        assert_eq!(call, expected.to_string());
+
+        let chat = serde_json::json!({"harness":"omp","session":SESSION});
+        let page = crate::ops::dispatch(&state, crate::ops::OP_CACHE_STEPS, chat.clone()).unwrap();
+        let shown: Vec<_> = page["steps"].as_array().unwrap().iter().collect();
+        assert_eq!(shown.len(), 1, "{page}");
+        assert_eq!(shown[0]["step_ref"], "a1");
+        let feed = crate::step_feed::read(&state, chat)
+            .unwrap_or_else(|_| panic!("feed read refused"))
+            .rows;
+        assert_eq!(feed.len(), 1);
+        assert_eq!(feed[0]["step_ref"], "a1");
+    }
+
+    /// A fork copies these entries as well.
+    #[test]
+    fn an_omp_fork_counts_each_call_beside_the_chat_once() {
+        let temp = TempDir::new().unwrap();
+        let text = session() + &beside_chat("t1", WRITING);
+        write_file(temp.path(), FILE, &text);
+        write_file(temp.path(), FORK_FILE, &text.replace(SESSION, FORK));
+        let state = test_state();
+        for (at, recorded, again) in [(1, 3, 0), (2, 0, 3)] {
+            let outcome = drain(&OmpSource::at(temp.path()), &state, at);
+            assert_eq!(
+                (
+                    outcome.rows_recorded,
+                    outcome.exact_redeliveries,
+                    outcome.quarantined_redeliveries,
+                    outcome.copies_skipped
+                ),
+                (recorded, again, 0, 3)
+            );
+        }
+    }
+
+    /// Calls beside the chat were not read by earlier versions. They are added,
+    /// and the replies recorded then stay as they are.
+    #[test]
+    fn calls_beside_an_omp_chat_are_added_to_a_recorded_one() {
+        let temp = TempDir::new().unwrap();
+        let path = write_file(temp.path(), FILE, &session());
+        let state = test_state();
+        let first = drain(&OmpSource::at(temp.path()), &state, 1);
+        assert_eq!(first.rows_recorded, 2);
+        append(&path, &beside_chat("t1", WRITING));
+        let source = OmpSource::at(temp.path());
+        assert_eq!(
+            source.drain_for_health(&state, 2, &NEVER_STOP).unwrap(),
+            None
+        );
+        assert_eq!(recorded(&state)[0], 3);
+        assert_eq!(count(&state, "SELECT COUNT(*) FROM rejected_delivery"), 0);
+    }
+
+    #[test]
+    fn an_unreadable_call_beside_the_omp_chat_is_set_aside() {
+        let temp = TempDir::new().unwrap();
+        let text = session() + &beside_chat("broken", r#"{"input":-1,"output":3}"#);
+        write_file(temp.path(), FILE, &text);
+        let state = test_state();
+        let outcome = drain(&OmpSource::at(temp.path()), &state, 1);
+        assert_eq!((outcome.rows_recorded, outcome.calls_set_aside), (2, 1));
+        crate::refresher::harness_drain::assert_set_aside(&state, "omp", 1);
+        assert_eq!(
+            count(
+                &state,
+                "SELECT COUNT(*) FROM set_aside_record WHERE locator LIKE '%:broken'"
+            ),
+            1
+        );
     }
 
     /// Without a response id a copy is recognised by its token counts, and the
@@ -984,11 +1112,14 @@ mod tests {
                     totals.unparseable_lines += 1;
                     continue;
                 };
-                let usage = &value["message"]["usage"];
-                if value["type"] != "message"
-                    || value["message"]["role"] != "assistant"
-                    || !usage.is_object()
-                {
+                let usage = match value["type"].as_str() {
+                    Some("model_usage") => &value["usage"],
+                    Some("message") if value["message"]["role"] == "assistant" => {
+                        &value["message"]["usage"]
+                    }
+                    _ => continue,
+                };
+                if !usage.is_object() {
                     continue;
                 }
                 let field = |name: &str| usage[name].as_u64();

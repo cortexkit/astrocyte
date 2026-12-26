@@ -37,13 +37,17 @@
 //! a non-zero `cacheWrite` leaves `input` underivable unless that record's
 //! own `totalTokens` shows it was added on top. `reasoningTokens` is absent
 //! from 9 records; there `output` is stored gross (see [`OmpOutput`]).
+//!
+//! Model calls beside the chat (titles, `/btw`, recaps, parts of a compaction,
+//! branch summaries, small classifiers, cache refreshes) are entries of type
+//! `model_usage`, each with its own `id`, `provider`, `model` and `usage`.
 
 use super::jsonl_resume::{
     read_appended_lines, JsonlResumePoint, PartLimit, PrefixCheck, ReadOptions,
 };
 use super::normalize_workspace_key;
 use super::roles::DerivedRole;
-use super::utils::{parse_json_line_with_probe, parse_rfc3339_millis};
+use super::utils::{parse_json_line, parse_json_line_with_probe, parse_rfc3339_millis};
 use serde::Deserialize;
 use std::path::Path;
 
@@ -70,13 +74,28 @@ struct OmpMessage {
     usage: Option<OmpUsage>,
 }
 
+/// A `model_usage` entry: one call beside the chat. Every field is decoded
+/// leniently, so that an entry with unreadable usage can still be named.
+#[derive(Debug, Deserialize)]
+struct OmpModelUsage {
+    #[serde(default, deserialize_with = "super::lenient::string")]
+    id: Option<String>,
+    #[serde(default, deserialize_with = "super::lenient::string")]
+    timestamp: Option<String>,
+    #[serde(default, deserialize_with = "super::lenient::string")]
+    provider: Option<String>,
+    #[serde(default, deserialize_with = "super::lenient::string")]
+    model: Option<String>,
+    usage: Option<serde_json::Value>,
+}
+
 /// The usage block as Oh My Pi reported it.
 ///
 /// ASTROCYTE DIVERGENCE: Pi's `PiUsage` reads `reasoning`; Oh My Pi writes
 /// `reasoningTokens`. Every counter is `Option<u64>`: an absent counter
 /// stays absent, and a negative or non-integer one fails the record's
 /// decode, which is counted as a skipped line.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct OmpUsage {
     input: Option<u64>,
@@ -184,13 +203,17 @@ impl OmpCallUsage {
     }
 }
 
-/// One assistant message with usage.
+/// One assistant message with usage, or one call beside the chat.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OmpCall {
     /// The `session` header's `id`.
     pub session_id: String,
     /// The entry's own `id` (unique within its session).
     pub entry_id: String,
+    /// The entry is a `model_usage`: a call beside the chat, not a reply in it.
+    pub beside_chat: bool,
+    /// Why the call can't be recorded. Its `usage` then holds nothing.
+    pub set_aside_reason: Option<String>,
     /// `message.responseId`: the provider's response id, when reported.
     pub response_id: Option<String>,
     pub model: Option<String>,
@@ -217,7 +240,7 @@ pub struct OmpParseCounts {
     pub skipped_lines: u64,
     /// Assistant messages with non-null `usage` that could not decode.
     pub unreadable_usage: u64,
-    /// Assistant messages with usage.
+    /// Assistant messages with usage, and calls beside the chat.
     pub usage_records: u64,
     /// Usage records before any `session` header, or without an entry id.
     /// Not ingested; none measured.
@@ -285,6 +308,11 @@ fn parse_line(
         Err(probe) => {
             match probe {
                 Some(EntryTypeProbe { entry_type, .. })
+                    if entry_type.as_deref() == Some("model_usage") =>
+                {
+                    parse_model_usage(trimmed, buffer, state, counts, calls);
+                }
+                Some(EntryTypeProbe { entry_type, .. })
                     if !matches!(entry_type.as_deref(), Some("session") | Some("message")) => {}
                 Some(probe) if probe.entry_type.as_deref() == Some("message") => {
                     counts.skipped_lines += 1;
@@ -307,6 +335,9 @@ fn parse_line(
         }
         return;
     }
+    if entry.entry_type == "model_usage" {
+        return parse_model_usage(trimmed, buffer, state, counts, calls);
+    }
     if entry.entry_type != "message" {
         return;
     }
@@ -328,6 +359,72 @@ fn parse_line(
         return;
     };
     let usage = OmpCallUsage::from_usage(&usage);
+    count_roles(&usage, counts);
+    calls.push(OmpCall {
+        session_id,
+        entry_id,
+        beside_chat: false,
+        set_aside_reason: None,
+        response_id: message.response_id.filter(|id| !id.is_empty()),
+        model: message.model,
+        provider: message.provider,
+        stop_reason: message.stop_reason,
+        project_root: state.project_root.clone(),
+        occurred_at_ms: parse_rfc3339_millis(entry.timestamp.as_deref()),
+        usage,
+    });
+}
+
+/// Read a call beside the chat. Its entry has the usage block of a message, but
+/// names the provider and the model itself.
+fn parse_model_usage(
+    line: &str,
+    buffer: &mut Vec<u8>,
+    state: &OmpParseState,
+    counts: &mut OmpParseCounts,
+    calls: &mut Vec<OmpCall>,
+) {
+    let Some(entry) = parse_json_line::<OmpModelUsage>(line, buffer) else {
+        counts.skipped_lines += 1;
+        return;
+    };
+    let Some(usage) = entry.usage else {
+        return;
+    };
+    counts.usage_records += 1;
+    let (Some(session_id), Some(entry_id)) = (
+        state.session_id.clone(),
+        entry.id.filter(|id| !id.is_empty()),
+    ) else {
+        counts.records_unidentifiable += 1;
+        return;
+    };
+    let reported = usage
+        .is_object()
+        .then(|| OmpUsage::deserialize(usage).ok())
+        .flatten();
+    let usage = OmpCallUsage::from_usage(reported.as_ref().unwrap_or(&OmpUsage::default()));
+    if reported.is_some() {
+        count_roles(&usage, counts);
+    }
+    calls.push(OmpCall {
+        session_id,
+        entry_id,
+        beside_chat: true,
+        set_aside_reason: reported
+            .is_none()
+            .then(|| "Oh My Pi model_usage entry has unreadable usage".to_string()),
+        response_id: None,
+        model: entry.model,
+        provider: entry.provider,
+        stop_reason: None,
+        project_root: state.project_root.clone(),
+        occurred_at_ms: parse_rfc3339_millis(entry.timestamp.as_deref()),
+        usage,
+    });
+}
+
+fn count_roles(usage: &OmpCallUsage, counts: &mut OmpParseCounts) {
     let visible = match usage.output {
         OmpOutput::Visible(visible) => Some(visible),
         OmpOutput::Gross(_) => {
@@ -342,17 +439,6 @@ fn parse_line(
         .into_iter()
         .filter(|role| *role == Some(DerivedRole::Underivable))
         .count() as u64;
-    calls.push(OmpCall {
-        session_id,
-        entry_id,
-        response_id: message.response_id.filter(|id| !id.is_empty()),
-        model: message.model,
-        provider: message.provider,
-        stop_reason: message.stop_reason,
-        project_root: state.project_root.clone(),
-        occurred_at_ms: parse_rfc3339_millis(entry.timestamp.as_deref()),
-        usage,
-    });
 }
 
 /// Where a previous [`parse_omp_file_resumable`] stopped.
@@ -451,7 +537,6 @@ pub fn try_parse_omp_file_resumable(
 
 #[cfg(test)]
 mod tests {
-    use super::super::utils::parse_json_line;
     use super::*;
 
     #[test]
@@ -658,6 +743,53 @@ mod tests {
             OmpOutput::Visible(DerivedRole::Conflicted)
         );
         assert_eq!(parse.counts.output_conflicts, 1);
+    }
+
+    /// A call beside the chat names its own provider and model. One whose usage
+    /// can't be read is named for the set-aside list, one without an id is
+    /// counted, and one without usage wasn't billed.
+    #[test]
+    fn model_usage_entries_are_calls_beside_the_chat() {
+        let beside = |id: &str, usage: &str| {
+            format!(
+                r#"{{"type":"model_usage"{id},"timestamp":"2026-07-16T06:11:00.000Z","provider":"anthropic","model":"title-model"{usage}}}"#
+            ) + "\n"
+        };
+        let usage = r#","usage":{"input":20,"output":5,"cacheRead":0,"cacheWrite":0,"totalTokens":25,"reasoningTokens":1}"#;
+        let (_dir, path) = file_with(
+            &[
+                header(),
+                beside(r#","id":"title""#, usage),
+                beside(r#","id":"broken""#, r#","usage":{"input":-1}"#),
+                beside(r#","id":"odd""#, r#","usage":[1,2]"#),
+                beside("", usage),
+                beside(r#","id":7"#, usage),
+                beside(r#","id":"free""#, ""),
+            ]
+            .concat(),
+        );
+        let parse = parse(&path, None);
+        let read: Vec<_> = parse
+            .calls
+            .iter()
+            .map(|call| (call.entry_id.as_str(), call.set_aside_reason.is_some()))
+            .collect();
+        assert_eq!(read, [("title", false), ("broken", true), ("odd", true)]);
+        let title = &parse.calls[0];
+        assert!(title.beside_chat);
+        assert_eq!(title.session_id, SESSION);
+        assert_eq!(title.provider.as_deref(), Some("anthropic"));
+        assert_eq!(title.model.as_deref(), Some("title-model"));
+        assert_eq!(title.project_root.as_deref(), Some("/work/brocatui"));
+        assert!(title.occurred_at_ms.is_some());
+        assert_eq!(title.usage.input, DerivedRole::Measured(20));
+        assert_eq!(
+            title.usage.output,
+            OmpOutput::Visible(DerivedRole::Measured(4))
+        );
+        assert_eq!(parse.counts.usage_records, 5);
+        assert_eq!(parse.counts.usage_not_ingested(), 2);
+        assert_eq!(parse.counts.skipped_lines, 0);
     }
 
     /// A resumed read yields exactly the appended calls, and it and the

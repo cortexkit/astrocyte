@@ -40,6 +40,7 @@ pub mod report;
 pub mod rewrite_evidence;
 pub mod run_event;
 pub mod runs;
+mod side_calls;
 pub mod statement;
 pub mod statement_import;
 pub mod step_feed;

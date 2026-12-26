@@ -2001,6 +2001,12 @@ mod tests {
             assert_eq!(branch, (None, 40));
             Ok(())
         }).unwrap();
+        // They are paid like a reply, but they are no steps of the chat.
+        let chat = serde_json::json!({"harness":"pi","session":"session"});
+        let page = cache_steps(&state, chat);
+        assert_eq!(page["steps"].as_array().unwrap().len(), 1, "{page}");
+        assert_eq!(page["steps"][0]["step_ref"], "pi:response:assistant");
+        assert_eq!(page["undated_steps"], 0);
         let reread = PiSource::at(temp.path())
             .drain(&state, 200, &NEVER_STOP)
             .unwrap();

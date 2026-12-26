@@ -13,15 +13,15 @@
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
 
-use crate::opencode_compaction::compaction_sql;
 use crate::pricing::{effective_output, EffectiveOutput};
+use crate::side_calls::side_call_sql;
 use crate::step_tier::MODEL_RUNNER;
 
 /// The harnesses whose live steps the ledger's rows are: the feed, the steps
 /// in memory and the session list are built from their recorded events. Each
 /// one but [`ANTIGRAVITY`] is also the producer of its events, which are one
-/// model step each, except for OpenCode's compactions and the calls Kimi Code makes
-/// outside a turn (see [`OPENCODE_SQL`]).
+/// model step each, except for the calls some of them make beside the chat (see
+/// [`SIDE_CALLS_SQL`]).
 /// Goose isn't one of them: the event of a chat from before its usage ledger is
 /// the total of many steps.
 pub const CACHE_HARNESSES: [&str; 8] = [
@@ -48,6 +48,8 @@ pub const HISTORY_ONLY_HARNESSES: [&str; 1] = [MODEL_RUNNER];
 const ANTIGRAVITY: &str = "antigravity";
 const OPENCODE: &str = "opencode";
 const KIMI: &str = "kimi";
+const OMP: &str = "omp";
+const PI: &str = "pi";
 const PAYER_PRODUCER: &str = "thalamus-harness";
 
 /// The producer whose events are the steps of `harness`.
@@ -114,7 +116,7 @@ macro_rules! any_step_sql {
             "(+e.producer IN ",
             harnesses_sql!(),
             " AND NOT ",
-            compaction_sql!("e"),
+            side_call_sql!("e"),
             " OR ",
             payer_step_sql!("e"),
             ")"
@@ -141,8 +143,8 @@ macro_rules! whole_attempt_sql {
 }
 
 /// Whether event `e` is a step of harness `?2`: `producer` for a harness that
-/// is its own producer, `opencode` for the one that also records calls that are
-/// no steps, `payer` for Antigravity, `attempt` for Model Runner.
+/// is its own producer, `side_calls` for one that also makes calls beside the
+/// chat, `payer` for Antigravity, `attempt` for Model Runner.
 ///
 /// Other harnesses can record calls under the same session id, so the attempt
 /// variant tests the producer column before it looks up an attempt.
@@ -150,8 +152,8 @@ macro_rules! step_of_sql {
     (producer) => {
         "e.producer=?2"
     };
-    (opencode) => {
-        concat!("e.producer=?2 AND NOT ", compaction_sql!("e"))
+    (side_calls) => {
+        concat!("e.producer=?2 AND NOT ", side_call_sql!("e"))
     };
     (payer) => {
         concat!("?2='antigravity' AND ", payer_step_sql!("e"))
@@ -535,8 +537,8 @@ macro_rules! has_prompt {
 ///
 /// `cache_read_session` is per producer, so an Antigravity session shares its
 /// row with the session's titles and with other harnesses' calls of the same
-/// session id. Those entries are passed over one by one, and so are the
-/// compactions of an OpenCode session. A Model Runner session shares its row
+/// session id. Those entries are passed over one by one, and so are a harness's
+/// own calls beside the chat. A Model Runner session shares its row
 /// with the session's older run sums.
 macro_rules! baseline_sql {
     (producer, $($filter:tt)*) => {
@@ -551,16 +553,16 @@ macro_rules! baseline_sql {
             " ORDER BY r.occurred_at_ms DESC, r.event_key DESC LIMIT 1)"
         )
     };
-    (opencode, $($filter:tt)*) => {
+    (side_calls, $($filter:tt)*) => {
         concat!(
             "SELECT ",
-            step_columns!(opencode),
+            step_columns!(side_calls),
             " WHERE e.event_key=(SELECT r.event_key FROM cache_read_session c",
             " CROSS JOIN cache_read_step r ON r.session_id=c.session_id",
             " CROSS JOIN usage_event v ON v.event_key=r.event_key",
             " WHERE c.producer=?2 AND c.session=?1 AND r.occurred_at_ms<=?3",
             " AND (r.occurred_at_ms,r.cursor)<(?3,?4) AND NOT ",
-            compaction_sql!("v"),
+            side_call_sql!("v"),
             $($filter)*,
             " ORDER BY r.occurred_at_ms DESC, r.event_key DESC LIMIT 1)"
         )
@@ -607,8 +609,8 @@ macro_rules! baseline_sql {
 /// isn't an attempt, the entries are tried from the newest backwards, where an
 /// attempt that read its cache is near. That search is a scalar subquery
 /// because SQLite ignores the `ORDER BY` of an `EXISTS`, and would start with
-/// the run sums. The first positive read of an OpenCode session can be that of a
-/// compaction, and is treated the same way.
+/// the run sums. The first positive read of a chat can be that of a call beside
+/// it, and is treated the same way.
 macro_rules! reads_cache_sql {
     (producer) => {
         "SELECT EXISTS (SELECT 1 FROM cache_read_session
@@ -618,13 +620,13 @@ macro_rules! reads_cache_sql {
         "SELECT EXISTS (SELECT 1 FROM cache_read_session
      WHERE producer=?2 AND session=?1 AND first_positive_cursor<=?3)"
     };
-    (opencode) => {
-        reads_cache_sql!(opencode where " AND c.first_positive_cursor IS NOT NULL", "")
+    (side_calls) => {
+        reads_cache_sql!(side_calls where " AND c.first_positive_cursor IS NOT NULL", "")
     };
-    (opencode through) => {
-        reads_cache_sql!(opencode where " AND c.first_positive_cursor<=?3", " AND r.cursor<=?3")
+    (side_calls through) => {
+        reads_cache_sql!(side_calls where " AND c.first_positive_cursor<=?3", " AND r.cursor<=?3")
     };
-    (opencode where $session:literal, $steps:literal) => {
+    (side_calls where $session:literal, $steps:literal) => {
         concat!(
             "SELECT EXISTS (SELECT 1 FROM cache_read_session c",
             " CROSS JOIN cache_step_sequence s ON s.cursor=c.first_positive_cursor",
@@ -632,7 +634,7 @@ macro_rules! reads_cache_sql {
             " WHERE c.producer=?2 AND c.session=?1",
             $session,
             " AND NOT ",
-            compaction_sql!("v"),
+            side_call_sql!("v"),
             ") OR (SELECT 1 FROM cache_read_session c",
             " CROSS JOIN cache_read_step r ON r.session_id=c.session_id",
             " CROSS JOIN usage_event v ON v.event_key=r.event_key",
@@ -640,7 +642,7 @@ macro_rules! reads_cache_sql {
             $session,
             $steps,
             " AND NOT ",
-            compaction_sql!("v"),
+            side_call_sql!("v"),
             " AND EXISTS (SELECT 1 FROM measurement m WHERE m.event_key=r.event_key",
             " AND m.role='cache_read' AND m.unit IN ",
             cache_token_units_sql!(),
@@ -816,11 +818,11 @@ macro_rules! session_sql {
 }
 
 const PRODUCER_SQL: SessionSql = session_sql!(producer, step_row);
-/// OpenCode 2 asks a model itself to shorten a long chat. Such a compaction is
-/// spending of the session but no step of the chat: it reads another prompt, so
-/// it would look like a lost cache, and the next reply would be judged against it.
-/// Kimi Code's calls outside a turn are treated the same way.
-const OPENCODE_SQL: SessionSql = session_sql!(opencode, step_row);
+/// Some harnesses ask a model for a title or a summary, or keep a cache alive.
+/// Such a call is spending of the session but no step of the chat: it reads
+/// another prompt, so it would look like a lost cache, and the next reply would be
+/// judged against it.
+const SIDE_CALLS_SQL: SessionSql = session_sql!(side_calls, step_row);
 const PAYER_SQL: SessionSql = session_sql!(payer, step_row);
 const ATTEMPT_SQL: SessionSql = session_sql!(attempt, attempt_row);
 
@@ -832,14 +834,14 @@ fn session_sql(harness: &str) -> &'static SessionSql {
     #[cfg(test)]
     if tests::LEDGER_WALK.with(std::cell::Cell::get) {
         return match harness {
-            OPENCODE | KIMI => &tests::OPENCODE_WALK_SQL,
+            OPENCODE | KIMI | OMP | PI => &tests::SIDE_CALLS_WALK_SQL,
             ANTIGRAVITY => &tests::PAYER_WALK_SQL,
             MODEL_RUNNER => &tests::ATTEMPT_WALK_SQL,
             _ => &tests::PRODUCER_WALK_SQL,
         };
     }
     match harness {
-        OPENCODE | KIMI => &OPENCODE_SQL,
+        OPENCODE | KIMI | OMP | PI => &SIDE_CALLS_SQL,
         ANTIGRAVITY => &PAYER_SQL,
         MODEL_RUNNER => &ATTEMPT_SQL,
         _ => &PRODUCER_SQL,
@@ -854,7 +856,7 @@ const ACTIVE_SESSIONS_SQL: &str = concat!(
     " WHERE occurred_at_ms>=?1 AND +session IS NOT NULL AND +producer IN ",
     harnesses_sql!(),
     " AND NOT ",
-    compaction_sql!("usage_event"),
+    side_call_sql!("usage_event"),
     " AND (?2 IS NULL OR +producer=?2)",
     " GROUP BY producer,session ORDER BY 3 DESC, producer, session LIMIT ?3"
 );
@@ -2019,7 +2021,7 @@ mod tests {
         };
     }
     pub(super) const PRODUCER_WALK_SQL: SessionSql = walk_sql!(producer, PRODUCER_SQL);
-    pub(super) const OPENCODE_WALK_SQL: SessionSql = walk_sql!(opencode, OPENCODE_SQL);
+    pub(super) const SIDE_CALLS_WALK_SQL: SessionSql = walk_sql!(side_calls, SIDE_CALLS_SQL);
     pub(super) const PAYER_WALK_SQL: SessionSql = walk_sql!(payer, PAYER_SQL);
     pub(super) const ATTEMPT_WALK_SQL: SessionSql = walk_sql!(attempt, ATTEMPT_SQL);
 
@@ -3008,36 +3010,64 @@ mod tests {
         assert_eq!(changed_sessions(&mixed, 0, i64::MAX, &[]).unwrap().len(), 2);
     }
 
-    /// The call OpenCode asked for a summary of `session` with.
-    fn compaction(session: &'static str, index: u64, at: i64, counts: StepCounts) -> Step {
+    /// A call that `harness` made beside the chat `session`.
+    fn side_call(
+        harness: &'static str,
+        session: &'static str,
+        index: u64,
+        at: i64,
+        counts: StepCounts,
+    ) -> Step {
+        let id = format!("{session}:c{index}");
         Step {
-            step_ref: crate::opencode_compaction::reference(&format!("{session}:c{index}")),
-            ..step(OPENCODE, session, index, Some(at), counts)
+            step_ref: match harness {
+                OPENCODE => crate::opencode_compaction::reference(&id),
+                _ => format!("{harness}:operation:{id}"),
+            },
+            ..step(harness, session, index, Some(at), counts)
         }
     }
 
-    /// OpenCode's compactions are recorded in the chat's session, but every read
-    /// of the chat's steps returns the same as if there were none, whatever they
-    /// read from the cache.
+    /// Every harness in the list of calls beside the chat is read with the
+    /// statements that leave them out, and no other one is.
     #[test]
-    fn opencode_steps_do_not_depend_on_the_chats_compactions() {
+    fn harnesses_with_side_calls_have_the_statements_for_them() {
+        for harness in CACHE_HARNESSES {
+            let listed = side_call_sql!("e").contains(&format!("producer='{harness}'"));
+            let left_out = session_sql(harness).window.contains(side_call_sql!("e"));
+            assert_eq!(left_out, listed, "{harness}");
+        }
+    }
+
+    /// Calls beside the chat are recorded in its session, but every read of the
+    /// chat's steps returns the same as if there were none, whatever they read
+    /// from the cache.
+    #[test]
+    fn steps_do_not_depend_on_calls_beside_the_chat() {
+        for harness in [OPENCODE, PI, OMP, KIMI] {
+            steps_ignore_side_calls(harness);
+        }
+    }
+
+    fn steps_ignore_side_calls(harness: &'static str) {
         let mut alone = conn();
-        record(&mut alone, &chat_steps(OPENCODE));
-        let expected = chat_reads(OPENCODE, &alone);
+        record(&mut alone, &chat_steps(harness));
+        let expected = chat_reads(harness, &alone);
 
         let mut mixed = conn();
         let mut steps = Vec::new();
-        for (index, step) in (0_u64..).zip(chat_steps(OPENCODE)) {
+        for (index, step) in (0_u64..).zip(chat_steps(harness)) {
             let at = step.at.unwrap();
             for (place, at) in (0..).zip([at - 50, at, at + 50]) {
                 let read =
                     [None, Some(0), Some(300)][usize::try_from((index + place) % 3).unwrap()];
                 let small = counts(Some(40), read, None);
-                steps.push(compaction(CHAT, index * 3 + place, at, small));
+                steps.push(side_call(harness, CHAT, index * 3 + place, at, small));
             }
             steps.push(step);
             // Nothing else ever happened in this chat.
-            steps.push(compaction(
+            steps.push(side_call(
+                harness,
                 "summary-only",
                 index,
                 at,
@@ -3045,7 +3075,7 @@ mod tests {
             ));
         }
         record(&mut mixed, &steps);
-        assert_eq!(chat_reads(OPENCODE, &mixed), expected);
+        assert_eq!(chat_reads(harness, &mixed), expected, "{harness}");
 
         let sessions = active_sessions(&mixed, 0, None, 10).unwrap();
         assert_eq!(sessions.len(), 1, "{sessions:?}");
@@ -3059,18 +3089,18 @@ mod tests {
             assert_eq!(changed.len(), 1);
             assert_eq!(changed[0].session, CHAT);
         }
-        for harness in [OPENCODE, ANTIGRAVITY] {
+        for harness in [harness, ANTIGRAVITY] {
             assert!(!session_reads_cache(&mixed, harness, "summary-only").unwrap());
         }
     }
 
-    /// A chat's reads seek its own entries, and pass over a compaction by its
+    /// A chat's reads seek its own entries, and pass over a call beside it by its
     /// key.
     #[test]
-    fn opencode_reads_seek_the_chats_own_entries() {
+    fn reads_that_leave_out_side_calls_seek_the_chats_own_entries() {
         let mut conn = conn();
         record(&mut conn, &chat_steps(OPENCODE));
-        for (label, sql) in session_statements(&OPENCODE_SQL) {
+        for (label, sql) in session_statements(&SIDE_CALLS_SQL) {
             let plan = plan(&conn, sql);
             for line in plan.lines() {
                 let scanned = line.strip_prefix("SCAN ").unwrap_or_default();
@@ -3087,7 +3117,7 @@ mod tests {
                 }
             }
         }
-        for sql in [OPENCODE_SQL.baseline, OPENCODE_SQL.prompted_baseline] {
+        for sql in [SIDE_CALLS_SQL.baseline, SIDE_CALLS_SQL.prompted_baseline] {
             let plan = plan(&conn, sql);
             assert!(
                 plan.contains("SEARCH r USING PRIMARY KEY (session_id=? AND occurred_at_ms<?)"),
@@ -3371,11 +3401,11 @@ mod tests {
         ];
         for sql in [
             PRODUCER_SQL,
-            OPENCODE_SQL,
+            SIDE_CALLS_SQL,
             PAYER_SQL,
             ATTEMPT_SQL,
             PRODUCER_WALK_SQL,
-            OPENCODE_WALK_SQL,
+            SIDE_CALLS_WALK_SQL,
             PAYER_WALK_SQL,
             ATTEMPT_WALK_SQL,
         ] {
@@ -3679,7 +3709,7 @@ mod tests {
                         payer_call("pi", "keep_warm", session, index, at, counts)
                     }
                     (OPENCODE, Some(at)) if index.is_multiple_of(8) => {
-                        compaction(session, index, at, counts)
+                        side_call(OPENCODE, session, index, at, counts)
                     }
                     // A payer record always has a time.
                     (ANTIGRAVITY, None) => {
