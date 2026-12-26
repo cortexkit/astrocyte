@@ -13,7 +13,10 @@ use rusqlite::{types::Value, Transaction};
 use serde::Deserialize;
 use std::collections::HashMap;
 
-const FORMAT: i64 = crate::runs::FORMAT;
+/// The format of the stored summary hours. Hours of an earlier format are
+/// rebuilt before a report reads them. Format 6 separates the runner from the
+/// host harness.
+pub(crate) const FORMAT: i64 = 6;
 const CHUNK: usize = 5_000;
 const MAX_PUBLICATION_ROWS: usize = 50_000;
 const HOUR_MS: i64 = 3_600_000;
@@ -140,7 +143,6 @@ impl Money {
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Data {
-    runs: crate::runs::Cells,
     cells: BTreeMap<Key, Cell>,
     quantities: BTreeMap<(Key, QuantityKey), Quantity>,
     money: BTreeMap<(Key, i64, String), Money>,
@@ -403,7 +405,6 @@ impl Data {
             sum(&mut money.nanos, i128::from(row.get::<_, i64>(2)?))?;
             add_count(&mut money.contributions, 1)?;
         }
-        crate::runs::observe(conn, filter, &mut self.runs)?;
         Ok(ledger.events.len())
     }
 }
@@ -641,7 +642,6 @@ fn stored(conn: &Connection, hour: Hour) -> Result<Data, ReportError> {
             read_sql_integer(row, 4)?,
         );
     }
-    data.runs = crate::runs::stored(conn, hour.kind, hour.number)?;
     Ok(data)
 }
 
@@ -787,7 +787,6 @@ fn replace(
         ]);
     }
     FREQUENCIES.publish(tx, owned, rows)?;
-    crate::runs::replace(tx, hour.kind, hour.number, &data.runs)?;
     tx.execute("UPDATE summary_hour SET built_revision=?3,format_version=?4,events_total=?5,first_ms=?6,last_ms=?7 WHERE kind=?1 AND hour_number=?2",params![hour.kind,hour.number,revision,FORMAT,sql_integer(data.events)?,data.first,data.last])?;
     tx.execute(
         "DELETE FROM summary_dirty_hour WHERE kind=?1 AND hour_number=?2",
@@ -1137,8 +1136,7 @@ impl SummaryMaintenance {
         let main_rows = build.data.cells.len()
             + build.data.quantities.len()
             + build.data.money.len()
-            + build.data.frequencies.len()
-            + build.data.runs.len();
+            + build.data.frequencies.len();
         // A new projection must not make an ordinary hour unpublishable. If
         // their combined writes exceed the budget, publish main cells now and
         // let the attribution-only backlog spend a separate bounded commit.
@@ -2286,6 +2284,7 @@ pub(super) fn subscription(
 mod tests {
     mod allowance_tests;
     pub(in crate::report::hourly) mod payer_tests;
+    mod rebuild_tests;
     mod split_login_tests;
     use super::*;
     use crate::fact::ChargeBasis;

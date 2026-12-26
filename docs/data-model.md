@@ -130,7 +130,7 @@ of one.
 | `summary_quantity` | Each row holds exact quantities for a cell, role, unit and exponent, including covered population, observation counts and stated-quantity counts. | Rebuilds replace these rows. |
 | `summary_money` | Each row holds current-head or adjustment contributions in their actual currency, together with a presence count. | Rebuilds replace these rows. |
 | `summary_cost_frequency` | Each row counts an exact current-head value in the dated, complete, currency-known work-class sample. | Rebuilds replace these rows. |
-| `summary_run_cell` | Each row stores step counts, token totals and presence, and current-charge cost maps for one run key, provider and model, and hour. No operation reads it. | The existing hourly rebuild and audit replace these rows. |
+| `summary_run_cell` | The rows that version 0.1.0 and earlier left: step counts, tokens and costs per run key, provider, model and hour. They are outdated and mean nothing. | Nothing reads, writes or deletes these rows. A later migration drops the table. |
 | `summary_atom_hour` | Each row tracks the current and built revisions of an atom hour. | Ledger writes and payer links advance the revision; the atom pass records the revision it built. |
 | `summary_atom_dirty_hour` | Each row queues an atom hour independently of spend summaries. | Successful atom publication removes these keys. |
 | `summary_atom_cell` | Each row holds integer recorded counters, currency and token sums by atom ID, model and hour for Runs v2. Provider and model keys use the value dictionary. | The atom pass replaces these rows. |
@@ -1002,15 +1002,20 @@ The primary key on `event_id` makes the transition happen at most once.
 
 Stale hours rebuild in the background without waiting for the daily audit.
 
-Migration 34 adds `summary_run_cell` at `(kind, hour_number, run_key, provider,
-model)`, with typed step/token/count columns and exact currency/reason maps.
-It shares the existing hour revisions, dirty triggers, reducer, publication row
-budget and audit; summary format 2 requires rebuilding old hours before reuse.
-No operation reads these rows any more: they served the first version of the Runs
-reads, and the hourly rebuild and audit still keep them. The relation is
-disposable, including its undated partition. Its costs exclude adjustments and
-covered/unpriced/pending money; output tokens include reasoning on each event
-only when output was reported.
+Migration 34 added `summary_run_cell`, which held steps, tokens and costs by run
+key, provider, model and hour for the first version of the Runs reads. Version
+0.1.0 was the last to write it. Later versions neither read nor write the table,
+and the audit doesn't look at it. Its rows are therefore outdated: they miss
+newer calls and prices, and nothing may use them. No migration has deleted them
+yet. A later one drops the table with its indexes `summary_run_key_time` and
+`summary_run_activity`.
+
+Going back to 0.1.0 repairs the table without help. That version's daily audit
+compares the rows with the ledger, logs each hour that differs as a mismatch and
+rebuilds it once. Until its first audit pass is through, which starts up to a day
+after the last pass ended, the first version of its Runs reads can return
+outdated figures for these hours. The other reads don't use the table. Test:
+`old_run_cells_queue_no_rebuild_and_stay_as_they_are`.
 
 ### Execution projection for Runs v2
 
@@ -1134,23 +1139,23 @@ key, and pending plan fees are inferred from it, so both would change if they sa
 the payer. Test:
 `valuation_and_pending_fees_do_not_see_the_payer_of_an_accounts_calls`.
 
-Migration 50 advances the shared spend/Run summary format to 6 and adds
+Migration 50 advances the summary format to 6 and adds
 `runner` and the derived host `harness` to the spend summary cell key. Host
 harness is the event's harness for `thalamus-harness` rows and its producer
 otherwise; it is not another ledger column. The migration recreates only `summary_cell`,
 `summary_quantity` and `summary_money`, and the stale-hour index. Hour
-revisions, ledger rows, dirty triggers and run cells remain intact; old-format
+revisions, ledger rows and dirty triggers remain intact; old-format
 hours use the ledger until the background rebuild republishes format 6.
 
-Migration 49 advances the shared spend/Run summary format to 5. It adds
+Migration 49 advances the summary format to 5. It adds
 `summary_quantity.stated_observations`, counting only measurements with a stated
 quantity, beside `observations`, which still counts every measurement. Unknown
 quantities contribute no units, and their observations are kept in the
 scale-zero cell; the stated count distinguishes them from a measured zero.
 The migration recreates only `summary_cell`, `summary_quantity` and
 `summary_money`, and rebuilds the stale-hour index for format 5. It retains
-hour revisions, ledger rows, dirty triggers and run cells. Old-format hours,
-including their run cells, remain unreadable as summaries until the prioritized
+hour revisions, ledger rows and dirty triggers. Old-format hours
+remain unreadable as summaries until the prioritized
 background rebuild republishes the whole hour at format 5. The report can
 therefore serve stated lower bounds and unknown-quantity counts without a new
 ledger scan for clean hours. Test:
@@ -1256,9 +1261,8 @@ deltas to the previous summary.
 
 Publication writes only the rows that differ. The current hour is rebuilt about
 every 30 seconds, and one new call changes a handful of its hundreds of rows.
-SQLite writes whole pages, and run keys are spread at random through the
-`summary_run_key_time` index, so rewriting an unchanged hour would cost almost
-one page per row, once in the log and again at the checkpoint. `Table::publish`
+SQLite writes whole pages, so rewriting an unchanged hour would write every page
+its rows are on, once in the log and again at the checkpoint. `Table::publish`
 in `report/hourly/row_diff.rs` therefore reads the stored rows by their key,
 deletes the keys that are gone, inserts the new ones, and updates only the
 columns whose values changed. An update that named an unchanged indexed column

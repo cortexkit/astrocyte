@@ -455,7 +455,6 @@ pub(super) fn observe(
             add_count(data.frequencies.entry(key).or_default(), n)?;
         }
     }
-    crate::runs::observe(conn, filter, &mut data.runs)?;
     Ok(ledger.events.len())
 }
 

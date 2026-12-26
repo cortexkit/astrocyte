@@ -653,7 +653,6 @@ fn unknown_basis_derived_and_stored_heads_have_identical_reader_replies() {
         "summary_cell",
         "summary_quantity",
         "summary_money",
-        "summary_run_cell",
         "valuation_cell",
         "attribution_cell",
         "attribution_valuation_cell",

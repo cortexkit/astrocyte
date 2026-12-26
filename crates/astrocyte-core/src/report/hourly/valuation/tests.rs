@@ -1032,7 +1032,6 @@ fn attribution_only_backlog_writes_no_main_summary_or_valuation_rows() {
         "summary_quantity",
         "summary_money",
         "summary_cost_frequency",
-        "summary_run_cell",
         "summary_dirty_hour",
         "summary_audit_state",
         "valuation_hour",

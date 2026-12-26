@@ -1,10 +1,10 @@
 //! Publishes a rebuilt set of derived rows by writing only what changed.
 //!
 //! A rebuild recomputes every row of an hour, but one new call changes only a
-//! few of them. SQLite writes whole pages, and run keys are spread at random
-//! through their index, so deleting and reinserting an unchanged row still
-//! costs a page in the log and another at the checkpoint. Reading the stored
-//! rows back and comparing them costs less than rewriting them.
+//! few of them. SQLite writes whole pages, so deleting and reinserting an
+//! unchanged row can still cost a page in the log and another at the
+//! checkpoint. Reading the stored rows back and comparing them costs less than
+//! rewriting them.
 use crate::report::ReportError;
 use rusqlite::{
     params_from_iter,
@@ -194,7 +194,6 @@ mod tests {
             &QUANTITIES,
             &MONEY,
             &FREQUENCIES,
-            &crate::runs::CELLS,
             &atoms::CELLS,
             &valuation::CELLS,
             &attribution::CELLS,

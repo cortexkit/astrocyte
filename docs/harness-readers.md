@@ -584,9 +584,7 @@ Rules that affect what is recorded:
   context tier the call is priced in.
   A compaction is not a step of the chat. Its prompt differs from the replies', so
   among the steps it would look as if the chat had lost its cache. The step feed
-  and the cache reads therefore leave it out (`cache_diagnostics.rs`). The
-  stored hourly run totals include its tokens and cost but don't count it as a
-  step (`runs.rs`).
+  and the cache reads therefore leave it out (`cache_diagnostics.rs`).
   The rows of a declared store are skipped, because the payer records already
   carry its compactions (see the
   [payer-records contract](thalamus-payer-records-contract.md)).
@@ -601,8 +599,7 @@ Rules that affect what is recorded:
   `a_forked_compaction_is_counted_once`,
   `a_compaction_is_no_step_of_the_chat`,
   `a_declared_store_leaves_its_compactions_to_the_payer_records`,
-  `an_opencode_compaction_is_priced_like_a_reply`,
-  `a_compaction_adds_cost_to_its_session_but_no_step`.
+  `an_opencode_compaction_is_priced_like_a_reply`.
 - A v2 row whose ID remains in v1 `message` is owned by the v1 reader and skipped
   through a primary-key lookup. A v2 call already in the ledger under producer
   `opencode`, absent lineage and the same reference is also skipped, through its

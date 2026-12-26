@@ -1502,7 +1502,7 @@ mod tests {
                 INSERT INTO thalamus_payer_run_link VALUES('attempt','turn','raw');
                 COMMIT;
                 DELETE FROM summary_dirty_hour;")?;
-            conn.execute("UPDATE summary_hour SET built_revision=revision,format_version=?1", [crate::runs::FORMAT])?;
+            conn.execute("UPDATE summary_hour SET built_revision=revision,format_version=?1", [crate::report::hourly::FORMAT])?;
             conn.execute("INSERT INTO summary_run_cell(kind,hour_number,run_key,provider,model,first_ms,last_ms,steps,priced,covered,unpriced,pending,reasons)
                 VALUES(0,-1,'run','null','null',-1,-1,1,'{}',0,0,0,'{}')", [])?;
             run_cell(conn)
@@ -5271,7 +5271,10 @@ mod tests {
             )
             .unwrap();
         assert!(
-            stale_index.contains(&format!("format_version IS NOT {}", crate::runs::FORMAT)),
+            stale_index.contains(&format!(
+                "format_version IS NOT {}",
+                crate::report::hourly::FORMAT
+            )),
             "stale-hour index must match the current summary format: {stale_index}"
         );
         let versions = conn

@@ -1824,7 +1824,7 @@ Each StreamData body is `{cursor, revision}`. Lifecycle, attribution, membership
 and status-tick changes to the execution revision send notices.
 The cursor also advances within the process when a committed call, a new or superseding
 charge head (the current recorded price row for a measurement), or a rebuilt
-run-summary hour could change Runs reads. A replacement charge preserves the
+summary hour could change Runs reads. A replacement charge preserves the
 earlier row and becomes the new head. The cursor is a change
 token, not a paging or durable resume cursor; a process restart can repeat a value.
 On opening or reconnecting, read `usage.runs.list`, then re-read on each notice.

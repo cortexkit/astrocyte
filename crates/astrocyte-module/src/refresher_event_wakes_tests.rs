@@ -115,7 +115,7 @@ fn event_wakes_new_model_gets_rates_on_next_full_tick_without_status_rpc() {
 }
 
 #[test]
-fn runs_subscribe_summary_publication_notifies_after_run_cells_rebuilt() {
+fn runs_subscribe_notifies_after_an_hour_is_rebuilt() {
     let state = test_state();
     crate::step_feed::record_steps_for_test(
         &state,
@@ -135,10 +135,8 @@ fn runs_subscribe_summary_publication_notifies_after_run_cells_rebuilt() {
     );
     let cells: i64 = state
         .with_conn(|conn| {
-            conn.query_row("SELECT count(*) FROM summary_run_cell", [], |row| {
-                row.get(0)
-            })
-            .map_err(|error| error.to_string())
+            conn.query_row("SELECT count(*) FROM summary_cell", [], |row| row.get(0))
+                .map_err(|error| error.to_string())
         })
         .unwrap();
     assert!(cells > 0);

@@ -1,18 +1,14 @@
 //! Republishing an hour writes the rows that changed and no others, and still
 //! leaves exactly what a build from empty tables would.
 use super::*;
-use crate::{
-    report::hourly::tests::{adjust, compare, correct_basis},
-    runs::tests::charge,
-};
+use crate::report::hourly::tests::{adjust, compare, correct_basis};
 
 /// Every table a publication fills, children before the rows they belong to.
-const DERIVED: [&str; 16] = [
+const DERIVED: [&str; 15] = [
     "summary_quantity",
     "summary_money",
     "summary_cell",
     "summary_cost_frequency",
-    "summary_run_cell",
     "summary_atom_cell",
     "valuation_cell",
     "attribution_cell",
@@ -80,6 +76,47 @@ fn record(conn: &mut Connection, usage: Usage<'_>) -> String {
     .unwrap();
     request.runner = broca.then(|| "broca".into());
     ingest::record_event(conn, &request, 1).unwrap().event_id
+}
+
+/// Records what the pricing pass would: a charge for each measurement of the
+/// call, replacing its current one.
+fn charge(
+    c: &mut Connection,
+    id: &str,
+    state: &str,
+    generation: i64,
+    amount: Option<i64>,
+    currency: &str,
+) {
+    let tx = c.transaction().unwrap();
+    let currency = if state == "unpriced" {
+        None
+    } else {
+        Some(currency)
+    };
+    tx.execute(
+        "UPDATE usage_event SET pricing_generation=?2,currency=?3 WHERE event_id=?1",
+        rusqlite::params![id, generation, currency],
+    )
+    .unwrap();
+    let mut stmt=tx.prepare("SELECT m.role,m.unit,(SELECT h.charge_key FROM priced_charge h WHERE h.event_key=m.event_key AND h.role=m.role AND h.unit=m.unit AND NOT EXISTS(SELECT 1 FROM priced_charge child WHERE child.supersedes=h.charge_key)) FROM measurement m JOIN usage_event e USING(event_key) WHERE e.event_id=?1").unwrap();
+    let roles = stmt
+        .query_map([id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<i64>>(2)?,
+            ))
+        })
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    drop(stmt);
+    for (role, unit, predecessor) in roles {
+        let priced = state == "priced";
+        tx.execute("INSERT INTO priced_charge(event_key,role,unit,pricing_generation,outcome,charge_basis,basis_covered,currency,charge_nanos,unpriced_reason,rate_units,rate_exponent,floor_state,catalog_source,resolved_at_ms,catalog_entry,origin,recorded_at_ms,supersedes) VALUES((SELECT event_key FROM usage_event WHERE event_id=?1),?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?17,?13,?14,?15,'pricing_pass',1,?16)",rusqlite::params![id,role,unit,generation,state,if state=="covered"{"subscription_included"}else{"metered_api"},i64::from(state=="covered"),currency,if priced{Some(amount.unwrap_or(17))}else if state=="covered"{Some(0)}else{None},if state=="unpriced"{Some("no_rate")}else{None},if priced{Some(1)}else{None},if priced{Some(9)}else{None},if priced{Some("fixture")}else{None},if priced{Some(1)}else{None},if priced{Some("{}")}else{None},predecessor,if priced{Some("none")}else{None}]).unwrap();
+    }
+    tx.commit().unwrap();
 }
 
 fn regroup(conn: &mut Connection, run: &str, revision: i64) {
@@ -300,7 +337,7 @@ fn lines(conn: &Connection, sql: &str) -> Vec<String> {
 /// instead of its local identifier.
 fn contents(conn: &Connection) -> BTreeMap<String, Vec<String>> {
     let mut contents = BTreeMap::new();
-    for table in &DERIVED[2..12] {
+    for table in &DERIVED[2..11] {
         let columns: Vec<_> = columns(conn, table)
             .into_iter()
             .filter(|column| column != "cell_id" && column != "extra")
@@ -336,7 +373,7 @@ fn contents(conn: &Connection) -> BTreeMap<String, Vec<String>> {
     let mut groups = 0;
     for (table, key) in WITH_DETAILS {
         groups += count(conn, &format!("{table} WHERE extra IS NOT NULL"));
-        for detail in &DERIVED[12..15] {
+        for detail in &DERIVED[11..14] {
             let columns = columns(conn, detail);
             contents.insert(
                 format!("{table}.{detail}"),
@@ -481,7 +518,6 @@ fn one_new_call_writes_only_the_rows_it_changes() {
             ("UPDATE summary_money", 1),
             // The sample at this new price; the one at the old price stays.
             ("INSERT summary_cost_frequency", 1),
-            ("UPDATE summary_run_cell", 1),
             ("UPDATE summary_atom_cell", 1),
             ("UPDATE valuation_cell", 1),
             ("UPDATE attribution_cell", 1),
@@ -519,7 +555,6 @@ fn one_new_call_writes_only_the_rows_it_changes() {
             ("UPDATE summary_quantity", 2),
             ("UPDATE summary_money", 1),
             ("INSERT summary_cost_frequency", 1),
-            ("UPDATE summary_run_cell", 1),
             ("UPDATE summary_atom_cell", 1),
             ("UPDATE valuation_cell", 1),
             ("UPDATE attribution_cell", 1),
@@ -593,7 +628,7 @@ fn a_rebuild_repairs_every_column_and_removes_stray_rows() {
             row.get(0)
         })
         .unwrap();
-    for table in &DERIVED[..15] {
+    for table in &DERIVED[..14] {
         let values: Vec<(String, String)> = conn
             .prepare(&format!(
                 "SELECT name,type FROM pragma_table_info('{table}') WHERE pk=0 AND name NOT IN ('kind','hour_number','extra')"
@@ -628,7 +663,6 @@ fn a_rebuild_repairs_every_column_and_removes_stray_rows() {
         ("summary_quantity", ("exponent", "-7")),
         ("summary_money", ("currency", "-1")),
         ("summary_cost_frequency", ("nanos", "-1")),
-        ("summary_run_cell", ("run_key", "'stray'")),
         ("summary_atom_cell", ("model", "-1")),
         ("valuation_cell", ("cell_key", "'stray'")),
         ("attribution_cell", ("model", "-1")),
@@ -681,7 +715,6 @@ fn a_stopped_publication_leaves_the_old_hour_and_its_queue() {
                 "summary_quantity",
                 "summary_money",
                 "summary_cost_frequency",
-                "summary_run_cell",
                 "attribution_cell",
             ],
             "summary_dirty_hour",

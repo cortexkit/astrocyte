@@ -16,12 +16,7 @@ pub fn reference(message_id: &str) -> String {
     format!("{PREFIX}{message_id}")
 }
 
-/// Whether the event a producer recorded under `producer_ref` is a compaction.
-pub(crate) fn is_compaction(producer: &str, producer_ref: &str) -> bool {
-    producer == "opencode" && producer_ref.starts_with(PREFIX)
-}
-
-/// [`is_compaction`] as an SQL condition on the `usage_event` row `$event`.
+/// Whether the `usage_event` row `$event` is a compaction, as an SQL condition.
 ///
 /// The producer test comes first, so events of other producers cost one
 /// comparison. Each `+` keeps SQLite from choosing a producer index for it.
@@ -60,7 +55,6 @@ mod tests {
                 .query_row(sql, [producer, producer_ref], |row| row.get(0))
                 .unwrap();
             assert_eq!(found, compaction, "{producer} {producer_ref}");
-            assert_eq!(is_compaction(producer, producer_ref), compaction);
         }
     }
 }
