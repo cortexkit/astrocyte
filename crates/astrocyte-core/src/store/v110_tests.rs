@@ -360,3 +360,107 @@ fn migration_110_keeps_earlier_holds_with_nothing_lapsed() {
         })
         .unwrap();
 }
+#[test]
+fn migration_110_media_caller_keeps_rows_and_only_dirties_named_device_hours() {
+    let (_directory, store) = migration_store();
+    let (before, _) = migration_parts(110);
+    store.migrate("astrocyte", before).unwrap();
+    const DEVICE: &str =
+        r#"{"class":"phone", "name":"Test phone", "pairing_id":"p", "fingerprint":"f"}"#;
+    let revisions = |conn: &rusqlite::Connection| -> rusqlite::Result<Vec<i64>> {
+        conn.prepare("SELECT revision FROM attribution_hour ORDER BY kind,hour_number")?
+            .query_map([], |r| r.get(0))?
+            .collect()
+    };
+    let (ledger, old_revisions) = store
+        .with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO usage_event(event_key,event_id,producer,producer_ref,charge_basis,occurred_at_ms,recorded_at_ms)
+                 VALUES (1,'one','colliculus','one','unknown',-1,1),
+                        (2,'two','colliculus','two','unknown',-2,1),
+                        (3,'three','colliculus','three','unknown',1,1),
+                        (4,'four','fixture','four','unknown',7200000,1),
+                        (5,'five','colliculus','five','unknown',NULL,1);
+                 INSERT INTO media_caller(event_key,agent_id) VALUES(3,'owner');",
+            )?;
+            conn.execute("INSERT INTO media_caller(event_key,device) VALUES(1,?1),(2,?1),(5,?1)", [DEVICE])?;
+            Ok((table_rows(conn, "usage_event"), revisions(conn)?))
+        })
+        .unwrap();
+    store
+        .migrate("astrocyte", &MIGRATIONS[..=before.len()])
+        .unwrap();
+    store
+        .with_conn(|conn| {
+            assert_eq!(table_rows(conn, "usage_event"), ledger);
+            assert_eq!(
+                revisions(conn)?,
+                [
+                    old_revisions[0] + 1,
+                    old_revisions[1],
+                    old_revisions[2],
+                    old_revisions[3] + 1
+                ]
+            );
+            let old = conn
+                .prepare(
+                    "SELECT event_key,agent_id,device,purpose FROM media_caller ORDER BY event_key",
+                )?
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, Option<String>>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                        r.get::<_, Option<String>>(3)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            assert_eq!(
+                old,
+                [
+                    (1, None, Some(DEVICE.into()), None),
+                    (2, None, Some(DEVICE.into()), None),
+                    (3, Some("owner".into()), None, None),
+                    (5, None, Some(DEVICE.into()), None)
+                ]
+            );
+            assert_eq!(
+                conn.query_row(
+                    "SELECT event_key FROM media_replay_watermark WHERE id=1",
+                    [],
+                    |r| r.get::<_, i64>(0)
+                )?,
+                5
+            );
+            for bad in ["event_key) VALUES(4)", "event_key,device) VALUES(4,'[]')"] {
+                assert!(
+                    conn.execute(&format!("INSERT INTO media_caller({bad}"), [])
+                        .is_err(),
+                    "{bad}"
+                );
+            }
+            conn.execute(
+                "INSERT INTO media_caller(event_key,purpose) VALUES(4,'future')",
+                [],
+            )?;
+            assert_eq!(
+                revisions(conn)?,
+                [
+                    old_revisions[0] + 1,
+                    old_revisions[1],
+                    old_revisions[2] + 1,
+                    old_revisions[3] + 1
+                ]
+            );
+            conn.execute_batch("PRAGMA recursive_triggers=OFF;")?;
+            for sql in [
+                "INSERT OR REPLACE INTO media_caller(event_key,purpose) VALUES(4,'changed')",
+                "UPDATE media_caller SET purpose='changed'",
+                "DELETE FROM media_caller",
+            ] {
+                refuse_without_effect(conn, "media_caller", sql, "media_caller is append-only");
+            }
+            Ok(())
+        })
+        .unwrap();
+}

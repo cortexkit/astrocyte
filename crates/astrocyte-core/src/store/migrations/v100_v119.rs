@@ -566,6 +566,51 @@ CREATE TABLE run_end_learned (
 -- an earlier one without an end event is over.
 CREATE INDEX run_event_thalamus_chat ON run_event(session_ref,at_ms)
     WHERE runner='thalamus' AND kind='started';
+
+-- Older readers could not store purpose, even when the feed named it on
+-- redelivery. The last existing event key distinguishes those rows from new
+-- events whose caller deliberately has no purpose.
+CREATE TABLE media_replay_watermark (
+    id INTEGER PRIMARY KEY CHECK(id=1),
+    event_key INTEGER NOT NULL
+) STRICT;
+INSERT INTO media_replay_watermark SELECT 1,COALESCE(MAX(event_key),0) FROM usage_event;
+
+-- Copy caller evidence without guessing a purpose or firing the dirty trigger.
+CREATE TABLE media_caller_new (
+    event_key INTEGER PRIMARY KEY REFERENCES usage_event(event_key),
+    agent_id TEXT,
+    device TEXT CHECK(device IS NULL OR (json_valid(device) AND json_type(device) = 'object')),
+    purpose TEXT,
+    CHECK(agent_id IS NOT NULL OR device IS NOT NULL OR purpose IS NOT NULL)
+);
+INSERT INTO media_caller_new(event_key,agent_id,device)
+    SELECT event_key,agent_id,device FROM media_caller;
+DROP TABLE media_caller;
+ALTER TABLE media_caller_new RENAME TO media_caller;
+CREATE TRIGGER media_caller_no_update BEFORE UPDATE ON media_caller
+    BEGIN SELECT RAISE(ABORT,'media_caller is append-only'); END;
+CREATE TRIGGER media_caller_no_delete BEFORE DELETE ON media_caller
+    BEGIN SELECT RAISE(ABORT,'media_caller is append-only'); END;
+CREATE TRIGGER media_caller_insert_once BEFORE INSERT ON media_caller
+    WHEN EXISTS (SELECT 1 FROM media_caller WHERE event_key=NEW.event_key)
+    BEGIN SELECT RAISE(ABORT,'media_caller is append-only'); END;
+CREATE TRIGGER media_caller_dirty_hour AFTER INSERT ON media_caller BEGIN
+    UPDATE attribution_hour SET revision=revision+1 WHERE (kind,hour_number) IN (
+        SELECT occurred_at_ms IS NULL,
+               coalesce(occurred_at_ms/3600000-(occurred_at_ms%3600000<0),0)
+        FROM usage_event WHERE event_key=NEW.event_key
+    );
+END;
+
+-- Only old hours with a named device have new attribution. Find them from
+-- caller evidence, not by walking the ledger or invalidating all its cells.
+UPDATE attribution_hour SET revision=revision+1 WHERE (kind,hour_number) IN (
+    SELECT e.occurred_at_ms IS NULL,
+           coalesce(e.occurred_at_ms/3600000-(e.occurred_at_ms%3600000<0),0)
+    FROM media_caller c CROSS JOIN usage_event e ON e.event_key=c.event_key
+    WHERE json_type(c.device,'$.name')='text'
+);
 "#;
 
 pub(in crate::store) const V111: &str = r#"

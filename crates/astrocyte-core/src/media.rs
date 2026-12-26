@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use cortexkit_role_media::usage::{
-    self, AuthMethod, ChargeBasis, Measure, UsageCaller, UsageDevice, UsageRecord,
+    self, AuthMethod, ChargeBasis, Measure, UsageCaller, UsageDevice, UsagePurpose, UsageRecord,
 };
 use rusqlite::{params, OptionalExtension, Row, Transaction};
 use serde::{Deserialize, Serialize};
@@ -89,14 +89,51 @@ pub(crate) fn read_caller(
     tx: &Transaction<'_>,
     event_key: i64,
 ) -> rusqlite::Result<Option<UsageCaller>> {
-    tx.prepare_cached("SELECT agent_id,device FROM media_caller WHERE event_key=?1")?
+    tx.prepare_cached("SELECT agent_id,device,purpose FROM media_caller WHERE event_key=?1")?
         .query_row([event_key], |row| {
-            Ok(UsageCaller::new(
-                row.get(0)?,
-                read_json::<UsageDevice>(row, 1)?,
-            ))
+            let mut caller = UsageCaller::new(row.get(0)?, read_json::<UsageDevice>(row, 1)?);
+            caller.purpose = row.get::<_, Option<String>>(2)?.map(UsagePurpose::new);
+            Ok(caller)
         })
         .optional()
+}
+
+pub(crate) fn predates_purpose(tx: &Transaction<'_>, event_key: i64) -> rusqlite::Result<bool> {
+    tx.prepare_cached("SELECT ?1<=event_key FROM media_replay_watermark WHERE id=1")?
+        .query_row([event_key], |row| row.get(0))
+}
+
+pub(crate) fn without_unstored_purpose(
+    tx: &Transaction<'_>,
+    event_key: i64,
+    stored: Option<&MediaEvidence>,
+    incoming: Option<&MediaEvidence>,
+) -> rusqlite::Result<Option<MediaEvidence>> {
+    let Some((stored, incoming)) = stored.zip(incoming) else {
+        return Ok(None);
+    };
+    if purpose(stored.caller.as_ref()).is_some()
+        || purpose(incoming.caller.as_ref()).is_none()
+        || !predates_purpose(tx, event_key)?
+    {
+        return Ok(None);
+    }
+    // Compare the same evidence the old reader could keep. Never use this
+    // comparison copy as the stored caller or as evidence of a contradiction.
+    let mut incoming = incoming.clone();
+    incoming.caller = incoming.caller.and_then(|mut caller| {
+        caller.purpose = None;
+        has_caller_evidence(&caller).then_some(caller)
+    });
+    Ok(Some(incoming))
+}
+
+fn purpose(caller: Option<&UsageCaller>) -> Option<&str> {
+    caller?.purpose.as_ref().map(UsagePurpose::as_str)
+}
+
+fn has_caller_evidence(caller: &UsageCaller) -> bool {
+    caller.agent_id.is_some() || caller.device.is_some() || caller.purpose.is_some()
 }
 
 pub(crate) fn insert_caller(
@@ -110,9 +147,9 @@ pub(crate) fn insert_caller(
         .map(|device| jcs_serialize(&json!(device)))
         .transpose()?;
     tx.execute(
-        "INSERT INTO media_caller(event_key,agent_id,device)
-         SELECT event_key,?2,?3 FROM usage_event WHERE event_id=?1",
-        params![event_id, caller.agent_id, device],
+        "INSERT INTO media_caller(event_key,agent_id,device,purpose)
+         SELECT event_key,?2,?3,?4 FROM usage_event WHERE event_id=?1",
+        params![event_id, caller.agent_id, device, purpose(Some(caller))],
     )?;
     Ok(())
 }
@@ -204,7 +241,7 @@ pub fn map_record(
             caller: record
                 .caller
                 .as_ref()
-                .filter(|caller| caller.agent_id.is_some() || caller.device.is_some())
+                .filter(|caller| has_caller_evidence(caller))
                 .cloned(),
         },
     )))
@@ -511,7 +548,7 @@ mod tests {
             "record_id":"r","principal":"reserved:callosum","call_id":"c",
             "provider":"example","model":"speech","charge_basis":"vendor",
             "started_at_ms":1,"finished_at_ms":2,"status":"ended",
-            "caller":{"agent_id":agent,"device":device},"selectors":{},"measurements":[]
+            "caller":{"agent_id":agent,"device":device,"purpose":"voice_call"},"selectors":{},"measurements":[]
         });
         let (event, evidence) = map_record(&record(payload.clone())).unwrap().unwrap();
         let tx = conn.transaction().unwrap();
@@ -530,8 +567,10 @@ mod tests {
         let other_device =
             json!({"class":"phone","name":"Other","pairing_id":"p","fingerprint":"f"});
         for changed_caller in [
-            json!({"agent_id":different_agent,"device":device}),
-            json!({"agent_id":agent,"device":other_device}),
+            json!({"agent_id":different_agent,"device":device,"purpose":"voice_call"}),
+            json!({"agent_id":agent,"device":other_device,"purpose":"voice_call"}),
+            json!({"agent_id":agent,"device":device,"purpose":"voice_message"}),
+            json!({"agent_id":agent,"device":device}),
             Value::Null,
         ] {
             payload["caller"] = changed_caller.clone();
@@ -556,19 +595,130 @@ mod tests {
         }
         assert_eq!(
             tx.total_changes(),
-            before + 3,
+            before + 5,
             "only rejection rows should be written"
         );
-        let stored: (String, String) = tx
-            .query_row("SELECT agent_id,device FROM media_caller", [], |row| {
-                Ok((row.get(0)?, row.get(1)?))
-            })
+        let stored: (String, String, String) = tx
+            .query_row(
+                "SELECT agent_id,device,purpose FROM media_caller",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
             .unwrap();
         assert_eq!(stored.0, agent);
         assert_eq!(
             stored.1,
             r#"{"class":"phone","fingerprint":"f","name":"Phone","pairing_id":"p"}"#
         );
+        assert_eq!(stored.2, "voice_call");
         tx.commit().unwrap();
+    }
+
+    #[test]
+    fn media_caller_legacy_replays_keep_first_content_and_other_fields_strict() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        crate::store::initialize_connection(&conn).unwrap();
+        let (before, upgrade) = crate::store::migration_parts(110);
+        for migration in before {
+            conn.execute_batch(migration.statements).unwrap();
+        }
+        let device = json!({"class":"phone","name":"Phone","pairing_id":"p","fingerprint":"f"});
+        let sample = |id: &str, caller: Value| {
+            record(json!({
+                "record_id":id,"principal":"reserved:callosum","call_id":id,
+                "provider":"example","model":"speech","charge_basis":"vendor",
+                "started_at_ms":1,"finished_at_ms":2,"status":"ended","caller":caller,
+                "selectors":{},"measurements":[{"role":"input_audio","unit":"second",
+                "quantity":"90","measure":"billed","source":"vendor_reply"}]
+            }))
+        };
+        let caller = json!({"agent_id":"owner","device":device});
+        let legacy = sample("legacy", caller.clone());
+        let no_caller = sample("legacy-no-caller", Value::Null);
+        {
+            let tx = conn.transaction().unwrap();
+            for record in [&legacy, &no_caller] {
+                let (event, mut old) = map_record(record).unwrap().unwrap();
+                old.caller = None;
+                record_media_event_in_tx(&tx, &event, &old, 3).unwrap();
+            }
+            tx.execute(
+                "INSERT INTO media_caller(event_key,agent_id,device)
+                 SELECT event_key,'owner',?1 FROM usage_event WHERE producer_ref='legacy'",
+                [device.to_string()],
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+        conn.execute_batch(upgrade.statements).unwrap();
+        let tx = conn.transaction().unwrap();
+        let deliver = |wire: &UsageRecord, expected| {
+            let (event, evidence) = map_record(wire).unwrap().unwrap();
+            let result = record_media_event_in_tx(&tx, &event, &evidence, 4).unwrap();
+            assert_eq!(result.disposition, expected, "{}", wire.record_id);
+        };
+        let before = tx.total_changes();
+        deliver(&legacy, RecordDisposition::ExactRedelivery);
+        deliver(&no_caller, RecordDisposition::ExactRedelivery);
+        let mut explicit = legacy.clone();
+        explicit.caller.as_mut().unwrap().purpose = Some(UsagePurpose::VoiceMessage);
+        deliver(&explicit, RecordDisposition::ExactRedelivery);
+        deliver(
+            &sample("legacy-no-caller", json!({"purpose":"voice_call"})),
+            RecordDisposition::ExactRedelivery,
+        );
+        assert_eq!(
+            tx.total_changes(),
+            before,
+            "legacy replay changed first content"
+        );
+
+        let mut changed_owner = explicit.clone();
+        changed_owner.caller.as_mut().unwrap().agent_id = Some("different".into());
+        deliver(&changed_owner, RecordDisposition::QuarantinedRedelivery);
+        let mut changed_device = explicit.clone();
+        changed_device
+            .caller
+            .as_mut()
+            .unwrap()
+            .device
+            .as_mut()
+            .unwrap()
+            .pairing_id = "other".into();
+        deliver(&changed_device, RecordDisposition::QuarantinedRedelivery);
+        let mut changed_measurement = explicit;
+        changed_measurement.measurements[0].quantity = "91".into();
+        deliver(
+            &changed_measurement,
+            RecordDisposition::QuarantinedRedelivery,
+        );
+        assert_eq!(
+            tx.total_changes(),
+            before + 3,
+            "only contradictions should be written"
+        );
+
+        deliver(&sample("new", Value::Null), RecordDisposition::Recorded);
+        deliver(
+            &sample("new", json!({"purpose":"voice_call"})),
+            RecordDisposition::QuarantinedRedelivery,
+        );
+        let mut ordinary = sample("ordinary", Value::Null);
+        ordinary.principal = "operator".into();
+        deliver(&ordinary, RecordDisposition::Recorded);
+        ordinary.caller = Some(UsageCaller::new(None, None).with_purpose(UsagePurpose::VoiceCall));
+        deliver(&ordinary, RecordDisposition::QuarantinedRedelivery);
+
+        let saved: Vec<(String, Option<String>)> = tx
+            .prepare(
+                "SELECT e.producer_ref,c.purpose FROM media_caller c
+                       JOIN usage_event e USING(event_key) ORDER BY e.producer_ref",
+            )
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(saved, [("legacy".into(), None)]);
     }
 }

@@ -189,11 +189,18 @@ impl Attribution {
         })
     }
 
-    pub(crate) fn with_media_caller(mut self, agent: &str) -> (Self, bool) {
-        if let Some(disagrees) = self.publisher_disagreement(Some(agent)) {
+    pub(crate) fn with_media_caller(
+        mut self,
+        agent: Option<&str>,
+        workload: Option<&str>,
+        device: Option<&str>,
+    ) -> (Self, bool) {
+        self.device = device.map(str::to_owned);
+        if let Some(disagrees) = self.publisher_disagreement(agent) {
             return (self, disagrees);
         }
-        self.alfonso = Some(agent.to_owned());
+        self.alfonso = agent.map(str::to_owned);
+        self.workload = workload.map(str::to_owned);
         (self, false)
     }
 }
@@ -369,6 +376,7 @@ impl Resolver {
                 task: fact.task,
                 project_id: fact.project_id,
                 workspace,
+                device: None,
             },
         }))
     }
@@ -444,6 +452,7 @@ impl Resolver {
                 project_id,
                 workspace,
                 task: None,
+                device: None,
             },
             false,
         ))
@@ -469,6 +478,7 @@ impl Resolver {
             workspace,
             // Explore keeps its existing grouping; only Runs filters ledger calls by task.
             task,
+            device: None,
         })
     }
 

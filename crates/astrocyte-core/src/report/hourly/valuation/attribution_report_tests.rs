@@ -124,6 +124,22 @@ fn runs_v2_backfill_keeps_spend_report_on_clean_summaries() {
         .1
         .iter()
         .any(|sql| sql.contains("FROM attribution_valuation_cell WHERE")));
+    let legacy_tuple = concat!(
+        r#"{"alfonso":"agent-a","parent_alfonso":null,"workload":"mason","#,
+        r#""project_id":"project-a","workspace":null}"#,
+    );
+    let saved: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM attribution_valuation_cell c
+                       JOIN summary_value v ON v.value_id=c.attribution WHERE v.value=?1)",
+            [legacy_tuple],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        saved,
+        "a cell with no device must keep the original dictionary key"
+    );
 
     let (through_runs_v2, _) = crate::store::migration_parts(93);
     for migration in &through_runs_v2[before.len()..] {
@@ -350,7 +366,7 @@ fn attribution_report_broca_scope_publisher_wins_and_counts_disagreement() {
 }
 
 #[test]
-fn attribution_report_media_caller_falls_back_to_stated_agent_only() {
+fn attribution_report_media_caller_without_purpose_keeps_workload_unknown() {
     let mut conn = conn();
     record_media_call(&mut conn, "agent-only", json!({"agent_id":"stated-agent"}));
     record_media_call(
@@ -383,16 +399,24 @@ fn attribution_report_media_caller_falls_back_to_stated_agent_only() {
     let coverage = result.attribution_coverage.unwrap();
     assert_eq!(
         (coverage.attributed_calls, coverage.unattributed_calls),
-        (1, 1)
+        (2, 0)
     );
     assert_eq!(coverage.stamp_disagreement_calls, 0);
+    let result = spend_report(&conn, &request(json!({"grouping":["device"]})), DAY_MS).unwrap();
+    assert!(result.rows.iter().any(|row| {
+        row.grouping["device"].as_deref() == Some("Phone") && row.events_total == 1
+    }));
 }
 
 #[test]
 fn attribution_report_media_caller_yields_to_publisher_and_counts_disagreement() {
     let mut conn = conn();
     for (id, owner) in [("different", "stated-agent"), ("same", "published-agent")] {
-        record_media_call(&mut conn, id, json!({"agent_id":owner}));
+        record_media_call(
+            &mut conn,
+            id,
+            json!({"agent_id":owner,"purpose":"voice_message","device":phone(id)}),
+        );
     }
     // Run ownership joins by the published run ID, not by the call's runner.
     publish_facts(
@@ -430,13 +454,41 @@ fn attribution_report_media_caller_yields_to_publisher_and_counts_disagreement()
             .stamp_disagreement_calls,
         1
     );
+    let device = spend_report(
+        &conn,
+        &request(json!({"grouping":["device","workload"]})),
+        DAY_MS,
+    )
+    .unwrap();
+    assert_eq!(device.rows.len(), 1);
+    assert_eq!(device.rows[0].grouping["device"].as_deref(), Some("Phone"));
+    assert_eq!(
+        device.rows[0].grouping["workload"].as_deref(),
+        Some("published-workload")
+    );
+    assert_eq!(device.rows[0].events_total, 2);
 }
 
 fn record_media_call(conn: &mut Connection, id: &str, caller: serde_json::Value) {
+    record_voice_sample(conn, id, "reserved:callosum", "call_id", caller);
+}
+
+fn phone(pair: &str) -> serde_json::Value {
+    json!({"class":"phone","name":"Phone","pairing_id":pair,"fingerprint":format!("private-{pair}")})
+}
+
+fn record_voice_sample(
+    conn: &mut Connection,
+    id: &str,
+    principal: &str,
+    work_id: &str,
+    caller: serde_json::Value,
+) {
     let wire = serde_json::from_value(json!({
-        "record_id":id,"principal":"reserved:callosum","call_id":"media-run",
+        "record_id":id,"principal":principal,(work_id):"media-run",
         "provider":"provider","model":"a","charge_basis":"vendor","auth_method":"api_key",
-        "started_at_ms":1,"finished_at_ms":2,"status":"ended","caller":caller,
+        "started_at_ms":1,"finished_at_ms":2,
+        "status":if work_id == "call_id" { "ended" } else { "done" },"caller":caller,
         "selectors":{},"measurements":[{"role":"input","unit":"token","quantity":"1",
         "measure":"billed","source":"vendor_reply"}]
     }))
@@ -445,6 +497,192 @@ fn record_media_call(conn: &mut Connection, id: &str, caller: serde_json::Value)
     let tx = conn.transaction().unwrap();
     ingest::record_media_event_in_tx(&tx, &event, &evidence, 3).unwrap();
     tx.commit().unwrap();
+}
+
+#[test]
+fn attribution_report_voice_groups_and_filters_use_only_the_paired_name() {
+    let mut conn = conn();
+    for pair in ["pair-a", "pair-b"] {
+        record_media_call(
+            &mut conn,
+            pair,
+            json!({"device":phone(pair),"purpose":"voice_call"}),
+        );
+    }
+    for (id, principal, work_id, caller) in [
+        (
+            "message",
+            "reserved:callosum",
+            "stream_id",
+            json!({"purpose":"voice_message"}),
+        ),
+        (
+            "future",
+            "reserved:callosum",
+            "call_id",
+            json!({"purpose":"Future_Purpose"}),
+        ),
+        (
+            "dictation",
+            "reserved:callosum",
+            "call_id",
+            json!({"purpose":"dictation"}),
+        ),
+        (
+            "unlabelled-stream",
+            "reserved:callosum",
+            "stream_id",
+            json!(null),
+        ),
+        (
+            "unlabelled-call",
+            "reserved:callosum",
+            "call_id",
+            json!(null),
+        ),
+        ("operator", "operator", "stream_id", json!(null)),
+        ("job", "reserved:callosum", "job_id", json!(null)),
+    ] {
+        record_voice_sample(&mut conn, id, principal, work_id, caller);
+    }
+    let stored: String = conn
+        .query_row(
+            "SELECT purpose FROM media_caller WHERE purpose='Future_Purpose'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored, "Future_Purpose");
+    rate(&conn, "a", 1_000_000_000);
+
+    let grouped = request(json!({"grouping":["device","workload"],"where":{"alfonso":[null]}}));
+    assert!(matches!(
+        spend_report(&conn, &grouped, DAY_MS),
+        Err(ReportError::Refused(ReportRefusal::CombinationUnavailable(
+            _
+        )))
+    ));
+    for built in [false, true] {
+        if built {
+            summaries(&mut conn);
+            drain(&mut conn);
+        }
+        let grouped = request(json!({"grouping":["device","workload"]}));
+        let result = spend_report(&conn, &grouped, DAY_MS).unwrap();
+        let groups: BTreeMap<_, _> = result
+            .rows
+            .iter()
+            .map(|r| {
+                (
+                    (
+                        r.grouping["device"].as_deref(),
+                        r.grouping["workload"].as_deref(),
+                    ),
+                    r.events_total,
+                )
+            })
+            .collect();
+        assert_eq!(
+            groups,
+            BTreeMap::from([
+                ((Some("Phone"), Some("voice_call")), 2),
+                ((None, Some("voice_message")), 1),
+                ((None, Some("dictation")), 1),
+                ((None, Some("other")), 1),
+                ((None, None), 4),
+            ]),
+            "built={built}"
+        );
+        let query = request(json!({"grouping":["alfonso"],"where":{"device":["Phone"]}}));
+        let matched = spend_report(&conn, &query, DAY_MS).unwrap();
+        assert_eq!(matched.rows.len(), 1);
+        assert_eq!(matched.rows[0].grouping["alfonso"], None);
+        assert_eq!(matched.rows[0].events_total, 2);
+        let coverage = matched.attribution_coverage.unwrap();
+        assert_eq!(
+            (coverage.attributed_calls, coverage.unattributed_calls),
+            (5, 4)
+        );
+        let by_pair =
+            request(json!({"grouping":[],"where":{"device":["pair-a","private-pair-b"]}}));
+        assert!(spend_report(&conn, &by_pair, DAY_MS)
+            .unwrap()
+            .rows
+            .is_empty());
+
+        let ordinary =
+            spend_report(&conn, &request(json!({"grouping":["runner"]})), DAY_MS).unwrap();
+        assert!(ordinary.attribution_coverage.is_none());
+        assert_eq!(ordinary.rows.len(), 1);
+        assert_eq!(
+            ordinary.rows[0].grouping,
+            BTreeMap::from([("runner".into(), Some("colliculus".into()))])
+        );
+        assert_eq!(ordinary.rows[0].events_total, 9);
+        assert_eq!(ordinary.totals.len(), result.totals.len());
+        assert_eq!(
+            serde_json::to_value(ordinary.totals).unwrap(),
+            serde_json::to_value(result.totals).unwrap()
+        );
+    }
+}
+
+#[test]
+fn attribution_report_voice_device_survives_fleet_share_round_trip() {
+    let mut local = conn();
+    let mut peer = conn();
+    for (store, pair) in [(&mut local, "pair-local"), (&mut peer, "pair-peer")] {
+        record_media_call(
+            store,
+            pair,
+            json!({"purpose":"voice_call","device":phone(pair)}),
+        );
+        record_media_call(store, "no-device", json!({"purpose":"voice_call"}));
+        rate(store, "a", 1_000_000_000);
+        summaries(store);
+        drain(store);
+    }
+    for (query, expected_device, expected_events) in [
+        (
+            json!({"grouping":["device","workload"],"where":{"device":["Phone"]}}),
+            Some("Phone"),
+            2,
+        ),
+        (
+            json!({"grouping":["device","workload"],"where":{"device":[null]}}),
+            None,
+            2,
+        ),
+        (json!({"grouping":["workload"]}), None, 4),
+    ] {
+        let query = request(query);
+        let local = fleet::read_part(&local, &query, DAY_MS).unwrap();
+        let encoded =
+            serde_json::to_string(&fleet::read_part(&peer, &query, DAY_MS).unwrap()).unwrap();
+        assert!(!encoded.contains("pair-peer"));
+        assert!(!encoded.contains("fingerprint"));
+        let peer = serde_json::from_str(&encoded).unwrap();
+        let merged = fleet::merge(
+            &query,
+            DAY_MS,
+            "local",
+            BTreeMap::from([("local".into(), local), ("peer".into(), peer)]),
+        )
+        .unwrap();
+        assert_eq!(merged.report.rows.len(), 1);
+        assert_eq!(merged.computers.len(), 2);
+        let row = &merged.report.rows[0];
+        assert_eq!(row.grouping["workload"].as_deref(), Some("voice_call"));
+        assert_eq!(
+            row.grouping.contains_key("device"),
+            query.grouping.iter().any(|s| s == "device")
+        );
+        assert_eq!(
+            row.grouping.get("device").and_then(Option::as_deref),
+            expected_device
+        );
+        assert_eq!(row.events_total, expected_events);
+    }
 }
 
 #[test]

@@ -82,6 +82,7 @@ fn dimension(key: &AttributionKey, name: &str) -> Option<String> {
         "workload" => &key.attribution.workload,
         "project_id" => &key.attribution.project_id,
         "workspace" => &key.attribution.workspace,
+        "device" => &key.attribution.device,
         "provider" => &key.provider,
         "model" => &key.model,
         _ => return None,

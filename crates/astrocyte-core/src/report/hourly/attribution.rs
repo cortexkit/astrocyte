@@ -55,7 +55,22 @@ impl Attribution {
 #[derive(Default)]
 pub(super) struct ScopeStamps {
     broca: HashMap<i64, (ScopeStamp, String)>,
-    media: HashMap<i64, String>,
+    media: HashMap<i64, MediaAttribution>,
+}
+
+struct MediaAttribution {
+    agent: Option<String>,
+    purpose: Option<String>,
+    device: Option<String>,
+}
+
+impl MediaAttribution {
+    fn workload(&self) -> Option<&str> {
+        self.purpose.as_deref().map(|purpose| match purpose {
+            "voice_call" | "dictation" | "voice_message" => purpose,
+            _ => "other",
+        })
+    }
 }
 
 pub(super) fn stamps_sql(filter: &str) -> String {
@@ -83,10 +98,21 @@ pub(super) fn stamps(conn: &Connection, filter: &str) -> Result<ScopeStamps, Rep
     })?;
     let broca = rows.collect::<rusqlite::Result<_>>()?;
     let mut statement = conn.prepare(&format!(
-        "SELECT c.event_key,c.agent_id FROM (SELECT event_key FROM usage_event WHERE {filter}) e
-         CROSS JOIN media_caller c ON c.event_key=e.event_key WHERE c.agent_id IS NOT NULL"
+        "SELECT c.event_key,c.agent_id,c.purpose,
+                CASE WHEN json_type(c.device,'$.name')='text' THEN json_extract(c.device,'$.name') END
+         FROM (SELECT event_key FROM usage_event WHERE {filter}) e
+         CROSS JOIN media_caller c ON c.event_key=e.event_key"
     ))?;
-    let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    let rows = statement.query_map([], |row| {
+        Ok((
+            row.get(0)?,
+            MediaAttribution {
+                agent: row.get(1)?,
+                purpose: row.get(2)?,
+                device: row.get(3)?,
+            },
+        ))
+    })?;
     Ok(ScopeStamps {
         broca,
         media: rows.collect::<rusqlite::Result<_>>()?,
@@ -115,7 +141,11 @@ pub(super) fn resolve(
             .apply_stamp(conn, tuple, stamp, kind, event.occurred_at_ms)
             .map_err(|_| ReportError::Integrity("invalid attribution evidence")),
         None => Ok(match stamps.media.get(&event.key) {
-            Some(agent) => tuple.with_media_caller(agent),
+            Some(caller) => tuple.with_media_caller(
+                caller.agent.as_deref(),
+                caller.workload(),
+                caller.device.as_deref(),
+            ),
             None => (tuple, false),
         }),
     }

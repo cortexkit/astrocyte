@@ -49,6 +49,13 @@ pub(crate) fn add_scope_schema_for_historical_summary(conn: &Connection) {
     }
 }
 
+/// Let today's attribution reader use old report fixtures without running
+/// unrelated data migrations.
+pub(crate) fn add_media_purpose_schema(conn: &Connection) {
+    conn.execute_batch("ALTER TABLE media_caller ADD COLUMN purpose TEXT;")
+        .unwrap();
+}
+
 /// Let today's pricing and subscription readers open a historical fixture
 /// without running unrelated migrations that can change its ledger or summaries.
 pub(crate) fn add_pricing_schema_for_historical_report(conn: &Connection) {
@@ -60,6 +67,7 @@ pub(crate) fn add_pricing_schema_for_historical_report(conn: &Connection) {
     )
     .unwrap();
     crate::store::add_requested_mode_schema(conn).unwrap();
+    add_media_purpose_schema(conn);
 }
 
 pub(crate) fn measurement(role: &str, units: Option<i64>) -> MeasurementInput {

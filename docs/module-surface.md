@@ -546,7 +546,7 @@ dropping a successful computer.
   `ingest_freshness` remains global because it describes the sources.
 
   Attribution dimensions are `alfonso`, `parent_alfonso`, `workload`,
-  `project_id` and `workspace`. Up to two distinct attribution dimensions may
+  `project_id`, `workspace` and `device`. Up to two distinct attribution dimensions may
   appear across grouping and where, with at most one of `model` or `provider`,
   whether grouped or filtered. Any other dimension combined with attribution,
   or using both model and provider, refuses `combination_unavailable`, naming
@@ -579,9 +579,17 @@ dropping a successful computer.
   is `broca_session` for session segments and model attempts, and `system_one`
   for System One calls, whose export does not name an operation. No task is
   inferred. If no publisher fact matches a Colliculus call, its `caller.agent_id`
-  supplies `alfonso` only. This is the app's stated value, not a verified
-  identity or a permission. Device evidence is not an attribution dimension.
-  Without matching publisher or fallback evidence, all five values are null
+  supplies `alfonso` and its `caller.purpose` supplies `workload`: `voice_call`,
+  `dictation`, `voice_message`, or `other` for an unrecognized word. The original
+  word is retained as stated. When purpose is absent, the reader does not guess
+  it from a call or stream ID, including for previously recorded usage. These
+  labels do not establish identity or permissions.
+  `device` is the paired device name, whether or not a publisher fact matched.
+  Different devices with the same name share a bucket; pairing IDs and
+  fingerprints never appear in the report. An older fleet peer that cannot
+  answer a `device` request is left out with its failure noted, not counted as
+  if its calls had no device.
+  Without matching publisher or fallback evidence, all attribution values are null
   (Not attributed). A known fact may itself omit the Fonso, so a null
   `alfonso` group alone does not prove that every call lacks attribution.
 
@@ -597,7 +605,9 @@ dropping a successful computer.
   requests omit attribution coverage.
   Tests: `attribution_report_real_split_rows_keep_unattributed_and_all_metric_totals`,
   `attribution_report_randomized_groups_sum_to_ordinary_totals_with_identical_model_filters`,
-  `attribution_report_filter_coverage_ignores_attribution_but_keeps_model_filter`.
+  `attribution_report_filter_coverage_ignores_attribution_but_keeps_model_filter`,
+  `attribution_report_voice_groups_and_filters_use_only_the_paired_name`, and
+  `attribution_report_voice_device_survives_fleet_share_round_trip`.
 
   Each row and each currency total additionally carries `tokens` and `units`.
   Tokens have optional `input`, `output`, `reasoning`, `cache_read`,

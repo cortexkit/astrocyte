@@ -319,6 +319,7 @@ fn candidate(row: &rusqlite::Row<'_>) -> Result<Candidate, ReportError> {
             task: row.get(13)?,
             project_id: row.get(14)?,
             workspace: row.get(15)?,
+            device: None,
         },
     })
 }

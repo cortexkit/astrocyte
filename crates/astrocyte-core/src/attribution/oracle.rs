@@ -179,6 +179,7 @@ impl Maps {
             project_id: fact.project_id.clone(),
             workspace,
             task: None,
+            device: None,
         }
     }
 }

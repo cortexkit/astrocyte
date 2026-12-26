@@ -671,7 +671,13 @@ pub fn record_event_with_facts_in_tx(
     {
         let learned_incomplete =
             crate::media::compare_job_flag(stored_payload.media.as_mut(), media);
-        if !stored_payload.restated_by(request, media) {
+        let legacy_purpose = crate::media::without_unstored_purpose(
+            tx,
+            stored_event_key,
+            stored_payload.media.as_ref(),
+            media,
+        )?;
+        if !stored_payload.restated_by(request, legacy_purpose.as_ref().or(media)) {
             let incoming_payload = canonical_incoming_payload(request, media)?;
             record_rejected_delivery_in_tx(
                 tx,

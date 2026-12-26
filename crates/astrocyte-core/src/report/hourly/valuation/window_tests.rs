@@ -167,6 +167,7 @@ fn old_hours_of_a_provider_with_windows_are_valued_again_after_the_update() {
     for step in previous {
         conn.execute_batch(step.statements).unwrap();
     }
+    crate::test_support::add_media_purpose_schema(&conn);
     let history = || window_history(OLLAMA.0, OLLAMA.1);
     publish(
         &conn,
