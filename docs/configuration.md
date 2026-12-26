@@ -18,12 +18,14 @@ user settings. Astrocyte declares the path but never opens it when serving.
 ck-astrocyte --check-config /path/to/astrocyte.jsonc
 ```
 
-This decodes and validates the file without opening the store, connecting to
+This makes the same check as the review of a settings change, for one file as
+this computer's only settings, without opening the store, connecting to
 subc or touching the network. It exits 0 when the file is valid, and when the
 file does not exist (it then prints that the defaults apply without user
-settings). It exits non-zero with the reason when the
-file cannot be read or decoded. Tests:
-`check_config_accepts_only_the_remaining_members`,
+settings). It exits non-zero with the reason when the file cannot be read or
+decoded, or when a value is refused, such as an amount outside $0–$1,000,000.
+Tests: `check_config_accepts_only_the_remaining_members`,
+`check_config_refuses_the_amounts_that_the_settings_review_refuses`,
 `check_config_names_each_harness_ingest_refusal`.
 
 Remove the retired `charge_basis` key before installing this version.

@@ -7,7 +7,7 @@ use subc_client_rs::config::{
     ApplyKind, ConfigDeclareRequest, ConfigReviewRefusal, ConfigReviewReply, ConfigReviewRequest,
     FieldChange, Layer, LayerValue, RecordedValue,
 };
-use subc_config::{Schema, ValidationContext};
+use subc_config::{ReviewedTuple, Schema, ValidationContext};
 
 const ENABLED: &str = "/harness_ingest/enabled";
 const EXCLUDE: &str = "/harness_ingest/exclude";
@@ -279,13 +279,69 @@ pub fn review(module_id: &str, request: ConfigReviewRequest) -> ConfigReviewRepl
     }
 }
 
-fn decode_refusal(error: &config::ConfigError) -> ConfigReviewRefusal {
-    let paths = match error {
-        config::ConfigError::UnknownProducer(_) => vec![EXCLUDE.into()],
-        config::ConfigError::ContradictoryIngest => vec![ENABLED.into(), EXCLUDE.into()],
-        _ => vec![],
-    };
-    ConfigReviewRefusal::new("value_invalid", paths, vec![error.settings_reason()])
+/// Why settings files are refused.
+#[derive(Debug)]
+pub enum SettingsRefusal {
+    /// A file, or the settings that all files give together, cannot be decoded,
+    /// or fields that exclude each other are set.
+    Decode(config::ConfigError),
+    /// The value at this path breaks the declared schema.
+    Schema { path: String },
+}
+
+const SCHEMA_MISMATCH: &str = "settings do not match the Spending Tracker schema";
+
+/// For the person who runs the check on their own file. It can repeat text from
+/// that file, which a review reply must not.
+impl std::fmt::Display for SettingsRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Decode(error) => write!(f, "could not be decoded: {error}"),
+            Self::Schema { path } => write!(f, "was refused at {path}: {SCHEMA_MISMATCH}"),
+        }
+    }
+}
+
+impl From<SettingsRefusal> for ConfigReviewRefusal {
+    fn from(refusal: SettingsRefusal) -> Self {
+        let (paths, reason) = match refusal {
+            SettingsRefusal::Decode(error) => {
+                let paths = match error {
+                    config::ConfigError::UnknownProducer(_) => vec![EXCLUDE.into()],
+                    config::ConfigError::ContradictoryIngest => {
+                        vec![ENABLED.into(), EXCLUDE.into()]
+                    }
+                    _ => vec![],
+                };
+                (paths, error.settings_reason())
+            }
+            SettingsRefusal::Schema { path } => (vec![path], SCHEMA_MISMATCH.into()),
+        };
+        Self::new("value_invalid", paths, vec![reason])
+    }
+}
+
+/// Decode the original settings document: a JSON object in memory has already
+/// discarded duplicates. The typed decode also checks fields together.
+fn decode_layer(layer: Layer, bytes: &[u8]) -> Result<LayerValue, SettingsRefusal> {
+    let (document, _) = config::decode_document(bytes).map_err(SettingsRefusal::Decode)?;
+    Ok(LayerValue::new(layer, document))
+}
+
+/// Check every layer against the schema, and then the settings they give together.
+fn check_layers(module_id: &str, layers: &[LayerValue]) -> Result<ReviewedTuple, SettingsRefusal> {
+    let tuple = schema()
+        .review_tuple(layers, &ValidationContext::new(module_id, None))
+        .map_err(|error| SettingsRefusal::Schema { path: error.path })?;
+    config::decode_view(tuple.effective.clone()).map_err(SettingsRefusal::Decode)?;
+    Ok(tuple)
+}
+
+/// Whether a review would accept this file as the only settings of this
+/// computer. Needs neither the daemon nor the store.
+pub fn check_file(bytes: &[u8]) -> Result<(), SettingsRefusal> {
+    let layer = decode_layer(Layer::User, bytes)?;
+    check_layers(config::DEFAULT_MODULE_ID, &[layer]).map(drop)
 }
 
 fn review_fields(
@@ -309,22 +365,9 @@ fn review_fields(
                 ],
             ));
         };
-        // Check the original settings document: a JSON object in memory has
-        // already discarded duplicates. The typed decode also checks fields together.
-        let (document, _) =
-            config::decode_document(&bytes).map_err(|error| decode_refusal(&error))?;
-        layers.push(LayerValue::new(layer, document));
+        layers.push(decode_layer(layer, &bytes)?);
     }
-    let tuple = schema()
-        .review_tuple(&layers, &ValidationContext::new(module_id, None))
-        .map_err(|error| {
-            ConfigReviewRefusal::new(
-                "value_invalid",
-                vec![error.path],
-                vec!["settings do not match the Spending Tracker schema".into()],
-            )
-        })?;
-    config::decode_view(tuple.effective.clone()).map_err(|error| decode_refusal(&error))?;
+    let tuple = check_layers(module_id, &layers)?;
 
     let base = request.base.as_ref();
     let defaults = schema().defaults();
@@ -496,6 +539,44 @@ mod tests {
             ("locked", "card"),
         ] {
             assert_eq!(limits["at_limit"]["x-ck-safety"][level]["value"], expected);
+        }
+    }
+
+    #[test]
+    fn check_config_and_the_review_refuse_the_same_files_at_the_same_path() {
+        use subc_client_rs::config::{ConfigLayer, ConfigLayerSnapshot};
+
+        let overall = |amount: &str| {
+            let path = "/spend_limits/overall/day_usd";
+            let file = format!(r#"{{"spend_limits":{{"overall":{{"day_usd":{amount}}}}}}}"#);
+            (file, path)
+        };
+        for (file, refused_at) in [
+            (overall("0").0, None),
+            (overall("1000000").0, None),
+            (overall("-1").0, Some(overall("-1").1)),
+            (overall("1000000.01").0, Some(overall("1000000.01").1)),
+            (overall("null").0, Some(overall("null").1)),
+            (
+                r#"{"harness_ingest":{"exclude":["claude"]}}"#.into(),
+                Some(EXCLUDE),
+            ),
+        ] {
+            let request = ConfigReviewRequest::new(
+                0,
+                vec![ConfigLayerSnapshot::file(
+                    config::DEFAULT_MODULE_ID,
+                    ConfigLayer::User,
+                    "never-read-this-file.jsonc",
+                    Some(file.clone().into_bytes()),
+                )],
+                None,
+            );
+            let reply = review(config::DEFAULT_MODULE_ID, request);
+            let paths: Vec<_> = reply.refusals.iter().flat_map(|r| &r.paths).collect();
+            assert_eq!(paths, Vec::from_iter(refused_at), "{file}");
+            let checked = check_file(file.as_bytes()).map_err(ConfigReviewRefusal::from);
+            assert_eq!(checked.err().as_slice(), reply.refusals, "{file}");
         }
     }
 

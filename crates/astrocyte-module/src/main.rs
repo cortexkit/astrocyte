@@ -287,13 +287,8 @@ async fn run_main(process_started_at_ms: i64) -> Result<LoopEnd, ModuleError> {
 
 fn check_config(config_path: &Path, output: &mut dyn Write) -> Result<(), ModuleError> {
     match config::classify_read_result(std::fs::read(config_path)) {
-        config::ConfigReadOutcome::Contents(contents) => config::decode_bytes(&contents)
-            .map(|_| ())
-            .map_err(|error| {
-                ModuleError::Message(format!(
-                    "config file was read but could not be decoded: {error}"
-                ))
-            }),
+        config::ConfigReadOutcome::Contents(contents) => managed_settings::check_file(&contents)
+            .map_err(|refusal| ModuleError::Message(format!("config file was read but {refusal}"))),
         config::ConfigReadOutcome::Missing => writeln!(
             output,
             "no settings file is present; with no user settings the defaults apply"

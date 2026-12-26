@@ -240,13 +240,9 @@ pub(crate) fn decode_harness_ingest_column(
     Ok(ingest)
 }
 
-/// Reject invalid source encoding before any syntax or semantic work begins.
-pub fn decode_bytes(contents: &[u8]) -> Result<DesiredContent, ConfigError> {
-    decode_document(contents).map(|(_, desired)| desired)
-}
-
 /// Keep the submitted values for layer attribution, separately from the
-/// decoded settings whose defaults have already been filled in.
+/// decoded settings whose defaults have already been filled in. This does not
+/// check amounts against the schema.
 pub(crate) fn decode_document(
     contents: &[u8],
 ) -> Result<(serde_json::Value, DesiredContent), ConfigError> {
@@ -355,7 +351,7 @@ mod tests {
     const INGEST_ON: &str = r#"{"enabled":true,"exclude":[]}"#;
 
     fn decode(contents: &str) -> Result<DesiredContent, ConfigError> {
-        decode_bytes(contents.as_bytes())
+        decode_document(contents.as_bytes()).map(|(_, desired)| desired)
     }
 
     #[test]

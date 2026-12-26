@@ -88,6 +88,36 @@ fn check_config_validates_when_unreachable() {
 }
 
 #[test]
+fn check_config_refuses_the_amounts_that_the_settings_review_refuses() {
+    let directory = tempfile::tempdir().unwrap();
+    let home = directory.path().join("home");
+    std::fs::create_dir(&home).unwrap();
+    let config = directory.path().join("astrocyte.jsonc");
+    for (amount, accepted) in [
+        ("0", true),
+        ("1000000", true),
+        ("-1", false),
+        ("1000000.01", false),
+        ("null", false),
+    ] {
+        std::fs::write(
+            &config,
+            format!(r#"{{"spend_limits":{{"overall":{{"day_usd":{amount}}}}}}}"#),
+        )
+        .unwrap();
+        let output = check_config(&config, &home);
+        assert_eq!(output.status.success(), accepted, "{amount}: {output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            stderr.contains("/spend_limits/overall/day_usd"),
+            !accepted,
+            "{amount}: {stderr}"
+        );
+    }
+    assert!(entries_under(&home).is_empty());
+}
+
+#[test]
 fn check_config_rejects_removed_claude_workers_source() {
     let directory = tempfile::tempdir().unwrap();
     let home = directory.path().join("home");
