@@ -17,11 +17,15 @@ const QUIET_CHECK_MS: i64 = 5 * 60 * 1000;
 /// day, not a day plus a phase offset. Whole due files are never budget-delayed:
 /// an oversized due file may exceed any soft per-drain byte budget.
 pub(crate) fn full_due(path: &Path, verified: Option<i64>, now: i64, interval: i64) -> bool {
-    verified.is_none_or(|verified| {
-        let phase = phase(path, interval);
-        let wait = interval - (verified.rem_euclid(interval) - phase).rem_euclid(interval);
-        now < verified || now.saturating_sub(verified) >= wait
-    })
+    verified.is_none_or(|verified| phase_passed(path, verified, now, interval))
+}
+
+/// Whether the path's phase has come round since `checked`, or the clock went
+/// backwards.
+fn phase_passed(path: &Path, checked: i64, now: i64, interval: i64) -> bool {
+    let phase = phase(path, interval);
+    let wait = interval - (checked.rem_euclid(interval) - phase).rem_euclid(interval);
+    now < checked || now.saturating_sub(checked) >= wait
 }
 
 pub(super) fn phase(path: &Path, interval: i64) -> i64 {
@@ -53,6 +57,13 @@ impl FileStat {
 
     pub(crate) fn fast_changed(&self, previous: Option<&WindowSchedule>, _now_ms: i64) -> bool {
         previous.is_none_or(|window| !self.same(&window.stat))
+    }
+
+    /// Whether the file's own time says it was last changed at least
+    /// `QUIET_AFTER_MS` before `now`. A time in the future doesn't say that.
+    fn last_changed_long_ago(&self, now: i64) -> bool {
+        self.modified_ms()
+            .is_some_and(|modified| now.saturating_sub(modified) >= QUIET_AFTER_MS)
     }
 
     fn modified_ms(&self) -> Option<i64> {
@@ -167,7 +178,11 @@ pub(crate) fn disarm_after_stat() {
 #[derive(Debug, Clone)]
 pub(crate) struct WindowSchedule {
     stat: FileStat,
+    /// When this process first read the file or last saw it change.
     changed_ms: i64,
+    /// The file was already old when it was first read to its end, and has not
+    /// changed since. Its quiet hour is over before this process saw it.
+    old_when_first_read: bool,
     checked_ms: i64,
     ready: bool,
 }
@@ -179,15 +194,16 @@ impl WindowSchedule {
         self.ready && !full_due && stat.same(&self.stat) && now >= self.checked_ms
     }
 
-    pub(crate) fn defer(&self, stat: &FileStat, now: i64, full_due: bool) -> bool {
-        // One observed quiet hour avoids backing off pauses in active sessions.
+    /// Whether a quiet file's content check can wait for the next occurrence of
+    /// its path's five-minute phase.
+    pub(crate) fn defer(&self, path: &Path, stat: &FileStat, now: i64, full_due: bool) -> bool {
+        // One quiet hour avoids backing off pauses in active sessions.
         // Stat can only wake a file early; it never renews the content deadline.
         self.ready
             && !full_due
             && stat.same(&self.stat)
-            && now >= self.checked_ms
-            && now.saturating_sub(self.changed_ms) >= QUIET_AFTER_MS
-            && now.saturating_sub(self.checked_ms) < QUIET_CHECK_MS
+            && (self.old_when_first_read || now.saturating_sub(self.changed_ms) >= QUIET_AFTER_MS)
+            && !phase_passed(path, self.checked_ms, now, QUIET_CHECK_MS)
     }
 
     pub(crate) fn after_read(
@@ -197,12 +213,19 @@ impl WindowSchedule {
         unchanged: bool,
         ready: bool,
     ) -> Self {
-        let changed_ms = previous
-            .filter(|previous| unchanged && stat.same(&previous.stat) && now >= previous.checked_ms)
-            .map_or(now, |previous| previous.changed_ms);
+        let kept = previous.filter(|previous| {
+            unchanged && stat.same(&previous.stat) && now >= previous.checked_ms
+        });
+        // Only the read that first reaches the end of the file may trust its
+        // time. A later change is seen in the content, and then the file is
+        // active even if its time says otherwise.
+        let first_complete_read = ready && previous.is_none_or(|previous| !previous.ready);
+        let old_when_first_read = kept.is_some_and(|previous| previous.old_when_first_read)
+            || (first_complete_read && stat.last_changed_long_ago(now));
         Self {
             stat,
-            changed_ms,
+            changed_ms: kept.map_or(now, |previous| previous.changed_ms),
+            old_when_first_read,
             checked_ms: now,
             ready,
         }
@@ -315,7 +338,8 @@ mod tests {
             path_only: false,
         };
         let window = super::WindowSchedule::after_read(None, stat.clone(), 0, false, true);
-        assert!(!window.defer(&stat, 60 * 60 * 1000, false));
+        let path = std::path::Path::new("session.jsonl");
+        assert!(!window.defer(path, &stat, 60 * 60 * 1000, false));
         assert!(!window.defer_archive(&stat, 1, false));
         assert!(!stat.same(&stat));
         let mut fast = stat.clone();
@@ -324,7 +348,7 @@ mod tests {
         assert_eq!(fast.fast_changed(Some(&window), 1), !cfg!(windows));
         let mut fast_window = super::WindowSchedule::after_read(None, fast, 0, false, true);
         fast_window.changed_ms = -60 * 60 * 1000;
-        assert!(!fast_window.defer(&stat, 1, false));
+        assert!(!fast_window.defer(path, &stat, 1, false));
     }
     use super::*;
     use crate::refresher::{
@@ -572,6 +596,84 @@ mod tests {
                 assert_eq!(count(&state, "usage_event"), 1);
             }
         }
+    }
+
+    fn set_modified_ms(path: &Path, at: i64) {
+        let at =
+            SystemTime::UNIX_EPOCH + std::time::Duration::from_millis(u64::try_from(at).unwrap());
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(at))
+            .unwrap();
+    }
+
+    #[test]
+    fn a_file_that_was_old_at_the_start_is_quiet_from_its_first_read() {
+        let temp = tempfile::tempdir().unwrap();
+        for (reader, path, contents) in fixtures(temp.path(), false) {
+            let start = phase(&path, DAY) + 20_000 * DAY;
+            for (modified, quiet) in [
+                (start - HOUR, true),
+                (start - HOUR + 1_000, false),
+                (start + 1_000, false),
+            ] {
+                // Every start reads a new store, so no earlier read is known.
+                let restarted = fixtures(temp.path(), false)
+                    .into_iter()
+                    .find(|(other, _, _)| other.key() == reader.key())
+                    .unwrap()
+                    .0;
+                set_modified_ms(&path, modified);
+                let state = test_state();
+                let stop = AtomicBool::new(false);
+                let read = |now| restarted.drain(&state, now, &stop).unwrap();
+                let key = reader.key();
+                assert_eq!(read(start).recorded, 1, "{key}");
+                assert_eq!(
+                    read(start + 1).hashed == 0,
+                    quiet,
+                    "{key}: changed {} ms before the start",
+                    start - modified
+                );
+                if !quiet {
+                    continue;
+                }
+                assert_eq!(read(start + FIVE_MINUTES - 1).hashed, 0, "{key}");
+                assert!(read(start + FIVE_MINUTES).hashed > 0, "{key}");
+                // A change makes it an active file, even with an old time.
+                std::fs::write(&path, format!("{contents}{}", reader.record("two", 21))).unwrap();
+                set_modified_ms(&path, modified - HOUR);
+                assert_eq!(read(start + FIVE_MINUTES + 1).recorded, 1, "{key}");
+                assert!(read(start + FIVE_MINUTES + 2).hashed > 0, "{key}");
+            }
+        }
+    }
+
+    #[test]
+    fn quiet_files_read_together_are_checked_at_different_times() {
+        let stat = FileStat {
+            len: 1,
+            modified: Some(SystemTime::UNIX_EPOCH),
+            identity: Some((1, 1)),
+            created: None,
+            path_only: false,
+        };
+        let start = 20_000 * DAY;
+        let window = WindowSchedule::after_read(None, stat.clone(), start, false, true);
+        let mut due_in_minute = [0; 5];
+        for index in 0..500 {
+            let path = PathBuf::from(format!("sessions/session-{index}.jsonl"));
+            let minute = (1..=5)
+                .find(|minute| !window.defer(&path, &stat, start + minute * 60_000, false))
+                .expect("every file is checked within five minutes");
+            due_in_minute[usize::try_from(minute - 1).unwrap()] += 1;
+        }
+        assert!(
+            due_in_minute.iter().all(|files| *files > 50),
+            "{due_in_minute:?}"
+        );
     }
 
     #[test]
@@ -874,7 +976,7 @@ mod tests {
                     }
                     let stat = FileStat::read(&path).unwrap();
                     let due = full_due(&path, Some(verified), now, DAY);
-                    if !window.defer(&stat, now, due) {
+                    if !window.defer(&path, &stat, now, due) {
                         let parsed = parse_omp_file_resumable(
                             &path,
                             after,

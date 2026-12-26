@@ -1290,7 +1290,8 @@ impl<P, C: Clone + Default, Call> BatchReader for JsonlFiles<'_, P, C, Call> {
         let verified = self.cache.prefix_verified_ms.get(path).copied();
         let check = mode.prefix_check(path, resumable, verified, now);
         if resumable
-            && window.is_some_and(|window| window.defer(&stat, now, check == PrefixCheck::Full))
+            && window
+                .is_some_and(|window| window.defer(path, &stat, now, check == PrefixCheck::Full))
         {
             return Ok(FilePart::Finished);
         }

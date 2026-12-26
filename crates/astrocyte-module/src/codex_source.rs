@@ -344,7 +344,7 @@ impl BatchReader for CodexFiles<'_> {
         let full_check = check == PrefixCheck::Full;
         let deferred = window.is_some_and(|window| {
             (archive && window.defer_archive(&stat, now, full_check))
-                || (previous.is_some() && window.defer(&stat, now, full_check))
+                || (previous.is_some() && window.defer(path, &stat, now, full_check))
         });
         if deferred {
             return Ok(FilePart::Finished);

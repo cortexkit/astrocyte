@@ -149,8 +149,15 @@ still read every file in full.
 
 Every full drain still discovers and stats every file. After one observed hour
 without change, a complete file with no pending Claude calls may defer its
-window check until five minutes after its last content check. An hour avoids
-backing off ordinary pauses in active sessions. Changed size, modification
+window check to the next occurrence of its path's five-minute phase, so at most
+five minutes after its last content check. The phases spread the checks of files
+that were read together. An hour avoids
+backing off ordinary pauses in active sessions. After a start, a file whose own
+modification time is at least an hour old, and not in the future, counts as quiet
+from the first read that reaches its end; otherwise a start would check every old
+transcript on every tick for an hour. Tests:
+`a_file_that_was_old_at_the_start_is_quiet_from_its_first_read`,
+`quiet_files_read_together_are_checked_at_different_times`. Changed size, modification
 time or file identity wakes the file immediately; unknown metadata cannot
 authorize deferral. Unchanged metadata never extends the five-minute bound.
 Once a file change is detected, every-tick checking resumes, and a due

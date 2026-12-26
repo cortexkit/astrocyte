@@ -271,7 +271,8 @@ impl PiFileState {
         };
         let window = resumable.then_some(self.window.as_ref()).flatten();
         if previous.is_some()
-            && window.is_some_and(|window| window.defer(&stat, at, check == PiPrefixCheck::Full))
+            && window
+                .is_some_and(|window| window.defer(path, &stat, at, check == PiPrefixCheck::Full))
         {
             return Ok(PiFileRead {
                 state: self.clone(),

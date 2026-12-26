@@ -257,7 +257,7 @@ impl GeminiFiles<'_> {
         let verified = cache.prefix_verified_ms.get(path).copied();
         let check = mode.prefix_check(path, resumable, verified, now);
         let full_check = check == astrocyte_readers::sessions::jsonl_resume::PrefixCheck::Full;
-        if resumable && window.is_some_and(|window| window.defer(&stat, now, full_check)) {
+        if resumable && window.is_some_and(|window| window.defer(path, &stat, now, full_check)) {
             return Ok(None);
         }
         staged.paths.push(path.to_path_buf());

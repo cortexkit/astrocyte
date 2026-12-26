@@ -497,8 +497,9 @@ impl ProjectFiles<'_, '_> {
         let verified = previous.prefix_verified_ms.get(path).copied();
         let check = mode.prefix_check(path, point.is_some(), verified, now);
         if point.is_some()
-            && window
-                .is_some_and(|window| window.defer(&stat, now, check == ClaudePrefixCheck::Full))
+            && window.is_some_and(|window| {
+                window.defer(path, &stat, now, check == ClaudePrefixCheck::Full)
+            })
         {
             return Ok(FileRead::Kept);
         }
