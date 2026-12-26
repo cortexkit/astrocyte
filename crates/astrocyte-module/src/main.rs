@@ -894,6 +894,12 @@ impl ModuleHandler for AstrocyteHandler {
         {
             return refused;
         }
+        if request.method == ops::OP_RESTORE_HERE && !route.may_check_restore {
+            return refusal(
+                "not_permitted",
+                "Restore checks require an unscoped local caller".into(),
+            );
+        }
         if ops::is_spend_limits_read(&request.method)
             && route.flow.is_none()
             && !route.may_read_feed
@@ -1016,6 +1022,8 @@ impl ModuleHandler for AstrocyteHandler {
             RouteBind {
                 flow,
                 may_read_feed,
+                may_check_restore: request.scope.is_none()
+                    && matches!(request.principal, Some(Principal::Direct)),
                 principal: request.principal.clone(),
                 is_computer_peer: fleet_admission::is_computer_peer(request),
                 is_from_computer: fleet_admission::is_from_computer(request),
@@ -1062,6 +1070,7 @@ struct RouteBind {
     /// Whether the bind's principal may use the live step feed (see
     /// `step_feed::may_read_feed`).
     may_read_feed: bool,
+    may_check_restore: bool,
     /// The caller the daemon attested at bind. `watermark.get` answers for
     /// this principal only (see `ops::watermark_get`).
     principal: Option<Principal>,
@@ -2013,6 +2022,7 @@ mod tests {
     mod ledger_confirmation;
     #[cfg(unix)]
     mod registration_shutdown;
+    mod restore_here;
     use crate::test_support::{self as refresher, test_state, HANG_GUARD};
 
     #[test]
@@ -2860,6 +2870,7 @@ mod tests {
                 "usage.steps.read",
                 "usage.steps.subscribe",
                 "watermark.get",
+                "restore.here",
             ])
         );
     }

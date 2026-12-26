@@ -31,6 +31,7 @@ mod quota_events;
 mod quota_history;
 mod recent_steps;
 mod refresher;
+pub mod restore_check;
 #[cfg(test)]
 mod rewrite_causes_vectors;
 #[doc(hidden)]

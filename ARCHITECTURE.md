@@ -172,8 +172,7 @@ refresh the freshness copy that health reads; network and file I/O happen before
 the lock. Each `with_read_op` has its own snapshot, and a long report delays only
 served reads.
 
-Direct ledger writes need the person's confirmation through the daemon and are
-refused wherever it cannot confirm the person.
+Direct ledger writes require the user to confirm through the daemon.
 A flow's route may call only the manifest's `flow_operations`, where run
 reads keep their principal checks; all other operations are refused
 `flow_scopes_unsupported` before dispatch. Declaring scope-federated/v1
@@ -185,9 +184,8 @@ or handler panic exits 1 so the supervisor restarts the module.
 ## Configuration
 
 The daemon owns [Spending Tracker settings](docs/configuration.md). Astrocyte
-starts from the stored generation or defaults without waiting for the daemon
-to send settings. It commits changed views live; a refused view leaves the
-current settings intact and degrades health. The multiplier reads no settings.
+starts with saved settings or defaults and applies changes live. A refusal
+keeps the previous settings and degrades health. The multiplier reads no settings.
 Offline commands include `--check-config` and `doctor`.
 
 ## Served operations
@@ -202,7 +200,7 @@ Reads:
 - usage: `usage.cache.sessions`, `usage.cache.steps`, `usage.runs.list`,
   `usage.runs.rows`, `usage.runs.detail`, `usage.runs.subscribe`,
   `usage.steps.read`, `usage.steps.subscribe`, `usage.speed.read`;
-- `watermark.get`, THALAMUS's read watermark.
+- `watermark.get` for THALAMUS and `restore.here` for local restore checks.
 
 Writes: `budget.verdict`, `budget.release`, `budget.withdraw`,
 `spend.event.ingest`, `spend.correction.ingest`,

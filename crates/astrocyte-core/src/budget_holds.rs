@@ -455,6 +455,10 @@ impl HoldIndex {
             .fold(0_i128, i128::saturating_add)
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.holds.is_empty()
+    }
+
     pub fn by_request(&self, request_id: &str) -> Option<&Hold> {
         self.holds.get(request_id)
     }
