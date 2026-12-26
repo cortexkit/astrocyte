@@ -443,6 +443,8 @@ fn budget_verdict_judges_a_request_afresh_after_its_hold_was_given_back() {
     let first = ask("free", 7);
     let first = hold(&first);
     assert_eq!(release(first), json!({"released": true}));
+    // The store already has the first hold when the second one takes its place.
+    while state.flush_budget_mirror().unwrap() {}
 
     let refused = ask("full", 7);
     assert_eq!(refused["decision"], "refuse", "{refused}");

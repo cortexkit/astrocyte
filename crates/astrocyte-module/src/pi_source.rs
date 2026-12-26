@@ -2076,6 +2076,43 @@ mod tests {
         }
     }
 
+    /// Parts that add up to something else are another amount, not another form.
+    #[test]
+    fn a_pi_call_recorded_with_another_cache_write_total_is_a_conflict() {
+        use crate::refresher::harness_drain::{
+            ensure_runtime_row, record_requests, with_undivided_cache_write,
+        };
+        let temp = TempDir::new().unwrap();
+        let path = write_fixture(temp.path(), "a", &one_hour_fixture("first", "12"));
+        let record = parse_pi_file_resumable(&path, None, PiPrefixCheck::Full)
+            .messages
+            .remove(0);
+        let mut earlier = with_undivided_cache_write(map_message(record).unwrap());
+        let write = earlier
+            .measurements
+            .iter_mut()
+            .find(|measurement| measurement.role == "cache_write")
+            .unwrap();
+        assert_eq!(write.quantity_units, Some(17));
+        write.quantity_units = Some(18);
+        let state = test_state();
+        ensure_runtime_row(&state, "pi").unwrap();
+        record_requests(&state, "pi", &[earlier], 1, &|| false).unwrap();
+        PiSource::at(temp.path())
+            .drain(&state, 2, &NEVER_STOP)
+            .unwrap();
+        let count = |sql: &str| {
+            state
+                .with_conn(|conn| {
+                    conn.query_row(sql, [], |row| row.get::<_, i64>(0))
+                        .map_err(|error| error.to_string())
+                })
+                .unwrap()
+        };
+        assert_eq!(count("SELECT COUNT(*) FROM usage_event"), 1);
+        assert_eq!(count("SELECT COUNT(*) FROM rejected_delivery"), 1);
+    }
+
     #[test]
     fn operation_reasoning_conflicts_are_set_aside_without_losing_assistants() {
         let temp = TempDir::new().unwrap();

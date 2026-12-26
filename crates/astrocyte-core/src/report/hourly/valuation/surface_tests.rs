@@ -585,6 +585,31 @@ fn a_call_the_catalog_cannot_be_asked_about_does_not_hold_its_hour_back() {
     );
 }
 
+/// A call without a time has no rate of its time. Without a provider it also has
+/// none to wait for.
+#[test]
+fn an_undated_call_without_a_provider_is_not_waited_for() {
+    for (provider, expected) in [(Some("provider"), "not_yet_valued"), (None, "built")] {
+        let mut conn = conn();
+        rate(&conn, "A", 1_000_000_000);
+        let request = serde_json::from_value(json!({
+            "producer":"claude-code","producer_ref":"undated","provider":provider,"model":"A",
+            "charge_basis":"unknown","measurements":[
+                {"role":"input","unit":"token","kind":"billed","source":"fixture","quantity_units":1,"quantity_exponent":0}
+            ]
+        }))
+        .unwrap();
+        ingest::record_event(&mut conn, &request, 1).unwrap();
+        ready(&mut conn);
+        let state: String = conn
+            .query_row("SELECT state FROM valuation_hour WHERE kind=1", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(state, expected, "{provider:?}");
+    }
+}
+
 #[test]
 fn report_surface_dirty_fallback_matches_built_across_five_timezones() {
     let mut conn = conn();
