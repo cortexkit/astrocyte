@@ -218,7 +218,7 @@ fn a_rate_write_refreshes_nothing_that_is_served_from_memory() {
     // the name of the table with the sources' freshness stands for this view.
     state
         .with_conn(|conn| {
-            conn.execute_batch("CREATE TEMP VIEW source_runtime AS SELECT 1 AS nothing")
+            conn.execute_batch("CREATE TEMP VIEW source_runtime AS SELECT 1 AS unrelated")
                 .map_err(|error| error.to_string())
         })
         .unwrap();
