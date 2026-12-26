@@ -343,6 +343,7 @@ fn rewrite_cache_steps_serve_kept_evidence_on_memory_and_store_pages() {
         record(&state, "file-only", AT + 200, 0);
         state.rebuild_recent_steps();
         let query = astrocyte_core::cache_diagnostics::StepsQuery {
+            origin: astrocyte_core::cache_diagnostics::StepOrigin::Cortexkit,
             producer: "pi".into(),
             session: SESSION.into(),
             limit: 200,
@@ -503,6 +504,7 @@ fn rewrite_cause_survives_evidence_and_feed_pruning() {
             let reply = astrocyte_core::cache_diagnostics::steps_from_store(
                 conn,
                 &astrocyte_core::cache_diagnostics::StepsQuery {
+                    origin: astrocyte_core::cache_diagnostics::StepOrigin::Cortexkit,
                     producer: "pi".into(),
                     session: SESSION.into(),
                     limit: 200,

@@ -577,24 +577,26 @@ mod compactions {
         assert_eq!(count(&state, "usage_event"), 3);
 
         let request = json!({"harness": "opencode", "session": "chat"});
-        let query = serde_json::from_value::<cache::CacheStepsRequest>(request.clone())
+        let mut history = request.clone();
+        history["origin"] = json!("unmanaged");
+        let query = serde_json::from_value::<cache::CacheStepsRequest>(history.clone())
             .unwrap()
             .validate()
             .unwrap();
-        assert!(state.recent_steps_answer(&query).is_some());
+        assert!(state.recent_steps_answer(&query).is_none());
         let stored = state
             .with_read_op(|conn| {
                 cache::steps_from_store(conn, &query)
                     .map_err(|error| ("internal".into(), format!("{error:?}")))
             })
             .unwrap();
-        let from_memory = dispatch(&state, OP_CACHE_STEPS, request.clone()).unwrap();
-        assert_eq!(from_memory, serde_json::to_value(stored).unwrap());
+        let served = dispatch(&state, OP_CACHE_STEPS, history).unwrap();
+        assert_eq!(served, serde_json::to_value(stored).unwrap());
         let HandlerOutcome::Response(feed) = crate::step_feed::read_outcome(&state, request) else {
             panic!("the feed read was refused");
         };
         let feed = serde_json::from_slice::<Value>(&feed).unwrap();
-        for rows in [&from_memory["steps"], &feed["result"]["rows"]] {
+        for rows in [&served["steps"], &feed["result"]["rows"]] {
             let rows = rows.as_array().unwrap();
             let seen = rows
                 .iter()
@@ -613,7 +615,7 @@ mod compactions {
         let sessions = dispatch(
             &state,
             OP_CACHE_SESSIONS,
-            json!({"since_ms": AT - 1_000, "harness": "opencode"}),
+            json!({"since_ms": AT - 1_000, "harness": "opencode", "origin": "unmanaged"}),
         )
         .unwrap();
         assert_eq!(sessions["sessions"][0]["steps"], 2);

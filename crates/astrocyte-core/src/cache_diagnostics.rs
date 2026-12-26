@@ -113,9 +113,13 @@ macro_rules! payer_step_sql {
 /// read every harness at once, driven by a cursor range or one key. Each `+` keeps SQLite from walking a producer's whole history instead.
 macro_rules! any_step_sql {
     () => {
+        any_step_sql!(all)
+    };
+    ($origin:ident) => {
         concat!(
             "(+e.producer IN ",
             harnesses_sql!(),
+            file_origin_sql!($origin, "e"),
             " AND NOT ",
             side_call_sql!("e"),
             " OR ",
@@ -164,6 +168,38 @@ macro_rules! step_of_sql {
         concat!(
             "?2='broca' AND +e.producer='broca' AND ",
             whole_attempt_sql!("e.event_key")
+        )
+    };
+}
+
+// Like the Runs report, classify these app producers as unmanaged only if the
+// ledger event has no runner. Antigravity and Model Runner are handled separately.
+macro_rules! file_origin_sql {
+    (all, $event:literal) => {
+        ""
+    };
+    (cortexkit, $event:literal) => {
+        concat!(" AND ", $event, ".runner IS NOT NULL")
+    };
+    (unmanaged, $event:literal) => {
+        concat!(" AND ", $event, ".runner IS NULL")
+    };
+}
+
+macro_rules! session_step_sql {
+    ($steps:ident, all) => {
+        step_of_sql!($steps)
+    };
+    // Keep per-chat reads on the session index, not a producer's ledger range.
+    (producer, $origin:ident) => {
+        concat!("+e.producer=?2", file_origin_sql!($origin, "e"))
+    };
+    (side_calls, $origin:ident) => {
+        concat!(
+            "+e.producer=?2",
+            file_origin_sql!($origin, "e"),
+            " AND NOT ",
+            side_call_sql!("e")
         )
     };
 }
@@ -574,7 +610,7 @@ macro_rules! has_prompt {
 /// own calls beside the chat. A Model Runner session shares its row
 /// with the session's older run sums.
 macro_rules! baseline_sql {
-    (producer, $($filter:tt)*) => {
+    (producer, all, $($filter:tt)*) => {
         concat!(
             "SELECT ",
             step_columns!(producer),
@@ -586,21 +622,27 @@ macro_rules! baseline_sql {
             " ORDER BY r.occurred_at_ms DESC, r.event_key DESC LIMIT 1)"
         )
     };
-    (side_calls, $($filter:tt)*) => {
+    (producer, $origin:ident, $($filter:tt)*) => {
+        baseline_sql!(file producer, $origin, "", $($filter)*)
+    };
+    (side_calls, $origin:ident, $($filter:tt)*) => {
+        baseline_sql!(file side_calls, $origin, " AND NOT ", side_call_sql!("v"), $($filter)*)
+    };
+    (file $steps:ident, $origin:ident, $($filter:tt)*) => {
         concat!(
             "SELECT ",
-            step_columns!(side_calls),
+            step_columns!($steps),
             " WHERE e.event_key=(SELECT r.event_key FROM cache_read_session c",
             " CROSS JOIN cache_read_step r ON r.session_id=c.session_id",
             " CROSS JOIN usage_event v ON v.event_key=r.event_key",
             " WHERE c.producer=?2 AND c.session=?1 AND r.occurred_at_ms<=?3",
-            " AND (r.occurred_at_ms,r.cursor)<(?3,?4) AND NOT ",
-            side_call_sql!("v"),
+            " AND (r.occurred_at_ms,r.cursor)<(?3,?4)",
+            file_origin_sql!($origin, "v"),
             $($filter)*,
             " ORDER BY r.occurred_at_ms DESC, r.event_key DESC LIMIT 1)"
         )
     };
-    (attempt, $($filter:tt)*) => {
+    (attempt, all, $($filter:tt)*) => {
         concat!(
             "SELECT ",
             step_columns!(attempt),
@@ -613,7 +655,7 @@ macro_rules! baseline_sql {
             " ORDER BY r.occurred_at_ms DESC, r.event_key DESC LIMIT 1)"
         )
     };
-    (payer, $($filter:tt)*) => {
+    (payer, all, $($filter:tt)*) => {
         concat!(
             "SELECT ",
             step_columns!(payer),
@@ -660,27 +702,34 @@ macro_rules! reads_cache_sql {
         reads_cache_sql!(side_calls where " AND c.first_positive_cursor<=?3", " AND r.cursor<=?3")
     };
     (side_calls where $session:literal, $steps:literal) => {
+        reads_cache_sql!(file $session, $steps, " AND NOT ", side_call_sql!("v"))
+    };
+    (producer, $origin:ident) => {
+        reads_cache_sql!(file " AND c.first_positive_cursor IS NOT NULL", "", file_origin_sql!($origin, "v"))
+    };
+    (side_calls, $origin:ident) => {
+        reads_cache_sql!(file " AND c.first_positive_cursor IS NOT NULL", "", file_origin_sql!($origin, "v"), " AND NOT ", side_call_sql!("v"))
+    };
+    (file $session:literal, $steps:literal, $($filter:expr),+) => {
         concat!(
-            "SELECT EXISTS (SELECT 1 FROM cache_read_session c",
+            "SELECT CASE WHEN EXISTS (SELECT 1 FROM cache_read_session c",
             " CROSS JOIN cache_step_sequence s ON s.cursor=c.first_positive_cursor",
             " CROSS JOIN usage_event v ON v.event_key=s.event_key",
             " WHERE c.producer=?2 AND c.session=?1",
             $session,
-            " AND NOT ",
-            side_call_sql!("v"),
-            ") OR (SELECT 1 FROM cache_read_session c",
+            $($filter,)+
+            ") THEN 1 ELSE (SELECT 1 FROM cache_read_session c",
             " CROSS JOIN cache_read_step r ON r.session_id=c.session_id",
             " CROSS JOIN usage_event v ON v.event_key=r.event_key",
             " WHERE c.producer=?2 AND c.session=?1",
             $session,
             $steps,
-            " AND NOT ",
-            side_call_sql!("v"),
+            $($filter,)+
             " AND EXISTS (SELECT 1 FROM measurement m WHERE m.event_key=r.event_key",
             " AND m.role='cache_read' AND m.unit IN ",
             cache_token_units_sql!(),
             " AND m.quantity_exponent=0 AND m.quantity_units>0)",
-            " ORDER BY r.occurred_at_ms DESC, r.event_key DESC LIMIT 1) IS NOT NULL"
+            " ORDER BY r.occurred_at_ms DESC, r.event_key DESC LIMIT 1) IS NOT NULL END"
         )
     };
     (payer) => {
@@ -778,6 +827,9 @@ struct SessionSql {
 
 macro_rules! session_sql {
     ($steps:ident, $row:ident) => {
+        session_sql!($steps, $row, all, reads_cache_sql!($steps))
+    };
+    ($steps:ident, $row:ident, $origin:ident, $reads_cache:expr) => {
         SessionSql {
             row: $row,
             // As in `baseline_sql!`, the `<=` bound is where the seek starts.
@@ -785,7 +837,7 @@ macro_rules! session_sql {
                 "SELECT ",
                 step_columns!($steps),
                 " WHERE e.session=?1 AND ",
-                step_of_sql!($steps),
+                session_step_sql!($steps, $origin),
                 " AND e.occurred_at_ms<=?4 AND (e.occurred_at_ms,e.event_key)<(?4,?5)",
                 " ORDER BY e.occurred_at_ms DESC, e.event_key DESC LIMIT ?3"
             ),
@@ -793,15 +845,16 @@ macro_rules! session_sql {
                 "SELECT e.occurred_at_ms,e.event_key FROM cache_step_sequence s",
                 " CROSS JOIN usage_event e ON e.event_key=s.event_key",
                 " WHERE s.cursor=?3 AND e.session=?1 AND ",
-                step_of_sql!($steps),
+                session_step_sql!($steps, $origin),
                 " AND e.occurred_at_ms IS NOT NULL"
             ),
             earlier: concat!(
-                "SELECT EXISTS (SELECT 1 FROM usage_event e",
+                "SELECT (SELECT 1 FROM usage_event e",
                 " JOIN cache_step_sequence s ON s.event_key=e.event_key",
                 " WHERE e.session=?1 AND ",
-                step_of_sql!($steps),
-                " AND e.occurred_at_ms IS NOT NULL AND (e.occurred_at_ms,s.cursor)<(?3,?4))"
+                session_step_sql!($steps, $origin),
+                " AND e.occurred_at_ms<=?3 AND (e.occurred_at_ms,s.cursor)<(?3,?4)",
+                " ORDER BY e.occurred_at_ms DESC, e.event_key DESC LIMIT 1) IS NOT NULL"
             ),
             latest_before: concat!(
                 "SELECT MAX(e.occurred_at_ms) FROM usage_event e",
@@ -810,13 +863,13 @@ macro_rules! session_sql {
                 step_of_sql!($steps),
                 " AND e.occurred_at_ms IS NOT NULL AND (e.occurred_at_ms,s.cursor)<(?3,?4)"
             ),
-            baseline: baseline_sql!($steps, ""),
-            prompted_baseline: baseline_sql!($steps, has_prompt!("r.event_key")),
-            reads_cache: reads_cache_sql!($steps),
+            baseline: baseline_sql!($steps, $origin, ""),
+            prompted_baseline: baseline_sql!($steps, $origin, has_prompt!("r.event_key")),
+            reads_cache: $reads_cache,
             read_cache_through: reads_cache_sql!($steps through),
             undated: concat!(
                 "SELECT COUNT(*) FROM usage_event e WHERE e.session=?1 AND ",
-                step_of_sql!($steps),
+                session_step_sql!($steps, $origin),
                 " AND e.occurred_at_ms IS NULL",
                 undated_from_sql!($steps)
             ),
@@ -839,12 +892,12 @@ macro_rules! session_sql {
                 " FROM usage_event e LEFT JOIN step_detail d ON d.event_key=e.event_key",
                 " JOIN cache_step_sequence s ON s.event_key=e.event_key",
                 " WHERE e.session=?1 AND ",
-                step_of_sql!($steps),
+                session_step_sql!($steps, $origin),
                 " AND e.occurred_at_ms>=?3 ORDER BY e.occurred_at_ms, e.event_key"
             ),
             project_root: concat!(
                 "SELECT e.project_root FROM usage_event e WHERE e.session=?1 AND ",
-                step_of_sql!($steps),
+                session_step_sql!($steps, $origin),
                 " AND e.occurred_at_ms>=?3 AND e.project_root IS NOT NULL",
                 " ORDER BY e.occurred_at_ms DESC, e.event_key DESC LIMIT 1"
             ),
@@ -861,6 +914,47 @@ const PRODUCER_SQL: SessionSql = session_sql!(producer, step_row);
 const SIDE_CALLS_SQL: SessionSql = session_sql!(side_calls, step_row);
 const PAYER_SQL: SessionSql = session_sql!(payer, step_row);
 const ATTEMPT_SQL: SessionSql = session_sql!(attempt, attempt_row);
+
+macro_rules! file_session_sql {
+    ($steps:ident, $origin:ident) => {
+        session_sql!($steps, step_row, $origin, reads_cache_sql!($steps, $origin))
+    };
+}
+
+const CORTEXKIT_PRODUCER_SQL: SessionSql = file_session_sql!(producer, cortexkit);
+const CORTEXKIT_SIDE_CALLS_SQL: SessionSql = file_session_sql!(side_calls, cortexkit);
+const UNMANAGED_PRODUCER_SQL: SessionSql = file_session_sql!(producer, unmanaged);
+const UNMANAGED_SIDE_CALLS_SQL: SessionSql = file_session_sql!(side_calls, unmanaged);
+
+fn origin_session_sql(harness: &str, origin: StepOrigin) -> Option<&'static SessionSql> {
+    #[cfg(test)]
+    if tests::LEDGER_WALK.with(std::cell::Cell::get) {
+        return match (harness, origin) {
+            (ANTIGRAVITY | MODEL_RUNNER, StepOrigin::Cortexkit) => Some(session_sql(harness)),
+            (ANTIGRAVITY | MODEL_RUNNER, StepOrigin::Unmanaged) => None,
+            (CLAUDE_CODE | OPENCODE | KIMI | OMP | PI, StepOrigin::Cortexkit) => {
+                Some(&tests::CORTEXKIT_SIDE_CALLS_WALK_SQL)
+            }
+            (CLAUDE_CODE | OPENCODE | KIMI | OMP | PI, StepOrigin::Unmanaged) => {
+                Some(&tests::UNMANAGED_SIDE_CALLS_WALK_SQL)
+            }
+            (_, StepOrigin::Cortexkit) => Some(&tests::CORTEXKIT_PRODUCER_WALK_SQL),
+            (_, StepOrigin::Unmanaged) => Some(&tests::UNMANAGED_PRODUCER_WALK_SQL),
+        };
+    }
+    match (harness, origin) {
+        (ANTIGRAVITY | MODEL_RUNNER, StepOrigin::Cortexkit) => Some(session_sql(harness)),
+        (ANTIGRAVITY | MODEL_RUNNER, StepOrigin::Unmanaged) => None,
+        (CLAUDE_CODE | OPENCODE | KIMI | OMP | PI, StepOrigin::Cortexkit) => {
+            Some(&CORTEXKIT_SIDE_CALLS_SQL)
+        }
+        (CLAUDE_CODE | OPENCODE | KIMI | OMP | PI, StepOrigin::Unmanaged) => {
+            Some(&UNMANAGED_SIDE_CALLS_SQL)
+        }
+        (_, StepOrigin::Cortexkit) => Some(&CORTEXKIT_PRODUCER_SQL),
+        (_, StepOrigin::Unmanaged) => Some(&UNMANAGED_PRODUCER_SQL),
+    }
+}
 
 /// The session statements of `harness`. Under test the cache-read projection
 /// reads can be switched back to the ledger walks they replaced
@@ -887,15 +981,23 @@ fn session_sql(harness: &str) -> &'static SessionSql {
 /// `?1` since, `?2` one producer or NULL, `?3` limit. The unary `+` keeps
 /// SQLite from walking a producer's whole history through the producer
 /// index: the time range on `usage_event_summary_time` is the narrow one.
-const ACTIVE_SESSIONS_SQL: &str = concat!(
-    "SELECT producer,session,MAX(occurred_at_ms) FROM usage_event",
-    " WHERE occurred_at_ms>=?1 AND +session IS NOT NULL AND +producer IN ",
-    harnesses_sql!(),
-    " AND NOT ",
-    side_call_sql!("usage_event"),
-    " AND (?2 IS NULL OR +producer=?2)",
-    " GROUP BY producer,session ORDER BY 3 DESC, producer, session LIMIT ?3"
-);
+macro_rules! active_sessions_sql {
+    ($origin:ident) => {
+        concat!(
+            "SELECT producer,session,MAX(occurred_at_ms) FROM usage_event",
+            " WHERE occurred_at_ms>=?1 AND +session IS NOT NULL AND +producer IN ",
+            harnesses_sql!(),
+            file_origin_sql!($origin, "usage_event"),
+            " AND NOT ",
+            side_call_sql!("usage_event"),
+            " AND (?2 IS NULL OR +producer=?2)",
+            " GROUP BY producer,session ORDER BY 3 DESC, producer, session LIMIT ?3"
+        )
+    };
+}
+const ACTIVE_SESSIONS_SQL: &str = active_sessions_sql!(all);
+const CORTEXKIT_ACTIVE_SESSIONS_SQL: &str = active_sessions_sql!(cortexkit);
+const UNMANAGED_ACTIVE_SESSIONS_SQL: &str = active_sessions_sql!(unmanaged);
 /// The same for Antigravity: `?1` since, `?2` limit. Its declared sessions
 /// drive the read, each with one backwards seek to its newest step. Testing
 /// every event of the time range for an Antigravity step instead would make
@@ -910,19 +1012,29 @@ const ACTIVE_PAYER_SESSIONS_SQL: &str = concat!(
 );
 /// `any_step_sql!` keeps the scan on the shared cursor range rather than a
 /// producer's full history, as for [`ACTIVE_SESSIONS_SQL`].
-const RECORDED_AFTER_SQL: &str = concat!(
-    "SELECT e.producer,e.session,",
-    step_columns!(producer),
-    " WHERE s.cursor>?1 AND +e.session IS NOT NULL AND ",
-    any_step_sql!(),
-    " ORDER BY s.cursor"
-);
-const BY_KEY_SQL: &str = concat!(
-    "SELECT e.producer,e.session,",
-    step_columns!(producer),
-    " WHERE e.event_key=?1 AND e.session IS NOT NULL AND ",
-    any_step_sql!()
-);
+macro_rules! recorded_after_sql {
+    ($origin:ident) => {
+        concat!(
+            "SELECT e.producer,e.session,",
+            step_columns!(producer),
+            " WHERE s.cursor>?1 AND +e.session IS NOT NULL AND ",
+            any_step_sql!($origin),
+            " ORDER BY s.cursor"
+        )
+    };
+}
+macro_rules! by_key_sql {
+    ($origin:ident) => {
+        concat!(
+            "SELECT e.producer,e.session,",
+            step_columns!(producer),
+            " WHERE e.event_key=?1 AND e.session IS NOT NULL AND ",
+            any_step_sql!($origin)
+        )
+    };
+}
+const RECORDED_AFTER_SQL: &str = recorded_after_sql!(all);
+const BY_KEY_SQL: &str = by_key_sql!(all);
 
 fn count(row: &Row<'_>, column: usize) -> rusqlite::Result<Option<u64>> {
     if matches!(row.get_ref(column)?, rusqlite::types::ValueRef::Text(_)) {
@@ -1020,19 +1132,38 @@ pub fn load_session(
     session: &str,
     limit: usize,
 ) -> rusqlite::Result<SessionSteps> {
-    load_steps_before(conn, producer, session, limit, NEWEST)
+    load_steps_before(
+        conn,
+        session_sql(producer),
+        producer,
+        session,
+        limit,
+        NEWEST,
+    )
 }
 
-/// [`load_session`] for the steps before a place in the timeline, given as
-/// `(time, event key)`. The other facts are still those of the whole session.
+/// The recent-step cache keeps only the CortexKit window of each session.
+pub fn load_cortexkit_session(
+    conn: &Connection,
+    producer: &str,
+    session: &str,
+    limit: usize,
+) -> rusqlite::Result<SessionSteps> {
+    let sql = origin_session_sql(producer, StepOrigin::Cortexkit)
+        .expect("every harness has CortexKit SQL");
+    load_steps_before(conn, sql, producer, session, limit, NEWEST)
+}
+
+/// The steps before `(time, event key)`. The other facts are those of the
+/// whole session within the selected origin.
 fn load_steps_before(
     conn: &Connection,
+    sql: &SessionSql,
     producer: &str,
     session: &str,
     limit: usize,
     (before_ms, before_key): (i64, i64),
 ) -> rusqlite::Result<SessionSteps> {
-    let sql = session_sql(producer);
     // One step more than asked for tells whether there are earlier ones. Asking
     // separately would pass over the events before a session's first step twice.
     let with_next = i64::try_from(limit).unwrap_or(i64::MAX).saturating_add(1);
@@ -1047,11 +1178,20 @@ fn load_steps_before(
     rows.truncate(limit);
     rows.reverse();
     let baseline = match rows.first() {
-        Some(first) if earlier_steps => {
-            baseline_before(conn, producer, session, first.occurred_at_ms, first.cursor)?
-        }
+        Some(first) if earlier_steps => baseline_before(
+            conn,
+            sql,
+            producer,
+            session,
+            first.occurred_at_ms,
+            first.cursor,
+        )?,
         _ => None,
     };
+    let reads_cache = rows
+        .iter()
+        .any(|row| row.cache_read.is_some_and(|read| read > 0))
+        || reads_cache(conn, sql, producer, session)?;
     Ok(SessionSteps {
         rows,
         lead: Lead {
@@ -1059,28 +1199,29 @@ fn load_steps_before(
             baseline: baseline.map(|(_, counts)| counts),
             request_body_len: None,
         },
-        reads_cache: session_reads_cache(conn, producer, session)?,
-        undated: undated_steps(conn, producer, session)?,
+        reads_cache,
+        undated: undated_steps(conn, sql, producer, session)?,
     })
 }
 
 /// The lead of `step`, read from the session's earlier dated steps.
 fn lead_before(
     conn: &Connection,
+    sql: &SessionSql,
     producer: &str,
     session: &str,
     occurred_at_ms: i64,
     cursor: i64,
 ) -> rusqlite::Result<Lead> {
     let earlier_steps = conn
-        .prepare_cached(session_sql(producer).earlier)?
+        .prepare_cached(sql.earlier)?
         .query_row(params![session, producer, occurred_at_ms, cursor], |row| {
             row.get::<_, bool>(0)
         })?;
     if !earlier_steps {
         return Ok(Lead::default());
     }
-    let baseline = baseline_before(conn, producer, session, occurred_at_ms, cursor)?;
+    let baseline = baseline_before(conn, sql, producer, session, occurred_at_ms, cursor)?;
     Ok(Lead {
         earlier_steps,
         baseline: baseline.map(|(_, counts)| counts),
@@ -1092,6 +1233,7 @@ fn lead_before(
 /// later steps are compared with.
 fn baseline_before(
     conn: &Connection,
+    sql: &SessionSql,
     producer: &str,
     session: &str,
     occurred_at_ms: i64,
@@ -1104,13 +1246,13 @@ fn baseline_before(
             })
             .optional()
     };
-    let Some(last) = read(session_sql(producer).baseline)? else {
+    let Some(last) = read(sql.baseline)? else {
         return Ok(None);
     };
     if last.1.is_baseline() {
         return Ok(Some(last));
     }
-    read(session_sql(producer).prompted_baseline)
+    read(sql.prompted_baseline)
 }
 
 /// A step of a session that the ledger does not hold (one a runner
@@ -1147,7 +1289,7 @@ pub fn unrecorded_step(
         None
     };
     let recorded_baseline = match recorded_latest {
-        Some(_) => baseline_before(conn, producer, session, at, i64::MAX)?,
+        Some(_) => baseline_before(conn, session_sql(producer), producer, session, at, i64::MAX)?,
         None => None,
     };
     let earlier: Vec<&UnrecordedStep> = unrecorded
@@ -1186,6 +1328,7 @@ pub fn unrecorded_step(
     let query = StepsQuery {
         producer: producer.to_string(),
         session: session.to_string(),
+        origin: StepOrigin::Cortexkit,
         limit: 1,
         after_cursor: None,
         before_cursor: None,
@@ -1201,13 +1344,27 @@ pub(crate) fn session_reads_cache(
     producer: &str,
     session: &str,
 ) -> rusqlite::Result<bool> {
-    conn.prepare_cached(session_sql(producer).reads_cache)?
+    reads_cache(conn, session_sql(producer), producer, session)
+}
+
+fn reads_cache(
+    conn: &Connection,
+    sql: &SessionSql,
+    producer: &str,
+    session: &str,
+) -> rusqlite::Result<bool> {
+    conn.prepare_cached(sql.reads_cache)?
         .query_row(params![session, producer], |row| row.get(0))
 }
 
-fn undated_steps(conn: &Connection, producer: &str, session: &str) -> rusqlite::Result<u64> {
+fn undated_steps(
+    conn: &Connection,
+    sql: &SessionSql,
+    producer: &str,
+    session: &str,
+) -> rusqlite::Result<u64> {
     let undated: i64 = conn
-        .prepare_cached(session_sql(producer).undated)?
+        .prepare_cached(sql.undated)?
         .query_row(params![session, producer], |row| row.get(0))?;
     Ok(u64::try_from(undated).unwrap_or(0))
 }
@@ -1221,17 +1378,45 @@ pub fn active_sessions(
     producer: Option<&str>,
     limit: usize,
 ) -> rusqlite::Result<Vec<(String, String, i64)>> {
+    active_sessions_for(conn, since_ms, producer, limit, None)
+}
+
+/// Like [`active_sessions`], restricted to one recorded origin before limiting.
+pub fn active_sessions_by_origin(
+    conn: &Connection,
+    since_ms: i64,
+    producer: Option<&str>,
+    limit: usize,
+    origin: StepOrigin,
+) -> rusqlite::Result<Vec<(String, String, i64)>> {
+    active_sessions_for(conn, since_ms, producer, limit, Some(origin))
+}
+
+fn active_sessions_for(
+    conn: &Connection,
+    since_ms: i64,
+    producer: Option<&str>,
+    limit: usize,
+    origin: Option<StepOrigin>,
+) -> rusqlite::Result<Vec<(String, String, i64)>> {
     let limit = i64::try_from(limit).unwrap_or(i64::MAX);
     let mut sessions = Vec::new();
     if producer != Some(ANTIGRAVITY) {
+        let sql = match origin {
+            None => ACTIVE_SESSIONS_SQL,
+            Some(StepOrigin::Cortexkit) => CORTEXKIT_ACTIVE_SESSIONS_SQL,
+            Some(StepOrigin::Unmanaged) => UNMANAGED_ACTIVE_SESSIONS_SQL,
+        };
         sessions = conn
-            .prepare_cached(ACTIVE_SESSIONS_SQL)?
+            .prepare_cached(sql)?
             .query_map(params![since_ms, producer, limit], |row| {
                 Ok((row.get(0)?, row.get(1)?, row.get(2)?))
             })?
             .collect::<rusqlite::Result<Vec<(String, String, i64)>>>()?;
     }
-    if producer.is_none_or(|harness| harness == ANTIGRAVITY) {
+    if origin != Some(StepOrigin::Unmanaged)
+        && producer.is_none_or(|harness| harness == ANTIGRAVITY)
+    {
         let mut statement = conn.prepare_cached(ACTIVE_PAYER_SESSIONS_SQL)?;
         let rows = statement.query_map(params![since_ms, limit], |row| {
             Ok((ANTIGRAVITY.to_string(), row.get(0)?, row.get(1)?))
@@ -1251,7 +1436,23 @@ pub fn steps_recorded_after(
     conn: &Connection,
     after_event_key: i64,
 ) -> rusqlite::Result<Vec<RecordedStep>> {
-    let mut statement = conn.prepare_cached(RECORDED_AFTER_SQL)?;
+    recorded_after(conn, RECORDED_AFTER_SQL, after_event_key)
+}
+
+/// CortexKit steps committed since the recent-step cache last advanced.
+pub fn cortexkit_steps_recorded_after(
+    conn: &Connection,
+    after_event_key: i64,
+) -> rusqlite::Result<Vec<RecordedStep>> {
+    recorded_after(conn, recorded_after_sql!(cortexkit), after_event_key)
+}
+
+fn recorded_after(
+    conn: &Connection,
+    sql: &str,
+    after_event_key: i64,
+) -> rusqlite::Result<Vec<RecordedStep>> {
+    let mut statement = conn.prepare_cached(sql)?;
     let steps = statement
         .query_map([after_event_key], recorded_step)?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1261,7 +1462,23 @@ pub fn steps_recorded_after(
 /// The harness steps with these event keys, in key order. Keys of other
 /// producers' events are skipped.
 pub fn steps_by_key(conn: &Connection, event_keys: &[i64]) -> rusqlite::Result<Vec<RecordedStep>> {
-    let mut statement = conn.prepare_cached(BY_KEY_SQL)?;
+    recorded_by_key(conn, BY_KEY_SQL, event_keys)
+}
+
+/// CortexKit steps whose details may have arrived after their ledger events.
+pub fn cortexkit_steps_by_key(
+    conn: &Connection,
+    event_keys: &[i64],
+) -> rusqlite::Result<Vec<RecordedStep>> {
+    recorded_by_key(conn, by_key_sql!(cortexkit), event_keys)
+}
+
+fn recorded_by_key(
+    conn: &Connection,
+    sql: &str,
+    event_keys: &[i64],
+) -> rusqlite::Result<Vec<RecordedStep>> {
+    let mut statement = conn.prepare_cached(sql)?;
     let mut steps = Vec::new();
     for key in event_keys {
         if let Some(step) = statement.query_row([key], recorded_step).optional()? {
@@ -1310,6 +1527,15 @@ pub(crate) fn late_detail_batch(conn: &Connection) -> rusqlite::Result<(Option<i
     Ok((through, keys))
 }
 
+/// Whether the step was recorded under a runner, or by a standalone harness.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StepOrigin {
+    #[default]
+    Cortexkit,
+    Unmanaged,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CacheSessionsRequest {
@@ -1320,6 +1546,8 @@ pub struct CacheSessionsRequest {
     #[serde(default)]
     pub harness: Option<String>,
     #[serde(default)]
+    pub origin: StepOrigin,
+    #[serde(default)]
     pub limit: Option<u32>,
 }
 
@@ -1328,6 +1556,8 @@ pub struct CacheSessionsRequest {
 pub struct CacheStepsRequest {
     pub harness: String,
     pub session: String,
+    #[serde(default)]
+    pub origin: StepOrigin,
     #[serde(default)]
     pub limit: Option<u32>,
     /// Only steps of the window with a greater cursor are returned.
@@ -1345,6 +1575,7 @@ pub struct StepsQuery {
     /// One of [`CACHE_HARNESSES`] or [`HISTORY_ONLY_HARNESSES`].
     pub producer: String,
     pub session: String,
+    pub origin: StepOrigin,
     pub limit: usize,
     pub after_cursor: Option<i64>,
     pub before_cursor: Option<i64>,
@@ -1447,6 +1678,7 @@ impl CacheStepsRequest {
             limit: limit(self.limit, STEPS_DEFAULT_LIMIT, STEPS_MAX_LIMIT)?,
             producer: self.harness,
             session: self.session,
+            origin: self.origin,
             after_cursor: self.after_cursor,
             before_cursor: self.before_cursor,
         })
@@ -1725,7 +1957,14 @@ pub(crate) fn visit_session_steps_since(
     let Some(first) = rows.next().transpose()? else {
         return Ok(());
     };
-    let mut lead = lead_before(conn, producer, session, first.occurred_at_ms, first.cursor)?;
+    let mut lead = lead_before(
+        conn,
+        session_sql(producer),
+        producer,
+        session,
+        first.occurred_at_ms,
+        first.cursor,
+    )?;
     let reads_cache = session_reads_cache(conn, producer, session)?;
     let model = CacheModel::of(producer);
     for row in std::iter::once(Ok(first)).chain(rows) {
@@ -1839,21 +2078,30 @@ pub fn hydrate_steps(
 /// `usage.cache.steps` answered from the store.
 pub fn steps_from_store(conn: &Connection, query: &StepsQuery) -> Result<StepsReply, CacheError> {
     let (producer, session) = (query.producer.as_str(), query.session.as_str());
+    let sql = origin_session_sql(producer, query.origin);
     let before = match query.before_cursor {
         None => NEWEST,
-        Some(cursor) => conn
-            .prepare_cached(session_sql(producer).dated_step)?
-            .query_row(params![session, producer, cursor], |row| {
-                Ok((row.get(0)?, row.get(1)?))
-            })
-            .optional()?
-            .ok_or_else(|| {
+        Some(cursor) => {
+            let place = match sql {
+                Some(sql) => conn
+                    .prepare_cached(sql.dated_step)?
+                    .query_row(params![session, producer, cursor], |row| {
+                        Ok((row.get(0)?, row.get(1)?))
+                    })
+                    .optional()?,
+                None => None,
+            };
+            place.ok_or_else(|| {
                 CacheRefusal::InvalidRequest(format!(
                     "before_cursor {cursor} is not a step with a time in this session"
                 ))
-            })?,
+            })?
+        }
     };
-    let loaded = load_steps_before(conn, producer, session, query.limit, before)?;
+    let Some(sql) = sql else {
+        return Ok(steps_reply(query, Vec::new(), Lead::default(), false, 0));
+    };
+    let loaded = load_steps_before(conn, sql, producer, session, query.limit, before)?;
     let mut reply = steps_reply(
         query,
         loaded.rows,
@@ -1922,11 +2170,16 @@ pub fn cache_sessions(
         .into());
     }
     let mut sessions = Vec::new();
-    for (producer, session, last_activity_ms) in
-        active_sessions(conn, since_ms, request.harness.as_deref(), limit)?
-    {
+    for (producer, session, last_activity_ms) in active_sessions_by_origin(
+        conn,
+        since_ms,
+        request.harness.as_deref(),
+        limit,
+        request.origin,
+    )? {
         sessions.push(session_summary(
             conn,
+            origin_session_sql(&producer, request.origin).expect("active session matches origin"),
             producer,
             session,
             since_ms,
@@ -1938,14 +2191,15 @@ pub fn cache_sessions(
 
 fn session_summary(
     conn: &Connection,
+    sql: &SessionSql,
     producer: String,
     session: String,
     since_ms: i64,
     last_activity_ms: i64,
 ) -> rusqlite::Result<CacheSession> {
     let model = CacheModel::of(&producer);
-    let reads_cache = session_reads_cache(conn, &producer, &session)?;
-    let mut statement = conn.prepare_cached(session_sql(&producer).summary)?;
+    let reads_cache = reads_cache(conn, sql, &producer, &session)?;
+    let mut statement = conn.prepare_cached(sql.summary)?;
     let mut rows = statement.query(params![session, producer, since_ms])?;
     let mut lead = Lead::default();
     let (mut steps, mut busts, mut read, mut prompt) = (0_u64, 0_u64, 0_u64, 0_u64);
@@ -1954,7 +2208,7 @@ fn session_summary(
         #[cfg(test)]
         tests::note_step_batch(1);
         if steps == 0 {
-            lead = lead_before(conn, &producer, &session, row.get(1)?, row.get(0)?)?;
+            lead = lead_before(conn, sql, &producer, &session, row.get(1)?, row.get(0)?)?;
         }
         steps = steps.saturating_add(1);
         if let Some(limit) = row.get::<_, Option<i64>>(2)?.filter(|&limit| limit > 0) {
@@ -1979,7 +2233,7 @@ fn session_summary(
     #[allow(clippy::cast_precision_loss)] // A ratio of token counts; rounding is harmless.
     let hit_ratio = (prompt > 0).then_some(read as f64 / prompt as f64);
     let project_root = conn
-        .prepare_cached(session_sql(&producer).project_root)?
+        .prepare_cached(sql.project_root)?
         .query_row(params![session, producer, since_ms], |row| row.get(0))
         .optional()?;
     Ok(CacheSession {
@@ -2015,12 +2269,13 @@ mod tests {
     /// the session's history in the ledger; the differential tests use them
     /// as the reference answers.
     macro_rules! walk_baseline_sql {
-        ($steps:ident, $($filter:tt)*) => {
+        ($steps:ident, $origin:ident, $($filter:tt)*) => {
             concat!(
                 "SELECT ",
                 step_columns!($steps),
                 " WHERE e.session=?1 AND ",
                 step_of_sql!($steps),
+                file_origin_sql!($origin, "e"),
                 " AND e.occurred_at_ms IS NOT NULL AND (e.occurred_at_ms,s.cursor)<(?3,?4)",
                 " AND EXISTS (SELECT 1 FROM measurement m WHERE m.event_key=e.event_key",
                 " AND m.role='cache_read' AND m.unit IN ",
@@ -2032,13 +2287,14 @@ mod tests {
         };
     }
     macro_rules! walk_reads_cache_sql {
-        ($steps:ident, $range:literal) => {
+        ($steps:ident, $origin:ident, $range:literal) => {
             concat!(
                 "SELECT EXISTS (SELECT 1 FROM usage_event e",
                 " JOIN cache_step_sequence s ON s.event_key=e.event_key",
                 " JOIN measurement m ON m.event_key=e.event_key",
                 " WHERE e.session=?1 AND ",
                 step_of_sql!($steps),
+                file_origin_sql!($origin, "e"),
                 " AND e.occurred_at_ms IS NOT NULL",
                 $range,
                 " AND m.role='cache_read' AND m.unit IN ",
@@ -2049,11 +2305,14 @@ mod tests {
     }
     macro_rules! walk_sql {
         ($steps:ident, $others:ident) => {
+            walk_sql!($steps, $others, all)
+        };
+        ($steps:ident, $others:ident, $origin:ident) => {
             SessionSql {
-                baseline: walk_baseline_sql!($steps, ""),
-                prompted_baseline: walk_baseline_sql!($steps, has_prompt!("e.event_key")),
-                reads_cache: walk_reads_cache_sql!($steps, ""),
-                read_cache_through: walk_reads_cache_sql!($steps, " AND s.cursor<=?3"),
+                baseline: walk_baseline_sql!($steps, $origin, ""),
+                prompted_baseline: walk_baseline_sql!($steps, $origin, has_prompt!("e.event_key")),
+                reads_cache: walk_reads_cache_sql!($steps, $origin, ""),
+                read_cache_through: walk_reads_cache_sql!($steps, $origin, " AND s.cursor<=?3"),
                 ..$others
             }
         };
@@ -2062,8 +2321,17 @@ mod tests {
     pub(super) const SIDE_CALLS_WALK_SQL: SessionSql = walk_sql!(side_calls, SIDE_CALLS_SQL);
     pub(super) const PAYER_WALK_SQL: SessionSql = walk_sql!(payer, PAYER_SQL);
     pub(super) const ATTEMPT_WALK_SQL: SessionSql = walk_sql!(attempt, ATTEMPT_SQL);
+    pub(super) const CORTEXKIT_PRODUCER_WALK_SQL: SessionSql =
+        walk_sql!(producer, CORTEXKIT_PRODUCER_SQL, cortexkit);
+    pub(super) const CORTEXKIT_SIDE_CALLS_WALK_SQL: SessionSql =
+        walk_sql!(side_calls, CORTEXKIT_SIDE_CALLS_SQL, cortexkit);
+    pub(super) const UNMANAGED_PRODUCER_WALK_SQL: SessionSql =
+        walk_sql!(producer, UNMANAGED_PRODUCER_SQL, unmanaged);
+    pub(super) const UNMANAGED_SIDE_CALLS_WALK_SQL: SessionSql =
+        walk_sql!(side_calls, UNMANAGED_SIDE_CALLS_SQL, unmanaged);
 
     mod history;
+    mod origin;
 
     /// Run `work` with this thread's projection reads switched to the ledger
     /// walks.
@@ -2538,6 +2806,7 @@ mod tests {
         counts: StepCounts,
         detail: StepDetail,
         project_root: Option<&'static str>,
+        runner: Option<&'static str>,
         /// The harness and request kind of a call recorded from a payer record
         /// instead of a transcript.
         payer: Option<(&'static str, &'static str)>,
@@ -2558,6 +2827,9 @@ mod tests {
             counts,
             detail: StepDetail::default(),
             project_root: None,
+            // App fixtures are managed unless they are explicitly standalone.
+            runner: (producer != ANTIGRAVITY && CACHE_HARNESSES.contains(&producer))
+                .then_some("thalamus"),
             payer: (producer == ANTIGRAVITY).then_some((ANTIGRAVITY, "main")),
         }
     }
@@ -2607,7 +2879,7 @@ mod tests {
                 session: Some(step.session.into()),
                 run_ref: None,
                 flow_ref: None,
-                runner: None,
+                runner: step.runner.map(str::to_string),
                 work_class: None,
                 occurred_at_ms: step.at,
                 emitted_at_ms: None,
@@ -2650,6 +2922,7 @@ mod tests {
         StepsQuery {
             producer: producer.into(),
             session: session.into(),
+            origin: StepOrigin::Cortexkit,
             limit,
             after_cursor,
             before_cursor: None,
@@ -2826,7 +3099,7 @@ mod tests {
             session: Some("cc".into()),
             run_ref: None,
             flow_ref: None,
-            runner: None,
+            runner: Some("thalamus".into()),
             work_class: None,
             occurred_at_ms: Some(5),
             emitted_at_ms: None,
@@ -2989,6 +3262,7 @@ mod tests {
             let sessions = cache_sessions(
                 conn,
                 CacheSessionsRequest {
+                    origin: StepOrigin::Cortexkit,
                     since_ms: Some(since),
                     harness: Some(harness.into()),
                     limit: None,
@@ -3357,6 +3631,7 @@ mod tests {
         let reply = cache_sessions(
             &conn,
             CacheSessionsRequest {
+                origin: StepOrigin::Cortexkit,
                 since_ms: Some(0),
                 harness: None,
                 limit: None,
@@ -3380,6 +3655,7 @@ mod tests {
         let windowed = cache_sessions(
             &conn,
             CacheSessionsRequest {
+                origin: StepOrigin::Cortexkit,
                 since_ms: Some(1_600),
                 harness: Some("claude-code".into()),
                 limit: Some(1),
@@ -3401,6 +3677,7 @@ mod tests {
             other => panic!("{other:?}"),
         };
         let base = CacheSessionsRequest {
+            origin: StepOrigin::Cortexkit,
             since_ms: None,
             harness: None,
             limit: None,
@@ -3452,6 +3729,7 @@ mod tests {
 
         let steps = |harness: &str, session: &str, limit: Option<u32>| {
             CacheStepsRequest {
+                origin: StepOrigin::Cortexkit,
                 harness: harness.into(),
                 session: session.into(),
                 limit,
@@ -3478,6 +3756,8 @@ mod tests {
     fn all_sql() -> Vec<&'static str> {
         let mut all = vec![
             ACTIVE_SESSIONS_SQL,
+            CORTEXKIT_ACTIVE_SESSIONS_SQL,
+            UNMANAGED_ACTIVE_SESSIONS_SQL,
             ACTIVE_PAYER_SESSIONS_SQL,
             RECORDED_AFTER_SQL,
             BY_KEY_SQL,
@@ -3491,6 +3771,14 @@ mod tests {
             SIDE_CALLS_WALK_SQL,
             PAYER_WALK_SQL,
             ATTEMPT_WALK_SQL,
+            CORTEXKIT_PRODUCER_SQL,
+            CORTEXKIT_SIDE_CALLS_SQL,
+            UNMANAGED_PRODUCER_SQL,
+            UNMANAGED_SIDE_CALLS_SQL,
+            CORTEXKIT_PRODUCER_WALK_SQL,
+            CORTEXKIT_SIDE_CALLS_WALK_SQL,
+            UNMANAGED_PRODUCER_WALK_SQL,
+            UNMANAGED_SIDE_CALLS_WALK_SQL,
         ] {
             all.extend(session_statements(&sql).map(|(_, sql)| sql));
         }
@@ -3523,7 +3811,7 @@ mod tests {
         use rusqlite::StatementStatus::VmStep;
         // A statement evicted from the cache would lose its counter, so the
         // cache must hold these and every other statement `work` prepares.
-        conn.set_prepared_statement_cache_capacity(128);
+        conn.set_prepared_statement_cache_capacity(256);
         let statements = all_sql();
         for sql in &statements {
             conn.prepare_cached(sql).unwrap().reset_status(VmStep);
@@ -3655,7 +3943,11 @@ mod tests {
         ] {
             let started = Instant::now();
             let (reply, steps) = vm_steps(&conn, || {
-                steps_from_store(&conn, &query(producer, session, limit, None)).unwrap()
+                let query = StepsQuery {
+                    origin: StepOrigin::Unmanaged,
+                    ..query(producer, session, limit, None)
+                };
+                steps_from_store(&conn, &query).unwrap()
             });
             println!(
                 "usage.cache.steps {label}: {} steps returned, {steps} VM steps, {:?}",
@@ -3668,6 +3960,7 @@ mod tests {
             cache_sessions(
                 &conn,
                 CacheSessionsRequest {
+                    origin: StepOrigin::Unmanaged,
                     since_ms: None,
                     harness: None,
                     limit: None,
@@ -3954,6 +4247,7 @@ mod tests {
         ] {
             for since in [FIXTURE_NOW_MS - RECENT_WINDOW_MS, FIXTURE_BASE_MS] {
                 let request = CacheSessionsRequest {
+                    origin: StepOrigin::Cortexkit,
                     since_ms: Some(since),
                     harness: harness.map(str::to_string),
                     limit: Some(SESSIONS_MAX_LIMIT),
@@ -4147,6 +4441,7 @@ mod tests {
             cache_sessions(
                 &conn,
                 CacheSessionsRequest {
+                    origin: StepOrigin::Cortexkit,
                     limit: Some(1),
                     since_ms: Some(FIXTURE_BASE_MS),
                     harness: Some("claude-code".into()),
@@ -4192,6 +4487,7 @@ mod tests {
         assert_eq!(reply.steps.len(), 10);
         let (sessions, report) = vm_steps(&conn, || {
             let request = CacheSessionsRequest {
+                origin: StepOrigin::Cortexkit,
                 since_ms: None,
                 harness: None,
                 limit: None,

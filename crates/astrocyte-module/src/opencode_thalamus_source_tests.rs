@@ -1507,7 +1507,8 @@ fn a_declared_store_leaves_its_compactions_to_the_payer_records() {
         let mut data = json!({"status": status, "reason": "auto", "summary": "",
             "time": {"created": CREATED}});
         if status != "running" {
-            data["tokens"] = json!({"input":3,"output":5,"reasoning":2,"cache":{"read":7,"write":11}});
+            data["tokens"] =
+                json!({"input":3,"output":5,"reasoning":2,"cache":{"read":7,"write":11}});
         }
         if status == "completed" {
             data["model"] = json!({"providerID":"anthropic","id":"claude-sonnet-4"});
@@ -1516,15 +1517,31 @@ fn a_declared_store_leaves_its_compactions_to_the_payer_records() {
     };
     for shared in [false, true] {
         let mut f = Fixture::new();
+        f.state.set_recent_steps_now_for_test(CREATED + 100);
+        f.state.rebuild_recent_steps();
         let database = if shared {
             f.shared_path().join("opencode.db")
         } else {
             f.database(ONE)
         };
         let write = |id: &str, status: &str, updated| {
-            insert(&database, Layout::V2, id, "compaction", updated, &compaction(status));
+            insert(
+                &database,
+                Layout::V2,
+                id,
+                "compaction",
+                updated,
+                &compaction(status),
+            );
         };
-        insert(&database, Layout::V2, "reply", "assistant", CREATED, &payload(Layout::V2, true));
+        insert(
+            &database,
+            Layout::V2,
+            "reply",
+            "assistant",
+            CREATED,
+            &payload(Layout::V2, true),
+        );
         write("running", "running", T0);
         write("completed", "completed", T0);
         write("failed", "failed", T0);
@@ -1537,7 +1554,27 @@ fn a_declared_store_leaves_its_compactions_to_the_payer_records() {
         f.tick(T0 + 1);
         assert_eq!(f.refs(), ["reply"], "shared: {shared}");
         assert_eq!(f.source.single_v2_probe().unwrap().open, 0);
-        assert_eq!(f.runtime(), Some((Some(T0 + 1), false)), "nothing is in flight");
+        assert_eq!(
+            f.runtime(),
+            Some((Some(T0 + 1), false)),
+            "nothing is in flight"
+        );
+        let session = f
+            .state
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT session FROM usage_event WHERE producer_ref='reply'",
+                    [],
+                    |row| row.get::<_, String>(0),
+                )
+                .map_err(|error| error.to_string())
+            })
+            .unwrap();
+        let page =
+            || crate::recent_steps::assert_managed_cache_page(&f.state, "opencode", &session);
+        let before = page();
+        assert_eq!(before["steps"].as_array().unwrap().len(), 1);
+        assert_eq!(before["steps"][0]["step_ref"], "reply");
 
         // One ends and one arrives between two passes, then a new reader starts.
         rewrite(
@@ -1555,6 +1592,33 @@ fn a_declared_store_leaves_its_compactions_to_the_payer_records() {
         f.tick(T0 + 5);
         assert_eq!(f.refs(), ["reply"], "shared: {shared}");
         assert_eq!(f.degraded(), None);
+        assert_eq!(
+            crate::recent_steps::assert_managed_cache_page(&f.state, "opencode", &session),
+            before
+        );
+
+        // A reply initially seen in flight joins the same managed window with
+        // its finish detail once the file reports that it completed.
+        let late = "late-reply";
+        insert(
+            &database,
+            Layout::V2,
+            late,
+            "assistant",
+            T0 + 6,
+            &payload(Layout::V2, false),
+        );
+        f.tick(T0 + 6);
+        assert_eq!(f.refs(), ["reply"]);
+        let mut completed = payload(Layout::V2, true);
+        completed["time"] = json!({"created": CREATED + 5, "completed": CREATED + 6});
+        rewrite(&database, Layout::V2, late, "assistant", T0 + 7, &completed);
+        f.tick(T0 + 7);
+        let advanced =
+            crate::recent_steps::assert_managed_cache_page(&f.state, "opencode", &session);
+        assert_eq!(advanced["steps"].as_array().unwrap().len(), 2);
+        assert_eq!(advanced["steps"][1]["step_ref"], late);
+        assert_eq!(advanced["steps"][1]["finish"], "stop");
     }
 }
 

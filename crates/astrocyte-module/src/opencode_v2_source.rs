@@ -922,7 +922,7 @@ pub(crate) mod tests {
         let state = test_state();
         let source = OpenCodeV2Source::at(path);
         super::super::run_iteration_with_harness(&state, &[], &source, &STOP);
-        let request = json!({"harness":"opencode","session":"session"});
+        let request = json!({"harness":"opencode","session":"session","origin":"unmanaged"});
         let steps =
             crate::ops::dispatch(&state, crate::ops::OP_CACHE_STEPS, request.clone()).unwrap();
         let rows = steps["steps"].as_array().unwrap();
@@ -940,7 +940,7 @@ pub(crate) mod tests {
         let sessions = crate::ops::dispatch(
             &state,
             crate::ops::OP_CACHE_SESSIONS,
-            json!({"harness":"opencode","since_ms":now - 60_000}),
+            json!({"harness":"opencode","since_ms":now - 60_000,"origin":"unmanaged"}),
         )
         .unwrap();
         let sessions = sessions["sessions"].as_array().unwrap();

@@ -1,7 +1,7 @@
 //! The serving side's memory of recent harness steps, so `usage.cache.steps`
 //! can answer for an active session without reading the store.
 //!
-//! It keeps the newest steps of the sessions active in the last 24 hours,
+//! It keeps the newest CortexKit steps of the sessions active in the last 24 hours,
 //! within fixed bounds, as compact records. The refresher's thread fills it from
 //! the store after a start, and every committed write then advances it by reading
 //! only the events recorded since the last advance (see
@@ -15,7 +15,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use astrocyte_core::cache_diagnostics::{
-    self as cache, Lead, StepCounts, StepRow, StepsQuery, StepsReply,
+    self as cache, Lead, StepCounts, StepOrigin, StepRow, StepsQuery, StepsReply,
 };
 use rusqlite::Connection;
 
@@ -165,11 +165,12 @@ impl RecentSteps {
             high_water: cache::last_event_key(conn)?,
             ..Self::default()
         };
-        for (producer, session, _) in cache::active_sessions(
+        for (producer, session, _) in cache::active_sessions_by_origin(
             conn,
             now_ms.saturating_sub(cache::RECENT_WINDOW_MS),
             None,
             MAX_SESSIONS,
+            StepOrigin::Cortexkit,
         )? {
             memory.load(conn, producer, session)?;
         }
@@ -224,7 +225,7 @@ impl RecentSteps {
     fn fold_in(&mut self, conn: &Connection, late: &[i64], now_ms: i64) -> rusqlite::Result<()> {
         let recent_from = now_ms.saturating_sub(cache::RECENT_WINDOW_MS);
         let mut reload = HashSet::new();
-        let recorded_steps = cache::steps_recorded_after(conn, self.high_water)?;
+        let recorded_steps = cache::cortexkit_steps_recorded_after(conn, self.high_water)?;
         // Nothing commits while this runs (the caller holds the writer
         // fence), so every event up to the store's last key is accounted for.
         self.high_water = cache::last_event_key(conn)?;
@@ -252,7 +253,7 @@ impl RecentSteps {
                 reload.insert(key);
             }
         }
-        for recorded in cache::steps_by_key(conn, late)? {
+        for recorded in cache::cortexkit_steps_by_key(conn, late)? {
             let (Some(step), key) = (recorded.step, (recorded.producer, recorded.session)) else {
                 continue;
             };
@@ -281,7 +282,8 @@ impl RecentSteps {
         producer: String,
         session: String,
     ) -> rusqlite::Result<()> {
-        let loaded = cache::load_session(conn, &producer, &session, MAX_STEPS_PER_SESSION)?;
+        let loaded =
+            cache::load_cortexkit_session(conn, &producer, &session, MAX_STEPS_PER_SESSION)?;
         let records = loaded
             .rows
             .iter()
@@ -323,8 +325,8 @@ impl RecentSteps {
     /// The reply for `query` from memory, or `None` when memory cannot give
     /// exactly the reply the store would.
     pub(crate) fn answer(&self, query: &StepsQuery) -> Option<StepsReply> {
-        // Memory holds only a session's newest steps.
-        if !self.ready || query.before_cursor.is_some() {
+        // Memory holds only a session's newest CortexKit steps.
+        if !self.ready || query.origin != StepOrigin::Cortexkit || query.before_cursor.is_some() {
             return None;
         }
         let window = self
@@ -388,6 +390,29 @@ impl RecentSteps {
             .get(&(producer.to_string(), session.to_string()))
             .map(|window| window.records.len())
     }
+}
+
+/// Verify that the real handler is serving a managed fixture from memory and
+/// that the store yields the same page.
+#[cfg(test)]
+pub(crate) fn assert_managed_cache_page(
+    state: &crate::state::SharedState,
+    harness: &str,
+    session: &str,
+) -> serde_json::Value {
+    let params = serde_json::json!({"harness": harness, "session": session});
+    let query: cache::CacheStepsRequest = serde_json::from_value(params.clone()).unwrap();
+    let query = query.validate().unwrap();
+    assert!(state.recent_steps_answer(&query).is_some());
+    let stored = state
+        .with_read_op(|conn| {
+            cache::steps_from_store(conn, &query)
+                .map_err(|error| ("internal".into(), format!("{error:?}")))
+        })
+        .unwrap();
+    let served = crate::ops::dispatch(state, crate::ops::OP_CACHE_STEPS, params).unwrap();
+    assert_eq!(served, serde_json::to_value(stored).unwrap());
+    served
 }
 
 /// The compact record of `row`, or `None` when the name table is full.
@@ -471,6 +496,8 @@ fn replace(window: &mut Window, names: &mut Names, step: &StepRow) -> Result<(),
 
 #[cfg(test)]
 mod tests {
+    mod origin;
+
     use super::*;
     use crate::state::{test_state, SharedState};
     use astrocyte_core::fact::ChargeBasis;
@@ -505,7 +532,7 @@ mod tests {
             session: Some(session.into()),
             run_ref: None,
             flow_ref: None,
-            runner: None,
+            runner: Some("thalamus".into()),
             work_class: None,
             occurred_at_ms: Some(at),
             emitted_at_ms: None,
@@ -551,6 +578,7 @@ mod tests {
 
     fn query(session: &str, limit: usize) -> StepsQuery {
         StepsQuery {
+            origin: StepOrigin::Cortexkit,
             producer: "pi".into(),
             session: session.into(),
             limit,

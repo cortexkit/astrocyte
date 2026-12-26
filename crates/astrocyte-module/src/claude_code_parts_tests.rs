@@ -163,7 +163,9 @@ fn advised_as_before() -> Value {
 /// must be the same.
 fn served_steps(state: &SharedState) -> Vec<Value> {
     let request = json!({"harness": "claude-code", "session": "chat"});
-    let steps = dispatch(state, OP_CACHE_STEPS, request.clone()).unwrap();
+    let mut history = request.clone();
+    history["origin"] = json!("unmanaged");
+    let steps = dispatch(state, OP_CACHE_STEPS, history).unwrap();
     let steps = steps["steps"].as_array().unwrap().clone();
     let feed = crate::step_feed::read(state, request)
         .unwrap_or_else(|_| panic!("the feed read was refused"))
@@ -269,7 +271,7 @@ fn the_calls_inside_a_response_are_recorded_beside_it_and_are_no_steps() {
     let steps = served_steps(&state);
     let served = steps.iter().map(|step| step["step_ref"].as_str().unwrap());
     assert_eq!(served.collect::<Vec<_>>(), ["req_1", "req_2", "req_3"]);
-    let request = json!({"since_ms": START, "harness": "claude-code"});
+    let request = json!({"since_ms": START, "harness": "claude-code", "origin": "unmanaged"});
     let sessions = dispatch(&state, OP_CACHE_SESSIONS, request).unwrap();
     assert_eq!(sessions["sessions"][0]["steps"], 3);
     assert_eq!(
@@ -426,16 +428,18 @@ fn a_total_recorded_before_without_a_lifetime_is_the_same_call() {
 }
 
 /// The verdict of each step of the chat, its retention and whether its prompt
-/// dropped. The page from memory, the page from the store and the feed must
-/// agree, and so must the number of lost caches in the list of chats.
+/// dropped. Standalone history is served from the store and must match the feed,
+/// as must the number of lost caches in the list of chats.
 fn verdicts(state: &SharedState) -> Vec<Value> {
     let steps = served_steps(state);
     let request = json!({"harness": "claude-code", "session": "chat"});
-    let query = serde_json::from_value::<cache::CacheStepsRequest>(request.clone())
+    let mut history = request.clone();
+    history["origin"] = json!("unmanaged");
+    let query = serde_json::from_value::<cache::CacheStepsRequest>(history)
         .unwrap()
         .validate()
         .unwrap();
-    assert!(state.recent_steps_answer(&query).is_some());
+    assert!(state.recent_steps_answer(&query).is_none());
     let stored = state
         .with_read_op(|conn| {
             cache::steps_from_store(conn, &query)
@@ -457,7 +461,7 @@ fn verdicts(state: &SharedState) -> Vec<Value> {
     fed.sort_by_key(|row| row["occurred_at_ms"].as_i64());
     let verdicts = steps.iter().map(verdict).collect::<Vec<_>>();
     assert_eq!(fed.iter().map(verdict).collect::<Vec<_>>(), verdicts);
-    let request = json!({"since_ms": START, "harness": "claude-code"});
+    let request = json!({"since_ms": START, "harness": "claude-code", "origin": "unmanaged"});
     let sessions = dispatch(state, OP_CACHE_SESSIONS, request).unwrap();
     let lost = steps.iter().filter(|step| {
         let verdict = step["verdict"].as_str().unwrap();

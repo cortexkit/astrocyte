@@ -1235,6 +1235,8 @@ fn a_call_inside_a_hosted_response_is_paid_by_whoever_paid_for_the_response() {
 #[test]
 fn a_call_inside_a_hosted_response_without_a_payer_is_recorded_with_the_response() {
     let f = Fixture::new();
+    f.state.set_recent_steps_now_for_test(PAYER_COMPLETION_MS);
+    f.state.rebuild_recent_steps();
     f.manage_payer_session();
     f.advised_call("req");
     f.declare(vec![f.root(SESSION, true)]);
@@ -1244,6 +1246,9 @@ fn a_call_inside_a_hosted_response_without_a_payer_is_recorded_with_the_response
     f.fast(PAYER_COMPLETION_MS + 600_000);
     let unpaid = |reference: &str| (reference.to_owned(), "unknown".to_owned(), None, None);
     assert_eq!(f.payer_facts(), [unpaid("req"), unpaid("req:advisor:1")]);
+    let page = crate::recent_steps::assert_managed_cache_page(&f.state, "claude-code", SESSION);
+    assert_eq!(page["steps"].as_array().unwrap().len(), 1);
+    assert_eq!(page["steps"][0]["step_ref"], "req");
 }
 
 /// Runs finds a call through the payer attempts that name it, and they name only

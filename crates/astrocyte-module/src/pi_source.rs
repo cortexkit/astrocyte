@@ -2340,6 +2340,7 @@ mod tests {
         after_cursor: Option<i64>,
     ) -> astrocyte_core::cache_diagnostics::StepsQuery {
         astrocyte_core::cache_diagnostics::StepsQuery {
+            origin: astrocyte_core::cache_diagnostics::StepOrigin::Unmanaged,
             producer: "pi".into(),
             session: "cache-session".into(),
             limit,
@@ -2349,11 +2350,10 @@ mod tests {
     }
 
     /// A refresher drain of a Pi session, then `usage.cache.steps`: the steps
-    /// come back with the dashboard's verdicts and the finish reasons, and
-    /// the answer from the recent-steps memory is byte-identical to the
-    /// answer from the store, before and after more steps arrive.
+    /// come back with the dashboard's verdicts and finish reasons. Standalone
+    /// steps use the store even with recent memory enabled.
     #[test]
-    fn drained_pi_steps_are_served_alike_from_memory_and_store() {
+    fn drained_standalone_pi_steps_are_served_from_the_store() {
         let temp = TempDir::new().unwrap();
         let header = r#"{"type":"session","id":"cache-session","timestamp":"2026-09-01T00:00:00.000Z","cwd":"/repo"}"#.to_string() + "\n";
         let path = write_fixture(
@@ -2372,7 +2372,8 @@ mod tests {
         let source = PiSource::at(temp.path());
         source.drain(&state, 100, &NEVER_STOP).unwrap();
 
-        let params = serde_json::json!({"harness": "pi", "session": "cache-session"});
+        let params =
+            serde_json::json!({"harness": "pi", "session": "cache-session", "origin": "unmanaged"});
         assert!(state.recent_steps_answer(&steps_query(200, None)).is_none());
         let from_store = cache_steps(&state, params.clone());
         let summary = |reply: &serde_json::Value| {
@@ -2407,40 +2408,38 @@ mod tests {
         state.rebuild_recent_steps();
         state.with_recent_steps_for_test(|memory| {
             assert!(memory.is_ready());
-            assert_eq!(memory.kept("pi", "cache-session"), Some(3));
+            assert_eq!(memory.kept("pi", "cache-session"), None);
         });
-        assert!(state.recent_steps_answer(&steps_query(200, None)).is_some());
+        assert!(state.recent_steps_answer(&steps_query(200, None)).is_none());
         assert_eq!(cache_steps(&state, params.clone()), from_store);
 
-        // A new step reaches memory through the drain's own commit.
         append(&path, &cache_line("d", 4, 100, 2_000, 0, "stop"));
         source.drain(&state, 200, &NEVER_STOP).unwrap();
         state.with_recent_steps_for_test(|memory| {
-            assert_eq!(memory.kept("pi", "cache-session"), Some(4));
+            assert_eq!(memory.kept("pi", "cache-session"), None);
         });
-        let from_memory = cache_steps(&state, params.clone());
+        let served = cache_steps(&state, params.clone());
         assert_eq!(
-            from_memory,
+            served,
             cache_steps_from_store(&state, &steps_query(200, None))
         );
         // 2,000 of an expected 30,500 + 100, and the prompt fell by 28,500.
-        assert_eq!(summary(&from_memory)[3], expected("bust", "stop", true));
+        assert_eq!(summary(&served)[3], expected("bust", "stop", true));
 
-        // A smaller window and a cursor: still the same from both.
-        let cursor = from_memory["steps"][2]["cursor"].as_i64().unwrap();
+        let cursor = served["steps"][2]["cursor"].as_i64().unwrap();
         let windowed = cache_steps(
             &state,
-            serde_json::json!({"harness": "pi", "session": "cache-session", "limit": 3, "after_cursor": cursor}),
+            serde_json::json!({"harness": "pi", "session": "cache-session", "limit": 3, "after_cursor": cursor, "origin": "unmanaged"}),
         );
         assert!(state
             .recent_steps_answer(&steps_query(3, Some(cursor)))
-            .is_some());
+            .is_none());
         assert_eq!(
             windowed,
             cache_steps_from_store(&state, &steps_query(3, Some(cursor)))
         );
         assert_eq!(windowed["steps"].as_array().unwrap().len(), 1);
-        assert_eq!(windowed["steps"][0], from_memory["steps"][3]);
+        assert_eq!(windowed["steps"][0], served["steps"][3]);
         assert_eq!(windowed["earlier_steps"], true);
 
         // The request is closed.

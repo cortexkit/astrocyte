@@ -473,7 +473,9 @@ fn a_kimi_code_call_outside_a_turn_is_no_step_of_the_chat() {
     );
 
     let request = json!({"harness": "kimi", "session": "chat"});
-    let query = serde_json::from_value::<cache::CacheStepsRequest>(request.clone())
+    let mut history = request.clone();
+    history["origin"] = json!("unmanaged");
+    let query = serde_json::from_value::<cache::CacheStepsRequest>(history.clone())
         .unwrap()
         .validate()
         .unwrap();
@@ -483,13 +485,14 @@ fn a_kimi_code_call_outside_a_turn_is_no_step_of_the_chat() {
                 .map_err(|error| ("internal".into(), format!("{error:?}")))
         })
         .unwrap();
-    let from_memory = dispatch(&state, OP_CACHE_STEPS, request.clone()).unwrap();
-    assert_eq!(from_memory, serde_json::to_value(stored).unwrap());
+    assert!(state.recent_steps_answer(&query).is_none());
+    let served = dispatch(&state, OP_CACHE_STEPS, history).unwrap();
+    assert_eq!(served, serde_json::to_value(stored).unwrap());
     let HandlerOutcome::Response(feed) = crate::step_feed::read_outcome(&state, request) else {
         panic!("the feed read was refused");
     };
     let feed = serde_json::from_slice::<Value>(&feed).unwrap();
-    for rows in [&from_memory["steps"], &feed["result"]["rows"]] {
+    for rows in [&served["steps"], &feed["result"]["rows"]] {
         let seen = rows
             .as_array()
             .unwrap()
@@ -509,7 +512,7 @@ fn a_kimi_code_call_outside_a_turn_is_no_step_of_the_chat() {
     let sessions = dispatch(
         &state,
         OP_CACHE_SESSIONS,
-        json!({"since_ms": AT - 1_000, "harness": "kimi"}),
+        json!({"since_ms": AT - 1_000, "harness": "kimi", "origin": "unmanaged"}),
     )
     .unwrap();
     assert_eq!(sessions["sessions"][0]["steps"], 2);

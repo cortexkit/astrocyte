@@ -37,8 +37,12 @@ const DIR: &str = concat!(
 /// sends instead (the route reply and the refusal are built in `main.rs`).
 ///
 /// The params go through the operation's real dispatch, including request
-/// validation and the choice between the recent-steps memory and the store.
-fn served(state: &SharedState, params: serde_json::Value) -> Vec<u8> {
+/// validation. For standalone file fixtures replay explicitly selects
+/// unmanaged history without changing the published request bytes.
+fn served(state: &SharedState, mut params: serde_json::Value) -> Vec<u8> {
+    if matches!(params["harness"].as_str(), Some(OMP | CODEX)) {
+        params["origin"] = json!("unmanaged");
+    }
     match crate::ops::dispatch(state, OP, params) {
         Ok(result) => serde_json::to_vec(&json!({"result": result})).unwrap(),
         Err((code, message)) => {
@@ -282,19 +286,16 @@ fn context_window_steps() -> Vec<store::Step<'static>> {
     ]
 }
 
-/// A store holding every fixture, and the recent-steps memory loaded from it,
-/// so the request path answers from memory first and the store second.
+/// A store holding every standalone file fixture.
 fn frozen_state() -> SharedState {
     let directory = tempfile::TempDir::new().unwrap();
     let state = crate::state::leased_test_state(&directory);
-    state.set_recent_steps_now_for_test(DAY_MS + 3_600_000);
     store::record(&streaming_steps(), &state);
     store::record(&undated_steps(), &state);
     store::record(&required_only_steps(), &state);
     store::record(&every_member_steps(), &state);
     store::record(&context_window_steps(), &state);
 
-    state.rebuild_recent_steps();
     state
 }
 

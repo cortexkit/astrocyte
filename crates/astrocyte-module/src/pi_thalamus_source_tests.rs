@@ -110,6 +110,47 @@ impl Fixture {
 mod recorded_vector;
 
 #[test]
+fn managed_pi_file_drains_keep_memory_and_cache_history_in_agreement() {
+    use std::io::Write;
+
+    let f = Fixture::new();
+    f.state.set_recent_steps_now_for_test(10_000);
+    let mut root = f.root();
+    root["state"] = json!("active");
+    root["done_at_ms"] = Value::Null;
+    f.declare(vec![root]);
+    let session = "core-conversation";
+    let path = f.folder.join("session.jsonl");
+    let mut first: Value = serde_json::from_str(TRANSCRIPT.lines().nth(1).unwrap()).unwrap();
+    first["message"]["stopReason"] = json!("toolUse");
+    fs::write(&path, cutoff_journal(&format!("{first}\n"))).unwrap();
+    assert_eq!(f.tick(10_000), None);
+    f.state.rebuild_recent_steps();
+    let initial = crate::recent_steps::assert_managed_cache_page(&f.state, "pi", session);
+    assert_eq!(initial["steps"].as_array().unwrap().len(), 1);
+    assert_eq!(initial["steps"][0]["finish"], "toolUse");
+    let mut second = first;
+    second["timestamp"] = json!("1970-01-01T00:00:02.000Z");
+    second["id"] = json!("entry-two");
+    second["message"]["responseId"] = json!("pi-synthetic-response-two");
+    second["message"]["stopReason"] = json!("stop");
+    writeln!(
+        fs::OpenOptions::new().append(true).open(path).unwrap(),
+        "{second}"
+    )
+    .unwrap();
+    assert_eq!(f.tick(10_001), None);
+    let advanced = crate::recent_steps::assert_managed_cache_page(&f.state, "pi", session);
+    assert_eq!(advanced["steps"].as_array().unwrap().len(), 2);
+    assert_eq!(advanced["steps"][0], initial["steps"][0]);
+    assert_eq!(
+        advanced["steps"][1]["step_ref"],
+        "pi:response:pi-synthetic-response-two"
+    );
+    assert_eq!(advanced["steps"][1]["finish"], "stop");
+}
+
+#[test]
 fn moved_session_root_pi_bills_only_at_and_after_the_sample_cutoff() {
     for remove in [false, true] {
         pi_sample_cutoff_refusal(remove);
