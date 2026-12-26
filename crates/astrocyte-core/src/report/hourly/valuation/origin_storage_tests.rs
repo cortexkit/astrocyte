@@ -27,11 +27,11 @@ fn a_broken_origin_marker_is_not_a_cortexkit_call() {
     }
 }
 
-fn schema_before_113(conn: &Connection) {
+fn schema_before_114(conn: &Connection) {
     crate::store::initialize_connection(conn).unwrap();
     for migration in crate::store::MIGRATIONS
         .iter()
-        .filter(|migration| migration.version < 113)
+        .filter(|migration| migration.version < 114)
     {
         conn.execute_batch(migration.statements).unwrap();
     }
@@ -190,8 +190,8 @@ fn unmarked_dictionary_id(conn: &Connection, raw: Option<&str>) -> i64 {
 }
 
 /// Rewrites one hour's stored attribution cells into the unsplit rows a build at
-/// schema 112 would have written for the same calls.
-fn rewrite_hour_as_112(conn: &Connection, hour_number: i64) {
+/// schema 113 would have written for the same calls.
+fn rewrite_hour_as_113(conn: &Connection, hour_number: i64) {
     let mut recorded: BTreeMap<(i64, i64, i64, i64), Payload> = BTreeMap::new();
     {
         let mut stmt = conn
@@ -329,10 +329,10 @@ fn rewrite_hour_as_112(conn: &Connection, hour_number: i64) {
     tx.commit().unwrap();
 }
 
-fn apply_113(conn: &Connection) {
+fn apply_114(conn: &Connection) {
     let migration = crate::store::MIGRATIONS
         .iter()
-        .find(|migration| migration.version == 113)
+        .find(|migration| migration.version == 114)
         .unwrap();
     conn.execute_batch(migration.statements).unwrap();
 }
@@ -456,9 +456,9 @@ fn runs_ungrouped_and_report_classifier_share_one_rule_and_default_stays_false()
 }
 
 #[test]
-fn migration_113_bypasses_mixed_112_cells_and_rebuilds_marked_split_cells() {
+fn migration_114_bypasses_mixed_113_cells_and_rebuilds_marked_split_cells() {
     let mut conn = Connection::open_in_memory().unwrap();
-    schema_before_113(&conn);
+    schema_before_114(&conn);
     super::rate(&conn, "A", 1_000_000_000);
     super::plan(
         &conn,
@@ -600,16 +600,16 @@ fn migration_113_bypasses_mixed_112_cells_and_rebuilds_marked_split_cells() {
 
     drain_all(&mut conn);
     let requests = report_requests();
-    let build_at_112_reports: Vec<Value> = requests
+    let build_at_113_reports: Vec<Value> = requests
         .iter()
         .map(|request| serde_json::to_value(spend_report(&conn, request, NOW).unwrap()).unwrap())
         .collect();
 
-    rewrite_hour_as_112(&conn, 1);
-    rewrite_hour_as_112(&conn, 2);
-    rewrite_hour_as_112(&conn, 3);
+    rewrite_hour_as_113(&conn, 1);
+    rewrite_hour_as_113(&conn, 2);
+    rewrite_hour_as_113(&conn, 3);
 
-    // Both default-attributed origins now share one unsplit NULL-attribution row at 112.
+    // Both default-attributed origins now share one unsplit NULL-attribution row at 113.
     let mixed_events: i64 = conn
         .query_row(
             "SELECT json_extract(payload,'$.cell.events') FROM attribution_cell
@@ -629,19 +629,19 @@ fn migration_113_bypasses_mixed_112_cells_and_rebuilds_marked_split_cells() {
         .unwrap();
     assert_eq!(mixed_valued_events, 4);
 
-    for (request, expected) in requests.iter().zip(&build_at_112_reports) {
+    for (request, expected) in requests.iter().zip(&build_at_113_reports) {
         let got = serde_json::to_value(spend_report(&conn, request, NOW).unwrap()).unwrap();
         assert_eq!(
             &got, expected,
-            "unsplit 112 cells changed attribution answers"
+            "unsplit 113 cells changed attribution answers"
         );
     }
-    // Hour 1's unsplit cells are clean and current at 112, so cached reads serve them.
+    // Hour 1's unsplit cells are clean and current at 113, so cached reads serve them.
     let (unsplit_report, unsplit_sql, _) =
         super::perf_tests::captured(&conn, || spend_report(&conn, &requests[0], NOW).unwrap());
     assert_eq!(
         serde_json::to_value(unsplit_report).unwrap(),
-        build_at_112_reports[0]
+        build_at_113_reports[0]
     );
     assert!(unsplit_sql
         .iter()
@@ -691,7 +691,7 @@ fn migration_113_bypasses_mixed_112_cells_and_rebuilds_marked_split_cells() {
         .collect()
     };
 
-    apply_113(&conn);
+    apply_114(&conn);
 
     assert_eq!(table_snapshot(&conn, "summary_hour"), summaries_before);
     assert_eq!(table_snapshot(&conn, "valuation_hour"), valuations_before);
@@ -740,7 +740,7 @@ fn migration_113_bypasses_mixed_112_cells_and_rebuilds_marked_split_cells() {
         [],
     )
     .unwrap();
-    for (request, expected) in requests.iter().zip(&build_at_112_reports) {
+    for (request, expected) in requests.iter().zip(&build_at_113_reports) {
         let got = serde_json::to_value(spend_report(&conn, request, NOW).unwrap()).unwrap();
         assert_eq!(
             &got, expected,
@@ -865,7 +865,7 @@ fn migration_113_bypasses_mixed_112_cells_and_rebuilds_marked_split_cells() {
         "Runs cells never carry the attribution origin marker"
     );
 
-    for (request, expected) in requests.iter().zip(&build_at_112_reports) {
+    for (request, expected) in requests.iter().zip(&build_at_113_reports) {
         let got = serde_json::to_value(spend_report(&conn, request, NOW).unwrap()).unwrap();
         assert_eq!(
             &got, expected,
@@ -876,7 +876,7 @@ fn migration_113_bypasses_mixed_112_cells_and_rebuilds_marked_split_cells() {
         super::perf_tests::captured(&conn, || spend_report(&conn, &requests[0], NOW).unwrap());
     assert_eq!(
         serde_json::to_value(rebuilt_report).unwrap(),
-        build_at_112_reports[0]
+        build_at_113_reports[0]
     );
     assert!(rebuilt_sql
         .iter()
@@ -904,9 +904,9 @@ fn migration_113_bypasses_mixed_112_cells_and_rebuilds_marked_split_cells() {
 }
 
 #[test]
-fn drain_immediately_after_113_splits_clean_dirty_and_undated_cells_with_combined_answers() {
+fn drain_immediately_after_114_splits_clean_dirty_and_undated_cells_with_combined_answers() {
     let mut conn = Connection::open_in_memory().unwrap();
-    schema_before_113(&conn);
+    schema_before_114(&conn);
     super::rate(&conn, "A", 1_000_000_000);
     publish_flow(&mut conn, "flow-b", "owner-b", "workload-b", "project-b");
     let h = HOUR_MS;
@@ -985,10 +985,11 @@ fn drain_immediately_after_113_splits_clean_dirty_and_undated_cells_with_combine
         30,
     );
     drain_all(&mut conn);
-    rewrite_hour_as_112(&conn, 1);
-    rewrite_hour_as_112(&conn, 2);
+    rewrite_hour_as_113(&conn, 1);
+    rewrite_hour_as_113(&conn, 2);
 
-    // A late outside call makes hour 2 dirty after its 112 cells were written.
+    // A late standalone OpenCode call invalidates hour 2 after schema 113
+    // stored that hour's totals.
     origin_call(
         &mut conn,
         "h2-out-late",
@@ -1010,7 +1011,7 @@ fn drain_immediately_after_113_splits_clean_dirty_and_undated_cells_with_combine
         .unwrap();
     assert_eq!(dirty, 1);
 
-    apply_113(&conn);
+    apply_114(&conn);
     // Drain immediately after the migration, with no report read in between.
     drain_all(&mut conn);
 
