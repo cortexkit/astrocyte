@@ -504,4 +504,9 @@ CREATE TRIGGER thalamus_payer_call_identity_before_link BEFORE INSERT ON thalamu
 -- How many turns the model took in one response, if more than one. The recorded
 -- counts add them up, so the cache page can't compare the next step with them.
 ALTER TABLE step_detail ADD COLUMN message_entries INTEGER CHECK(message_entries>1);
+
+-- How many clean login-hours calls without an account and a sign-in took from the
+-- observation. Null means that nobody looked for such calls. No CHECK, because
+-- adding one reads every row.
+ALTER TABLE multiplier_observation ADD COLUMN outside_hours INTEGER;
 "#;

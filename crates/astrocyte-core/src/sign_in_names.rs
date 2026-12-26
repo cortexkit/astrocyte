@@ -25,7 +25,7 @@ pub fn catalog_provider(recorded: &str) -> &str {
     SIGN_INS
         .iter()
         .find(|(name, _)| *name == recorded)
-        .map_or(recorded, |(_, provider)| provider)
+        .map_or(recorded, |(_, provider)| *provider)
 }
 
 /// The catalog's provider and model for a call that names a sign-in. `None` when

@@ -1075,6 +1075,10 @@ pub struct Observation {
     pub unattributed_event_share: f64,
     pub zero_measurement_events: u64,
     pub missing_quantity_events: u64,
+    /// The login-hours that would be clean if no call of the pool's provider had
+    /// named nobody in them. `None` on rows recorded before that was checked.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outside_hours: Option<i64>,
     pub quota_provider: String,
     pub observation_day: String,
     pub snapshot_at_ms: i64,
@@ -1173,9 +1177,30 @@ fn decode_role(row: &Row<'_>) -> rusqlite::Result<MeasuredRole> {
     ))
 }
 
+macro_rules! names_somebody {
+    () => {
+        "(e.account_ref <> '' OR COALESCE(e.resolved_credential,e.auth_selection) <> '')"
+    };
+}
+
 // Skip calls with neither an account nor a paying credential before decoding measurements.
-const PLAN_CALL_PREDICATE: &str = "e.charge_basis IN ('subscription_included', 'unknown')
-    AND (e.account_ref <> '' OR COALESCE(e.resolved_credential,e.auth_selection) <> '')";
+const PLAN_CALL_PREDICATE: &str = concat!(
+    "e.charge_basis IN ('subscription_included', 'unknown') AND ",
+    names_somebody!()
+);
+
+// The same calls, and those of unknown payers that name neither.
+const PLAN_OR_NAMELESS_CALL_PREDICATE: &str = concat!(
+    "e.charge_basis IN ('subscription_included', 'unknown') AND (e.charge_basis='unknown' OR ",
+    names_somebody!(),
+    ")"
+);
+
+/// The same test as in the queries: a call that names neither an account nor a
+/// sign-in. An app outside CortexKit made it, and nobody can say who paid.
+fn names_nobody(account: Option<&str>, payer: Option<&str>) -> bool {
+    account.is_none_or(str::is_empty) && payer.is_none_or(str::is_empty)
+}
 
 #[cfg(test)]
 thread_local! {
@@ -1183,6 +1208,19 @@ thread_local! {
 }
 
 pub(crate) fn for_events_sql(predicate: &str) -> String {
+    scan_sql(predicate, "")
+}
+
+/// The scan of a plan's calls that also returns the calls that name nobody. Only
+/// their time, provider and model matter, so their measurements stay unread.
+fn plan_or_nameless_calls_sql() -> String {
+    scan_sql(
+        PLAN_OR_NAMELESS_CALL_PREDICATE,
+        concat!(" AND ", names_somebody!()),
+    )
+}
+
+fn scan_sql(predicate: &str, measured: &str) -> String {
     // Match the time index for the bounded scan, and keep each event's measurements together.
     format!(
         "SELECT e.event_key, e.producer, COALESCE(e.provider,''), e.model, m.role, m.unit, m.source,
@@ -1191,7 +1229,7 @@ pub(crate) fn for_events_sql(predicate: &str) -> String {
          FROM usage_event e
          LEFT JOIN broca_attempt_detail b ON b.event_key=e.event_key
          LEFT JOIN event_requested_mode r ON r.event_key=e.event_key
-         LEFT JOIN measurement m ON m.event_key=e.event_key
+         LEFT JOIN measurement m ON m.event_key=e.event_key{measured}
          WHERE {predicate} AND e.occurred_at_ms >= CAST(? AS INTEGER)
            AND e.occurred_at_ms < CAST(? AS INTEGER) ORDER BY e.occurred_at_ms, e.event_key"
     )
@@ -1202,9 +1240,18 @@ fn for_events(
     conn: &Connection,
     predicate: &str,
     values: &[SqlValue],
+    consume: impl FnMut(ScopedEvent, Option<String>) -> Result<(), MultiplierError>,
+) -> Result<(), MultiplierError> {
+    scan_events(conn, &for_events_sql(predicate), values, consume)
+}
+
+fn scan_events(
+    conn: &Connection,
+    sql: &str,
+    values: &[SqlValue],
     mut consume: impl FnMut(ScopedEvent, Option<String>) -> Result<(), MultiplierError>,
 ) -> Result<(), MultiplierError> {
-    let mut statement = conn.prepare(&for_events_sql(predicate))?;
+    let mut statement = conn.prepare(sql)?;
     let mut rows = statement.query(params_from_iter(values.iter()))?;
     let mut current: Option<(ScopedEvent, Option<String>)> = None;
     while let Some(row) = rows.next()? {
@@ -1643,10 +1690,11 @@ fn insert_row(
             fee_multiplier, supersedes, plan, routing_eligible, eligibility_reasons,
             clean_hours_share, saturated_share, gap_share, unpriced_share, unconfigured_accounts, source_backlog,
             unattributed_event_share, zero_measurement_events, missing_quantity_events,
-            pool_scope, pool_models, pool_models_at_ms, pool_member_models, catalog_provider, fee_api_nanos
+            pool_scope, pool_models, pool_models_at_ms, pool_member_models, catalog_provider, fee_api_nanos,
+            outside_hours
         ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,
                   ?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34,?35,?36,?37,?38,?39,?40,?41,?42,?43,?44,?45,?46,?47,?48,?49,
-                   ?50,?51,?52,?53,?54,?55)",
+                   ?50,?51,?52,?53,?54,?55,?56)",
         params![
             observation.quota_provider,
             observation.observation_day,
@@ -1703,6 +1751,7 @@ fn insert_row(
             observation.pool_member_models.as_ref().map(to_json).transpose()?,
             observation.catalog_provider,
             observation.fee_api_nanos,
+            observation.outside_hours,
         ],
     )?;
     Ok(tx.last_insert_rowid())
@@ -1811,6 +1860,12 @@ fn report_pool_key(row: &Value) -> Option<(&str, &str, &str)> {
     ))
 }
 
+/// 2026-12-29T00:00Z. A row that ended later and has no `outside_hours` was
+/// measured without looking for calls that name nobody, so its value can be far
+/// too low. The first public version came out on 26 December, and an eligible row
+/// needs three active days, so no customer has such a row from before.
+const NAMELESS_CALLS_CHECKED_FROM_MS: i64 = 1_798_502_400_000;
+
 fn attach_last_eligible(conn: &Connection, latest: &mut [Value]) -> Result<(), MultiplierError> {
     if latest.is_empty() {
         return Ok(());
@@ -1827,6 +1882,7 @@ fn attach_last_eligible(conn: &Connection, latest: &mut [Value]) -> Result<(), M
                 o.multiplier, o.fee_multiplier, o.pool_scope
          FROM multiplier_observation o
          WHERE o.quota_provider=?1 AND o.plan=?2 AND o.routing_eligible=1
+           AND (o.outside_hours IS NOT NULL OR o.interval_end_ms<=?3)
            AND {UNREPLACED} AND {UNRETIRED}
          ORDER BY o.observation_day DESC, o.observation_id DESC"
     ))?;
@@ -1836,7 +1892,8 @@ fn attach_last_eligible(conn: &Connection, latest: &mut [Value]) -> Result<(), M
         })?;
         let covers_plan = row["pool_scope"] == "all";
         let mut eligible = None;
-        let mut candidates = statement.query(params![provider, plan])?;
+        let mut candidates =
+            statement.query(params![provider, plan, NAMELESS_CALLS_CHECKED_FROM_MS])?;
         while let Some(candidate) = candidates.next()? {
             let key: String = candidate.get(0)?;
             let Some(candidate_pool) = crate::capacity::pool_identity(&key) else {
@@ -1933,7 +1990,7 @@ fn observation_rows(
         for (index, name) in names.iter().enumerate() {
             use rusqlite::types::ValueRef;
             let value = match row.get_ref(index)? {
-                ValueRef::Null if name == "fee_api_nanos" => continue,
+                ValueRef::Null if name == "fee_api_nanos" || name == "outside_hours" => continue,
                 ValueRef::Null => Value::Null,
                 ValueRef::Integer(value)
                     if name == "low_resolution" || name == "routing_eligible" =>
@@ -4638,7 +4695,7 @@ mod tests {
         .unwrap()];
         let planned = pools::plan_pools(&day.readings, &lists);
         let pool = planned.iter().find(|pool| pool.pool_id == "Focus").unwrap();
-        let models = day.models_for_subsets(&planned);
+        let models = day.models_for_subsets(&planned, &[]);
         assert_eq!(models, BTreeSet::from([("openai".into(), "m-low".into())]));
         let catalog = selection_catalog(0, |_| Ok(selection_reply(BTreeMap::new())));
         let (identities, _) = pools::resolve_pool_models(&catalog, &models, 100).unwrap();

@@ -1288,7 +1288,7 @@ fn calculate_multiplier_day(
     let (remote, missing) = batch.inputs(request.as_ref(), mode)?;
     let planned = pools::plan_pools(&capture.readings, &served.quota_pools);
     let models = capture.models_for_pools(&planned);
-    let mut subset_models = capture.models_for_subsets(&planned);
+    let mut subset_models = capture.models_for_subsets(&planned, remote);
     if planned.iter().any(|pool| {
         fleet_multiplier::measurable(pool)
             && matches!(pool.coverage(), Some(pools::PoolCoverage::Subset(_)))

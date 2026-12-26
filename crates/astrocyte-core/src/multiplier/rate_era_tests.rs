@@ -467,7 +467,7 @@ fn a_mode_name_belongs_to_the_subset_pool_of_its_base() {
             "rate.input.mode.fast": [priced_era(0, None, 5_000_000_000)],
         }),
     )]);
-    let models = day.models_for_subsets(&planned);
+    let models = day.models_for_subsets(&planned, &[]);
     assert_eq!(models.len(), 2);
     let (identities, _) = pools::resolve_pool_models(&catalog, &models, 100).unwrap();
     let selected = day.select_calls(pool, &identities).unwrap();

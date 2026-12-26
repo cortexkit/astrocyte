@@ -57,6 +57,29 @@ fn pace_counts_unknown_basis_only_on_a_plan_login() {
 }
 
 #[test]
+fn pace_is_the_same_with_and_without_calls_that_name_nobody() {
+    let mut conn = conn();
+    pace_fixture(&mut conn);
+    pace_call(&conn, "included", "opencode", "large", "input");
+    let request = pace_request(3 * HOUR_MS, None, None);
+    let before = multiplier_pace(&conn, &request).unwrap();
+    assert_eq!(before["hours"][0]["producers"]["opencode"]["events"], 1);
+    event(
+        &conn,
+        "terminal",
+        "opencode",
+        "openai",
+        "large",
+        "unknown",
+        100,
+        &[("input", "usage", 10)],
+    );
+    DECODED_ROLES.with(|count| count.set(0));
+    assert_eq!(multiplier_pace(&conn, &request).unwrap(), before);
+    assert_eq!(DECODED_ROLES.with(std::cell::Cell::get), 1);
+}
+
+#[test]
 fn pace_pool_choice_uses_frozen_coverage_in_either_insertion_order() {
     for reverse in [false, true] {
         let mut conn = conn();

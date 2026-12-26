@@ -2,7 +2,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use fusiform_protocol::HistorySegment;
 
-use crate::multiplier::fleet::{read_multiplier_hours, MultiplierHoursReply, SliceState};
+use crate::multiplier::fleet::{
+    read_multiplier_hours, MultiplierHoursReply, MultiplierSlice, SliceState, SliceUsage,
+};
+use crate::multiplier::pools::calls::map_remote_slices;
 use crate::rate_era::{self, FetchedModel};
 
 use super::*;
@@ -269,6 +272,65 @@ fn fleet_multiplier_dirty_vetoes_but_pending_computers_contribute_nothing() {
     );
     let short = reply(&dirty, &day, END - 1);
     assert!(short.is_pending(END));
+    assert_eq!(compute(&day, &rates, &served, &identity, &[short]), alone);
+}
+
+#[test]
+fn fleet_multiplier_nameless_call_on_another_computer_takes_the_hour() {
+    let local = fixture();
+    let remote = fixture();
+    counter(&local, ACCOUNT, "secondary", ALL, 1);
+    publish(&local, "other", &[(0, None, 2_000_000_000)]);
+    for (id, at) in [("first", START + 10), ("second", START + HOUR_MS + 10)] {
+        event(&local, id, "other", Some(ACCOUNT), at);
+    }
+    let day = capture_day(&local);
+    let served = prices(Vec::new());
+    let identity = PoolModelIdentities::default();
+    let rates = current_rates(&local, &["other"]);
+    let alone = compute(&day, &rates, &served, &identity, &[]);
+    assert_eq!(alone[0].api_nanos, 92_000_000);
+
+    // The other computer hasn't loaded a rate for this model.
+    for (id, account) in [("terminal-1", None), ("terminal-2", Some(""))] {
+        call(
+            &remote,
+            id,
+            (Some(CATALOG_PROVIDER), Some("unloaded")),
+            (account, None, None),
+            (START + 20, "unknown"),
+        );
+    }
+    let away = reply(&remote, &day, END);
+    assert_eq!(
+        away.slices,
+        [MultiplierSlice {
+            account: None,
+            payer: None,
+            provider: CATALOG_PROVIDER.into(),
+            model: Some("unloaded".into()),
+            start_ms: START,
+            end_ms: START + HOUR_MS,
+            alias_login: None,
+            state: SliceState::Dirty,
+            zero_measurement_events: 0,
+            missing_quantity_events: 0,
+            usage: SliceUsage::default(),
+            fee: SliceUsage::default(),
+        }]
+    );
+    assert!(!away.is_pending(END));
+    // An asker from before looks only for the login of a slice, and finds none.
+    assert!(map_remote_slices(&day.readings, std::slice::from_ref(&away)).is_empty());
+
+    let shared = compute(&day, &rates, &served, &identity, &[away]);
+    assert_eq!(shared[0].outside_hours, Some(1));
+    assert_eq!(shared[0].api_nanos, 46_000_000);
+    assert_eq!(json!(shared[0].delta_percent), json!(6.0));
+    assert_eq!(shared[0].fee_api_nanos, alone[0].fee_api_nanos);
+    assert_eq!(shared[0].unpriced_tokens, alone[0].unpriced_tokens);
+
+    let short = reply(&remote, &day, END - 1);
     assert_eq!(compute(&day, &rates, &served, &identity, &[short]), alone);
 }
 

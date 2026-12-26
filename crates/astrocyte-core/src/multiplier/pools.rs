@@ -7,6 +7,7 @@ use fusiform_protocol::QuotaPoolWire;
 use crate::{
     capacity::WindowModelScope,
     quota_series::{SeriesKind, SeriesLogin},
+    sign_in_names::catalog_provider,
     subscription::PlanLedger,
 };
 
@@ -321,6 +322,17 @@ pub struct PlannedPool<'a> {
 }
 
 impl<'a> PlannedPool<'a> {
+    /// The catalog's name for the provider whose quota this is. Readings that
+    /// state no provider leave it to the plan, whose key begins with it.
+    pub(super) fn provider(&self) -> &'a str {
+        let stated = self.catalog_provider.unwrap_or_else(|| {
+            self.plan
+                .split_once('/')
+                .map_or(self.plan, |(provider, _)| provider)
+        });
+        catalog_provider(stated)
+    }
+
     /// Only a measured window or a tie has known coverage and one duration.
     pub fn coverage(&self) -> Option<PoolCoverage<'a>> {
         if !matches!(self.diagnostic, None | Some(PoolDiagnostic::WindowTie)) {

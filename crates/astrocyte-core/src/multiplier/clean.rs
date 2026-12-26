@@ -263,12 +263,16 @@ struct Quality {
 
 /// Gate and value calls already narrowed to this plan, pool and the logins
 /// with priced counters. Other plans or pools cannot change its calibration.
+/// `nameless_hours` has the start of each hour in which a call of the pool's
+/// provider named nobody. The quota readings hold its use, but no login can be
+/// given its value, so the hour is clean for none of them.
 pub(super) fn measure_pool(
     row: &mut Observation,
     reading_runs: &[PoolReadingRun<'_>],
     prices: &BTreeMap<&PoolLogin, PlanPriceUsed>,
     calls: &[&PoolCall],
     remote: &[(&PoolLogin, &MultiplierSlice)],
+    nameless_hours: &BTreeSet<i64>,
     rates: &ResolvedRates,
 ) -> Result<(), MultiplierError> {
     let interval = (row.interval_start_ms, row.interval_end_ms);
@@ -354,6 +358,7 @@ pub(super) fn measure_pool(
         .step_by(usize::try_from(HOUR_MS).expect("hour fits usize"))
         .collect();
     let mut priced_count = 0;
+    let mut outside_hours = 0;
     for (&login, counter) in &mut counters {
         if prices[login].monthly_nanos.is_none() {
             continue;
@@ -363,7 +368,8 @@ pub(super) fn measure_pool(
         for &hour in &hours {
             let sample = counter.delta.hours.get(&hour);
             let bad = bad_hours.contains(&(login, hour));
-            quality.unpriced_hours += usize::from(bad);
+            let nameless = nameless_hours.contains(&hour);
+            quality.unpriced_hours += usize::from(bad || nameless);
             quality.gaps += usize::from(sample.is_none_or(|sample| sample.covered_ms != HOUR_MS));
             if let Some(sample) = sample {
                 quality.saturated += usize::from(sample.saturated);
@@ -373,6 +379,10 @@ pub(super) fn measure_pool(
                     && !sample.saturated
                     && !sample.reset_unknown
                 {
+                    if nameless {
+                        outside_hours += 1;
+                        continue;
+                    }
                     clean_hours.insert((login, hour));
                     quality.clean_count += 1;
                     counter.delta.delta_percent += sample.points;
@@ -484,6 +494,7 @@ pub(super) fn measure_pool(
     row.clean_hours_share = quality.clean_count as f64 / total;
     row.saturated_share = quality.saturated as f64 / total;
     row.gap_share = quality.gaps as f64 / total;
+    row.outside_hours = Some(outside_hours);
     row.unpriced_share = quality.unpriced_hours as f64 / total;
     let unresolved_price = !row.accounts_excluded.is_empty();
     for (bad, reason) in [

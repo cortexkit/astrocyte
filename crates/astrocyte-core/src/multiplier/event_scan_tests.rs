@@ -11,24 +11,29 @@ fn multiplier_event_scan_seeks_the_bounded_time_index() {
         1,
         &[("input", "fixture", 10)],
     );
-    let sql = for_events_sql(PLAN_CALL_PREDICATE);
-    let plan = conn
-        .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
-        .unwrap()
-        .query_map([0, HOUR_MS], |row| row.get::<_, String>(3))
-        .unwrap()
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .unwrap()
-        .join("\n");
-    assert!(
-        plan.lines().any(|line| line.starts_with("SEARCH e ")
-            && line.contains("usage_event_summary_time (occurred_at_ms>? AND occurred_at_ms<?)")),
-        "{plan}"
-    );
-    assert!(
-        !plan.lines().any(|line| line.starts_with("SCAN e")),
-        "{plan}"
-    );
+    for sql in [
+        for_events_sql(PLAN_CALL_PREDICATE),
+        plan_or_nameless_calls_sql(),
+    ] {
+        let plan = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .unwrap()
+            .query_map([0, HOUR_MS], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+            .join("\n");
+        assert!(
+            plan.lines().any(|line| line.starts_with("SEARCH e ")
+                && line
+                    .contains("usage_event_summary_time (occurred_at_ms>? AND occurred_at_ms<?)")),
+            "{plan}"
+        );
+        assert!(
+            !plan.lines().any(|line| line.starts_with("SCAN e")),
+            "{plan}"
+        );
+    }
 }
 
 #[test]

@@ -10,6 +10,8 @@ use super::*;
 
 #[path = "fleet_tests.rs"]
 mod fleet_tests;
+#[path = "nameless_tests.rs"]
+mod nameless_tests;
 #[path = "people_tests.rs"]
 mod people_tests;
 
@@ -272,9 +274,6 @@ fn credential_bad_hour_vetoes_only_its_attributed_counter() {
     let identities = PoolModelIdentities::default();
     let before = rows(&capture_day(&conn), &served, &identities);
     assert_eq!(before[0].api_nanos, 92_000_000);
-    event(&conn, "unattributed", "unpriced", None, START + 1);
-    assert_eq!(rows(&capture_day(&conn), &served, &identities), before);
-
     event(
         &conn,
         "c1-unpriced",
@@ -297,6 +296,20 @@ fn credential_bad_hour_vetoes_only_its_attributed_counter() {
     assert_eq!(row["clean_hours_share"], json!(3.0 / 48.0));
     assert_eq!(row["unpriced_share"], json!(1.0 / 48.0));
     assert_eq!(row["unpriced_tokens"][0]["tokens"], MATERIAL);
+
+    // A call that names nobody can be of either login, so both lose its hour.
+    call(
+        &conn,
+        "unattributed",
+        (Some(CATALOG_PROVIDER), Some("unpriced")),
+        (None, None, None),
+        (START + HOUR_MS + 1, "unknown"),
+    );
+    let shared = rows(&capture_day(&conn), &served, &identities);
+    assert_eq!(json!(shared[0].delta_percent), json!(12.0));
+    assert_eq!(json!(shared[0].clean_hours_share), json!(1.0 / 48.0));
+    assert_eq!(json!(shared[0].unpriced_share), json!(3.0 / 48.0));
+    assert_eq!(shared[0].outside_hours, Some(2));
 }
 
 #[test]

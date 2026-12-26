@@ -814,6 +814,10 @@ stored key is a named slot or a length-prefixed extra-window key; the report's
 | `pool_models_at_ms` | The subset lookup's `plan.prices` instant, including when the list is missing; null for other scopes. It is the observation's `interval_end_ms`. |
 | `pool_member_models` | JSON array of raw `provider/model` IDs of calls admitted to a subset via suffix removal or an alias. It can be set only when `pool_models` is set. |
 
+`outside_hours` (migration 110) is the number of login-hours that aren't clean only
+because of [calls that name nobody](subscription-multiplier.md#calls-that-name-nobody).
+Every new row has it, 0 included. Null means that nobody looked for such calls.
+
 An observation's unique row ID is `observation_id`; `supersedes` points to its
 predecessor. A chain's head is the row no other row supersedes. Migration 68
 keeps two lineages, with one original per key in each:
@@ -1596,3 +1600,8 @@ The new column `step_detail.message_entries` is empty for every call recorded
 before. A start that reads the user's own transcripts again adds the row for a
 response that needs one. A response recorded from a folder that thalamus-harness
 declares never gets it later, because the reader skips a recorded call there. Test: `migration_110_leaves_step_details_as_they_were`.
+
+The new column `multiplier_observation.outside_hours` is empty on every row recorded
+before, because nobody looked then for calls that name neither an account nor a
+sign-in. No row is changed or read. Test:
+`migration_110_leaves_multiplier_observations_without_outside_hours`.

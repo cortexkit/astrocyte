@@ -371,7 +371,8 @@ fn retire(tx: &Transaction<'_>, head: i64, snapshot_at_ms: i64) -> Result<i64, M
             fee_multiplier, supersedes, plan, routing_eligible, eligibility_reasons,
             clean_hours_share, saturated_share, gap_share, unpriced_share, unconfigured_accounts,
             source_backlog, unattributed_event_share, zero_measurement_events, missing_quantity_events,
-            pool_scope, pool_models, pool_models_at_ms, pool_member_models, catalog_provider
+            pool_scope, pool_models, pool_models_at_ms, pool_member_models, catalog_provider,
+            outside_hours
         ) SELECT quota_provider, observation_day, ?2, interval_start_ms, interval_end_ms,
             token_interval_start_ms, token_interval_end_ms, window_pool_key, window_minutes,
             0, 0, 0, 0, 0,
@@ -383,7 +384,8 @@ fn retire(tx: &Transaction<'_>, head: i64, snapshot_at_ms: i64) -> Result<i64, M
             NULL, observation_id, plan, 0, '["pool_retired"]',
             0, 0, 0, 0, '[]',
             '[]', 0, 0, 0,
-            pool_scope, pool_models, pool_models_at_ms, pool_member_models, catalog_provider
+            pool_scope, pool_models, pool_models_at_ms, pool_member_models, catalog_provider,
+            0
         FROM multiplier_observation WHERE observation_id=?1"#,
         params![head, snapshot_at_ms],
     )?;

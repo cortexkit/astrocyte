@@ -1096,6 +1096,42 @@ fn v2_a_limit_that_replaces_another_keeps_its_last_eligible_value() {
     assert!(latest[0]["last_eligible"].get("pool_id").is_none());
 }
 
+/// Rows that ended after the first customers could have one, and were measured
+/// without looking for calls that name nobody, must not live on.
+#[test]
+fn v2_last_eligible_skips_late_rows_without_outside_hours() {
+    const FROM: i64 = 1_798_502_400_000;
+    assert_eq!(utc_day(FROM).unwrap(), "2026-12-29");
+    for (days, outside_hours, kept) in [(0, None, true), (1, None, false), (1, Some(0), true)] {
+        let mut conn = conn();
+        let mut eligible = eligible_plan_observation(&conn);
+        eligible.pool_scope = Some(PoolScope::All);
+        eligible.outside_hours = outside_hours;
+        eligible.multiplier = Some(2.5);
+        let eligible = observation_days_later(&eligible, FROM / DAY - 1 + days);
+        assert_eq!(eligible.interval_end_ms, FROM + days * DAY);
+        let mut newest = observation_days_later(&eligible, 1);
+        newest.routing_eligible = false;
+        newest.eligibility_reasons = vec!["insufficient_clean_hours".into()];
+        newest.outside_hours = Some(3);
+        let tx = conn.transaction().unwrap();
+        record_one(&tx, &eligible);
+        record_one(&tx, &newest);
+        tx.commit().unwrap();
+
+        let report = latest_report(&conn);
+        let latest = &report["latest"][0];
+        assert_eq!(latest["observation_day"], newest.observation_day);
+        assert_eq!(latest["outside_hours"], 3);
+        let multiplier = latest.get("last_eligible").map(|row| &row["multiplier"]);
+        assert_eq!(
+            multiplier,
+            kept.then_some(&json!(2.5)),
+            "{days} {outside_hours:?}"
+        );
+    }
+}
+
 #[test]
 fn v2_latest_last_eligible_describes_eligible_latest_row() {
     let mut conn = conn();

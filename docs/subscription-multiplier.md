@@ -56,9 +56,9 @@ identify the payer. Calls marked `metered_api` never count.
 This rule does not change recorded spend. A call joins its paying credential
 (resolved credential first, then selected credential) or an account alias
 known from Vault history. No usable login or no plan means the call counts toward
-no pool. Both readers of plan calls, the daily multiplier for one provider and
-the pace estimate, skip calls without a usable login before decoding their
-measurements.
+no pool. A call that names neither an account nor a sign-in still
+[takes its hour](#calls-that-name-nobody) from the daily multiplier, which reads
+only its time, provider and model. The pace estimate skips it entirely.
 There are no producer, provider or model-prefix filters for plan attribution.
 The insula quota provider's name need not match the vault or catalog provider.
 
@@ -264,6 +264,38 @@ only the corresponding login-hour in this pool. Each such hour counts once
 in `unpriced_share`; the retained clean exposure can still yield an eligible
 estimate. No value is fabricated for the excluded usage.
 
+### Calls that name nobody
+
+An app that runs outside CortexKit, such as Claude Code in a terminal, can use the
+same subscription. Its session files don't say who paid, so its calls are recorded
+with an unknown payer and without an account or a sign-in. The quota readings hold
+their use, but nobody can say which login it was. Their value would be missing from
+the numerator while their points stay in the denominator, and the figure would read
+far too low. So an hour with such a call of the pool's provider is clean for none of
+the pool's logins. It counts in `unpriced_share`.
+
+- The pool's provider is the one its readings state, or the first part of the plan
+  key when they state none.
+- Pi, Oh My Pi, OpenCode and Goose give a subscription's sign-in a provider name of
+  its own, such as `openai-codex`. `sign_in_names.rs` translates these names, and
+  Antigravity's model names, to the catalog's. A name that it doesn't know takes no
+  hour.
+- A pool that covers some models loses the hour only if the call's model is one of
+  them, by the same rules as for other calls. The model isn't added to
+  `pool_member_models`.
+- A call that names an account or a sign-in without a plan, and a call marked
+  `metered_api`, take no hour.
+- The quota belongs to the account, so such a call on another computer takes the
+  hour too. That computer sends a slice without an account, a payer or figures.
+- There is no threshold. If too few clean hours are left, the row is ineligible with
+  `insufficient_clean_hours`: a missing figure is better than a wrong one.
+- `fee_multiplier` doesn't change, because it never claimed to know all use.
+
+`outside_hours` counts the login-hours that would have been clean without this rule.
+An eligible row without it was measured before the rule. `last_eligible` skips such a
+row if its interval ended after 2026-12-29T00:00Z. An older one can't be a customer's:
+the first public version came out on 26 December, and a row needs three active days.
+
 Each row measures one **(quota provider, plan, pool)**. Its numerator and
 denominator come from the same logins and clean hours. A call can contribute
 only if its login's readings for that pool enter the denominator. The report
@@ -448,7 +480,8 @@ ingestion is visible.
 
 Rows expose `zero_measurement_events` and `missing_quantity_events`. The
 historical `unattributed_event_share` field is zero on new rows because calls
-without a usable login and plan are not admitted. The report derives
+without a usable login and plan are not admitted; `outside_hours` says what calls
+without any login took from the row. The report derives
 `unknown_quantity_measurements` from the persisted missing-quantity diagnostics;
 several missing measurements in one event count separately there. Event and
 measurement counts include excluded hours and apply to the pool's attributed

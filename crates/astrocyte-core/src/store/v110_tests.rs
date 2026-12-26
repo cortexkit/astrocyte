@@ -216,6 +216,40 @@ fn migration_110_accepts_an_identity_after_the_link_until_its_event_is_recorded(
 }
 
 #[test]
+fn migration_110_leaves_multiplier_observations_without_outside_hours() {
+    let (_directory, store) = migration_store();
+    let (before, _) = migration_parts(110);
+    assert_eq!(store.migrate("astrocyte", before).unwrap().recorded, 109);
+    let old = store
+        .with_conn(|conn| {
+            for day in ["2026-12-26", "2026-12-30"] {
+                insert_multiplier_row(conn, "codex", day, Some(None))?;
+            }
+            Ok(table_rows(conn, "multiplier_observation"))
+        })
+        .unwrap();
+    assert_eq!(old.len(), 2);
+
+    store.migrate("astrocyte", &MIGRATIONS[..=before.len()]).unwrap();
+    store
+        .with_conn(|conn| {
+            let mut expected = old.clone();
+            for row in &mut expected {
+                row.push(rusqlite::types::Value::Null);
+            }
+            assert_eq!(table_rows(conn, "multiplier_observation"), expected);
+            let null: bool = conn.query_row(
+                "SELECT max(outside_hours) IS NULL FROM multiplier_observation",
+                [],
+                |row| row.get(0),
+            )?;
+            assert!(null, "nobody looked for outside calls in these rows");
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
 fn migration_110_leaves_step_details_as_they_were() {
     let (_directory, store) = migration_store();
     let (before, _) = migration_parts(110);

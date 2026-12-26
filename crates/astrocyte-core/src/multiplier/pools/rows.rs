@@ -9,7 +9,7 @@ use super::super::{
     clean, fleet::MultiplierHoursReply, fusiform_price, utc_day, MultiplierError, Observation,
     PlanPriceUsed, ResolvedRates, RoleTokens, ERROR_DEFLATING,
 };
-use super::calls::map_remote_slices;
+use super::calls::{map_remote_slices, nameless_hours};
 use super::{PlannedPool, PoolDayCapture, PoolDiagnostic, PoolModelIdentities, MERGED_WORKSPACE};
 
 const POOL_ERROR_INFLATING: &str = "Estimate, not a marginal tariff. Bounded boundary pairs are time-interpolated; unseen pre-reset burn and unrecorded traffic remain unknown.";
@@ -53,6 +53,7 @@ pub fn compute_fleet_pool_observations(
     let start = capture.readings.interval_start_ms;
     let end = capture.readings.interval_end_ms;
     let day = utc_day(end)?;
+    let nameless = capture.nameless_calls(remote);
     let remote = map_remote_slices(&capture.readings, remote);
     let mut rows = Vec::with_capacity(pools.len());
     for pool in pools {
@@ -119,6 +120,7 @@ pub fn compute_fleet_pool_observations(
                 &prices,
                 &selected.calls,
                 &selected_remote,
+                &nameless_hours(pool, &coverage, identities, &nameless),
                 rates,
             )?;
             if pool.diagnostic == Some(PoolDiagnostic::WindowTie) {
@@ -194,6 +196,7 @@ pub(in crate::multiplier) fn empty_row(
         unattributed_event_share: 0.0,
         zero_measurement_events: 0,
         missing_quantity_events: 0,
+        outside_hours: Some(0),
         quota_provider: pool.quota_provider.into(),
         observation_day: day.into(),
         snapshot_at_ms,

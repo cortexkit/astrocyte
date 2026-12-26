@@ -4,11 +4,13 @@ use rusqlite::{types::Value, Connection};
 
 use crate::catalog_client::CatalogClient;
 use crate::rate_era::catalog_identity;
+use crate::sign_in_names::{catalog_model, catalog_provider};
 use crate::valuation::EventTokens;
 
 use super::super::{
     fleet::{MultiplierHoursReply, MultiplierSlice},
-    for_events, resolve_rate_inputs, MultiplierError, ResolvedRates, PLAN_CALL_PREDICATE,
+    names_nobody, plan_or_nameless_calls_sql, resolve_rate_inputs, scan_events, MultiplierError,
+    ResolvedRates, HOUR_MS,
 };
 use super::{
     call_logins, call_logins_with_fallback, capture_pool_readings, PlannedPool, PoolCoverage,
@@ -19,6 +21,58 @@ use super::{
 pub struct PoolDayCapture {
     pub readings: PoolReadingCapture,
     calls: Vec<PoolCall>,
+    nameless: BTreeSet<NamelessCalls>,
+}
+
+/// One or more calls in one hour that name neither an account nor a sign-in.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct NamelessCalls {
+    hour_ms: i64,
+    /// The catalog's names, not the app's. An app's name that has no translation
+    /// yet only means that these calls spoil no hour.
+    provider: String,
+    model: Option<String>,
+}
+
+impl NamelessCalls {
+    fn new(at_ms: i64, provider: &str, model: Option<&str>) -> Self {
+        let (provider, model) = match model.and_then(|model| catalog_model(provider, model)) {
+            Some((provider, model)) => (provider, Some(model)),
+            None => (
+                catalog_provider(provider).to_owned(),
+                model.map(str::to_owned),
+            ),
+        };
+        Self {
+            hour_ms: at_ms.div_euclid(HOUR_MS) * HOUR_MS,
+            provider,
+            model,
+        }
+    }
+}
+
+/// The hours in which a nameless call may have used this pool's quota.
+pub(super) fn nameless_hours(
+    pool: &PlannedPool<'_>,
+    coverage: &PoolCoverage<'_>,
+    identities: &PoolModelIdentities,
+    nameless: &BTreeSet<NamelessCalls>,
+) -> BTreeSet<i64> {
+    let provider = pool.provider();
+    nameless
+        .iter()
+        .filter(|calls| {
+            // They aren't members of the pool, so the row doesn't name their models.
+            calls.provider == provider
+                && identities.covers_call(
+                    coverage,
+                    &calls.provider,
+                    calls.model.as_deref(),
+                    &mut BTreeSet::new(),
+                )
+        })
+        .map(|calls| calls.hour_ms)
+        .collect()
 }
 
 #[derive(Debug, PartialEq)]
@@ -208,18 +262,27 @@ fn capture_calls_in_snapshot(
     readings: PoolReadingCapture,
 ) -> Result<PoolDayCapture, MultiplierError> {
     let logins = stream_logins(&readings);
-    let mut calls = Vec::new();
     if logins.is_empty() {
-        return Ok(PoolDayCapture { readings, calls });
+        return Ok(PoolDayCapture::without_calls(readings));
     }
-    for_events(
+    let mut calls = Vec::new();
+    let mut nameless = BTreeSet::new();
+    scan_events(
         tx,
-        PLAN_CALL_PREDICATE,
+        &plan_or_nameless_calls_sql(),
         &[
             Value::Integer(readings.interval_start_ms),
             Value::Integer(readings.interval_end_ms),
         ],
         |event, paying_credential| {
+            if names_nobody(event.account_ref.as_deref(), paying_credential.as_deref()) {
+                nameless.insert(NamelessCalls::new(
+                    event.occurred_at_ms,
+                    &event.tokens.provider,
+                    event.tokens.model.as_deref(),
+                ));
+                return Ok(());
+            }
             let candidates = call_logins(
                 &readings.aliases,
                 event.account_ref.as_deref(),
@@ -240,7 +303,11 @@ fn capture_calls_in_snapshot(
             Ok(())
         },
     )?;
-    Ok(PoolDayCapture { readings, calls })
+    Ok(PoolDayCapture {
+        readings,
+        calls,
+        nameless,
+    })
 }
 
 fn stream_logins(readings: &PoolReadingCapture) -> BTreeSet<&PoolLogin> {
@@ -286,7 +353,25 @@ impl PoolDayCapture {
         Self {
             readings,
             calls: Vec::new(),
+            nameless: BTreeSet::new(),
         }
+    }
+
+    /// The nameless calls of this computer and of the others. A pending reply
+    /// contributes nothing, as with its other calls.
+    pub(super) fn nameless_calls(
+        &self,
+        replies: &[MultiplierHoursReply],
+    ) -> BTreeSet<NamelessCalls> {
+        let remote = replies
+            .iter()
+            .filter(|reply| !reply.is_pending(self.readings.interval_end_ms))
+            .flat_map(|reply| &reply.slices)
+            .filter(|slice| names_nobody(slice.account.as_deref(), slice.payer.as_deref()))
+            .map(|slice| {
+                NamelessCalls::new(slice.start_ms, &slice.provider, slice.model.as_deref())
+            });
+        self.nameless.iter().cloned().chain(remote).collect()
     }
 
     /// Models from calls whose plan and login have at least one pool where
@@ -295,13 +380,33 @@ impl PoolDayCapture {
         self.models_for(pools.iter().filter(|pool| pool.coverage().is_some()))
     }
 
-    /// Only subset pools need to resolve a model's catalog identity.
-    pub fn models_for_subsets(&self, pools: &[PlannedPool<'_>]) -> BTreeSet<(String, String)> {
-        self.models_for(
-            pools
-                .iter()
-                .filter(|pool| matches!(pool.coverage(), Some(PoolCoverage::Subset(_)))),
-        )
+    /// Only subset pools need to resolve a model's catalog identity. That includes
+    /// the models of nameless calls of these pools' providers, also on the other
+    /// computers that sent `replies`.
+    pub fn models_for_subsets(
+        &self,
+        pools: &[PlannedPool<'_>],
+        replies: &[MultiplierHoursReply],
+    ) -> BTreeSet<(String, String)> {
+        let subsets: Vec<&PlannedPool<'_>> = pools
+            .iter()
+            .filter(|pool| matches!(pool.coverage(), Some(PoolCoverage::Subset(_))))
+            .collect();
+        let mut models = self.models_for(subsets.iter().copied());
+        let providers: BTreeSet<&str> = subsets.iter().map(|pool| pool.provider()).collect();
+        if !providers.is_empty() {
+            models.extend(
+                self.nameless_calls(replies)
+                    .into_iter()
+                    .filter(|calls| providers.contains(calls.provider.as_str()))
+                    .filter_map(|calls| {
+                        let (provider, model) =
+                            catalog_identity(Some(&calls.provider), calls.model.as_deref())?;
+                        Some((provider.to_owned(), model.to_owned()))
+                    }),
+            );
+        }
+        models
     }
 
     fn models_for<'a>(

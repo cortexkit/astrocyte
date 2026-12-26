@@ -870,7 +870,9 @@ dropping a successful computer.
   When a provider replaces a plan's limit, the new pool has no eligible head for
   some days. If its `pool_scope` is `all`, `last_eligible` then holds the newest
   eligible `all` head of a pool of the same plan that is no longer in `latest`,
-  and an additional `pool_id` names that pool.
+  and an additional `pool_id` names that pool. A row without `outside_hours` whose
+  interval ended after 2026-12-29T00:00Z is never taken, because it can read far too
+  low.
   `series` shows unsuperseded, unretired rows with `interval_end_ms` in
   `[from_ms, to_ms)`. Historical rows appear there only for keys without pool
   observations since migration 68. Refusal: `invalid_range` (`from_ms`
@@ -920,6 +922,13 @@ dropping a successful computer.
   hours only. It has no per-model split, and it's omitted on rows recorded
   before it was stored, which never means zero. The bus copy of each row
   carries it too.
+  `outside_hours` is the number of login-hours that aren't clean only because a
+  call of the pool's provider named neither an account nor a sign-in, for example
+  one from Claude Code in a terminal. It says why a plan that is also used outside
+  CortexKit has too few clean hours. These hours count in `unpriced_share` too. A
+  row recorded before this was checked omits it, which doesn't mean zero. The bus
+  copy carries it too. See
+  [calls that name nobody](subscription-multiplier.md#calls-that-name-nobody).
   `api_nanos_by_model[].rates` may include an optional `conditional` map for
   complete token condition sets, including lifetime-only rows and combined
   lifetime, mode and context-tier rows. Its keys are rate keys with selectors
@@ -2035,7 +2044,12 @@ price. Local reports use only their own usage over their actual range.
 
 `now_ms` is the asker's valuation clock; live run status still uses the callee's
 monotonic clock. For multiplier slices the callee resolves its own dated rates
-at `snapshot_at_ms`; rates are not sent in the request. A `multiplier_hours`
+at `snapshot_at_ms`; rates are not sent in the request. Calls of an unknown
+payer that name neither an account nor a sign-in get one slice per hour or cut,
+provider and model, with null `account` and `payer`, the state `dirty` and empty
+figures. It is never `pending`. The asker takes the hour from every login of that
+provider; an older version finds no login for the slice and ignores it. The provider
+and the model are as recorded, and the asker translates them. A `multiplier_hours`
 interval longer than 25 hours is `malformed` with the message "multiplier hours
 cover at most one day". Exact list-value, fee-weight and multiplier numerators
 travel as decimal strings. The callee does not discover or contact other

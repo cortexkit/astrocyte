@@ -219,6 +219,7 @@ fn record_days(state: &SharedState, plan: &Plan, ends: &[i64], legacy: bool) {
                 rows[0].pool_scope = None;
                 rows[0].catalog_provider = None;
                 rows[0].fee_api_nanos = None;
+                rows[0].outside_hours = None;
                 insert_observation_in_tx(&tx, &rows[0]).unwrap();
             } else {
                 let day = utc_day(end).unwrap();
@@ -309,6 +310,7 @@ async fn multiplier_report_vectors_pin_real_dispatch_and_checksums() {
     assert!(legacy_row["pool_scope"].is_null());
     assert!(legacy_row["catalog_provider"].is_null());
     assert!(legacy_row.get("fee_api_nanos").is_none());
+    assert!(legacy_row.get("outside_hours").is_none());
 
     bus_publications::publish_multiplier(&state);
     let bus = bus_publications::tests::TestBus::start(&state).await;

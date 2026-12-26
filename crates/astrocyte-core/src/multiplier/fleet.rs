@@ -4,6 +4,9 @@
 //! The reply's caught-up time is an exclusive call horizon. Slices name raw
 //! account, payer and model fields, not pool membership. Each has exact usage
 //! and fee figures split by producer to preserve the served model lines.
+//! Calls that name neither an account nor a payer get a dirty slice with neither
+//! and without figures: they spoil the hour for every login of their provider. An
+//! asker from before finds no login for such a slice and ignores it.
 //! The request is closed. The reply isn't: it can come from a computer with a
 //! newer Spending Tracker, and members that it adds are ignored.
 
@@ -115,10 +118,12 @@ impl MultiplierHoursReply {
         Ok(())
     }
 
-    /// Raw call models, including those absent from the asker's local calls.
+    /// Raw models of the calls that name somebody, including those absent from
+    /// the asker's local calls.
     pub fn models(&self) -> impl Iterator<Item = (String, String)> + '_ {
         self.slices
             .iter()
+            .filter(|slice| !names_nobody(slice.account.as_deref(), slice.payer.as_deref()))
             .filter_map(|slice| catalog_identity(Some(&slice.provider), slice.model.as_deref()))
             .map(|(provider, model)| (provider.to_owned(), model.to_owned()))
     }
@@ -231,9 +236,9 @@ pub fn read_multiplier_hours(
     let cuts = request.ordered_cuts();
     let mut rates = BTreeMap::new();
     let mut slices = BTreeMap::<SliceKey, SliceCapture>::new();
-    for_events(
+    scan_events(
         tx,
-        PLAN_CALL_PREDICATE,
+        &plan_or_nameless_calls_sql(),
         &[
             SqlValue::Integer(request.interval_start_ms),
             SqlValue::Integer(request.interval_end_ms),
@@ -242,15 +247,22 @@ pub fn read_multiplier_hours(
             let tokens = &event.tokens;
             let at = event.occurred_at_ms;
             let (start, end) = request.slice_at(&cuts, at);
+            let nameless = names_nobody(event.account_ref.as_deref(), payer.as_deref());
             let key = (
-                event.account_ref,
-                payer,
+                event.account_ref.filter(|_| !nameless),
+                payer.filter(|_| !nameless),
                 tokens.provider.clone(),
                 tokens.model.clone(),
                 start,
                 end,
             );
             let slice = slices.entry(key).or_default();
+            if nameless {
+                // The asker needs to know only that such a call happened. Its
+                // price doesn't matter, so the reply never waits for a rate.
+                slice.state = SliceState::Dirty;
+                return Ok(());
+            }
             let (resolution, pending) = if let Some((provider, model)) =
                 catalog_identity(Some(&tokens.provider), tokens.model.as_deref())
             {
