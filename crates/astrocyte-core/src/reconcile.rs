@@ -153,14 +153,13 @@ pub fn run_reconciliation(
                  (SELECT event_id FROM usage_event WHERE event_key=attempt.event_key),
                 attempt.vendor_amount_nanos,attempt.ledger_amount_nanos,event.currency
          FROM statement_line AS line
-         LEFT JOIN match_attempt AS attempt ON attempt.attempt_id = (
-             SELECT latest.attempt_id
+         LEFT JOIN match_attempt AS attempt ON attempt.rowid = (
+             -- The append-only table's rowid gives the order the attempts were
+             -- written in. Their times don't: two imports can share one
+             -- millisecond, and the clock can move back between them.
+             SELECT max(latest.rowid)
              FROM match_attempt AS latest
              WHERE latest.statement_line_id=line.statement_line_id
-             -- Two imports can share one millisecond. The append-only table's
-             -- rowid breaks that tie in the order the attempts were recorded.
-             ORDER BY latest.attempted_at_ms DESC, latest.rowid DESC
-             LIMIT 1
          )
          LEFT JOIN usage_event AS event ON event.event_key=attempt.event_key
          WHERE line.statement_id=?1

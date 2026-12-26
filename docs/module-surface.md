@@ -855,8 +855,10 @@ dropping a successful computer.
   There is no `charge_id` field. `supersedes` is the predecessor's pricing generation (null
   for an original), not an integer storage key. Event IDs are unchanged and no
   local keys are served. Refusals: `malformed` (empty `event_id`), `not_found`.
-- `spend.reconcile`: `statement`, `lines`, `summary`. Refusals: `malformed`,
-  `statement_not_found`; a store failure is `store_error`.
+- `spend.reconcile`: `statement`, `lines`, `summary`. Each line shows the last
+  match attempt that was written for it, also when the computer's clock was set
+  back between two imports; `attempted_at_ms` is the time that attempt recorded.
+  Refusals: `malformed`, `statement_not_found`; a store failure is `store_error`.
 - `spend.multiplier.report` is served to local apps and to paired phones and
   desktop apps through Callosum. Migration 68 introduced per-pool observations.
   For each quota provider, `latest` shows the

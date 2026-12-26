@@ -1352,20 +1352,17 @@ mod tests {
         assert_eq!(outcomes, ["unpriced_target", "settled"]);
     }
 
-    #[test]
-    fn reconciliation_reports_the_last_committed_attempt_at_equal_times() {
+    /// Import a line whose target has no price yet, price the target and import
+    /// the line again. The report must show the second attempt.
+    fn assert_the_second_attempt_is_reported(first_at_ms: i64, second_at_ms: i64) {
         let mut conn = conn();
         seed_event(&conn, "event-1", "producer-a", "corr", None, 0);
-        // Reconciliation attempt ids are hashes of the line, time and attempt
-        // ordinal. At this time ordinal 0's id sorts after ordinal 1's, so
-        // ordering by id alone would return the earlier attempt.
-        let attempted_at_ms = 302;
         let first = import_statement(
             &mut conn,
             &request(),
             &standard_line("corr"),
             None,
-            attempted_at_ms,
+            first_at_ms,
         )
         .unwrap();
         assert_eq!(first.matching.unpriced_target_lines, 1);
@@ -1375,7 +1372,7 @@ mod tests {
             &request(),
             &standard_line("corr"),
             None,
-            attempted_at_ms,
+            second_at_ms,
         )
         .unwrap();
         assert_eq!(second.matching.settled_lines, 1);
@@ -1387,8 +1384,22 @@ mod tests {
         )
         .unwrap();
         assert_eq!(report.lines[0].match_outcome, Some(MatchOutcome::Settled));
+        assert_eq!(report.lines[0].attempted_at_ms, Some(second_at_ms));
         assert_eq!(report.lines[0].difference_nanos, Some(1_000_000_000));
         assert_eq!(report.summary.settled.lines, 1);
+    }
+
+    #[test]
+    fn reconciliation_reports_the_last_committed_attempt_at_equal_times() {
+        // Reconciliation attempt ids are hashes of the line, time and attempt
+        // ordinal. At this time ordinal 0's id sorts after ordinal 1's, so
+        // ordering by id alone would return the earlier attempt.
+        assert_the_second_attempt_is_reported(302, 302);
+    }
+
+    #[test]
+    fn reconciliation_reports_the_last_written_attempt_after_the_clock_moved_back() {
+        assert_the_second_attempt_is_reported(302, 301);
     }
 
     #[test]
