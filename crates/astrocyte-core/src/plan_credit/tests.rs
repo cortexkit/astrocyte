@@ -1679,6 +1679,19 @@ mod ledger {
                              "segment_fact_id": BILLED_SEGMENT,
                              "plan_credit": {"provider_paid_credits": true}}));
         assert_segment_rejections(&conn, &segment_id, &expected);
+
+        // The provider still says included, but this time routing chose paid credit.
+        // Preserve the difference even though the amount payable is unchanged.
+        attempt.calls[0].event.plan_credit = PlanCredit::new(true, Some(false));
+        attempt.calls[1].event.plan_credit = included_mark;
+        assert_eq!(
+            deliver_attempt(&mut conn, &attempt, 1_000_600),
+            RecordDisposition::ExactRedelivery
+        );
+        expected.push(json!({"fact_id": attempt.fact_id, "share_index": 0,
+                             "segment_fact_id": BILLED_SEGMENT,
+                             "plan_credit": {"paid_credits": true, "provider_paid_credits": false}}));
+        assert_segment_rejections(&conn, &segment_id, &expected);
         assert_eq!(rows_of(&conn, "broca_empty_attempt"), claim);
         assert!(rows_of(&conn, "broca_empty_attempt_conflict").is_empty());
         assert_snapshot_unchanged(&conn, &ledger_before);
