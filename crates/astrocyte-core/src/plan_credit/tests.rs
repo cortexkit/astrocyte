@@ -1580,6 +1580,162 @@ mod ledger {
         );
     }
 
+    const BILLED_SEGMENT: &str = "billed-credit-segment";
+
+    fn record_billed_segment(conn: &Connection, credit: Option<PlanCredit>) -> String {
+        let mut segment = event(
+            BILLED_SEGMENT,
+            "openai",
+            "chatgpt:openai:work",
+            "subscription_included",
+        );
+        segment.plan_credit = credit;
+        let outcome = record(conn, &segment, 1_000_000, DeliveryPath::Read, None);
+        assert_eq!(outcome.disposition, RecordDisposition::Recorded);
+        outcome.event_id
+    }
+
+    fn deliver_attempt(conn: &mut Connection, attempt: &Attempt, at: i64) -> RecordDisposition {
+        let tx = conn.transaction().unwrap();
+        let outcome = broca::record_attempt_in_tx(&tx, attempt, at).unwrap();
+        tx.commit().unwrap();
+        outcome.disposition
+    }
+
+    fn assert_segment_rejections(
+        conn: &Connection,
+        segment_id: &str,
+        expected: &[serde_json::Value],
+    ) {
+        assert_eq!(reject_delivery_payloads(conn), expected);
+        let count = count_where(
+            conn,
+            "SELECT count(*) FROM rejected_delivery r JOIN usage_event e
+               ON e.event_key=r.stored_event_key WHERE e.event_id=?1",
+            segment_id,
+        );
+        assert_eq!(count, i64::try_from(expected.len()).unwrap());
+    }
+
+    #[test]
+    fn plan_credit_broca_skipped_shares_full_attempt_keeps_claim_and_deduplicates() {
+        let mut conn = crate::test_support::conn();
+        let included_mark = PlanCredit::new(false, Some(false));
+        let segment_id = record_billed_segment(&conn, included_mark);
+        let mut ledger_before = snapshot_tables(&conn);
+        ledger_before.retain(|(table, _)| table != "rejected_delivery");
+
+        let routing_mark = PlanCredit::new(true, None);
+        let mut first = attempt_call("skipped-0", "openai", "chatgpt:openai:work", routing_mark);
+        let mut second = attempt_call("skipped-1", "openai", "apikey:openai:work", routing_mark);
+        first.segment_fact_id = Some(BILLED_SEGMENT.into());
+        second.segment_fact_id = Some(BILLED_SEGMENT.into());
+        let mut attempt = multi_share_attempt(vec![first, second]);
+
+        assert_eq!(
+            deliver_attempt(&mut conn, &attempt, 1_000_100),
+            RecordDisposition::Recorded
+        );
+        let claim = rows_of(&conn, "broca_empty_attempt");
+        assert_eq!(claim.len(), 1);
+        assert!(broca::fact_is_recorded(&conn, &attempt.fact_id).unwrap());
+        assert!(rows_of(&conn, "broca_attempt_detail").is_empty());
+        let expected = [
+            json!({"fact_id": attempt.fact_id, "share_index": 0, "segment_fact_id": BILLED_SEGMENT,
+                   "plan_credit": {"paid_credits": true}}),
+            json!({"fact_id": attempt.fact_id, "share_index": 1, "segment_fact_id": BILLED_SEGMENT}),
+        ];
+        assert_segment_rejections(&conn, &segment_id, &expected);
+
+        assert_eq!(
+            deliver_attempt(&mut conn, &attempt, 1_000_200),
+            RecordDisposition::ExactRedelivery
+        );
+        attempt.calls[0].event.model = Some("different-model".into());
+        attempt.calls[0].event.measurements[0].quantity_units = Some(999);
+        attempt.calls[1].mode = Some("different-mode".into());
+        assert_eq!(
+            deliver_attempt(&mut conn, &attempt, 1_000_300),
+            RecordDisposition::ExactRedelivery
+        );
+        assert_segment_rejections(&conn, &segment_id, &expected);
+
+        attempt.calls[0].event.plan_credit = included_mark;
+        attempt.calls[1].event.auth_selection = Some("chatgpt:openai:work".into());
+        attempt.calls[1].event.plan_credit = included_mark;
+        assert_eq!(
+            deliver_attempt(&mut conn, &attempt, 1_000_400),
+            RecordDisposition::ExactRedelivery
+        );
+        assert_segment_rejections(&conn, &segment_id, &expected);
+
+        attempt.calls[1].event.plan_credit = PlanCredit::new(false, Some(true));
+        assert_eq!(
+            deliver_attempt(&mut conn, &attempt, 1_000_500),
+            RecordDisposition::ExactRedelivery
+        );
+        let mut expected = expected.to_vec();
+        expected.push(json!({"fact_id": attempt.fact_id, "share_index": 1,
+                             "segment_fact_id": BILLED_SEGMENT,
+                             "plan_credit": {"provider_paid_credits": true}}));
+        assert_segment_rejections(&conn, &segment_id, &expected);
+        assert_eq!(rows_of(&conn, "broca_empty_attempt"), claim);
+        assert!(rows_of(&conn, "broca_empty_attempt_conflict").is_empty());
+        assert_snapshot_unchanged(&conn, &ledger_before);
+    }
+
+    #[test]
+    fn plan_credit_broca_skipped_shares_partial_attempt_checks_already_recorded_attempts() {
+        let mut conn = crate::test_support::conn();
+        let segment_id = record_billed_segment(&conn, None);
+        let mut skipped = attempt_call(
+            "skipped-0",
+            "openai",
+            "chatgpt:openai:work",
+            PlanCredit::new(true, Some(false)),
+        );
+        skipped.segment_fact_id = Some(BILLED_SEGMENT.into());
+        let sibling_mark = PlanCredit::new(false, Some(true));
+        let sibling = attempt_call("sibling", "anthropic", "oauth:anthropic:work", sibling_mark);
+        let mut attempt = multi_share_attempt(vec![skipped, sibling]);
+
+        let tx = conn.transaction().unwrap();
+        let outcome = broca::record_attempt_in_tx(&tx, &attempt, 1_000_100).unwrap();
+        assert_eq!(outcome.disposition, RecordDisposition::Recorded);
+        assert_eq!(outcome.skipped_shares, [(0, BILLED_SEGMENT)]);
+        tx.commit().unwrap();
+        assert_eq!(rows_of(&conn, "usage_event").len(), 2);
+        assert_eq!(evidence_of(&conn, &segment_id), None);
+        assert_eq!(evidence_of(&conn, &key_id(&conn, "sibling")), sibling_mark);
+        assert!(rows_of(&conn, "broca_empty_attempt").is_empty());
+        let details = rows_of(&conn, "broca_attempt_detail");
+        assert_eq!(details.len(), 1);
+        let mut ledger_before = snapshot_tables(&conn);
+        ledger_before.retain(|(table, _)| table != "rejected_delivery");
+
+        let first = json!({"fact_id": attempt.fact_id, "share_index": 0,
+                           "segment_fact_id": BILLED_SEGMENT,
+                           "plan_credit": {"paid_credits": true, "provider_paid_credits": false}});
+        assert_segment_rejections(&conn, &segment_id, std::slice::from_ref(&first));
+
+        attempt.calls[0].event.plan_credit = PlanCredit::new(true, Some(true));
+        attempt.calls[0].event.model = Some("different-model".into());
+        let tx = conn.transaction().unwrap();
+        assert!(broca::restates_recorded_attempt(&tx, &attempt).unwrap());
+        assert_segment_rejections(&tx, &segment_id, std::slice::from_ref(&first));
+        tx.commit().unwrap();
+        assert_eq!(
+            deliver_attempt(&mut conn, &attempt, 1_000_200),
+            RecordDisposition::ExactRedelivery
+        );
+        let second = json!({"fact_id": attempt.fact_id, "share_index": 0,
+                            "segment_fact_id": BILLED_SEGMENT,
+                            "plan_credit": {"paid_credits": true, "provider_paid_credits": true}});
+        assert_segment_rejections(&conn, &segment_id, &[first, second]);
+        assert_eq!(rows_of(&conn, "broca_attempt_detail"), details);
+        assert_snapshot_unchanged(&conn, &ledger_before);
+    }
+
     #[test]
     fn plan_credit_exact_repeat_after_plan_change_and_restart_keeps_everything() {
         use std::path::{Path, PathBuf};

@@ -40,6 +40,21 @@ impl PlanCredit {
     pub fn is_paid(&self) -> bool {
         self.provider_paid_credits.unwrap_or(self.paid_credits)
     }
+
+    /// The observed flags for quarantine payloads, with absent flags omitted.
+    pub(crate) fn flags_payload(&self) -> serde_json::Value {
+        let mut flags = serde_json::Map::new();
+        if self.paid_credits {
+            flags.insert("paid_credits".into(), serde_json::json!(true));
+        }
+        if let Some(provider_paid) = self.provider_paid_credits {
+            flags.insert(
+                "provider_paid_credits".into(),
+                serde_json::json!(provider_paid),
+            );
+        }
+        serde_json::Value::Object(flags)
+    }
 }
 
 /// Returns `evidence` only for a call whose normalized billed-share `provider`

@@ -1202,16 +1202,7 @@ pub(crate) fn incoming_payload_value(
     // spelling: `paid_credits` appears only as true, `provider_paid_credits` as
     // true or false, and absent flags are omitted rather than written as null.
     if let Some(credit) = plan_credit::evidence_for_event(request, request.plan_credit) {
-        let mut flags = serde_json::Map::new();
-        if credit.paid_credits {
-            flags.insert("paid_credits".into(), json!(true));
-        }
-        if let Some(provider_paid) = credit.provider_paid_credits {
-            flags.insert("provider_paid_credits".into(), json!(provider_paid));
-        }
-        if let Some(object) = payload.as_object_mut() {
-            object.insert("plan_credit".into(), serde_json::Value::Object(flags));
-        }
+        payload["plan_credit"] = credit.flags_payload();
     }
     if let (Some(media), Some(object)) = (media, payload.as_object_mut()) {
         object.insert("media_facts".into(), json!(media.facts));
