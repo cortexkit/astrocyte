@@ -4842,10 +4842,10 @@ mod tests {
         let _ = served(serving, "serving did not end at EOF").await;
     }
 
-    /// While `opencode-thalamus` is excluded in `harness_ingest`, or all
-    /// ingestion is off, THALAMUS itself is refused `not_a_read_source`
-    /// although a watermark is stored, so it erases nothing on a progress
-    /// value astrocyte is no longer moving. Back on, the value is served.
+    /// While `opencode-thalamus` is excluded in `harness_ingest`, THALAMUS itself
+    /// is refused `not_a_read_source` although a watermark is stored, so it erases
+    /// nothing on a progress value astrocyte is no longer moving. Back on, the value
+    /// is served. The switch for the apps' own histories doesn't stop this source.
     #[tokio::test(flavor = "multi_thread")]
     async fn watermark_get_refuses_thalamus_while_its_source_is_excluded() {
         let state = Arc::new(test_state());
@@ -4867,16 +4867,16 @@ mod tests {
         state.publish_desired(ingest(true, &["opencode-thalamus"]), 2);
         let excluded = ask_watermark(&mut stream, 5, 10, json!({})).await;
         assert_eq!(refusal_code_of(&excluded), NOT_A_READ_SOURCE);
-        state.publish_desired(ingest(false, &[]), 3);
-        let all_off = ask_watermark(&mut stream, 5, 11, json!({})).await;
-        assert_eq!(refusal_code_of(&all_off), NOT_A_READ_SOURCE);
-        // Excluding a different source leaves THALAMUS's answer alone.
-        state.publish_desired(ingest(true, &["opencode"]), 4);
-        let other_excluded = ask_watermark(&mut stream, 5, 12, json!({})).await;
-        assert_eq!(
-            answer_of(&other_excluded),
-            json!({"watermark_ms": 1_700_000_000_000_u64})
-        );
+        // The apps' histories and other sources leave THALAMUS's answer alone.
+        for (generation, others_off) in [(3, ingest(false, &[])), (4, ingest(true, &["opencode"]))]
+        {
+            state.publish_desired(others_off, generation);
+            let served = ask_watermark(&mut stream, 5, 8 + generation, json!({})).await;
+            assert_eq!(
+                answer_of(&served),
+                json!({"watermark_ms": 1_700_000_000_000_u64})
+            );
+        }
         drop(stream);
         let _ = served(serving, "serving did not end at EOF").await;
     }
