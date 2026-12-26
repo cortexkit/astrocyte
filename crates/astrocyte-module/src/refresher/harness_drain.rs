@@ -162,7 +162,7 @@ pub(crate) fn step_details(
 #[path = "read_batches.rs"]
 pub(crate) mod read_batches;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
@@ -173,6 +173,7 @@ use rusqlite::params;
 
 use super::forked_copies::{log_skipped, CopyRule};
 use super::SourceDrainError;
+use crate::harness_paths::{real_path, session_folders, OtherFolders, SessionFolders, Unlisted};
 use crate::state::SharedState;
 use read_batches::{read_in_batches, with_cache, BatchReader, FilePart, ReadPass, StagedFiles};
 
@@ -595,20 +596,95 @@ fn matching_files<T: Ord>(
     Ok(files)
 }
 
-/// `files_below` over several folders, none of which lies in another. An error
-/// names the folder it is about.
-pub(crate) fn files_in(
-    folders: &[PathBuf],
+/// Session files, sorted, and the folders whose files aren't known.
+pub(crate) struct SessionFiles {
+    pub(crate) files: Vec<PathBuf>,
+    pub(crate) unlisted: Vec<Unlisted>,
+}
+
+/// `files_below` over all of a harness's session folders. Each folder is listed
+/// once, also if it lies in another one or a link leads to it. Only an error in the
+/// usual folder ends the listing. In the others, what can be listed is returned
+/// beside the folders that can't be.
+pub(crate) fn session_files(
+    folders: SessionFolders,
     keep: &dyn Fn(&Path) -> bool,
-) -> std::io::Result<Vec<PathBuf>> {
-    let mut files = Vec::new();
-    for folder in folders {
-        files.extend(files_below(folder, keep).map_err(|error| {
-            std::io::Error::new(error.kind(), format!("{}: {error}", folder.display()))
-        })?);
+) -> std::io::Result<SessionFiles> {
+    let SessionFolders {
+        usual,
+        others,
+        unlisted,
+    } = folders;
+    let mut walk = SessionWalk {
+        keep,
+        seen: HashSet::new(),
+        found: SessionFiles {
+            files: Vec::new(),
+            unlisted,
+        },
+    };
+    if let Some(usual) = usual {
+        walk.list(&usual, real_path(&usual), true)?;
     }
-    files.sort();
-    Ok(files)
+    for folder in others {
+        walk.list(&folder, real_path(&folder), false)?;
+    }
+    walk.found.files.sort();
+    Ok(walk.found)
+}
+
+struct SessionWalk<'a> {
+    keep: &'a dyn Fn(&Path) -> bool,
+    /// Real paths of the folders listed so far.
+    seen: HashSet<PathBuf>,
+    found: SessionFiles,
+}
+
+impl SessionWalk<'_> {
+    /// `real` is the folder's real path. Links inside it are not followed, so the
+    /// real paths below it follow from the names.
+    fn list(&mut self, folder: &Path, real: PathBuf, usual: bool) -> std::io::Result<()> {
+        if !self.seen.insert(real.clone()) {
+            return Ok(());
+        }
+        let entries = match astrocyte_readers::read_io::read_dir(folder) {
+            Ok(entries) => entries,
+            Err(error) => return self.failed(folder, error, usual),
+        };
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => return self.failed(folder, error, usual),
+            };
+            let path = entry.path();
+            match entry.file_type() {
+                Ok(kind) if kind.is_dir() => {
+                    self.list(&path, real.join(entry.file_name()), usual)?;
+                }
+                Ok(kind) => {
+                    if kind.is_file() && (self.keep)(&path) {
+                        self.found.files.push(path);
+                    }
+                }
+                Err(error) => self.failed(folder, error, usual)?,
+            }
+        }
+        Ok(())
+    }
+
+    fn failed(&mut self, folder: &Path, error: std::io::Error, usual: bool) -> std::io::Result<()> {
+        if usual {
+            return Err(error);
+        }
+        let unlisted = &mut self.found.unlisted;
+        // What was deleted since its folder was listed is no error.
+        if error.kind() != std::io::ErrorKind::NotFound
+            && !unlisted.iter().any(|gap| gap.folder == folder)
+        {
+            unlisted.push(Unlisted::new(folder, &error));
+        }
+        Ok(())
+    }
 }
 
 pub(crate) fn jsonl_files(root: &Path) -> std::io::Result<Vec<PathBuf>> {
@@ -1047,11 +1123,50 @@ fn mark_pending_unknown_in_tx(tx: &rusqlite::Transaction<'_>, key: &str) -> Resu
 /// The health reason for files a drain could not read: the first one in full,
 /// then a count, so many bad files cannot make the reason unbounded.
 pub(crate) fn read_error_reason(read_errors: &[String]) -> Option<String> {
-    let first = read_errors.first()?;
-    Some(match read_errors.len() - 1 {
+    first_and_count(read_errors, "unreadable files")
+}
+
+/// The same for session folders that could not be listed.
+pub(crate) fn unlisted_reason(unlisted: &[String]) -> Option<String> {
+    first_and_count(unlisted, "folders")
+}
+
+fn first_and_count(reasons: &[String], what: &str) -> Option<String> {
+    let first = reasons.first()?;
+    Some(match reasons.len() - 1 {
         0 => first.clone(),
-        more => format!("{first} (and {more} more unreadable files)"),
+        more => format!("{first} (and {more} more {what})"),
     })
+}
+
+/// A problem that can last for many drains, as last logged: it is logged when it
+/// begins or changes, not on every drain.
+#[derive(Debug, Default)]
+pub(crate) struct LastingProblem(std::sync::Mutex<Option<String>>);
+
+impl LastingProblem {
+    /// Say what is wrong now, if anything, and what that costs. Returns whether it
+    /// was logged.
+    pub(crate) fn note(&self, source: &str, reason: Option<String>, effect: &str) -> bool {
+        let mut logged = self.lock();
+        let is_new = reason.is_some() && *logged != reason;
+        if let Some(reason) = reason.as_deref().filter(|_| is_new) {
+            tracing::warn!(target: "drain", source, %reason, "{effect}");
+        }
+        *logged = reason;
+        is_new
+    }
+
+    #[cfg(test)]
+    pub(crate) fn logged(&self) -> Option<String> {
+        self.lock().clone()
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<String>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
 }
 
 /// The health reason for a committed drain, or `None` when healthy.
@@ -1074,6 +1189,9 @@ pub(crate) fn health_reason(
 pub(crate) struct JsonlDrainOutcome<C> {
     pub root_absent: bool,
     pub read_errors: Vec<String>,
+    /// One reason per session folder that could not be listed. Its files from
+    /// earlier drains are neither read nor forgotten.
+    pub unlisted: Vec<String>,
     pub files_read: usize,
     pub files_resumed: usize,
     pub counts: C,
@@ -1118,6 +1236,7 @@ struct JsonlFiles<'a, P, C, Call> {
     offset: &'a dyn Fn(&P) -> u64,
     copies: Option<CopyRule>,
     mode: DrainMode,
+    unlisted: Vec<Unlisted>,
 }
 
 struct JsonlBatch<P> {
@@ -1269,7 +1388,10 @@ impl<P, C: Clone + Default, Call> BatchReader for JsonlFiles<'_, P, C, Call> {
             self.recorded_at_ms,
             &|| self.stop.load(std::sync::atomic::Ordering::Relaxed),
             self.mode,
-            Coverage::of(more_to_read, !outcome.read_errors.is_empty()),
+            Coverage::of(
+                more_to_read,
+                !(outcome.read_errors.is_empty() && self.unlisted.is_empty()),
+            ),
         )?;
         outcome.rows_recorded += tally.recorded;
         outcome.exact_redeliveries += tally.exact_redeliveries;
@@ -1288,7 +1410,9 @@ impl<P, C: Clone + Default, Call> BatchReader for JsonlFiles<'_, P, C, Call> {
 
     fn complete(&mut self, files: &[PathBuf]) {
         if self.mode.is_full() {
-            self.cache.retain_files(&files.iter().collect());
+            let known = self.cache.below(&self.unlisted);
+            self.cache
+                .retain_files(&files.iter().chain(&known).collect());
         }
     }
 }
@@ -1299,8 +1423,8 @@ pub(crate) fn drain_jsonl<P, C: Clone + Default, Call>(
     key: &str,
     label: &str,
     root: &SourceRoot,
-    // Existing folders that are read together with the root.
-    also: &[PathBuf],
+    // Read together with the root on a full drain.
+    others: OtherFolders,
     cache: &std::sync::Mutex<ResumeCache<P>>,
     pass: &ReadPass<JsonlDrainOutcome<C>>,
     recorded_at_ms: i64,
@@ -1318,6 +1442,12 @@ pub(crate) fn drain_jsonl<P, C: Clone + Default, Call>(
         pass.begin_drain();
     }
     let root_label = format!("{label} sessions");
+    let folders = match root {
+        SourceRoot::Path(usual) if mode.is_full() => session_folders(usual, others),
+        _ => SessionFolders::default(),
+    };
+    let first = folders.first().map(|path| SourceRoot::Path(path.into()));
+    let root = first.as_ref().unwrap_or(root);
     let Some(root) = present_root_in_lane(state, key, root, &root_label, mode)? else {
         pass.reset();
         return Ok(JsonlDrainOutcome {
@@ -1326,14 +1456,12 @@ pub(crate) fn drain_jsonl<P, C: Clone + Default, Call>(
         });
     };
     with_cache(cache, label, |cache| {
+        let mut unlisted = Vec::new();
         let files = mode
             .files(&cache.windows, recorded_at_ms, || {
-                let mut files = files_below(root, keep)?;
-                if !also.is_empty() {
-                    files.extend(files_in(also, keep)?);
-                    files.sort();
-                }
-                Ok(files)
+                let found = session_files(folders, keep)?;
+                unlisted = found.unlisted;
+                Ok(found.files)
             })
             .map_err(|error| format!("read {root_label} root {}: {error}", root.display()))?;
         let mut reader = JsonlFiles {
@@ -1350,14 +1478,69 @@ pub(crate) fn drain_jsonl<P, C: Clone + Default, Call>(
             offset: &offset,
             copies,
             mode,
+            unlisted,
         };
-        read_in_batches(&mut reader, pass.lane(mode), &files, stop)
+        let mut outcome = read_in_batches(&mut reader, pass.lane(mode), &files, stop)?;
+        outcome.unlisted = reader.unlisted.into_iter().map(|gap| gap.reason).collect();
+        Ok(outcome)
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Also when one folder lies in another or a link leads to it, and then the
+    /// file is found through the usual folder.
+    #[test]
+    fn a_session_file_is_found_once_wherever_the_folders_lie() {
+        let temp = tempfile::tempdir().unwrap();
+        let at = |name: &str| temp.path().join(name);
+        let usual = at("agent/sessions");
+        for name in ["agent/sessions/inner", "other", "linked"] {
+            std::fs::create_dir_all(at(name)).unwrap();
+        }
+        let files = [
+            at("agent/beside.jsonl"),
+            at("agent/sessions/a.jsonl"),
+            at("agent/sessions/inner/b.jsonl"),
+            at("other/c.jsonl"),
+        ];
+        for file in &files {
+            std::fs::write(file, "").unwrap();
+        }
+        #[cfg(unix)]
+        for (name, target) in [("usual", &usual), ("agent", &at("agent"))] {
+            std::os::unix::fs::symlink(target, at("linked").join(name)).unwrap();
+        }
+        let listed = |others: &[&str]| {
+            let others = OtherFolders {
+                folders: others.iter().map(|name| at(name)).collect(),
+                unlisted: Vec::new(),
+            };
+            let folders = session_folders(&usual, others);
+            let keep = |path: &Path| path.extension().is_some_and(|kind| kind == "jsonl");
+            let found = session_files(folders, &keep).unwrap();
+            assert!(found.unlisted.is_empty(), "{:?}", found.unlisted);
+            found.files
+        };
+        assert_eq!(listed(&[]), files[1..3]);
+        assert_eq!(listed(&["agent/sessions/inner"]), files[1..3]);
+        assert_eq!(listed(&["agent"]), files[..3]);
+        assert_eq!(listed(&["other", "other"]), files[1..]);
+        #[cfg(unix)]
+        assert_eq!(listed(&["linked/usual"]), files[1..3]);
+        #[cfg(unix)]
+        assert_eq!(listed(&["linked/agent"]).len(), 3);
+    }
+
+    #[test]
+    fn a_lasting_problem_is_logged_when_it_begins_or_changes() {
+        let problem = LastingProblem::default();
+        let logged = [Some("a"), Some("a"), Some("b"), None, Some("b")]
+            .map(|reason| problem.note("pi", reason.map(str::to_owned), "not read"));
+        assert_eq!(logged, [true, false, true, false, true]);
+    }
 
     #[test]
     fn partial_jsonl_drain_keeps_last_success_and_marks_pending_in_commit() {
@@ -1379,7 +1562,7 @@ mod tests {
             key,
             "Oh My Pi",
             &SourceRoot::Path(root.path().to_path_buf()),
-            &[],
+            OtherFolders::default(),
             &std::sync::Mutex::new(ResumeCache::<u64>::default()),
             &ReadPass::default(),
             200,

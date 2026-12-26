@@ -197,20 +197,19 @@ impl PiThalamusSource {
             .normal_root
             .as_ref()
             .map_err(|e| SourceDrainError::Failed(e.clone()))?;
-        // Pi's own source reads both, so neither may hold a declared folder. One
-        // that can't be followed isn't read there either.
+        // Pi's own source reads both, so neither may hold a declared folder. A named
+        // one that can't be followed or resolved isn't read there either.
         let named = self
             .normal_settings
             .as_ref()
             .and_then(|settings| settings.session_dir().ok().flatten());
         let mut normal_roots = Vec::new();
-        for root in std::iter::once(normal_root).chain(&named) {
-            match fs::canonicalize(root) {
-                Ok(path) => normal_roots.push(path),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(format!("resolve normal Pi session root: {e}").into()),
-            }
+        match fs::canonicalize(normal_root) {
+            Ok(path) => normal_roots.push(path),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("resolve normal Pi session root: {e}").into()),
         }
+        normal_roots.extend(named.and_then(|named| fs::canonicalize(named).ok()));
         let mut owners = HashMap::new();
         let mut folders = HashMap::new();
         let mut resolved = Vec::new();

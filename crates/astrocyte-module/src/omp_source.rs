@@ -30,11 +30,12 @@ use astrocyte_readers::sessions::omp::{
     try_parse_omp_file_resumable, OmpCall, OmpOutput, OmpParseCounts, OmpResumePoint,
 };
 
-use crate::harness_paths::{session_folders, OmpFolders};
+use crate::harness_paths::{OmpFolders, OtherFolders};
 use crate::refresher::harness_drain::read_batches::ReadPass;
 use crate::refresher::harness_drain::{
-    derived_measurement, drain_jsonl, health_reason, verbatim_measurement, HarnessSource,
-    JsonlDrainOutcome, JsonlRead, ResumeCache, SourceRoot as OmpRoot,
+    derived_measurement, drain_jsonl, health_reason, unlisted_reason, verbatim_measurement,
+    DrainHealth, HarnessSource, JsonlDrainOutcome, JsonlRead, LastingProblem, ResumeCache,
+    SourceRoot as OmpRoot,
 };
 use crate::refresher::SourceDrainError;
 use crate::state::SharedState;
@@ -48,6 +49,7 @@ pub(crate) struct OmpSource {
     root: OmpRoot,
     /// Where sessions can be besides the root; `None` in fixtures of one folder.
     folders: Option<OmpFolders>,
+    unlisted: LastingProblem,
     cache: Mutex<ResumeCache<OmpResumePoint>>,
     pub(crate) pass: ReadPass<OmpDrainOutcome>,
 }
@@ -74,6 +76,7 @@ impl OmpSource {
         Self {
             root,
             folders,
+            unlisted: LastingProblem::default(),
             cache: Mutex::new(ResumeCache::default()),
             pass: ReadPass::default(),
         }
@@ -100,6 +103,7 @@ impl OmpSource {
         Self {
             root,
             folders: None,
+            unlisted: LastingProblem::default(),
             cache: Mutex::new(ResumeCache::default()),
             pass: ReadPass::default(),
         }
@@ -111,6 +115,7 @@ impl OmpSource {
         Self {
             root: OmpRoot::Path(sessions_root.into()),
             folders: None,
+            unlisted: LastingProblem::default(),
             cache: Mutex::new(ResumeCache::default()),
             pass: ReadPass::default(),
         }
@@ -135,26 +140,16 @@ impl OmpSource {
         mode: DrainMode,
     ) -> Result<OmpDrainOutcome, SourceDrainError> {
         // Listed again on every full drain, since a profile can be new.
-        let mut present = Vec::new();
-        if let (true, OmpRoot::Path(usual), Some(folders)) =
-            (mode.is_full(), &self.root, &self.folders)
-        {
-            let others = match folders.sessions() {
-                Ok(others) => others,
-                Err(reason) => {
-                    mode.ensure_runtime(state, OMP_SOURCE_KEY)?;
-                    return Err(reason.into());
-                }
-            };
-            present = session_folders(usual, others);
-        }
-        let first = present.first().cloned().map(OmpRoot::Path);
-        drain_jsonl(
+        let others = match &self.folders {
+            Some(folders) if mode.is_full() => folders.sessions(),
+            _ => OtherFolders::default(),
+        };
+        let outcome = drain_jsonl(
             state,
             OMP_SOURCE_KEY,
             "Oh My Pi",
-            first.as_ref().unwrap_or(&self.root),
-            present.get(1..).unwrap_or_default(),
+            &self.root,
+            others,
             &self.cache,
             &self.pass,
             recorded_at_ms,
@@ -183,7 +178,15 @@ impl OmpSource {
             astrocyte_readers::sessions::omp::OmpResumePoint::offset,
             Some(CopyRule::ResponseId),
             mode,
-        )
+        )?;
+        if mode.is_full() {
+            self.unlisted.note(
+                OMP_SOURCE_KEY,
+                unlisted_reason(&outcome.unlisted),
+                "some of Oh My Pi's session folders can't be listed",
+            );
+        }
+        Ok(outcome)
     }
 }
 
@@ -212,14 +215,28 @@ impl HarnessSource for OmpSource {
         recorded_at_ms: i64,
         stop: &AtomicBool,
     ) -> Result<Option<String>, SourceDrainError> {
+        self.drain_health_report(state, recorded_at_ms, stop)
+            .map(DrainHealth::into_reason)
+    }
+
+    fn drain_health_report(
+        &self,
+        state: &SharedState,
+        recorded_at_ms: i64,
+        stop: &AtomicBool,
+    ) -> Result<DrainHealth, SourceDrainError> {
         let outcome = self.drain(state, recorded_at_ms, stop)?;
-        Ok(outcome.read_errors.into_iter().next().or_else(|| {
-            health_reason(
-                "Oh My Pi",
-                outcome.quarantined_redeliveries,
-                outcome.counts.usage_not_ingested() + outcome.calls_set_aside,
-            )
-        }))
+        Ok(DrainHealth {
+            // The drain itself logged these, once.
+            reported: unlisted_reason(&outcome.unlisted),
+            unreported: outcome.read_errors.into_iter().next().or_else(|| {
+                health_reason(
+                    "Oh My Pi",
+                    outcome.quarantined_redeliveries,
+                    outcome.counts.usage_not_ingested() + outcome.calls_set_aside,
+                )
+            }),
+        })
     }
 }
 
@@ -661,6 +678,60 @@ mod tests {
         assert_eq!((second.files_read, second.rows_recorded), (files, calls));
         assert_eq!(second.quarantined_redeliveries, 0);
         assert_eq!(recorded(&state)[0], 2 + i64::try_from(calls).unwrap());
+    }
+
+    /// What else can be listed is read, in the same profile and in the others.
+    #[cfg(unix)]
+    #[test]
+    fn an_omp_folder_that_cannot_be_listed_costs_only_its_own_sessions() {
+        use std::os::unix::fs::PermissionsExt;
+        let close = |folder: &Path, closed: bool| {
+            let mode = if closed { 0 } else { 0o700 };
+            fs::set_permissions(folder, fs::Permissions::from_mode(mode)).unwrap();
+            assert_eq!(fs::read_dir(folder).is_err(), closed, "permission fixture");
+        };
+        let temp = TempDir::new().unwrap();
+        let home = temp.path();
+        let env = crate::harness_paths::TestEnv::default().set("HOME", home.as_os_str());
+        let other = |mark: &str| {
+            session()
+                .replace(
+                    SESSION,
+                    &format!("019f6989-7600-7000-a3a3-00000000000{mark}"),
+                )
+                .replace("a1", &format!("{mark}1"))
+                .replace("a2", &format!("{mark}2"))
+        };
+        let profiles = home.join(".omp/profiles");
+        let work = profiles.join("work/agent/sessions");
+        write_file(home, &format!(".omp/agent/sessions/{FILE}"), &session());
+        write_file(&work, "one/s.jsonl", &other("b"));
+        let state = test_state();
+        let source = OmpSource::from_env(&env);
+        assert_eq!(drain(&source, &state, 1).rows_recorded, 4);
+
+        // First a folder inside a profile, then the folder of all profiles.
+        write_file(&work, "two/s.jsonl", &other("c"));
+        for (at, closed, rows) in [(2, work.join("one"), 2), (3, profiles, 0)] {
+            close(&closed, true);
+            let outcome = source.drain(&state, at, &NEVER_STOP);
+            close(&closed, false);
+            let outcome = outcome.unwrap();
+            assert_eq!(outcome.rows_recorded, rows);
+            let [reason] = outcome.unlisted.as_slice() else {
+                panic!("{:?}", outcome.unlisted);
+            };
+            assert!(reason.contains(&closed.display().to_string()), "{reason}");
+            assert_eq!(source.unlisted.logged().as_ref(), Some(reason));
+        }
+
+        let reopened = drain(&source, &state, 4);
+        assert!(reopened.unlisted.is_empty(), "{:?}", reopened.unlisted);
+        assert_eq!((reopened.files_read, reopened.files_resumed), (3, 3));
+        assert_eq!(
+            (reopened.rows_recorded, reopened.exact_redeliveries),
+            (0, 0)
+        );
     }
 
     /// Re-reading from scratch writes no rows and no redelivery rows; an

@@ -246,6 +246,10 @@ impl WindowSchedules {
         }
     }
 
+    pub(crate) fn paths(&self) -> impl Iterator<Item = &PathBuf> {
+        self.windows.keys()
+    }
+
     pub(crate) fn hot_paths(&self, now: i64) -> Vec<PathBuf> {
         let oldest = now.saturating_sub(QUIET_CHECK_MS);
         self.changed

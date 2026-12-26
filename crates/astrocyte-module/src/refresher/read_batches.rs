@@ -32,6 +32,7 @@ use std::time::{Duration, Instant};
 use astrocyte_readers::sessions::jsonl_resume::PartLimit;
 
 use super::{DrainMode, FileStat, ResumeCache};
+use crate::harness_paths::Unlisted;
 use crate::refresher::SourceDrainError;
 
 /// When a full pass writes what it collected, and when it stops for now.
@@ -428,6 +429,16 @@ impl<P> ResumeCache<P> {
                 self.windows.remove(path);
             }
         }
+    }
+
+    /// Files read before that can still exist: they lie below a folder that
+    /// couldn't be listed now.
+    pub(crate) fn below(&self, unlisted: &[Unlisted]) -> Vec<PathBuf> {
+        self.windows
+            .paths()
+            .filter(|path| unlisted.iter().any(|gap| path.starts_with(&gap.folder)))
+            .cloned()
+            .collect()
     }
 
     pub(crate) fn retain_files(&mut self, files: &HashSet<&PathBuf>) {

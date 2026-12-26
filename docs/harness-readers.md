@@ -169,7 +169,8 @@ that disappears between the listing and the read is not an error. Pi, Claude
 Code and Codex keep the bad file's resume point and its last full-check time, so
 the next full drain resumes it, or runs its overdue daily check, once it can be
 read. A store root, or a directory below it, that cannot be listed still fails
-the whole drain, and so does any unreadable file in a Claude Code session folder
+the whole drain, apart from the folders that Pi and Oh My Pi have beside their usual
+one (below), and so does any unreadable file in a Claude Code session folder
 that thalamus-harness declared. Tests:
 `unreadable_codex_file_is_reported_and_retried_while_others_record`,
 `unreadable_codex_file_stays_due_for_its_daily_full_check`,
@@ -512,7 +513,14 @@ Each source resolves its store path by these rules, implemented in
   one tree, and `PI_CONFIG_DIR`, which renames `.omp`.
 - A folder that lies in another one of the same source, or is a link to it, is read
   once. A session copied from one folder to another is counted once, because its
-  calls keep their identity. Tests:
+  calls keep their identity.
+- Only the usual folder of Pi and Oh My Pi can fail the drain. If another one, or a
+  folder inside it, can't be listed, everything that can be listed is still read.
+  The log names the folder once, health shows it like a file that can't be read, and
+  the files read there before are gone on with once it can be listed again. Tests:
+  `a_pi_session_dir_that_cannot_be_listed_costs_only_its_own_sessions`,
+  `an_omp_folder_that_cannot_be_listed_costs_only_its_own_sessions`,
+  `a_session_file_is_found_once_wherever_the_folders_lie`,
   `pi_sessions_are_read_from_the_folder_in_the_settings_too`,
   `a_relative_pi_session_dir_leaves_the_usual_folder_read`,
   `omp_profiles_and_the_xdg_folder_are_read_and_a_shared_session_counts_once`.

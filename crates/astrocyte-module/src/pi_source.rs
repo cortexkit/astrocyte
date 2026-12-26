@@ -1,6 +1,9 @@
 //! Pi's on-disk session producer and `UnifiedMessage` ingest mapping.
 
-use super::harness_drain::{files_in, read_error_reason, Coverage, DrainMode, ResumeCache};
+use super::harness_drain::{
+    read_error_reason, session_files, unlisted_reason, Coverage, DrainHealth, DrainMode,
+    LastingProblem, ResumeCache,
+};
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 #[cfg(any(test, feature = "test-support"))]
@@ -30,7 +33,7 @@ use rusqlite::OptionalExtension;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
-use crate::harness_paths::{session_folders, PiSettings};
+use crate::harness_paths::{session_folders, OtherFolders, PiSettings, SessionFolders, Unlisted};
 use crate::refresher::harness_drain::read_batches::{
     read_in_batches, retain_paths, with_cache, BatchReader, FilePart, Lane, ReadPass, StagedFiles,
 };
@@ -97,6 +100,9 @@ pub(crate) struct PiDrainOutcome {
     /// One reason per session file that could not be read. The other files were
     /// still recorded, and the next pass tries these again.
     pub read_errors: Vec<String>,
+    /// One reason per session folder that could not be listed. Its files from
+    /// earlier drains are neither read nor forgotten.
+    pub unlisted: Vec<String>,
     /// Bytes this drain fed to SHA-256 while reading session files. A
     /// steady-state drain is O(window + appended) per grown file, never
     /// O(file); tests assert that bound here instead of measuring wall time.
@@ -347,8 +353,10 @@ pub(crate) struct PiSource {
     root: PiRoot,
     /// Can name a second folder. `None` when the environment names the root.
     settings: Option<PiSettings>,
-    /// Why the folder in the settings can't be followed, as last logged.
-    unfollowed: Mutex<Option<String>>,
+    /// Why the folder in the settings can't be followed.
+    unfollowed: LastingProblem,
+    /// Folders that can be followed but not listed.
+    unlisted: LastingProblem,
     cache: Mutex<PiCache>,
     pub(crate) pass: ReadPass<PiDrainOutcome>,
 }
@@ -373,7 +381,8 @@ impl PiSource {
         Self {
             root,
             settings: crate::harness_paths::pi_settings(env),
-            unfollowed: Mutex::default(),
+            unfollowed: LastingProblem::default(),
+            unlisted: LastingProblem::default(),
             cache: Mutex::new(PiCache::default()),
             pass: ReadPass::default(),
         }
@@ -397,7 +406,8 @@ impl PiSource {
         Self {
             root,
             settings: None,
-            unfollowed: Mutex::default(),
+            unfollowed: LastingProblem::default(),
+            unlisted: LastingProblem::default(),
             cache: Mutex::new(PiCache::default()),
             pass: ReadPass::default(),
         }
@@ -408,7 +418,8 @@ impl PiSource {
         Self {
             root: PiRoot::Path(root.into()),
             settings: None,
-            unfollowed: Mutex::default(),
+            unfollowed: LastingProblem::default(),
+            unlisted: LastingProblem::default(),
             cache: Mutex::new(PiCache::default()),
             pass: ReadPass::default(),
         }
@@ -427,24 +438,14 @@ impl PiSource {
         self.drain_inner(state, recorded_at_ms, None, stop, DrainMode::Full)
     }
 
-    /// The folder that Pi's settings name now. One that can't be followed is
-    /// logged when that begins or its reason changes, not on every drain.
+    /// The folder that Pi's settings name now, if it can be followed.
     fn folder_in_settings(&self) -> Option<PathBuf> {
         let named = self.settings.as_ref()?.session_dir();
-        let reason = named.as_ref().err().cloned();
-        let mut logged = self
-            .unfollowed
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(reason) = reason.as_ref().filter(|_| *logged != reason) {
-            tracing::warn!(
-                target: "drain",
-                source = PI_SOURCE_KEY,
-                %reason,
-                "sessions in the folder that Pi's settings name are not read"
-            );
-        }
-        *logged = reason;
+        self.unfollowed.note(
+            PI_SOURCE_KEY,
+            named.as_ref().err().cloned(),
+            "sessions in the folder that Pi's settings name are not read",
+        );
         named.ok().flatten()
     }
 
@@ -470,11 +471,15 @@ impl PiSource {
         // usual folder is read as well: it keeps the sessions from before
         // `sessionDir` was set.
         let folders = if mode.is_full() {
-            session_folders(root, self.folder_in_settings().into_iter().collect())
+            let others = OtherFolders {
+                folders: self.folder_in_settings().into_iter().collect(),
+                unlisted: Vec::new(),
+            };
+            session_folders(root, others)
         } else {
-            Vec::new()
+            SessionFolders::default()
         };
-        let root = folders.first().unwrap_or(root);
+        let root = &folders.first().unwrap_or(root).to_path_buf();
 
         if mode.is_full() {
             match astrocyte_readers::read_io::metadata(root) {
@@ -522,13 +527,16 @@ impl PiSource {
         // nor saves resume points.
         let resumable = occurred_window.is_none();
         let pass = (mode.is_full() && resumable).then_some(&self.pass);
-        with_cache(&self.cache, "Pi", |cache| {
+        let outcome = with_cache(&self.cache, "Pi", |cache| {
+            let mut unlisted = Vec::new();
             let files = mode
                 .files(&cache.files.windows, recorded_at_ms, || {
-                    files_in(&folders, &|path| {
+                    let found = session_files(folders, &|path| {
                         path.extension()
                             .is_some_and(|extension| extension == "jsonl")
-                    })
+                    })?;
+                    unlisted = found.unlisted;
+                    Ok(found.files)
                 })
                 .map_err(|error| format!("read Pi session root {}: {error}", root.display()))?;
             // The fast lane only follows files that grow and writes once, so it
@@ -557,6 +565,7 @@ impl PiSource {
                 stop,
                 mode,
                 unreadable,
+                unlisted,
                 pass: number,
             };
             let lane = if resumable {
@@ -564,8 +573,18 @@ impl PiSource {
             } else {
                 Lane::Once(PartLimit::WHOLE_FILE)
             };
-            read_in_batches(&mut reader, lane, &files, stop)
-        })
+            let mut outcome = read_in_batches(&mut reader, lane, &files, stop)?;
+            outcome.unlisted = reader.unlisted.into_iter().map(|gap| gap.reason).collect();
+            Ok(outcome)
+        })?;
+        if mode.is_full() {
+            self.unlisted.note(
+                PI_SOURCE_KEY,
+                unlisted_reason(&outcome.unlisted),
+                "some of Pi's session folders can't be listed",
+            );
+        }
+        Ok(outcome)
     }
 
     #[cfg(test)]
@@ -611,6 +630,16 @@ impl crate::refresher::harness_drain::HarnessSource for PiSource {
         recorded_at_ms: i64,
         stop: &AtomicBool,
     ) -> Result<Option<String>, SourceDrainError> {
+        self.drain_health_report(state, recorded_at_ms, stop)
+            .map(DrainHealth::into_reason)
+    }
+
+    fn drain_health_report(
+        &self,
+        state: &SharedState,
+        recorded_at_ms: i64,
+        stop: &AtomicBool,
+    ) -> Result<DrainHealth, SourceDrainError> {
         let outcome = self.drain(state, recorded_at_ms, stop)?;
         let quarantined = (outcome.quarantined_redeliveries > 0).then(|| {
             format!(
@@ -622,7 +651,11 @@ impl crate::refresher::harness_drain::HarnessSource for PiSource {
             .into_iter()
             .chain(quarantined)
             .collect();
-        Ok((!problems.is_empty()).then(|| problems.join("; ")))
+        Ok(DrainHealth {
+            unreported: (!problems.is_empty()).then(|| problems.join("; ")),
+            // The drain itself logged these, once.
+            reported: unlisted_reason(&outcome.unlisted),
+        })
     }
 }
 
@@ -693,6 +726,7 @@ struct PiFiles<'a> {
     mode: DrainMode,
     /// Files whose header could not be read when the pass was put in order.
     unreadable: HashMap<PathBuf, String>,
+    unlisted: Vec<Unlisted>,
     pass: u32,
 }
 
@@ -960,7 +994,10 @@ impl BatchReader for PiFiles<'_> {
             &batch.set_aside,
             self.recorded_at_ms,
             self.mode.is_full(),
-            Coverage::of(more_to_read, !outcome.read_errors.is_empty()),
+            Coverage::of(
+                more_to_read,
+                !(outcome.read_errors.is_empty() && self.unlisted.is_empty()),
+            ),
             outcome,
             &|| self.stop.load(Ordering::Relaxed),
             waiting,
@@ -1032,7 +1069,8 @@ impl BatchReader for PiFiles<'_> {
         let resumable = self.resumable();
         let cache = &mut *self.cache;
         if self.mode.is_full() {
-            let files: HashSet<_> = files.iter().collect();
+            let known = cache.files.below(&self.unlisted);
+            let files: HashSet<_> = files.iter().chain(&known).collect();
             if resumable {
                 cache.files.retain_files(&files);
                 retain_paths(&mut cache.header_scans, &files);
@@ -2525,12 +2563,71 @@ mod tests {
         let outcome = source.drain(&state, 100, &NEVER_STOP).unwrap();
         assert_eq!(outcome.rows_recorded, 1);
         assert!(outcome.read_errors.is_empty(), "{:?}", outcome.read_errors);
-        let logged = source.unfollowed.lock().unwrap().clone().unwrap();
+        let logged = source.unfollowed.logged().unwrap();
         assert!(logged.contains("must be absolute"), "{logged}");
 
         fs::write(agent.join("settings.json"), "{}").unwrap();
         source.drain(&state, 200, &NEVER_STOP).unwrap();
-        assert_eq!(*source.unfollowed.lock().unwrap(), None);
+        assert_eq!(source.unfollowed.logged(), None);
+    }
+
+    /// The usual folder is read as if the other one weren't named, and the files read
+    /// there before are gone on with once the folder can be listed again.
+    #[test]
+    fn a_pi_session_dir_that_cannot_be_listed_costs_only_its_own_sessions() {
+        let temp = TempDir::new().unwrap();
+        let agent = temp.path().join(".pi/agent");
+        let sessions = agent.join("sessions");
+        write_fixture(&sessions, "one", &fixture("one", "/repo", Some("one")));
+        let moved = temp.path().join("moved");
+        write_fixture(&moved, "", &fixture("moved", "/repo", Some("moved")));
+        fs::write(agent.join("settings.json"), r#"{"sessionDir":"~/moved"}"#).unwrap();
+        let env = crate::harness_paths::TestEnv::default()
+            .set("HOME", temp.path().as_os_str())
+            .set("USERPROFILE", temp.path().as_os_str());
+        let source = PiSource::from_env(&env);
+        let state = test_state();
+        let drain = |at| source.drain(&state, at, &NEVER_STOP).unwrap();
+        assert_eq!(drain(100).rows_recorded, 2);
+
+        // No system can list a file.
+        let aside = temp.path().join("aside");
+        fs::rename(&moved, &aside).unwrap();
+        fs::write(&moved, "").unwrap();
+        write_fixture(&sessions, "two", &fixture("two", "/repo", Some("two")));
+        let outcome = drain(200);
+        assert_eq!(outcome.rows_recorded, 1);
+        let [reason] = outcome.unlisted.as_slice() else {
+            panic!("{:?}", outcome.unlisted);
+        };
+        assert!(reason.contains(&moved.display().to_string()), "{reason}");
+        let runtime: (i64, bool) = state
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT last_success_ms,pending_unknown FROM source_runtime
+                     WHERE source_key='pi'",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .map_err(|error| error.to_string())
+            })
+            .unwrap();
+        assert_eq!(runtime, (100, true));
+        // Health states it, and the refresher doesn't log it again.
+        let health = source
+            .drain_health_report(&state, 300, &NEVER_STOP)
+            .unwrap();
+        assert_eq!(health.reported.as_ref(), Some(reason));
+        assert_eq!(health.unreported, None);
+        assert_eq!(source.unlisted.logged().as_ref(), Some(reason));
+
+        fs::remove_file(&moved).unwrap();
+        fs::rename(&aside, &moved).unwrap();
+        let outcome = drain(400);
+        assert!(outcome.unlisted.is_empty(), "{:?}", outcome.unlisted);
+        assert_eq!((outcome.files_read, outcome.files_resumed), (3, 3));
+        assert_eq!((outcome.rows_recorded, outcome.exact_redeliveries), (0, 0));
+        assert_eq!(source.unlisted.logged(), None);
     }
 
     fn clear_runtime(state: &SharedState) {

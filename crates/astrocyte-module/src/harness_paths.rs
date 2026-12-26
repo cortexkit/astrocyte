@@ -287,33 +287,64 @@ pub(crate) fn omp_folders(env: &impl EnvSource) -> Result<OmpFolders, PathsError
 
 impl OmpFolders {
     /// The session folders these make possible now. They need not exist.
-    pub(crate) fn sessions(&self) -> Result<Vec<PathBuf>, String> {
-        let mut folders: Vec<_> = entries(&self.profiles)?
-            .into_iter()
-            .map(|profile| profile.join("agent").join("sessions"))
-            .collect();
+    pub(crate) fn sessions(&self) -> OtherFolders {
+        let mut others = OtherFolders::default();
+        others.add_profiles(&self.profiles, &Path::new("agent").join("sessions"));
         if let Some(data) = &self.data {
             // Oh My Pi leaves out `agent` here.
-            folders.push(data.join("sessions"));
-            let profiles = entries(&data.join("profiles"))?;
-            folders.extend(profiles.into_iter().map(|profile| profile.join("sessions")));
+            others.folders.push(data.join("sessions"));
+            others.add_profiles(&data.join("profiles"), Path::new("sessions"));
         }
-        Ok(folders)
+        others
+    }
+}
+
+/// Session folders that are read together with a harness's usual one.
+#[derive(Debug, Default)]
+pub(crate) struct OtherFolders {
+    /// They need not exist.
+    pub(crate) folders: Vec<PathBuf>,
+    /// Folders that can hold more of them and couldn't be listed.
+    pub(crate) unlisted: Vec<Unlisted>,
+}
+
+impl OtherFolders {
+    fn add_profiles(&mut self, profiles: &Path, sessions: &Path) {
+        match entries(profiles) {
+            Ok(profiles) => self
+                .folders
+                .extend(profiles.into_iter().map(|profile| profile.join(sessions))),
+            Err(error) => self.unlisted.push(Unlisted::new(profiles, &error)),
+        }
+    }
+}
+
+/// A folder whose files aren't known now, because it couldn't be listed.
+#[derive(Debug)]
+pub(crate) struct Unlisted {
+    pub(crate) folder: PathBuf,
+    pub(crate) reason: String,
+}
+
+impl Unlisted {
+    pub(crate) fn new(folder: &Path, error: &std::io::Error) -> Self {
+        Self {
+            folder: folder.to_path_buf(),
+            reason: format!("list session folder {}: {error}", folder.display()),
+        }
     }
 }
 
 /// Everything in `folder`, sorted, or nothing when there is no such folder.
-fn entries(folder: &Path) -> Result<Vec<PathBuf>, String> {
-    let failed = |error| format!("list {}: {error}", folder.display());
+fn entries(folder: &Path) -> std::io::Result<Vec<PathBuf>> {
     let listing = match read_io::read_dir(folder) {
         Ok(listing) => listing,
         Err(error) if is_missing(&error) => return Ok(Vec::new()),
-        Err(error) => return Err(failed(error)),
+        Err(error) => return Err(error),
     };
     let mut entries = listing
         .map(|entry| entry.map(|entry| entry.path()))
-        .collect::<std::io::Result<Vec<_>>>()
-        .map_err(failed)?;
+        .collect::<std::io::Result<Vec<_>>>()?;
     entries.sort();
     Ok(entries)
 }
@@ -323,33 +354,56 @@ fn is_missing(error: &std::io::Error) -> bool {
     matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
 }
 
-/// The folders to read a harness's sessions from: its usual one and the `others`,
-/// as far as they exist. A folder that lies in another, or is the same one under
-/// another name, is left out, so that each file is found once. When none exists,
-/// the usual one is returned for the caller to report.
-pub(crate) fn session_folders(usual: &Path, others: Vec<PathBuf>) -> Vec<PathBuf> {
-    if others.is_empty() {
-        return vec![usual.to_path_buf()];
+/// `path` with its links resolved, or as much of it as exists.
+pub(crate) fn real_path(path: &Path) -> PathBuf {
+    if let Ok(real) = std::fs::canonicalize(path) {
+        return real;
     }
-    // Each folder with its real path.
-    let mut found: Vec<(PathBuf, PathBuf)> = Vec::new();
-    for folder in std::iter::once(usual.to_path_buf()).chain(others) {
-        // A folder that can't be inspected is kept, so that reading it fails
-        // visibly.
-        if read_io::metadata(&folder).is_err_and(|error| is_missing(&error)) {
-            continue;
-        }
-        let real = std::fs::canonicalize(&folder).unwrap_or_else(|_| folder.clone());
-        if found.iter().any(|(outer, _)| real.starts_with(outer)) {
-            continue;
-        }
-        found.retain(|(inner, _)| !inner.starts_with(&real));
-        found.push((real, folder));
+    match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) => real_path(parent).join(name),
+        _ => path.to_path_buf(),
     }
-    if found.is_empty() {
-        return vec![usual.to_path_buf()];
+}
+
+/// The folders to read a harness's sessions from. Some can lie in others or be the
+/// same one under another name; the listing reads each folder once.
+#[derive(Debug, Default)]
+pub(crate) struct SessionFolders {
+    /// `None` when it doesn't exist but another one does.
+    pub(crate) usual: Option<PathBuf>,
+    pub(crate) others: Vec<PathBuf>,
+    pub(crate) unlisted: Vec<Unlisted>,
+}
+
+impl SessionFolders {
+    /// A folder that stands for them all.
+    pub(crate) fn first(&self) -> Option<&Path> {
+        let unlisted = self.unlisted.iter().map(|unlisted| &unlisted.folder);
+        self.usual
+            .iter()
+            .chain(&self.others)
+            .chain(unlisted)
+            .next()
+            .map(PathBuf::as_path)
     }
-    found.into_iter().map(|(_, folder)| folder).collect()
+}
+
+/// The usual folder and the `others` as far as they exist. When there is none at
+/// all, the usual one is returned for the caller to report.
+pub(crate) fn session_folders(usual: &Path, others: OtherFolders) -> SessionFolders {
+    let OtherFolders {
+        mut folders,
+        unlisted,
+    } = others;
+    // A folder that can't be inspected is kept, so that listing it fails visibly.
+    let exists = |folder: &Path| !read_io::metadata(folder).is_err_and(|error| is_missing(&error));
+    folders.retain(|folder| exists(folder));
+    let alone = folders.is_empty() && unlisted.is_empty();
+    SessionFolders {
+        usual: (alone || exists(usual)).then(|| usual.to_path_buf()),
+        others: folders,
+        unlisted,
+    }
 }
 
 // Kimi: https://github.com/MoonshotAI/kimi-cli/blob/main/src/kimi_cli/share.py#L7-L14
@@ -631,32 +685,34 @@ mod tests {
     }
 
     #[test]
-    fn session_folders_leave_out_missing_nested_and_repeated_ones() {
+    fn session_folders_leave_out_missing_ones() {
         let temp = tempfile::TempDir::new().unwrap();
         let at = |name: &str| temp.path().join(name);
-        let (usual, inner, outer) = (
-            at("agent/sessions"),
-            at("agent/sessions/inner"),
-            at("agent"),
-        );
-        let other = at("other");
-        for folder in [&inner, &other] {
-            std::fs::create_dir_all(folder).unwrap();
-        }
+        let (usual, other) = (at("sessions"), at("other"));
+        std::fs::create_dir(&usual).unwrap();
+        std::fs::create_dir(&other).unwrap();
         std::fs::write(at("file"), "").unwrap();
         let missing = [at("missing"), at("file/agent/sessions")];
-        let folders = |others: &[&PathBuf]| {
-            let others = others.iter().copied().chain(&missing).cloned();
-            session_folders(&usual, others.collect())
+        let folders = |usual: &Path, others: &[&PathBuf]| {
+            let folders = others.iter().copied().chain(&missing).cloned().collect();
+            let found = session_folders(
+                usual,
+                OtherFolders {
+                    folders,
+                    unlisted: Vec::new(),
+                },
+            );
+            (found.usual, found.others)
         };
-        assert_eq!(folders(&[]), [usual.clone()]);
-        assert_eq!(folders(&[&inner, &usual]), [usual.clone()]);
-        assert_eq!(folders(&[&outer]), [outer.clone()]);
-        assert_eq!(folders(&[&other, &other]), [usual.clone(), other.clone()]);
-        assert_eq!(session_folders(&missing[0], vec![other.clone()]), [other]);
+        assert_eq!(folders(&usual, &[]), (Some(usual.clone()), Vec::new()));
         assert_eq!(
-            session_folders(&missing[0], vec![missing[1].clone()]),
-            [missing[0].clone()]
+            folders(&usual, &[&other]),
+            (Some(usual.clone()), vec![other.clone()])
+        );
+        assert_eq!(folders(&missing[0], &[&other]), (None, vec![other.clone()]));
+        assert_eq!(
+            folders(&missing[0], &[]),
+            (Some(missing[0].clone()), Vec::new())
         );
     }
 

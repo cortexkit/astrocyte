@@ -55,6 +55,18 @@ impl Fixture {
             state: Arc::new(test_state_without_payer_source()),
         }
     }
+    /// Pi's settings name this folder.
+    fn name_session_dir(&mut self, folder: &str) {
+        let home = self.home.path();
+        let agent = home.join(".pi/agent");
+        fs::create_dir_all(&agent).unwrap();
+        let settings = json!({ "sessionDir": folder }).to_string();
+        fs::write(agent.join("settings.json"), settings).unwrap();
+        let env = crate::harness_paths::TestEnv::default()
+            .set("HOME", home.as_os_str())
+            .set("USERPROFILE", home.as_os_str());
+        self.source.normal_settings = crate::harness_paths::pi_settings(&env);
+    }
     fn root(&self) -> Value {
         let mut value: Value = serde_json::from_str(ROOTS).unwrap();
         value["roots"][0]["path"] = json!(self.folder);
@@ -813,6 +825,18 @@ fn refuses_normal_pi_root_even_when_overridden_inside_private_layout() {
     assert!(f.tick(1001).is_some());
     assert_eq!(f.count("usage_event"), 0);
     assert_eq!(f.acks()["read_through"], json!([]));
+}
+
+/// Pi's own source can't read a folder below a file, so it holds no declared one.
+#[test]
+fn a_named_pi_folder_that_cannot_be_resolved_stops_no_declared_session() {
+    let mut f = Fixture::new();
+    f.name_session_dir("~/file/sessions");
+    fs::write(f.home.path().join("file"), "").unwrap();
+    f.call();
+    f.declare(vec![f.root()]);
+    assert_eq!(f.tick(1001), None);
+    assert_eq!(f.count("usage_event"), 1);
 }
 
 #[test]

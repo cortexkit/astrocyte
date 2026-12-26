@@ -124,7 +124,7 @@ impl KimiSource {
             KIMI_SOURCE_KEY,
             "Kimi CLI",
             &self.root,
-            &[],
+            crate::harness_paths::OtherFolders::default(),
             &self.cache,
             &self.pass,
             recorded_at_ms,
