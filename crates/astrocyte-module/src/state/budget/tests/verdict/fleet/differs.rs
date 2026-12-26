@@ -3,7 +3,7 @@
 
 use super::*;
 
-fn computer(id: &str, limits: Value) -> SharedState {
+pub(super) fn computer(id: &str, limits: Value) -> SharedState {
     let state = test_state();
     state.identify_budget_computer(Some(MachineId::parse(id).unwrap()));
     crate::managed_settings::apply(&state, json!({"spend_limits": limits})).unwrap();
@@ -30,7 +30,7 @@ fn status_with(here: Value, peer: &Value) -> Value {
     read
 }
 
-fn peer_record(there: Value) -> Value {
+pub(super) fn peer_record(there: Value) -> Value {
     serde_json::from_slice(&published(&computer(PEER, there), "Workshop Desk")).unwrap()
 }
 
@@ -40,7 +40,7 @@ fn assert_differs(reply: &Value, expected: &Value) {
     assert_eq!(peer["limits_match"], json!(expected == &json!([])));
 }
 
-fn limited(rest: Value) -> Value {
+pub(super) fn limited(rest: Value) -> Value {
     let mut limits = json!({"overall":{"day_usd":1000}, "time_zone":"Europe/Madrid"});
     limits
         .as_object_mut()

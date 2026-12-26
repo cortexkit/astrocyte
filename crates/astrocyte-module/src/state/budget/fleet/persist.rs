@@ -1,5 +1,5 @@
 use super::{Arc, BTreeMap, MachineId, Received, Record, SharedState, SpendLimits};
-use astrocyte_core::budget_fleet;
+use astrocyte_core::budget_fleet::{self, UnreadableRecord};
 use serde_json::value::RawValue;
 
 const MAX_MONTH_AGE_MS: i64 = 32 * 24 * 60 * 60_000;
@@ -10,20 +10,24 @@ const SAVE_HEARTBEAT_MS: i64 = 60 * 60_000;
 #[derive(Default)]
 pub(in crate::state::budget) struct StoredFleet {
     records: BTreeMap<MachineId, Arc<Received>>,
+    unreadable: BTreeMap<MachineId, UnreadableRecord>,
     since_ms: Option<i64>,
     last_error: Option<String>,
 }
 
+pub(super) fn within_month(since_ms: i64, now: i64) -> bool {
+    now.saturating_sub(since_ms) <= MAX_MONTH_AGE_MS
+}
+
 /// Whether the month of `record` can still be the current one in some time zone.
 pub(super) fn month_can_count(record: &Record, now: i64) -> bool {
-    now.saturating_sub(record.month_start_ms) <= MAX_MONTH_AGE_MS
+    within_month(record.month_start_ms, now)
 }
 
 /// Whether a computer is still shown with the others: for a month after its last
 /// record, and while that one counts.
 pub(super) fn is_listed(record: &Record, now: i64, settings: &SpendLimits) -> bool {
-    now.saturating_sub(record.written_at_ms) <= MAX_MONTH_AGE_MS
-        || still_counts(record, now, settings)
+    within_month(record.written_at_ms, now) || still_counts(record, now, settings)
 }
 
 fn still_counts(record: &Record, now: i64, settings: &SpendLimits) -> bool {
@@ -57,10 +61,11 @@ fn same_payload(left: &str, right: &str) -> bool {
 
 impl SharedState {
     pub(in crate::state) fn load_fleet_totals(&self) -> Result<(), String> {
-        let (rows, history) = self
+        let (rows, unreadable, history) = self
             .with_budget_reader(|conn| {
                 Ok((
                     budget_fleet::load_records(conn).map_err(|error| error.to_string())?,
+                    budget_fleet::load_unreadable(conn).map_err(|error| error.to_string())?,
                     budget_fleet::load_computers(conn).map_err(|error| error.to_string())?,
                 ))
             })
@@ -88,6 +93,11 @@ impl SharedState {
                 }
             }
         }
+        // Only a valid ID is ever saved.
+        let unreadable: BTreeMap<_, _> = unreadable
+            .into_iter()
+            .filter_map(|(computer, record)| Some((MachineId::parse(&computer).ok()?, record)))
+            .collect();
         let mut stored = self
             .0
             .budget
@@ -104,6 +114,8 @@ impl SharedState {
         published.fleet.history = history;
         published.fleet.loaded = records.clone();
         stored.records = records;
+        published.fleet.unreadable.clone_from(&unreadable);
+        stored.unreadable = unreadable;
         Ok(())
     }
 
@@ -126,7 +138,7 @@ impl SharedState {
     }
 
     fn write_fleet_totals(&self, now: i64, stored: &mut StoredFleet) -> Result<(), String> {
-        let (settings, records, cutoffs, computers) = {
+        let (settings, records, unreadable, cutoffs, computers) = {
             let desired = self
                 .0
                 .desired
@@ -147,6 +159,7 @@ impl SharedState {
             (
                 desired.config.spend_limits.clone(),
                 fleet.remotes.clone(),
+                fleet.unreadable.clone(),
                 fleet.replacement_cutoffs.clone(),
                 fleet.history[saved..].to_vec(),
             )
@@ -185,7 +198,27 @@ impl SharedState {
             .filter(|(id, received)| !keep(received) && !upserts.contains_key(*id))
             .map(|(id, _)| id.clone())
             .collect();
-        if upserts.is_empty() && deletes.is_empty() && computers.is_empty() {
+        // A newer Tracker writes such a record about once a minute, too.
+        let new_unreadable: BTreeMap<_, _> = unreadable
+            .iter()
+            .filter(|(id, record)| {
+                stored.unreadable.get(id).is_none_or(|prior| {
+                    record.seen_at_ms.saturating_sub(prior.seen_at_ms) > SAVE_HEARTBEAT_MS
+                })
+            })
+            .collect();
+        let readable_again: Vec<_> = stored
+            .unreadable
+            .keys()
+            .filter(|id| !unreadable.contains_key(id))
+            .cloned()
+            .collect();
+        if upserts.is_empty()
+            && deletes.is_empty()
+            && computers.is_empty()
+            && new_unreadable.is_empty()
+            && readable_again.is_empty()
+        {
             return Ok(());
         }
 
@@ -197,6 +230,14 @@ impl SharedState {
             for id in &deletes {
                 budget_fleet::delete_record(tx, id.as_str()).map_err(|error| error.to_string())?;
             }
+            for (id, record) in &new_unreadable {
+                budget_fleet::save_unreadable(tx, id.as_str(), record)
+                    .map_err(|error| error.to_string())?;
+            }
+            for id in &readable_again {
+                budget_fleet::delete_unreadable(tx, id.as_str())
+                    .map_err(|error| error.to_string())?;
+            }
             for entry in &computers {
                 budget_fleet::save_computer(tx, entry).map_err(|error| error.to_string())?;
             }
@@ -207,6 +248,13 @@ impl SharedState {
             stored.records.remove(&id);
         }
         stored.records.extend(upserts);
+        for id in &readable_again {
+            stored.unreadable.remove(id);
+        }
+        let saved = new_unreadable.into_iter();
+        stored
+            .unreadable
+            .extend(saved.map(|(id, record)| (id.clone(), record.clone())));
         if let Some(last) = computers.last() {
             stored.since_ms = Some(last.since_ms);
         }

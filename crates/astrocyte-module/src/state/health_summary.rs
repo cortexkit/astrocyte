@@ -14,6 +14,7 @@ pub(super) struct Reasons<'a> {
     pub(super) settings_refused: bool,
     pub(super) limits_failed: bool,
     pub(super) stopped_without_peers: bool,
+    pub(super) peer_unreadable: bool,
     pub(super) approvals_missing: bool,
     pub(super) unread: Vec<String>,
     pub(super) failed_source: Option<&'a str>,
@@ -43,6 +44,8 @@ pub(super) fn sentence(reasons: &Reasons<'_>) -> Option<String> {
         ))
     } else if reasons.limits_failed {
         Some(why("Spending limits could not be brought up to date, so they may be checked with earlier totals."))
+    } else if reasons.stopped_without_peers && reasons.peer_unreadable {
+        Some("Paid work under a spending limit is stopped, because the totals of one of your computers can't be read. Updating CortexKit on all of them usually fixes this.".into())
     } else if reasons.stopped_without_peers {
         Some("Paid work under a spending limit is stopped, because this computer can't reach your other computers. It goes on once it can.".into())
     } else if reasons.approvals_missing {
@@ -115,6 +118,11 @@ mod tests {
             },
             Reasons {
                 stopped_without_peers: true,
+                ..Reasons::default()
+            },
+            Reasons {
+                stopped_without_peers: true,
+                peer_unreadable: true,
                 ..Reasons::default()
             },
             Reasons {

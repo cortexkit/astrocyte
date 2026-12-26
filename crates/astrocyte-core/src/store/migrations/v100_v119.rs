@@ -551,4 +551,13 @@ ALTER TABLE rate_cache_state ADD COLUMN first_prices_applied INTEGER NOT NULL DE
 -- again. SQLite keeps the default of an added column outside the rows, so no row is
 -- read or written.
 ALTER TABLE budget_hold ADD COLUMN lapsed_nanos INTEGER NOT NULL DEFAULT 0;
+
+-- Other computers whose last totals record this version couldn't read, for example
+-- because it is of a newer one. A copy of what the message bus holds, not evidence.
+-- The digest tells the same record, read again after a restart, from a new one.
+CREATE TABLE fleet_unreadable_record (
+    computer TEXT PRIMARY KEY CHECK(computer<>''),
+    digest TEXT NOT NULL CHECK(digest<>''),
+    seen_at_ms INTEGER NOT NULL CHECK(seen_at_ms>=0)
+) STRICT, WITHOUT ROWID;
 "#;

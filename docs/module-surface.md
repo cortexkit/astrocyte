@@ -2145,7 +2145,8 @@ the one they hold. Records with no earlier IDs omit
 The computers can run different versions, so a Tracker ignores members and scope
 kinds that it doesn't know in another computer's totals record or
 `multiplier_hours` reply. A change that an older version must not read past
-needs a new `v` in the record or the request. Test:
+needs a new `v` in the record or the request. A record that can't be read never counts
+as read, see [`stop`](#admission-release-and-withdrawal). Test:
 `budget_fleet_record_from_a_newer_tracker_still_counts`.
 Ordinary admission reads memory only. Fonso media admission also resolves
 the project's current workspace from stored placement facts. Ledger rows remain
@@ -2343,7 +2344,14 @@ last 60 seconds. This refusal reports the most specific applicable limit, its
 fleet counted amount and `limit.reason: "totals_unsynced"`, without filing a
 card or recording a crossing event. An omitted reason means `limit_reached`.
 The age of another computer's record does not decide whether this computer is
-synced. Without the hub, local totals remain available; only `stop` degrades
+synced. A record that this version can't read does (a newer `v`, an unknown time zone,
+damaged content): the totals of its computer are unknown, so this computer isn't synced
+until a readable record of the same computer arrives, its key is deleted, or 32 days
+have passed since the record was first seen, also across restarts. Totals that were read
+before go on counting, and `keep_going` checks against them. `synced_at_ms` stays the
+time of the last exchange. Tests:
+`budget_fleet_unreadable_record_of_another_computer_is_not_a_sync`,
+`budget_fleet_unreadable_record_counts_for_a_month_across_restarts`. Without the hub, local totals remain available; only `stop` degrades
 health for an unsynced fleet connection.
 
 A zero estimate without a positive maximum always allows ordinary and stack
@@ -2510,10 +2518,17 @@ in `stop` mode.
   publish and read), or null when either has never succeeded. `computers` has
    entries with `computer`, `this`, `time_zone`, `written_at_ms`, `stale`, `limits_match`, and
   an optional `name` from Connected Devices. The local entry's `written_at_ms`
-  is null until it publishes. An entry is stale after five minutes. Another
+  is null until it publishes. An entry is stale after five minutes, and at once if the
+  computer's last record can't be read. Another
   computer is listed for 32 days after its last record, and while a one-off media allowance still counts its use: nothing says
   that it was removed. Test:
   `budget_fleet_computer_without_a_record_for_over_a_month_is_not_listed`.
+  A computer is also listed if there is only a record of it that can't be read. Its
+  entry is `{computer, this: false, written_at_ms, stale: true, limits_match: true}`,
+  with `written_at_ms` as the time when that record first arrived here. `time_zone` is
+  absent, because it isn't known. A reader may conclude that the totals of this computer
+  are unknown, not zero. The usual reason is that one of the two needs an update.
+  `limits_match` only means then that no difference is known.
    `limits_match` compares the settings fingerprints, and whether the current day
    and month start and end at the same moments in both time zones. What
    happens at a limit only counts as a difference when a limit is set.
@@ -2559,7 +2574,7 @@ in `stop` mode.
   synced. It then counts for the rest of the month, even when the record is stale
   or its computer's clock is ahead. `computers_missing` lists the computers whose
   usage may be incomplete: those with no matching record and those whose record
-  is stale (more than five minutes old). A record whose month started over 32
+  is stale (more than five minutes old) or can't be read. A record whose month started over 32
   days ago names its computer only while that is paired. `spend.limits.status` and
   `budget.verdict` use the same usage, which is kept in memory and brought up to
   date after each recorded paid call.
@@ -2644,7 +2659,8 @@ Synthetic frame bodies for these operations and the pushed report are in
 `crates/astrocyte-module/test-vectors/budget-owner-v1.5/`. Current fleet status
 and verdict examples are in `crates/astrocyte-module/test-vectors/budget-fleet-v1.3/`,
 and those for `differs` in `budget-fleet-v1.4/`. The scopes without a limit that
-other computers spent on are in `budget-fleet-v1.5/`.
+other computers spent on are in `budget-fleet-v1.5/`, and a computer whose record can't
+be read, or that has been asleep, in `budget-fleet-v1.6/`.
 Media card and status examples are in `crates/astrocyte-module/test-vectors/budget-media-v1.7/`.
 Status examples with `unknown_payer` are in
 `crates/astrocyte-module/test-vectors/budget-unknown-payer-v1/`.

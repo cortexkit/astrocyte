@@ -2,7 +2,7 @@ use super::*;
 use crate::state::leased_test_state;
 use astrocyte_core::budget_fleet::{self, SavedRecord};
 
-fn peer_record(id: &str, when: i64, spend: u64) -> Value {
+pub(super) fn peer_record(id: &str, when: i64, spend: u64) -> Value {
     record(
         id,
         when,
@@ -10,7 +10,7 @@ fn peer_record(id: &str, when: i64, spend: u64) -> Value {
     )
 }
 
-fn configure(state: &SharedState, id: &str, mode: &str, now: i64) {
+pub(super) fn configure(state: &SharedState, id: &str, mode: &str, now: i64) {
     limits(
         state,
         json!({"overall":{"month_usd":10}, "when_unreachable":mode}),

@@ -1666,6 +1666,7 @@ impl PublicProjection {
                 .is_some(),
             settings_refused: desired.degraded.is_some(),
             stopped_without_peers: state.fleet_sync_degraded(&desired.config.spend_limits, now_ms),
+            peer_unreadable: state.fleet_record_unreadable(now_ms),
             unread: state.set_aside_watch().unread_sources(now_ms),
             failed_source: failed.keys().next().map(String::as_str),
             late_sources,

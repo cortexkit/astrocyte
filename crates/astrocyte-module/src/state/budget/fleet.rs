@@ -2,11 +2,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use astrocyte_core::allowance::Days;
-use astrocyte_core::budget_fleet::LedgerComputer;
+use astrocyte_core::budget_fleet::{LedgerComputer, UnreadableRecord};
 use astrocyte_core::budget_holds::ReservedSpend;
 use astrocyte_core::budget_totals::{BudgetTotals, Scope};
 use cortexkit_role_budget::{Period, MAX_NANOS};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use subc_protocol::MachineId;
 
 use super::{admission::wire_amount, BudgetPeriods, BudgetTimezone, SharedState};
@@ -37,6 +38,9 @@ pub(super) struct FleetTotals {
     own: Option<MachineId>,
     remotes: BTreeMap<MachineId, Arc<Received>>,
     loaded: BTreeMap<MachineId, Arc<Received>>,
+    /// Computers whose last record couldn't be read. An entry stays after it stopped
+    /// counting, because the hub delivers the same record again after a restart.
+    unreadable: BTreeMap<MachineId, UnreadableRecord>,
     history: Vec<LedgerComputer>,
     replaces: Vec<Replacement>,
     replacement_cutoffs: BTreeMap<MachineId, i64>,
@@ -66,7 +70,9 @@ pub(super) struct ComputerStatus {
     #[serde(skip_serializing_if = "Option::is_none")]
     name: Option<String>,
     this: bool,
-    time_zone: String,
+    /// Absent if the computer's only record can't be read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    time_zone: Option<String>,
     written_at_ms: Option<i64>,
     stale: bool,
     limits_match: bool,
@@ -153,6 +159,7 @@ impl FleetTotals {
         self.known_computers.clear();
         if let Some(own) = &self.own {
             self.remotes.remove(own);
+            self.unreadable.remove(own);
             self.remotes
                 .extend(
                     std::mem::take(&mut self.loaded)
@@ -215,7 +222,9 @@ impl FleetTotals {
         let replacements_changed = prior.map_or(!record.replaces.is_empty(), |prior| {
             prior.record.replaces != record.replaces
         });
-        let usage_may_change = replacements_changed
+        let was_unreadable = self.unreadable.remove(&record.computer).is_some();
+        let usage_may_change = was_unreadable
+            || replacements_changed
             || !record.allowance_usage.is_empty()
             || prior.is_some_and(|prior| !prior.record.allowance_usage.is_empty());
         self.remotes
@@ -224,6 +233,41 @@ impl FleetTotals {
             self.refresh_replacements();
         }
         Some(usage_may_change)
+    }
+
+    /// Remember that the last record of another computer couldn't be read. The same
+    /// record read again keeps the time when it was first seen, and so does one that
+    /// is read again under a clock that was set back. Returns whether the computer's
+    /// last record was readable, or there was none.
+    fn note_unreadable(&mut self, computer: &MachineId, bytes: &[u8], now: i64) -> bool {
+        if self.own.as_ref().is_none_or(|own| own == computer) {
+            return false;
+        }
+        let digest = format!("{:x}", Sha256::digest(bytes));
+        let seen_at_ms = self
+            .unreadable
+            .get(computer)
+            .filter(|known| known.digest == digest)
+            .map_or(now, |known| known.seen_at_ms.min(now));
+        let record = UnreadableRecord { digest, seen_at_ms };
+        self.unreadable.insert(computer.clone(), record).is_none()
+    }
+
+    /// The computers whose totals are unknown, because their last record can't be read
+    /// and could still count. A computer that a person has removed isn't announced to
+    /// us, so such a record stops counting after a month.
+    fn unreadable(&self, now: i64) -> impl Iterator<Item = (&MachineId, i64)> {
+        self.unreadable
+            .iter()
+            .map(|(computer, record)| (computer, record.seen_at_ms))
+            .filter(move |(computer, seen_at_ms)| {
+                persist::within_month(*seen_at_ms, now)
+                    && self.own.as_ref().is_some_and(|own| own != *computer)
+                    && self
+                        .replacement_cutoffs
+                        .get(*computer)
+                        .is_none_or(|cutoff| seen_at_ms > cutoff)
+            })
     }
 
     fn refresh_replacements(&mut self) {
@@ -265,7 +309,13 @@ impl FleetTotals {
         )
     }
 
+    /// Whether this computer knows what the others spent, and they know its own.
     pub(super) fn synced(&self, now: i64) -> bool {
+        self.exchanged(now) && self.unreadable(now).next().is_none()
+    }
+
+    /// Whether the records were exchanged just now, readable or not.
+    fn exchanged(&self, now: i64) -> bool {
         let fresh = |at| (now.saturating_sub(SYNC_WINDOW_MS)..=now).contains(&at);
         !self.oversize
             && self
@@ -288,6 +338,29 @@ impl FleetTotals {
         let fingerprint = settings.fingerprint();
         let compared = settings.compared();
         let stale = move |written_at_ms| is_stale(written_at_ms, now);
+        let unreadable: BTreeMap<_, _> = self.unreadable(now).collect();
+        let listed: Vec<_> = self
+            .counted_remotes()
+            .filter(|(_, record)| persist::is_listed(record, now, settings))
+            .collect();
+        let unknown: Vec<_> = unreadable
+            .iter()
+            .filter(|(computer, _)| listed.iter().all(|(known, _)| known != *computer))
+            .map(|(&computer, &seen_at_ms)| ComputerStatus {
+                computer: computer.clone(),
+                name: self
+                    .remotes
+                    .get(computer)
+                    .and_then(|received| received.record.name.clone()),
+                this: false,
+                time_zone: None,
+                written_at_ms: Some(seen_at_ms),
+                stale: true,
+                // Nothing is known to differ, and there is no value for "unknown".
+                limits_match: true,
+                differs: None,
+            })
+            .collect();
         self.own
             .iter()
             .map(move |computer| {
@@ -299,30 +372,27 @@ impl FleetTotals {
                         .as_ref()
                         .and_then(|record| record.name.clone()),
                     this: true,
-                    time_zone: time_zone.into(),
+                    time_zone: Some(time_zone.into()),
                     written_at_ms,
                     stale: written_at_ms.is_some_and(stale),
                     limits_match: true,
                     differs: None,
                 }
             })
-            .chain(
-                self.counted_remotes()
-                    .filter(move |(_, record)| persist::is_listed(record, now, settings))
-                    .map(move |(_, record)| {
-                        let same_calendar = same_calendar(&record.time_zone, periods, now);
-                        ComputerStatus {
-                            computer: record.computer.clone(),
-                            name: record.name.clone(),
-                            this: false,
-                            time_zone: record.time_zone.clone(),
-                            written_at_ms: Some(record.written_at_ms),
-                            stale: stale(record.written_at_ms),
-                            limits_match: record.limits_fingerprint == fingerprint && same_calendar,
-                            differs: differences(&compared, time_zone, same_calendar, record),
-                        }
-                    }),
-            )
+            .chain(listed.into_iter().map(move |(computer, record)| {
+                let same_calendar = same_calendar(&record.time_zone, periods, now);
+                ComputerStatus {
+                    computer: record.computer.clone(),
+                    name: record.name.clone(),
+                    this: false,
+                    time_zone: Some(record.time_zone.clone()),
+                    written_at_ms: Some(record.written_at_ms),
+                    stale: stale(record.written_at_ms) || unreadable.contains_key(computer),
+                    limits_match: record.limits_fingerprint == fingerprint && same_calendar,
+                    differs: differences(&compared, time_zone, same_calendar, record),
+                }
+            }))
+            .chain(unknown)
     }
 
     pub(super) fn scopes(&self, periods: BudgetPeriods) -> impl Iterator<Item = &Scope> {
@@ -428,6 +498,10 @@ impl FleetTotals {
                 *total = total.saturating_add(quantity);
             }
         }
+        missing.extend(
+            self.unreadable(now)
+                .map(|(computer, _)| computer.to_string()),
+        );
         (local, missing.into_iter().collect())
     }
 }
@@ -558,6 +632,15 @@ pub(super) fn configured_scopes(settings: &SpendLimits, scopes: &mut BTreeSet<Sc
     }
 }
 
+fn read_record<'a>(key: &MachineId, bytes: &'a [u8]) -> Result<(Record, &'a str), String> {
+    let text = std::str::from_utf8(bytes).map_err(|error| error.to_string())?;
+    let record = Record::decode(bytes)?;
+    if key != &record.computer {
+        return Err("fleet totals computer does not match the bucket key".into());
+    }
+    Ok((record, text))
+}
+
 impl SharedState {
     fn fleet_computer(&self) -> Option<MachineId> {
         self.0
@@ -591,6 +674,17 @@ impl SharedState {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .fleet
                 .synced(now)
+    }
+
+    /// Whether only an unreadable record of another computer is in the way of the sync.
+    pub(crate) fn fleet_record_unreadable(&self, now: i64) -> bool {
+        let published = self
+            .0
+            .budget
+            .published
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        published.fleet.exchanged(now) && !published.fleet.synced(now)
     }
 
     /// Use the canonical machine ID from the supervisor, never a caller's route facts.
@@ -808,18 +902,21 @@ impl SharedState {
     }
 
     /// Accept a record from an authenticated bucket key. Return false for the
-    /// local computer or a record older than the one already retained.
+    /// local computer or a record older than the one already retained. After an error
+    /// the totals of that computer count as unknown.
     pub fn receive_fleet_totals(
         &self,
         key: &MachineId,
         bytes: &[u8],
         now: i64,
     ) -> Result<bool, String> {
-        let text = std::str::from_utf8(bytes).map_err(|error| error.to_string())?;
-        let record = Record::decode(bytes)?;
-        if key != &record.computer {
-            return Err("fleet totals computer does not match the bucket key".into());
-        }
+        let (record, text) = match read_record(key, bytes) {
+            Ok(read) => read,
+            Err(error) => {
+                self.update_fleet_unreadable(now, |fleet| fleet.note_unreadable(key, bytes, now));
+                return Err(error);
+            }
+        };
         let accepted = self
             .0
             .budget
@@ -839,6 +936,29 @@ impl SharedState {
             self.sample_budget_watch(now);
         }
         Ok(accepted.is_some())
+    }
+
+    /// The key of another computer was deleted from the bucket, so no unreadable record
+    /// of it is left. Totals that were read before go on counting.
+    pub(super) fn note_fleet_key_deleted(&self, key: &MachineId, now: i64) {
+        self.update_fleet_unreadable(now, |fleet| fleet.unreadable.remove(key).is_some());
+    }
+
+    fn update_fleet_unreadable(&self, now: i64, change: impl FnOnce(&mut FleetTotals) -> bool) {
+        let changed = change(
+            &mut self
+                .0
+                .budget
+                .published
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .fleet,
+        );
+        if changed {
+            // The computers whose allowance usage is missing can have changed, too.
+            self.0.budget.wake();
+            self.sample_budget_watch(now);
+        }
     }
 
     /// Acknowledge a successful write of this computer's record to the bucket.

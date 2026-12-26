@@ -37,6 +37,7 @@ of one.
 | `budget_hour_saved_for` | The format, time zone with the version of its rules, and allowance units that every row of `budget_hour_saved` was computed for. | one row; replaced together with all saved hours |
 | `opencode_store_picture` | Identity, size and modification time of an OpenCode store's file and of its write-ahead log when the last complete full pass over it began, with the cursor that pass stored and the ID at the smallest rowid, one row for each of the `opencode` and `opencode-v2` sources (migration 110). A start that finds the same files [doesn't read the store](harness-readers.md). | derived; replaced by a complete pass that left nothing open, deleted with the source's `source_runtime` row |
 | `fleet_spend_record` | The last saved totals record per peer, with its receipt time. This is a copy, not evidence. | upsert on a refresher tick; delete when it no longer counts |
+| `fleet_unreadable_record` | Each other computer whose last totals record this version couldn't read, with a digest of the record and the time it was first seen (migration 110). This is a copy, not evidence. | upsert on a refresher tick; delete when a readable record of that computer came or its key was deleted |
 | `ledger_computer` | The computer IDs this ledger has used, keyed by when each became current. | append on a change of ID |
 | `measurement` | Each row records one immutable event quantity for a role and unit. | insert only |
 | `measurement_estimate` | Each row marks a call measurement as based on an estimated counter, keyed by `event_key`, `role` and `unit`. The mark is recorded with the measurement for BROCA and stopped THALAMUS payer-backed calls and compared on BROCA redelivery; pricing still uses the recorded quantity. | insert only |
@@ -1706,6 +1707,12 @@ lets `thalamus_payer_call_identity` accept a row after the link while its event 
 not recorded. Recording the event then queues its run and its hour. A row for an
 event that is already recorded stays refused, since nothing would queue them. Test:
 `migration_110_accepts_an_identity_after_the_link_until_its_event_is_recorded`.
+
+The new empty table `fleet_unreadable_record` keeps which computers' last totals records
+can't be read, so that a restart doesn't take their spending as known. Such a record
+counts for 32 days. Its row stays longer, because the hub delivers the same record again
+after a restart, and the digest then tells it from a new one. Test:
+`budget_fleet_unreadable_record_counts_for_a_month_across_restarts`.
 
 The new column `budget_hold.lapsed_nanos` is zero for every hold saved before. It keeps
 the estimates of grants whose hold had expired unused when their request was asked

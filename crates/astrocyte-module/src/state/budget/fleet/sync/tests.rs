@@ -275,6 +275,40 @@ async fn budget_fleet_real_nats_counts_both_computers_and_observes_publish_spaci
         status(&a, stale_at)["overall"]["day"]["by_computer"][SECOND]["held_nanos"],
         4 * DOLLAR
     );
+    // Both computers together have used the whole limit. The reason tells whether the
+    // totals were known.
+    let reason = |request| verdict(&a, request, 1, stale_at)["limit"]["reason"].clone();
+    assert_eq!(reason("unreadable"), "totals_unsynced");
+    all.delete(SECOND).await.unwrap();
+    reader_a.direct_pass(&a, &first, || stale_at).await.unwrap();
+    assert_eq!(
+        reader_a.warned.len(),
+        2,
+        "a deleted key is not a bad record"
+    );
+    assert!(reason("deleted").is_null());
+}
+
+#[test]
+fn budget_fleet_deleted_key_ends_an_unreadable_record() {
+    let state = state(FIRST);
+    set_mode(&state, "stop");
+    state.note_fleet_totals_published(NOW, NOW, None);
+    let mut reader = Reader::new(FIRST.parse().unwrap());
+    let put = BucketItem::Put {
+        key: SECOND.into(),
+        revision: 1,
+        value: b"bad".to_vec().into(),
+    };
+    reader.delivery(&state, put, NOW);
+    let refused = verdict(&state, "unreadable", 1, NOW);
+    assert_eq!(refused["limit"]["reason"], "totals_unsynced");
+    let delete = BucketItem::Delete {
+        key: SECOND.into(),
+        revision: 2,
+    };
+    reader.delivery(&state, delete, NOW);
+    assert!(verdict(&state, "deleted", 1, NOW)["hold_id"].is_string());
 }
 
 async fn publish_at(writer: &mut Publisher, state: &SharedState, bucket: &kv::Store, now: i64) {

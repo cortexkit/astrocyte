@@ -320,6 +320,12 @@ impl SharedState {
     }
 }
 
+fn deleted(state: &SharedState, key: &str, now: i64) {
+    if let Ok(computer) = MachineId::parse(key) {
+        state.note_fleet_key_deleted(&computer, now);
+    }
+}
+
 struct Reader {
     own: MachineId,
     warned: BTreeSet<(String, [u8; 32])>,
@@ -359,11 +365,15 @@ impl Reader {
     }
 
     fn delivery(&mut self, state: &SharedState, item: BucketItem, now: i64) {
-        if let BucketItem::Put { key, value, .. } = item {
-            self.accept(state, &key, &value, now);
+        match item {
+            BucketItem::Put { key, value, .. } => self.accept(state, &key, &value, now),
+            BucketItem::Delete { key, .. } => deleted(state, &key, now),
+            _ => {}
         }
         // The caught-up marker also covers an empty bucket. Receiving our
-        // own write proves the watch is alive, but cannot add to our spend.
+        // own write proves the watch is alive, but cannot add to our spend. After
+        // another computer's record that couldn't be read, the read still doesn't
+        // count as a sync.
         state.note_fleet_totals_read(now);
     }
 
@@ -418,7 +428,12 @@ impl Reader {
             .map_ok(|(subject, _)| async {
                 match stream.direct_get_last_for_subject(subject.clone()).await {
                     Ok(message) if message.subject.as_str() == subject => {
-                        Ok(Some((subject, message.payload)))
+                        // A deleted key keeps an empty message that says so.
+                        let deleted = message
+                            .headers
+                            .get("KV-Operation")
+                            .is_some_and(|kind| matches!(kind.as_str(), "DEL" | "PURGE"));
+                        Ok(Some((subject, (!deleted).then_some(message.payload))))
                     }
                     Err(error) if error.kind() == DirectGetErrorKind::NotFound => Ok(None),
                     _ => Err(()),
@@ -427,12 +442,11 @@ impl Reader {
             .try_buffer_unordered(16);
         while let Some(record) = records.try_next().await? {
             if let Some((subject, bytes)) = record {
-                self.accept(
-                    state,
-                    subject.strip_prefix(&prefix).ok_or(())?,
-                    &bytes,
-                    now(),
-                );
+                let key = subject.strip_prefix(&prefix).ok_or(())?;
+                match bytes {
+                    Some(bytes) => self.accept(state, key, &bytes, now()),
+                    None => deleted(state, key, now()),
+                }
             }
         }
         Ok(())
