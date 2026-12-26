@@ -195,6 +195,36 @@ fn runs_list_v2_range_figures_and_transcripts_keep_billed_call_boundaries() {
     assert_eq!(reply["totals"]["covered_by_plan_calls"], 1);
 }
 
+/// The run is going on at 200, and its only call is dated after the range.
+#[test]
+fn runs_list_v2_leaves_out_a_running_execution_whose_future_calls_miss_the_range() {
+    let conn = test_support::conn();
+    record(&conn, "start", "run", "session", Kind::Started, 100);
+    let future_call = |name: &str, at: i64| {
+        call(&conn, "broca", "broca", name, json!({"run_ref":"run"}), at);
+    };
+    let future = || {
+        let running = StatusSnapshot::new(200, true, true);
+        let request = json!({"v":2,"from_ms":250,"to_ms":350});
+        page(&conn, request, running, 200)
+    };
+    future_call("after", 400);
+    let missed = future();
+    assert_eq!(ids(&missed), [""; 0]);
+    assert_eq!(missed["totals"]["executions"], 0);
+    // The end of the range belongs to the next one.
+    future_call("at-end", 350);
+    assert_eq!(future()["totals"]["executions"], 0);
+    // Calls on both sides of the range, and none in it.
+    future_call("before", 249);
+    assert_eq!(future()["totals"]["executions"], 0);
+    future_call("inside", 300);
+    let matched = future();
+    assert_eq!(ids(&matched), ["run"]);
+    assert_eq!(matched["totals"]["executions"], 1);
+    assert_eq!(rows(&matched)[0]["status"], "running");
+}
+
 #[test]
 fn runs_list_v2_filters_use_job_attribution_and_any_matching_member() {
     let conn = test_support::conn();

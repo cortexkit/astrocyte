@@ -123,7 +123,7 @@ impl Query {
             // A future-dated call can match even though a running span stops at now.
             filter.push_str(&format!(
                 " OR (NOT e.ended AND {running} AND e.last_call_ms>=?1 AND (
-                e.last_call_ms<?2 OR e.first_call_ms>=?1 OR EXISTS (
+                e.last_call_ms<?2 OR (e.first_call_ms>=?1 AND e.first_call_ms<?2) OR EXISTS (
                     SELECT 1 FROM execution_atom a CROSS JOIN execution_local_id k ON k.local_id=a.atom_id
                     CROSS JOIN execution_call_atom c
                     WHERE a.execution_id=e.execution_id AND c.atom=k.kind||':'||k.name
