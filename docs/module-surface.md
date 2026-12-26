@@ -1227,7 +1227,10 @@ not those app or phone routes.
 
 **Cursors** are opaque strings. They are ordered by astrocyte's commits, are
 stable across restarts and are never reused. Apps pass them back and never
-parse or compare them.
+parse or compare them. Each start of Astrocyte lifts them to the clock, and with them
+the cursors of `usage.cache.steps` and `spend.limits.events` and the `revision` of
+the Runs reads. So a ledger that came back from a backup gives none a second time.
+Test: `a_restored_ledger_gives_no_number_a_second_time`.
 
 **Order rule for apps.** Subscribe first and hold the notices, read history
 with `usage.steps.read`, then read again from the read's `through`. After a
@@ -1468,7 +1471,8 @@ events remain valid.
 
 Refusals: `malformed` (undecodable, or an unknown member), `invalid_request`
 (`limit` is 0, or `after` is not a cursor astrocyte issued), `range_too_large`
-(`limit` above 1,000), `cursor_expired` (`after` is older than the feed holds;
+(`limit` above 1,000), `cursor_expired` (`after` is older than the feed holds, or
+newer than its newest row because the ledger came back from a backup;
 detail `{"through": "<newest cursor>"}`: reload per-session history with
 `usage.cache.sessions` and `usage.cache.steps`, then read from `through`), and
 `not_permitted`.

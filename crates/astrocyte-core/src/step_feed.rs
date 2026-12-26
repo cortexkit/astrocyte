@@ -1083,21 +1083,20 @@ pub fn read(
     let expired_through = expired_through(conn, window_start)?;
     let after = match request.after.as_deref() {
         None => expired_through,
-        Some(text) => match decode_cursor(text) {
-            Some(cursor) if cursor <= through => cursor,
-            _ => {
-                return Err(refused(
-                    "invalid_request",
-                    format!("after {text:?} is not a cursor astrocyte issued"),
-                ))
-            }
-        },
+        Some(text) => decode_cursor(text).ok_or_else(|| {
+            refused(
+                "invalid_request",
+                format!("after {text:?} is not a cursor astrocyte issued"),
+            )
+        })?,
     };
-    if after < expired_through {
+    // A cursor past the newest one comes from a ledger that a restored backup or an
+    // undone update has replaced.
+    if !(expired_through..=through).contains(&after) {
         return Err(FeedError::Refused(FeedRefusal {
             code: "cursor_expired",
-            message: "after is older than the rows the feed still holds; reload history with \
-                      usage.cache.steps and read from through"
+            message: "after is older than the rows the feed still holds, or newer than its \
+                      newest one; reload history with usage.cache.steps and read from through"
                 .into(),
             detail: Some(serde_json::json!({ "through": encode_cursor(through) })),
         }));
@@ -2043,10 +2042,13 @@ mod tests {
                 harness: None,
                 session: None,
             };
-            let refused = match read(&conn, now, request(Some("c0"))) {
-                Err(FeedError::Refused(refusal)) => refusal,
-                other => panic!("a cursor before the window was not refused: {other:?}"),
-            };
+            // Before the window, and from a newer ledger that a backup has replaced.
+            let [refused, ahead] =
+                ["c0", "c3"].map(|after| match read(&conn, now, request(Some(after))) {
+                    Err(FeedError::Refused(refusal)) => refusal,
+                    other => panic!("{after} was not refused: {other:?}"),
+                });
+            assert_eq!(ahead, refused);
             (read(&conn, now, request(None)).unwrap(), refused)
         });
         assert_eq!(answers[0], answers[1]);

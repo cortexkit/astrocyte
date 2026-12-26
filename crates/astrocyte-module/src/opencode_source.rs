@@ -1280,8 +1280,9 @@ impl OpenCodeSource {
             .collect();
         let requests = map_messages(root, page.messages, &mut set_aside, options);
         // A picture says that nothing is left to read, not even an open call.
-        let complete =
-            page.consumed_ordinal >= page.high_water_ordinal && cache.open_rows.is_empty();
+        let complete = page.consumed_ordinal >= page.high_water_ordinal
+            && page.open_rows.is_empty()
+            && cache.open_rows.is_empty();
         let complete_pass = cache
             .pass_picture
             .as_ref()

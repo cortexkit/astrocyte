@@ -27,6 +27,7 @@ pub mod fact;
 pub mod fleet_quota;
 pub mod fleet_runs;
 pub mod ingest;
+pub mod issued_numbers;
 pub mod media;
 pub mod money;
 pub mod multiplier;

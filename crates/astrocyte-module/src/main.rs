@@ -325,6 +325,14 @@ fn open_state_at_store(store_path: &str) -> Result<Arc<SharedState>, ModuleError
         "store ready"
     );
     refuse_store_ahead_of_binary(&outcome)?;
+    store
+        .with_conn(|conn| {
+            Ok(astrocyte_core::issued_numbers::lift_to_clock(
+                conn,
+                now_ms(),
+            )?)
+        })
+        .map_err(|error| ModuleError::Message(format!("prepare cursors: {error}")))?;
     astrocyte_module::backup_list::write_beside(Path::new(store_path));
     SharedState::from_store(store)
         .map(Arc::new)
