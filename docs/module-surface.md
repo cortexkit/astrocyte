@@ -1194,12 +1194,14 @@ Context dashboard's:
   that earlier step's prompt. It is never true when `prompt` is 0: a request
   without a prompt was not answered, so there is nothing to compare.
 
-The serving side keeps the newest 1,000 steps of up to 200 sessions active in
-the last 24 hours in memory. It loads them right after a start and adds each
+The serving side keeps the newest 1,000 CortexKit steps of up to 200 sessions
+active in the last 24 hours in memory. It loads them right after a start and adds each
 commit's new steps after the commit. A request it can answer exactly is answered
 from memory. Any other request is answered from the store, including every request
-before the steps are loaded, with `before_cursor` or for `broca`. Both build the
-reply the same way. Tests: `drained_pi_steps_are_served_alike_from_memory_and_store`,
+before the steps are loaded, with `before_cursor`, for `broca` or for unmanaged
+usage. Both build the reply the same way. Tests:
+`drained_standalone_pi_steps_are_served_from_the_store`,
+`managed_pi_file_drains_keep_memory_and_cache_history_in_agreement`,
 `store_steps_are_the_same_whatever_the_window`,
 `prefix_cache_verdicts_cover_every_band_and_edge`,
 `a_step_of_several_turns_is_no_measure_for_the_next_one`,
