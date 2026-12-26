@@ -29,6 +29,14 @@ fn mixed_origin_cache_pages_use_only_the_managed_window_in_memory() {
             project("shared", 1, now - 50),
             outside("shared", 2, now - 40),
             project("shared", 3, now - 30),
+        ],
+    );
+    // The first commit loads the whole window. A later one takes the
+    // incremental path, which must keep the same steps out of memory.
+    assert!(state.recent_steps_answer(&managed_query).is_some());
+    record(
+        &state,
+        &[
             outside("shared", 4, now - 20),
             outside("other", 0, now - 10),
             EventRecordRequest {

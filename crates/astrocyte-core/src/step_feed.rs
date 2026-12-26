@@ -1438,6 +1438,36 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_runner_announcement_does_not_inherit_a_standalone_cache_hit() {
+        use crate::ingest::{record_event_in_tx, DeliveryPath, EventRecordRequest};
+        let conn = conn();
+        let at = 2 * FEED_WINDOW_MS;
+        let outside: EventRecordRequest = serde_json::from_value(serde_json::json!({
+            "producer":"pi", "session":"session", "producer_ref":"outside",
+            "occurred_at_ms":at, "charge_basis":"unknown", "measurements":[{
+                "role":"cache_read", "unit":"token", "kind":"billed", "source":"fixture",
+                "quantity_units":50000, "quantity_exponent":0
+            }]
+        }))
+        .unwrap();
+        let tx = conn.unchecked_transaction().unwrap();
+        record_event_in_tx(&tx, &outside, at, DeliveryPath::Read).unwrap();
+        append_changes(&tx, at, &[]).unwrap();
+        tx.commit().unwrap();
+        let mut initial = runner_step("first", at + 1);
+        initial.step.cache_read = Some(0);
+        let latest = || {
+            let body = newest_body(&conn, "pi", "first").unwrap().unwrap();
+            serde_json::from_str::<Value>(&body).unwrap()
+        };
+        append_runner_step(&conn, at + 1, &initial).unwrap();
+        assert_eq!(latest()["verdict"], "unknown");
+        assert_eq!(latest()["prompt_dropped"], false);
+        append_runner_step(&conn, at + 2, &runner_step("next", at + 2)).unwrap();
+        assert_eq!(latest()["verdict"], "cold_start");
+    }
+
     fn evidence_only_predecessor_cause(
         predecessor_account: &str,
         current_account: &str,
