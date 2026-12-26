@@ -1129,6 +1129,7 @@ mod tests {
         claude_code_keep_warm_row, insert_recorded_row, open_pi_store, open_store,
     };
     use rusqlite::Connection;
+    use serde_json::json;
     use tempfile::TempDir;
 
     fn insert(store: &Connection, attempt: &str) {
