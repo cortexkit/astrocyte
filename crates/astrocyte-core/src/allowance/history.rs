@@ -23,7 +23,7 @@ pub(crate) fn append_history(
             .filter_map(|(id, answer)| answer.allowance.as_ref().map(|_| id.clone())),
     );
     let mut latest = tx.prepare_cached(
-        "SELECT amount,unit FROM vault_allowance_history WHERE credential_id=?1
+        "SELECT amount,unit,effective_month FROM vault_allowance_history WHERE credential_id=?1
          ORDER BY rowid DESC LIMIT 1",
     )?;
     let mut insert = tx.prepare_cached(
@@ -35,9 +35,18 @@ pub(crate) fn append_history(
             .get(&id)
             .and_then(|answer| answer.allowance.as_ref())
             .map(|allowance| (&*allowance.setting.amount, &*allowance.setting.unit));
-        let current = latest.query_row([&id], setting).optional()?.flatten();
-        if current.as_ref().map(|s| (&*s.amount, &*s.unit)) != next {
+        let previous = latest
+            .query_row([&id], |row| Ok((setting(row)?, row.get::<_, String>(2)?)))
+            .optional()?;
+        let current = previous.as_ref().and_then(|(current, _)| current.as_ref());
+        if current.map(|s| (&*s.amount, &*s.unit)) != next {
             let (amount, unit) = next.unzip();
+            // `settings_at` prefers the entry written last in every month from the
+            // entry's own. Under a clock that runs behind, this one would also
+            // replace the months before the previous entry.
+            let month = previous
+                .as_ref()
+                .map_or(month, |(_, since)| since.as_str().max(month));
             insert.execute(params![id, month, amount, unit, listed_at_ms])?;
         }
     }
@@ -111,36 +120,67 @@ mod tests {
         }
     }
 
+    fn answer(allowance: Option<&str>) -> VaultAnswer {
+        VaultAnswer {
+            decision: VaultBasis {
+                basis: ChargeBasis::MeteredApi,
+                source: None,
+            },
+            allowance: allowance.map(|amount| VaultAllowance {
+                setting: Setting {
+                    amount: amount.into(),
+                    unit: "request".into(),
+                },
+                provider: None,
+                first_seen_month: "2025-03".into(),
+            }),
+            retired: false,
+        }
+    }
+
+    fn list(conn: &mut Connection, allowance: Option<&str>, month: &str, at_ms: i64) {
+        let answers = BTreeMap::from([("key".to_string(), answer(allowance))]);
+        let tx = conn.transaction().unwrap();
+        replace_vault_answers(&tx, &answers, month, at_ms).unwrap();
+        tx.commit().unwrap();
+    }
+
+    /// A computer started with its clock years behind, and the vault listed a new
+    /// allowance before the clock was corrected.
+    #[test]
+    fn an_allowance_listed_under_an_old_clock_leaves_past_months_alone() {
+        let mut conn = crate::test_support::conn();
+        for (amount, month, at_ms) in [
+            ("10", "2025-01", 100),
+            ("20", "2025-03", 300),
+            ("30", "2015-01", 1),
+            ("30", "2025-04", 400),
+            ("40", "2025-05", 500),
+        ] {
+            list(&mut conn, Some(amount), month, at_ms);
+        }
+        for (month, expected) in [
+            ("2015-01", None),
+            ("2025-01", Some("10")),
+            ("2025-02", Some("10")),
+            ("2025-03", Some("30")),
+            ("2025-04", Some("30")),
+            ("2025-05", Some("40")),
+        ] {
+            let settings = settings_at(&conn, month).unwrap();
+            let amount = settings.get("key").map(|setting| setting.amount.as_str());
+            assert_eq!(amount, expected, "{month}");
+        }
+    }
+
     /// The clock was set back before the allowance was removed, within a month
     /// and across the end of one. The entry written last counts.
     #[test]
     fn an_allowance_removed_after_the_clock_was_set_back_stays_removed() {
         for (month, at_ms) in [("2025-03", 400), ("2025-02", 400)] {
             let mut conn = crate::test_support::conn();
-            let mut answer = VaultAnswer {
-                decision: VaultBasis {
-                    basis: ChargeBasis::MeteredApi,
-                    source: None,
-                },
-                allowance: Some(VaultAllowance {
-                    setting: Setting {
-                        amount: "10".into(),
-                        unit: "request".into(),
-                    },
-                    provider: None,
-                    first_seen_month: "2025-03".into(),
-                }),
-                retired: false,
-            };
-            let mut list = |answer: &VaultAnswer, month: &str, at_ms: i64| {
-                let answers = BTreeMap::from([("key".to_string(), answer.clone())]);
-                let tx = conn.transaction().unwrap();
-                replace_vault_answers(&tx, &answers, month, at_ms).unwrap();
-                tx.commit().unwrap();
-            };
-            list(&answer, "2025-03", 500);
-            answer.allowance = None;
-            list(&answer, month, at_ms);
+            list(&mut conn, Some("10"), "2025-03", 500);
+            list(&mut conn, None, month, at_ms);
             let entries: i64 = conn
                 .query_row("SELECT COUNT(*) FROM vault_allowance_history", [], |row| {
                     row.get(0)
