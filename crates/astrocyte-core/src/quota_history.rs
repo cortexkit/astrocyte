@@ -237,6 +237,17 @@ struct Series {
     pool: String,
 }
 
+/// Which reading of the other form [`Series::other_form`] looks for.
+enum Seek {
+    /// The first one at this instant or later.
+    From(i64),
+    /// The first one later than this instant.
+    After(i64),
+    /// The last one earlier than this instant.
+    Before(i64),
+    Newest,
+}
+
 impl Series {
     fn kind(&self) -> SeriesKind {
         self.login.kind
@@ -257,21 +268,17 @@ impl Series {
     /// two readings of this series it means that the series was interrupted.
     /// What lies on both sides are separate stretches: the whole account's
     /// counter was a mix of people, or one person's.
-    fn other_form(
-        &self,
-        conn: &Connection,
-        after: Option<i64>,
-        before: Option<i64>,
-    ) -> rusqlite::Result<Option<i64>> {
+    fn other_form(&self, conn: &Connection, seek: Seek) -> rusqlite::Result<Option<i64>> {
         let table = match self.kind() {
             SeriesKind::Account => "person_window_sample",
             SeriesKind::Person => "window_sample",
             SeriesKind::Credential => return Ok(None),
         };
-        let (bound, order, at) = match (after, before) {
-            (Some(at), _) => (">", "ASC", at),
-            (None, Some(at)) => ("<", "DESC", at),
-            (None, None) => ("<=", "DESC", i64::MAX),
+        let (bound, order, at) = match seek {
+            Seek::From(at) => (">=", "ASC", at),
+            Seek::After(at) => (">", "ASC", at),
+            Seek::Before(at) => ("<", "DESC", at),
+            Seek::Newest => ("<=", "DESC", i64::MAX),
         };
         conn.prepare_cached(&format!(
             "SELECT fetched_at_instant FROM {table}
@@ -288,12 +295,8 @@ impl Series {
     /// Where the stretch that is current at the end of the search begins, if
     /// this series has readings of an earlier stretch. Without one, the
     /// recorded reset periods describe the only stretch and can be used as is.
-    fn stretch_start(
-        &self,
-        conn: &Connection,
-        before: Option<i64>,
-    ) -> rusqlite::Result<Option<i64>> {
-        let Some(interrupted) = self.other_form(conn, None, before)? else {
+    fn stretch_start(&self, conn: &Connection, last: Seek) -> rusqlite::Result<Option<i64>> {
+        let Some(interrupted) = self.other_form(conn, last)? else {
             return Ok(None);
         };
         let first: i64 = conn
@@ -479,7 +482,9 @@ fn newest_accepted(
     let kind = series.kind();
     let (table, _) = kind.table_and_identity();
     let reset = reset_lookup_sql(kind);
-    let since = series.stretch_start(conn, None)?.unwrap_or(i64::MIN);
+    let since = series
+        .stretch_start(conn, Seek::Newest)?
+        .unwrap_or(i64::MIN);
     let mut statement = conn.prepare_cached(&format!(
         "SELECT fetched_at_instant,window_minutes,{reset} FROM {table} s
          WHERE {} AND fetched_at_instant>=?5
@@ -561,7 +566,7 @@ fn read_window(
     let mut previous = None;
     // A series with an earlier stretch reads its current one from the
     // beginning: a recorded period doesn't say in which stretch it was seen.
-    let from = match series.stretch_start(conn, Some(start))? {
+    let from = match series.stretch_start(conn, Seek::Before(start))? {
         Some(stretch) => stretch,
         None => {
             if let Some(before) = start.checked_sub(1) {
@@ -572,7 +577,9 @@ fn read_window(
             start
         }
     };
-    let mut interrupted_at = series.other_form(conn, Some(from), None)?;
+    // `stretch_start` only looks before the range, so an interruption exactly at
+    // its first instant has to be found here.
+    let mut interrupted_at = series.other_form(conn, Seek::From(from))?;
     let mut statement = conn.prepare_cached(&samples_sql(series.kind()))?;
     let [provider, identity, pool, person] = series.key();
     let mut rows = statement.query(params![provider, identity, pool, person, from, end])?;
@@ -602,7 +609,7 @@ fn read_window(
         if interrupted_at.is_some_and(|other| other < at_ns) {
             horizon = None;
             previous = None;
-            interrupted_at = series.other_form(conn, Some(at_ns), None)?;
+            interrupted_at = series.other_form(conn, Seek::After(at_ns))?;
         }
         // A reading whose reset time is older than the current period's is a
         // provider's cached answer from the previous allowance. The subscription
@@ -1612,6 +1619,58 @@ mod tests {
         assert_eq!(buckets(&read(5 * HOUR_MS, 6 * HOUR_MS)[0]), [(5, 1.0)]);
         let part = quota_part(&conn, &request(0, 5 * HOUR_MS, "hour")).unwrap();
         assert_eq!(part.data_through_ms, Some(5 * HOUR_MS));
+    }
+
+    /// The account splits exactly where the range starts. That instant is
+    /// neither before the range nor after its start.
+    #[test]
+    fn a_split_at_the_first_instant_of_a_range_starts_a_new_stretch() {
+        // With the older period last, the later readings would look like old
+        // cached answers. With the newer one last, they would look like a reset.
+        for (before, after) in [(PERIOD_THREE, PERIOD_TWO), (PERIOD_TWO, PERIOD_THREE)] {
+            let conn = conn();
+            for (at, used, reset) in [
+                (0, 80.0, before),
+                (HOUR_MS / 4, 82.0, before),
+                (3 * HOUR_MS, 20.0, after),
+                (4 * HOUR_MS, 22.0, after),
+            ] {
+                sample(&conn, false, "workspace", at, used, None, reset);
+            }
+            for (person, used) in [("ann", 83.0), ("bob", 10.0)] {
+                person_sample(&conn, person, HOUR_MS, used, before);
+            }
+            // The whole account's buckets from the split on, and its resets.
+            let later = |history: serde_json::Value| {
+                let window = history["windows"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|window| window.get("person").is_none())
+                    .expect("the whole account has readings after the split");
+                let buckets: Vec<_> = window["buckets"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|bucket| bucket["start_ms"].as_i64() >= Some(HOUR_MS))
+                    .map(|bucket| json!([bucket["start_ms"], bucket["used_percent_max"]]))
+                    .collect();
+                json!([buckets, window["resets"]])
+            };
+            let expected = json!([[[3 * HOUR_MS, 20.0], [4 * HOUR_MS, 22.0]], []]);
+            for from in [0, HOUR_MS] {
+                let request = request(from, 5 * HOUR_MS, "hour");
+                let history = quota_history(&conn, &request).unwrap();
+                let part = quota_part(&conn, &request).unwrap();
+                for read in [serde_json::to_value(history), serde_json::to_value(part)] {
+                    assert_eq!(
+                        later(read.unwrap()),
+                        expected,
+                        "from {from}, period {before:?}, then {after:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
