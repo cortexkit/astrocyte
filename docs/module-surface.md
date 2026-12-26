@@ -451,12 +451,12 @@ dropping a successful computer.
 
 | Reason | What it means |
 |---|---|
-| `not_shared` | The computer does not advertise astrocyte, the share is off (`fed_not_exposed`), or the computer is absent from a later roster in a Runs walk. |
+| `not_shared` | The computer's list of modules has no astrocyte, the share is off (`fed_not_exposed`), or the computer is absent from a later roster in a Runs walk. |
 | `offline` | The roster reports it unreachable, or the peer or its module is unavailable (`fed_peer_away` or `unknown_module`). |
 | `busy` | The peer refused `fed_busy`. |
 | `timeout` | The computer's deadline passed. |
 | `older_build` | The peer refused `unknown_method` or `malformed` with a message starting `share_part_unsupported`. |
-| `error` | The peer replied with undecodable data or another error, including `reply_too_large` or `not_permitted`. |
+| `error` | The peer replied with undecodable data or another error, including `reply_too_large` or `not_permitted`, or it refused `fed_not_exposed` while Connected Devices doesn't know its modules yet (`modules_known: false`, or an empty `modules`). It may share its spending all the same, so it isn't `not_shared`. |
 
 ### Spending and other reads
 

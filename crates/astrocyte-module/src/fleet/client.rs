@@ -226,6 +226,13 @@ pub(crate) async fn fetch_with_budget<T: DeserializeOwned>(
             }
         };
         note_computer(&id, &reply);
+        let reply = reply.map_err(|failure| {
+            if failure.reason() == Reason::NotShared && roster.computers[&id].sharing_is_unknown() {
+                Failure::Roster(Reason::Error)
+            } else {
+                failure
+            }
+        });
         (id, reply)
     }))
     .await

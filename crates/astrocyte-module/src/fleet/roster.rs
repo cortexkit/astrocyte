@@ -17,7 +17,25 @@ struct DiscoveredComputer {
     name: Option<String>,
     reachable: bool,
     modules: BTreeSet<String>,
+    /// False when Connected Devices hasn't learned the computer's modules yet.
+    /// Versions before this member leave `modules` empty then.
+    #[serde(default = "yes")]
+    modules_known: bool,
     away_since_ms: Option<String>,
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// Whether a computer lets others read its spending.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Sharing {
+    Yes,
+    No,
+    /// Nobody could look yet, for example right after a start. Its figures may be
+    /// missing, so it must not count as a computer that has none.
+    Unknown,
 }
 
 #[derive(Debug)]
@@ -25,19 +43,25 @@ pub(crate) struct Remote {
     pub(crate) fingerprint: String,
     name: Option<String>,
     reachable: bool,
-    shares_spending: bool,
+    sharing: Sharing,
     away_since_ms: Option<i64>,
 }
 
 impl Remote {
     pub(crate) fn unavailable(&self) -> Option<Unavailable> {
-        if !self.shares_spending {
+        if self.sharing == Sharing::No {
             Some(Unavailable::new(Reason::NotShared))
         } else if !self.reachable {
             Some(self.with_reason(Reason::Offline))
         } else {
             None
         }
+    }
+
+    /// Whether a refusal because the share is off proves nothing. While the
+    /// computer's modules aren't known, Connected Devices refuses in the same way.
+    pub(super) fn sharing_is_unknown(&self) -> bool {
+        self.sharing == Sharing::Unknown
     }
 
     pub(super) fn with_reason(&self, reason: Reason) -> Unavailable {
@@ -82,7 +106,13 @@ impl Roster {
                     fingerprint: peer.fingerprint,
                     name: peer.name,
                     reachable: peer.reachable,
-                    shares_spending: peer.modules.contains("astrocyte"),
+                    sharing: if peer.modules.contains("astrocyte") {
+                        Sharing::Yes
+                    } else if peer.modules_known && !peer.modules.is_empty() {
+                        Sharing::No
+                    } else {
+                        Sharing::Unknown
+                    },
                     away_since_ms,
                 },
             );

@@ -1548,6 +1548,8 @@ mod multiplier_stage_tests {
         #[derive(Clone, Copy)]
         enum RemoteState {
             Offline,
+            /// Connected Devices has just started and doesn't know its modules.
+            Unlisted,
             Pending,
             Clean,
             Transient,
@@ -1604,6 +1606,12 @@ mod multiplier_stage_tests {
                                 RemoteState::Disabled => {
                                     Reply::Refusal("not_permitted", "no fleet")
                                 }
+                                RemoteState::Unlisted => {
+                                    let mut peer =
+                                        computer(REMOTE, "peer", Value::Null, true, true);
+                                    peer["modules"] = json!([]);
+                                    roster(vec![peer])
+                                }
                                 _ => {
                                     roster(vec![computer(REMOTE, "peer", Value::Null, true, true)])
                                 }
@@ -1612,6 +1620,9 @@ mod multiplier_stage_tests {
                         assert_eq!(target, "fed:peer:astrocyte");
                         if matches!(status, RemoteState::Offline) {
                             return Reply::Refusal("fed_peer_away", "not reachable");
+                        }
+                        if matches!(status, RemoteState::Unlisted) {
+                            return Reply::Refusal("fed_not_exposed", "no such module");
                         }
                         if request["op"] == "route.open" {
                             return Reply::Invalid;
@@ -1750,6 +1761,22 @@ mod multiplier_stage_tests {
             assert_eq!(repaired["supersedes"], local["observation_id"]);
             assert_eq!(repaired["source_backlog"], json!([]));
             assert_eq!(repaired["api_nanos"], local["api_nanos"]);
+        }
+
+        #[test]
+        fn fleet_multiplier_waits_for_a_computer_whose_modules_are_not_known_yet() {
+            let state = direct_state();
+            attest(&state);
+            seed_usage(&state);
+            let fusiform = FakeFusiform::new(false);
+            install_catalog(&state, &fusiform);
+            let (_daemon, _status) = install_peer(&state, RemoteState::Unlisted, None);
+            let mut stage = MultiplierStage::new(Some(fusiform));
+            stage.tick(&state, false, DEADLINE - 1);
+            assert!(day_heads(&state).is_empty());
+            let retry = DEADLINE - 1 + MultiplierStage::FLEET_RETRY_FIRST_MS;
+            stage.tick(&state, false, retry);
+            assert_backlog(&head(&state), &format!("computer:{REMOTE}"));
         }
 
         #[test]

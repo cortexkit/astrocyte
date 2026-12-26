@@ -338,6 +338,8 @@ fn fleet_reason_table_and_share_revocation_with_a_cached_roster() {
     let daemon = Daemon::start(|target, request| async move {
         const REPLIES: &[(&str, &str, &str)] = &[
             ("revoked", "fed_not_exposed", "off"),
+            ("unlisted", "fed_not_exposed", "off"),
+            ("not-known", "fed_not_ready", "starting"),
             ("gone", "unknown_module", "missing"),
             ("away", "fed_peer_away", "away"),
             ("busy", "fed_busy", "busy"),
@@ -363,6 +365,7 @@ fn fleet_reason_table_and_share_revocation_with_a_cached_roster() {
         if target == "callosum" {
             let mut peers: Vec<_> = REPLIES
                 .iter()
+                .filter(|(name, _, _)| !["unlisted", "not-known"].contains(name))
                 .map(|(name, _, _)| computer(name, name, json!(name), true, true))
                 .collect();
             peers.push(computer("unshared", "unshared", Value::Null, false, false));
@@ -370,6 +373,21 @@ fn fleet_reason_table_and_share_revocation_with_a_cached_roster() {
             offline["away_since_ms"] = json!("123");
             peers.push(offline);
             peers.push(computer("invalid", "invalid", Value::Null, true, true));
+            // Connected Devices hasn't learned these computers' modules yet. Its
+            // earlier versions only leave the list empty.
+            for (name, reachable, known) in [
+                ("unlisted", true, None),
+                ("unlisted-away", false, None),
+                ("not-known", true, Some(false)),
+                ("not-known-away", false, Some(false)),
+            ] {
+                let mut unlisted = computer(name, name, Value::Null, false, reachable);
+                match known {
+                    None => unlisted["modules"] = json!([]),
+                    Some(known) => unlisted["modules_known"] = json!(known),
+                }
+                peers.push(unlisted);
+            }
             return roster(peers);
         }
         let fingerprint = target
@@ -410,6 +428,10 @@ fn fleet_reason_table_and_share_revocation_with_a_cached_roster() {
             ("denied", "error"),
             ("odd", "error"),
             ("invalid", "error"),
+            ("unlisted", "error"),
+            ("not-known", "error"),
+            ("unlisted-away", "offline"),
+            ("not-known-away", "offline"),
         ] {
             let entry = entries
                 .iter()
