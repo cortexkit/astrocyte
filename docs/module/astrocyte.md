@@ -5,9 +5,9 @@ Spending Tracker records what every AI call on your computers used and what it c
 ## What it does
 
 - **Records every call once.** Calls that CortexKit makes itself, media calls (images, voice, transcription), web searches and embeddings are recorded with their model, tokens or units, sign-in, time and the Fonso and project they were for. A Fonso is a long-lived AI partner you work with.
-- **Reads the AI apps you already use.** It reads the session files of Claude Code, Codex, OpenCode, Pi, Oh My Pi, Gemini CLI, Goose and Kimi CLI, so your history before CortexKit counts too. The files are only read, never changed.
+- **Reads the AI apps you already use.** It reads the session files of Claude Code, Codex, OpenCode, Pi, Oh My Pi, Gemini CLI, Goose and Kimi CLI, so Analytics shows your use before CortexKit, too, as far as the app still has it: Claude Code and Gemini CLI delete session files after 30 days, unless you set another time there. The files are only read, never changed.
 - **Prices each call.** Prices come from the Model Catalog with the date on which they applied, including higher prices for very long chats, faster modes and time of day. A call without a published price stays marked as such; it is never counted as free.
-- **Tells paid from covered.** A call through a pay-per-use key counts as money spent. A call that your subscription covers costs nothing extra, and its value at the provider's list price is shown beside it.
+- **Tells paid from covered.** A call that CortexKit makes through a pay-per-use key counts as money spent. A call that your subscription covers costs nothing extra, and its value at the provider's list price is shown beside it.
 - **Shows what a subscription is worth.** It compares the quota a plan used with the list price of the same calls. AI Model Routing uses that figure to decide between a subscription and a paid key.
 - **Keeps your limits.** Before paid work starts, the module that wants to spend asks the Spending Tracker. At a limit it refuses, or asks you with a card, as you choose.
 - **Adds up all your computers.** Paired computers share their totals, so a limit for all of them and the Analytics page count everything together.
@@ -26,7 +26,7 @@ It works with these modules, and it goes on recording when one of them is missin
 It needs no setup. The first start reads the history of your AI apps, which takes minutes when there is a lot of it. New calls are recorded meanwhile.
 
 - **See what you spent:** open **Analytics** in the Alfonso desktop app. It groups spending by day, model, provider, Fonso, project and subscription. **Runs** lists single jobs with their cost.
-- **Set a limit:** in Analytics, open **Budgets**. You can limit all paid usage, each Fonso, one Fonso, a project or a sign-in, per day or per month, in US dollars. Choose whether the limit is for all computers or for this one.
+- **Set a limit:** in Analytics, open **Budgets**. You can limit all paid usage of CortexKit, each Fonso, one Fonso, a project or a sign-in, per day or per month, in US dollars. Choose whether the limit is for all computers or for this one.
 - **Decide about media:** a Fonso asks you before it makes an image, a video, speech, music or a transcription. You can give it an allowance instead, per day, per month or once.
 - **Use a provider's monthly free amount:** some keys include free usage, such as 1,000 searches a month. Set the amount on the sign-in in the Credential Vault; only what goes beyond it counts as spent.
 - **Check a sign-in:** if a key is shown as covered by a plan although you pay per use, or the other way round, change it on that sign-in in the Credential Vault. The change applies to new calls.
@@ -58,8 +58,11 @@ Copies of a call in forked, resumed or moved sessions count once.
 **Known limits.**
 
 - A limit counts prices as published. Discounts, credits and taxes on your invoice are not known to it, except a monthly free amount you set yourself.
-- Apps that don't run under CortexKit don't ask before they spend. Their calls count once their session files show them.
+- **Limits cover what CortexKit and its Fonsos spend.** Claude Code, Codex and other apps that you start yourself don't ask before they spend, and their session files don't say which key or subscription paid. Analytics shows these calls with their list price, but they count neither as money spent nor toward a limit.
+- If you use the same subscription outside CortexKit as well, its worth is shown too low: the quota that those calls used is counted, but not their value.
 - Two computers can each let a request through in the seconds before their totals reach each other.
+- If you moved an app's folder with a variable such as `CLAUDE_CONFIG_DIR` or `CODEX_HOME`, the Spending Tracker finds it only if the CortexKit service knows the variable, too. A line in `.zshrc` or `.bashrc` doesn't reach the service.
+- An app that runs inside WSL writes its session files there. Install CortexKit in WSL to see its calls.
 - While the Spending Tracker isn't running, for example in the seconds of an update, paid requests go out without a check. They are recorded afterwards and count toward the limit then. Only media that a Fonso makes is refused in that time.
 - A paid call without a published price adds nothing to the total. The Budgets page says how many there are.
 
@@ -89,7 +92,7 @@ Change them on the Budgets page and under **Settings → Spending Tracker** in t
 
 | Setting | What it limits |
 | --- | --- |
-| `overall` | all paid usage together |
+| `overall` | all paid usage of CortexKit together |
 | `alfonso_default` | each Fonso, unless it has its own limit |
 | `alfonso` | single Fonsos, by id |
 | `project` | single projects, by id |
@@ -119,9 +122,10 @@ Spending Tracker has no `ck` commands of its own. `ck health astrocyte` shows it
 `ck doctor` checks that its store can be opened, belongs to this version, isn't damaged and can be read only by you. For each problem it says what to do.
 
 - **Analytics is empty after the first start:** the history of your AI apps is still being read. With a very long history that takes several minutes, and the figures grow meanwhile.
-- **An app's calls are missing:** check that it isn't skipped under **Settings → Spending Tracker**, and that its session files are in their usual folder.
+- **An app's calls are missing:** check that it isn't skipped under **Settings → Spending Tracker**, and that its session files are in their usual folder. If a variable moved them, set it for the CortexKit service: on macOS with `launchctl setenv`, on Linux in a file in `~/.config/environment.d/`, on Windows as a variable of your user account. Then restart the service.
 - **Health says that new records could not be read:** an app or module changed the way it writes its records, and this version doesn't know the new form yet. Spending is missing until it does. Update CortexKit; the message ends by itself.
 - **A call has no price:** the Model Catalog has none for that model or that kind of usage. Once it has one, new calls are priced; the count on the Budgets page covers this month.
 - **A subscription shows as pay-per-use:** the Credential Vault doesn't know the plan of that sign-in. Set it there.
 - **Paid work was refused although money is left:** another limit applies as well, for example the one for its project or sign-in. The message names the limit.
 - **The totals of another computer are missing:** it is off or not connected. Its last known totals still count.
+- **After `ck upgrade --undo` some calls are missing:** the calls since the update are read again from your apps' histories. Those of chats that were deleted in between can't be.
