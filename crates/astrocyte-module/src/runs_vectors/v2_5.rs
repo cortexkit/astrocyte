@@ -246,16 +246,26 @@ fn runs_v2_vectors_v2_5_match_real_dispatch_and_sha256sums() {
 /// computer. They are left out, never shown at list price.
 #[test]
 fn runs_leave_out_a_computer_that_does_not_give_its_allowance_usage() {
-    let (local, _peer) = computers();
-    let daemon = Daemon::start(|target, request| async move {
-        if request["op"] == "route.open" {
-            return Reply::Invalid;
+    let (local, peer) = computers();
+    let daemon = Daemon::start(move |target, request| {
+        let peer = peer.clone();
+        async move {
+            if request["op"] == "route.open" {
+                return Reply::Invalid;
+            }
+            if target == "callosum" {
+                return roster(vec![computer(PEER, "peer", json!("Peer"), true, true)]);
+            }
+            if request["params"]["part"] == "allowance_usage" {
+                return Reply::Refusal("internal", "store is busy");
+            }
+            tokio::task::spawn_blocking(move || {
+                ops::dispatch_share_read(&peer, request["params"].clone())
+            })
+            .await
+            .unwrap()
+            .into()
         }
-        if target == "callosum" {
-            return roster(vec![computer(PEER, "peer", json!("Peer"), true, true)]);
-        }
-        assert_eq!(request["params"]["part"], "allowance_usage");
-        Reply::Refusal("internal", "store is busy")
     });
     daemon.install(&local);
     let list = served(&local, ops::OP_RUNS_LIST, list_params("fleet"));
