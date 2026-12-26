@@ -186,7 +186,8 @@ struct Committed<T> {
     /// Whether the operation reported a change that served state must follow.
     changed: bool,
     budget: budget::Writes,
-    feed: FeedWrites,
+    /// `None` if the live step feed had nothing to do.
+    feed: Option<FeedWrites>,
 }
 
 /// What a transaction did for the live step feed.
@@ -215,6 +216,7 @@ fn append_step_feed(
     match appended {
         Ok(written) => writes.written = written,
         Err(error) => {
+            feed.owe_append();
             tracing::warn!(target: "astrocyte", error = %describe_sqlite_error(&error),
                 "live step feed not advanced; the next commit makes up for it");
         }
@@ -251,16 +253,12 @@ fn run_ordered_transaction<T, E>(
             value,
             changed: false,
             budget: budget::Writes::default(),
-            feed: FeedWrites::default(),
+            feed: None,
         });
     }
     // In this transaction rather than after it: a commit of its own for the feed
     // cost as much as the ledger's, also when it had nothing to add.
-    let feed = if changed {
-        append_step_feed(&tx, feed, registered)
-    } else {
-        FeedWrites::default()
-    };
+    let feed = (changed || feed.owes_append()).then(|| append_step_feed(&tx, feed, registered));
     let budget = budget::take_writer_marker(&tx);
     tx.commit().map_err(sqlite_write_failure)?;
     #[cfg(test)]
@@ -759,7 +757,9 @@ impl SharedState {
         self.0.budget.committed(committed.budget);
         if committed.changed {
             self.refresh_projection_or_mark_stale();
-            self.advance_recent_steps(&committed.feed);
+        }
+        if let Some(feed) = &committed.feed {
+            self.advance_recent_steps(feed);
         }
         Ok(committed.value)
     }

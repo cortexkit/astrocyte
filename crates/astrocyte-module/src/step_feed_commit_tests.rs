@@ -148,29 +148,38 @@ fn a_write_without_a_served_step_costs_no_commit_for_the_feed() {
 }
 
 /// The feed never costs the ledger a call. The next commit appends what the feed
-/// missed, even if it records no step itself, and subscribers are told then. A row
-/// written before the failure goes, too: the feed's position doesn't know it.
+/// missed, even if it records no step itself and changes nothing that is served,
+/// and subscribers are told then. A row written before the failure goes, too: the
+/// feed's position doesn't know it.
 #[test]
 fn a_failed_feed_append_keeps_the_call_and_the_next_commit_makes_up_for_it() {
     for failing in ["INSERT ON main.step_feed", "UPDATE ON main.step_feed_state"] {
-        let state = test_state();
-        let mut notices = follow(&state, "s");
-        execute(
-            &state,
-            &format!(
-                "CREATE TEMP TRIGGER fail_feed BEFORE {failing}
-                 BEGIN SELECT RAISE(ABORT, 'injected feed failure'); END;"
-            ),
-        );
-        record(&state, "missed").unwrap();
-        assert_eq!(count(&state, "SELECT COUNT(*) FROM usage_event"), 1);
-        assert_eq!(count(&state, "SELECT COUNT(*) FROM step_feed"), 0);
-        assert!(notices.try_recv().is_err());
+        for changed in [true, false] {
+            let state = test_state();
+            let mut notices = follow(&state, "s");
+            execute(
+                &state,
+                &format!(
+                    "CREATE TEMP TRIGGER fail_feed BEFORE {failing}
+                     BEGIN SELECT RAISE(ABORT, 'injected feed failure'); END;"
+                ),
+            );
+            record(&state, "missed").unwrap();
+            assert_eq!(count(&state, "SELECT COUNT(*) FROM usage_event"), 1);
+            assert_eq!(count(&state, "SELECT COUNT(*) FROM step_feed"), 0);
+            // A commit that can't append either leaves it to the one after it.
+            state.ordered_write(|_| Ok(((), changed))).unwrap();
+            assert!(state.step_feed().owes_append());
+            assert!(notices.try_recv().is_err());
 
-        execute(&state, "DROP TRIGGER fail_feed");
-        state.ordered_write(|_| Ok(((), true))).unwrap();
-        assert_eq!(served(&state, None).unwrap(), ["missed"]);
-        assert_eq!(notices.try_recv(), Ok(1));
+            execute(&state, "DROP TRIGGER fail_feed");
+            state.ordered_write(|_| Ok(((), changed))).unwrap();
+            assert_eq!(served(&state, None).unwrap(), ["missed"], "{changed}");
+            assert_eq!(notices.try_recv(), Ok(1), "{changed}");
+            assert!(!state.step_feed().owes_append());
+            state.ordered_write(|_| Ok(((), changed))).unwrap();
+            assert!(notices.try_recv().is_err(), "told once");
+        }
     }
 }
 

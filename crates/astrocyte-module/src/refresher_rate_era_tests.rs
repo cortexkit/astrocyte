@@ -194,6 +194,52 @@ fn rate_era_refresher_rereads_alias_and_twin_timelines_on_catalog_advance() {
     assert!(requests.contains(&("openai".into(), "target-b".into())));
 }
 
+/// A new rates version makes hundreds of commits. None of them changes what is
+/// served from memory, so none refreshes it.
+#[test]
+fn a_rate_write_refreshes_nothing_that_is_served_from_memory() {
+    let directory = tempfile::tempdir().unwrap();
+    let state = Arc::new(state::leased_test_state(&directory));
+    publish_desired(&state);
+    seed_usage(&state);
+    let peer = Arc::new(TimelineFusiform {
+        store: directory.path().join("ledger.db"),
+        version: std::sync::atomic::AtomicI64::new(1),
+        requests: Default::default(),
+        delay: Duration::ZERO,
+        timeouts: Default::default(),
+        failing: vec!["target-a".into()],
+        answers_left: Default::default(),
+    });
+    state
+        .install_catalog(Some(CatalogClient::connect(peer.clone()).unwrap()))
+        .unwrap();
+    // From now on a refresh fails and is reported: on the writer's connection,
+    // the name of the table with the sources' freshness stands for this view.
+    state
+        .with_conn(|conn| {
+            conn.execute_batch("CREATE TEMP VIEW source_runtime AS SELECT 1 AS nothing")
+                .map_err(|error| error.to_string())
+        })
+        .unwrap();
+    let refreshed = || {
+        let health = state.public_projection().health(0);
+        health
+            .degraded_reason
+            .is_some_and(|reason| reason.contains("projection stale"))
+    };
+    // One timeline is published, and the read of the other one fails.
+    let mut stage = MultiplierStage::new(None);
+    stage.rates_pending = rate_era_tick(&state, &mut stage.rate_backoff).unwrap();
+    stage.fill_rates(&state);
+    let requests = peer.requests.lock().unwrap().clone();
+    assert!(requests.contains(&("openai".into(), "m".into())));
+    assert!(requests.contains(&("openai".into(), "target-a".into())));
+    assert!(!refreshed(), "a rate write refreshed the served state");
+    state.ordered_write(|_| Ok(((), true))).unwrap();
+    assert!(refreshed(), "the view must make a refresh fail");
+}
+
 #[test]
 fn each_model_read_gets_its_own_deadline_and_reads_continue_between_ticks() {
     let directory = tempfile::tempdir().unwrap();

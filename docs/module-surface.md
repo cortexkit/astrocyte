@@ -1521,8 +1521,8 @@ Synthetic samples are in `crates/astrocyte-module/test-vectors/usage-speed-v1/`.
   earliest changed step onward, and appends every row that differs from the
   newest row stored for its `harness` and `step_ref`. The rows and the steps
   commit together, and subscribers are told only once they have. If the append
-  fails, the steps are recorded all the same and the next commit appends the
-  missing rows. A cursor is `c` followed by the row's feed position.
+  fails, the steps are recorded all the same and the next commit, whatever it
+  writes, appends the missing rows. A cursor is `c` followed by the row's feed position.
 - A payer link recorded after its file row reached the feed can change the
   row's `run_id`. Astrocyte commits the link and a revision for the same
   `(harness, step_ref)` together, then notifies subscribers of the new feed

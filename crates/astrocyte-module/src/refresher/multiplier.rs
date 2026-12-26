@@ -724,6 +724,12 @@ const RATE_FETCH_PASS_BUDGET: Duration = Duration::from_millis(1500);
 /// fusiform's.
 const RATE_FETCH_MODEL_BUDGET: Duration = Duration::from_secs(5);
 
+/// Nothing that is kept in memory after a commit is read from the rate tables:
+/// not the step feed or the recent steps, not the sources' and quota's freshness,
+/// not the read watermark. Reports read the tables themselves, and the Runs feed
+/// follows every commit.
+const RATES_CHANGE_SERVED_STATE: bool = false;
+
 /// Refresh served timelines before multiplier work. The writer is held only for
 /// discovery and publication. Timelines are keyed on fusiform's rates version,
 /// so a catalog move that changes no price queues nothing. Returns that version
@@ -767,7 +773,7 @@ fn rate_era_refresh(
     state.ordered_write(|tx| {
         rate_era::discover(tx, 2000).map_err(|error| error.message())?;
         rate_era::prepare(tx, version).map_err(|error| error.message())?;
-        Ok(((), true))
+        Ok(((), RATES_CHANGE_SERVED_STATE))
     })?;
     Ok(rate_era_fill(state, version, backoff)?.then_some(version))
 }
@@ -826,14 +832,14 @@ fn rate_era_fill(
                 state.ordered_write(|tx| {
                     rate_era::record_failure(tx, &provider, &model, &error)
                         .map_err(|error| error.message())?;
-                    Ok(((), true))
+                    Ok(((), RATES_CHANGE_SERVED_STATE))
                 })?;
                 continue;
             }
         };
         state.ordered_write(|tx| {
             rate_era::publish(tx, &fetched, version).map_err(|error| error.message())?;
-            Ok(((), true))
+            Ok(((), RATES_CHANGE_SERVED_STATE))
         })?;
         found_reference |= fetched.reference.is_some();
         backoff.succeeded(&(provider, model));

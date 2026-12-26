@@ -119,6 +119,9 @@ pub struct FeedHub {
     /// Whether this process has served the recorded steps an older version left
     /// out of the feed.
     unserved_appended: AtomicBool,
+    /// An append failed and none has been committed since. The next commit then
+    /// tries again, also one that changes nothing the feed serves.
+    append_owed: AtomicBool,
     /// When expired rows are next deleted.
     next_prune_ms: AtomicI64,
     pub(crate) slots: Arc<Semaphore>,
@@ -132,6 +135,8 @@ pub struct FeedHub {
 /// it only once the transaction has committed, because a rollback undoes it.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Written {
+    /// The feed holds everything recorded so far.
+    appended: bool,
     /// The steps an older version left out of the feed were looked for.
     caught_up: bool,
     /// Expired rows were deleted, and this is when to do it again.
@@ -162,6 +167,7 @@ impl Default for FeedHub {
             speed: crate::speed::Speed::default(),
             state: Mutex::new(HubState::default()),
             unserved_appended: AtomicBool::new(false),
+            append_owed: AtomicBool::new(false),
             next_prune_ms: AtomicI64::new(i64::MIN),
             slots: Arc::new(Semaphore::new(MAX_FEED_SUBSCRIPTIONS)),
             runner: Mutex::new(RunnerCounts::default()),
@@ -272,7 +278,8 @@ impl FeedHub {
     /// after everything else it writes. The rows commit with the steps, or roll
     /// back with them; subscribers are told by [`Self::publish`] afterwards. If
     /// this fails, the transaction can still commit: the feed's position has not
-    /// moved, so the next transaction appends what this one could not.
+    /// moved, so the next transaction appends what this one could not. The caller
+    /// marks that with [`Self::owe_append`].
     pub(crate) fn append(&self, conn: &Connection, registered: bool) -> rusqlite::Result<Written> {
         // The first commit after registration also looks for recorded steps that
         // were not served when they were recorded. It belongs here rather than in
@@ -285,10 +292,22 @@ impl FeedHub {
                 feed::append_unserved_steps(conn, now_ms)?;
             }
             Ok(Written {
+                appended: true,
                 caught_up: catch_up,
                 next_prune_ms: self.prune_if_due(conn, now_ms)?,
             })
         })
+    }
+
+    /// Note that a transaction couldn't append. If it rolls back, the next one
+    /// looks for rows once too often, which does no harm.
+    pub(crate) fn owe_append(&self) {
+        self.append_owed.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether the next transaction must append whatever it changes itself.
+    pub(crate) fn owes_append(&self) -> bool {
+        self.append_owed.load(Ordering::Relaxed)
     }
 
     /// Delete expired rows if a minute has passed since the last time, and return
@@ -332,6 +351,9 @@ impl FeedHub {
     }
 
     fn tell(&self, conn: &Connection, written: Written) -> rusqlite::Result<()> {
+        if written.appended {
+            self.append_owed.store(false, Ordering::Relaxed);
+        }
         if written.caught_up {
             self.unserved_appended.store(true, Ordering::Relaxed);
         }
