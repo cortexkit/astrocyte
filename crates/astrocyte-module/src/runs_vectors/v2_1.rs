@@ -11,7 +11,7 @@ use astrocyte_core::{
     execution,
     ingest::{self, DeliveryPath, EventRecordRequest},
     rate_era::{fetched, publish},
-    report::{valuation::ValuationMaintenance, AtomMaintenance, SummaryMaintenance},
+    report::{valuation::ValuationMaintenance, SummaryMaintenance},
     run_event::{record_run_event, Kind, RunEvent, Runner},
 };
 use rusqlite::params;
@@ -188,20 +188,6 @@ fn publish_figures(state: &SharedState) {
     state
         .with_conn(|conn| {
             let deadline = Instant::now() + Duration::from_secs(30);
-            let mut atoms = AtomMaintenance::default();
-            loop {
-                assert!(
-                    Instant::now() < deadline,
-                    "Runs atom maintenance did not drain"
-                );
-                if atoms.read_chunk(conn).unwrap() {
-                    let tx = conn.unchecked_transaction().unwrap();
-                    assert!(atoms.publish(&tx).unwrap());
-                    tx.commit().unwrap();
-                } else if !atoms.has_pending() {
-                    break;
-                }
-            }
             let mut summaries = SummaryMaintenance::default();
             loop {
                 assert!(Instant::now() < deadline, "Spend summary did not drain");

@@ -217,18 +217,17 @@ fn thalamus_payer_run_links_fill_already_mirrored_rows_and_dirty_only_linked_hou
     source.drain_for_health(&state, AT, &STOP).unwrap();
     transcript_call(&state, head, "bound-head-conversation", -1);
     transcript_call(&state, worker, "ses_sample_worker", 3_600_001);
-    let mut atoms = astrocyte_core::report::AtomMaintenance::default();
-    crate::refresher::summaries::atom_tick(
+    let mut valuations = astrocyte_core::report::valuation::ValuationMaintenance::default();
+    crate::refresher::summaries::valuation_tick(
         &state,
-        &mut atoms,
+        &mut valuations,
         &STOP,
-        std::time::Duration::from_secs(1),
-        None,
+        std::time::Duration::from_secs(10),
     );
 
     const MIRROR: &str = "SELECT * FROM thalamus_payer_record ORDER BY seq";
     const HOURS: &str = "SELECT hour_number,revision FROM summary_atom_hour ORDER BY hour_number";
-    const DIRTY: &str = "SELECT hour_number FROM summary_atom_dirty_hour ORDER BY hour_number";
+    const DIRTY: &str = "SELECT hour_number FROM valuation_run_dirty_hour ORDER BY hour_number";
     const ATTRIBUTION: &str =
         "SELECT hour_number,revision FROM attribution_hour ORDER BY hour_number";
     const CURSOR: &str = "SELECT through_seq,link_through_seq FROM thalamus_payer_cursor";

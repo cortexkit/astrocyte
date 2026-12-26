@@ -176,7 +176,7 @@ fn compare(left: ValueRef<'_>, right: ValueRef<'_>) -> Ordering {
 mod tests {
     use super::*;
     use crate::report::hourly::{
-        atoms, attribution, runs_storage,
+        attribution, runs_storage,
         valuation::{
             self,
             execution::{cells, days},
@@ -194,7 +194,6 @@ mod tests {
             &QUANTITIES,
             &MONEY,
             &FREQUENCIES,
-            &atoms::CELLS,
             &valuation::CELLS,
             &attribution::CELLS,
             &attribution::VALUATION_CELLS,

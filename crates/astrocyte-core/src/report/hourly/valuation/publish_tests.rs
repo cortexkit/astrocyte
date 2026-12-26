@@ -4,12 +4,11 @@ use super::*;
 use crate::report::hourly::tests::{adjust, compare, correct_basis};
 
 /// Every table a publication fills, children before the rows they belong to.
-const DERIVED: [&str; 15] = [
+const DERIVED: [&str; 14] = [
     "summary_quantity",
     "summary_money",
     "summary_cell",
     "summary_cost_frequency",
-    "summary_atom_cell",
     "valuation_cell",
     "attribution_cell",
     "attribution_valuation_cell",
@@ -22,11 +21,7 @@ const DERIVED: [&str; 15] = [
     "runs_extra",
 ];
 /// Tables whose rows may point at a detail group, with their key columns.
-const WITH_DETAILS: [(&str, &str); 4] = [
-    (
-        "summary_atom_cell",
-        "c.kind,c.hour_number,c.atom_id,c.provider,c.model",
-    ),
+const WITH_DETAILS: [(&str, &str); 3] = [
     (
         "valuation_run_cell",
         "c.kind,c.hour_number,c.owner_id,c.provider,c.model,c.attribution",
@@ -247,7 +242,7 @@ fn settle(conn: &mut Connection) {
     panic!("the execution projection did not drain");
 }
 
-/// Republishes every stale hour through the refresher's three passes. A failed
+/// Republishes every stale hour through the refresher's two passes. A failed
 /// publication drops its transaction, as the refresher does.
 fn publish(conn: &mut Connection) -> Result<(), ReportError> {
     const STEPS: usize = 2_000;
@@ -259,17 +254,6 @@ fn publish(conn: &mut Connection) -> Result<(), ReportError> {
             summary.publish(&tx, 1)?;
             tx.commit()?;
         } else if !summary.has_pending() {
-            break;
-        }
-    }
-    let mut atoms = AtomMaintenance::default();
-    for step in 0.. {
-        assert!(step < STEPS, "atoms did not drain");
-        if atoms.read_chunk(conn)? {
-            let tx = conn.transaction()?;
-            atoms.publish(&tx)?;
-            tx.commit()?;
-        } else if !atoms.has_pending() {
             break;
         }
     }
@@ -288,8 +272,6 @@ fn publish(conn: &mut Connection) -> Result<(), ReportError> {
     for queue in [
         "summary_dirty_hour",
         "summary_hour WHERE built_revision IS NOT revision",
-        "summary_atom_dirty_hour",
-        "summary_atom_hour WHERE built_revision IS NOT revision",
         "valuation_hour WHERE state='dirty'",
         "attribution_hour a JOIN valuation_hour v USING(kind,hour_number) JOIN summary_hour s USING(kind,hour_number)
             WHERE a.summary_revision IS NOT s.revision OR a.valuation_revision IS NOT v.revision
@@ -337,7 +319,7 @@ fn lines(conn: &Connection, sql: &str) -> Vec<String> {
 /// instead of its local identifier.
 fn contents(conn: &Connection) -> BTreeMap<String, Vec<String>> {
     let mut contents = BTreeMap::new();
-    for table in &DERIVED[2..11] {
+    for table in &DERIVED[2..10] {
         let columns: Vec<_> = columns(conn, table)
             .into_iter()
             .filter(|column| column != "cell_id" && column != "extra")
@@ -373,7 +355,7 @@ fn contents(conn: &Connection) -> BTreeMap<String, Vec<String>> {
     let mut groups = 0;
     for (table, key) in WITH_DETAILS {
         groups += count(conn, &format!("{table} WHERE extra IS NOT NULL"));
-        for detail in &DERIVED[11..14] {
+        for detail in &DERIVED[10..13] {
             let columns = columns(conn, detail);
             contents.insert(
                 format!("{table}.{detail}"),
@@ -518,7 +500,6 @@ fn one_new_call_writes_only_the_rows_it_changes() {
             ("UPDATE summary_money", 1),
             // The sample at this new price; the one at the old price stays.
             ("INSERT summary_cost_frequency", 1),
-            ("UPDATE summary_atom_cell", 1),
             ("UPDATE valuation_cell", 1),
             ("UPDATE attribution_cell", 1),
             ("UPDATE attribution_valuation_cell", 1),
@@ -555,17 +536,16 @@ fn one_new_call_writes_only_the_rows_it_changes() {
             ("UPDATE summary_quantity", 2),
             ("UPDATE summary_money", 1),
             ("INSERT summary_cost_frequency", 1),
-            ("UPDATE summary_atom_cell", 1),
             ("UPDATE valuation_cell", 1),
             ("UPDATE attribution_cell", 1),
             ("UPDATE attribution_valuation_cell", 1),
             ("UPDATE valuation_run_cell", 1),
             ("UPDATE valuation_run_day", 2),
             ("UPDATE valuation_run_hour_global", 1),
-            // One detail group each for the two hour cells, two days and the
+            // One detail group each for the hour's cell, two days and the
             // hour's rollup.
-            ("UPDATE runs_extra_money", 5),
-            ("UPDATE runs_extra_quantity", 5),
+            ("UPDATE runs_extra_money", 4),
+            ("UPDATE runs_extra_quantity", 4),
         ])
     );
     assert_eq!(identities(&conn), ids);
@@ -628,7 +608,7 @@ fn a_rebuild_repairs_every_column_and_removes_stray_rows() {
             row.get(0)
         })
         .unwrap();
-    for table in &DERIVED[..14] {
+    for table in &DERIVED[..13] {
         let values: Vec<(String, String)> = conn
             .prepare(&format!(
                 "SELECT name,type FROM pragma_table_info('{table}') WHERE pk=0 AND name NOT IN ('kind','hour_number','extra')"
@@ -663,7 +643,6 @@ fn a_rebuild_repairs_every_column_and_removes_stray_rows() {
         ("summary_quantity", ("exponent", "-7")),
         ("summary_money", ("currency", "-1")),
         ("summary_cost_frequency", ("nanos", "-1")),
-        ("summary_atom_cell", ("model", "-1")),
         ("valuation_cell", ("cell_key", "'stray'")),
         ("attribution_cell", ("model", "-1")),
         ("attribution_valuation_cell", ("plan_key", "'stray'")),
@@ -708,7 +687,7 @@ fn a_rebuild_repairs_every_column_and_removes_stray_rows() {
 fn a_stopped_publication_leaves_the_old_hour_and_its_queue() {
     // Each publication's transaction: the tables it fills and its queue. The
     // detail tables are first reached by the pass that needs them first.
-    let publications: [(&[&str], &str); 5] = [
+    let publications: [(&[&str], &str); 4] = [
         (
             &[
                 "summary_cell",
@@ -720,20 +699,17 @@ fn a_stopped_publication_leaves_the_old_hour_and_its_queue() {
             "summary_dirty_hour",
         ),
         (
-            &[
-                "summary_atom_cell",
-                "runs_extra",
-                "runs_extra_money",
-                "runs_extra_quantity",
-            ],
-            "summary_atom_dirty_hour",
-        ),
-        (
             &["valuation_cell", "attribution_valuation_cell"],
             "valuation_hour WHERE state='dirty'",
         ),
         (
-            &["valuation_run_cell", "runs_extra_weight"],
+            &[
+                "valuation_run_cell",
+                "runs_extra",
+                "runs_extra_money",
+                "runs_extra_quantity",
+                "runs_extra_weight",
+            ],
             "valuation_run_dirty_hour",
         ),
         (

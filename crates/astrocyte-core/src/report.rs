@@ -19,7 +19,7 @@ pub mod fleet;
 pub(crate) mod hourly;
 use analytics::{ParsedReport, Quantities};
 pub use analytics::{ReportTokens, UnitQuantity, UsageQuantities};
-pub use hourly::{valuation, AtomMaintenance, SummaryMaintenance, SummaryOutcome};
+pub use hourly::{valuation, SummaryMaintenance, SummaryOutcome};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 

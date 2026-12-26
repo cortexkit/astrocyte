@@ -104,7 +104,7 @@ fn other_builds(conn: &Connection) -> Vec<String> {
         "SELECT json_array(kind,hour_number,revision,built_revision,format_version,events_total) FROM summary_hour",
         "SELECT json_array(kind,hour_number,revision,state) FROM valuation_hour",
         "SELECT json_array(kind,hour_number,revision,summary_revision,valuation_revision) FROM attribution_hour",
-        "SELECT json_array(kind,hour_number,revision,built_revision) FROM summary_atom_hour",
+        "SELECT json_array(kind,hour_number,revision) FROM summary_atom_hour",
     ]
     .into_iter()
     .flat_map(|sql| {

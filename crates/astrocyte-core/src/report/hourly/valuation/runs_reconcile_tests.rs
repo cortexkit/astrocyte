@@ -181,7 +181,6 @@ fn runs_v2_generated_store_sizes() {
         }
     }
     summaries(&mut conn);
-    drain_atoms(&conn);
     drain(&mut conn);
     super::super::copy_bench::runs_size_report(&conn);
 }
@@ -222,7 +221,6 @@ fn runs_v2_zero_fee_weight_keeps_pending_membership_without_a_weight_row() {
     );
 
     summaries(&mut conn);
-    drain_atoms(&conn);
     drain(&mut conn);
     let count = |sql: &str| conn.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap();
     assert_eq!(count("SELECT count(*) FROM runs_extra_weight"), 0);
@@ -276,17 +274,17 @@ fn runs_v2_sparse_figures_reconcile_across_hour_and_day_cells() {
     assert_eq!(uncached["rows"][0]["range"]["tokens"]["input"], 1);
 
     summaries(&mut conn);
-    drain_atoms(&conn);
+    drain(&mut conn);
     let (positions, amounts): (i64, i64) = conn.query_row(
-        "SELECT (SELECT count(*) FROM runs_extra_quantity), (SELECT count(*) FROM runs_extra_money)",
+        "SELECT (SELECT count(*) FROM valuation_run_cell JOIN runs_extra_quantity USING(extra)),
+                (SELECT count(*) FROM valuation_run_cell JOIN runs_extra_money USING(extra))",
         [], |row| Ok((row.get(0)?, row.get(1)?)),
     ).unwrap();
     assert_eq!(
         (positions, amounts),
         (2, 1),
-        "atom rows keep the fractions and EUR out of line"
+        "the hour's cells keep the fractions and EUR out of line"
     );
-    drain(&mut conn);
     let cached = runs(&conn, 0, DAY_MS, &filter, false);
     assert_eq!(cached["rows"], uncached["rows"]);
     assert_eq!(cached["totals"], uncached["totals"]);
@@ -327,7 +325,6 @@ fn runs_v2_values_the_hour_of_a_call_without_a_provider() {
     let filter = json!({"runner":[{"runner":"broca"}]});
     let live = runs(&conn, 0, DAY_MS, &filter, false);
     summaries(&mut conn);
-    drain_atoms(&conn);
     drain(&mut conn);
     let valued: bool = conn
         .query_row(
@@ -349,27 +346,6 @@ fn runs_v2_values_the_hour_of_a_call_without_a_provider() {
         cached["totals"]["deduced_coverage"],
         json!({"valued_calls":1,"calls":2})
     );
-}
-
-fn drain_atoms(conn: &Connection) {
-    let mut atoms = AtomMaintenance::default();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    loop {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "atom queue did not drain"
-        );
-        let tx = conn.unchecked_transaction().unwrap();
-        let ready = atoms.read_chunk(&tx).unwrap();
-        tx.commit().unwrap();
-        if ready {
-            let tx = conn.unchecked_transaction().unwrap();
-            assert!(atoms.publish(&tx).unwrap());
-            tx.commit().unwrap();
-        } else if !atoms.has_pending() {
-            return;
-        }
-    }
 }
 
 fn runs(conn: &Connection, from: i64, to: i64, filters: &Value, include: bool) -> Value {
@@ -684,7 +660,6 @@ fn runs_v2_reconcile_generated_stores() {
         let all_hours = Window::utc_hours(0, 3 * DAY_MS);
         reconcile(&conn, all_hours, json!({}), json!({}));
         summaries(&mut conn);
-        drain_atoms(&conn);
         drain(&mut conn);
 
         let cached: i64 = conn
@@ -846,7 +821,6 @@ fn runs_v2_reconcile_divergent_job_and_call_attribution() {
     }
     project(&mut conn);
     summaries(&mut conn);
-    drain_atoms(&conn);
     drain(&mut conn);
 
     let project_a = json!({"project_id":["A"]});
@@ -946,7 +920,6 @@ fn runs_v2_reconcile_hidden_unmanaged_totals_and_exact_classification() {
     }
     project(&mut conn);
     summaries(&mut conn);
-    drain_atoms(&conn);
     drain(&mut conn);
 
     let shown = runs(&conn, 0, HOUR_MS, &json!({}), true);
@@ -1024,7 +997,7 @@ fn runs_v2_valuation_and_days_are_current_before_spend_summaries() {
     }
     .record(&mut conn);
     project(&mut conn);
-    drain(&mut conn);
+    prepare(&mut conn);
     let readiness = |conn: &Connection| {
         let mut valuer =
             crate::report::hourly::valuation::execution::Valuer::new(conn, NOW).unwrap();
@@ -1035,7 +1008,6 @@ fn runs_v2_valuation_and_days_are_current_before_spend_summaries() {
     assert_eq!(readiness(&conn), (BTreeSet::new(), BTreeSet::new()));
     let exact = runs(&conn, 0, DAY_MS, &json!({}), false);
 
-    drain_atoms(&conn);
     drain(&mut conn);
     assert_eq!(readiness(&conn), (BTreeSet::from([0]), BTreeSet::from([0])));
     assert_eq!(runs(&conn, 0, DAY_MS, &json!({}), false), exact);
@@ -1083,7 +1055,6 @@ fn runs_v2_daily_rollup_moves_charge_after_regrouping() {
     .record(&mut conn);
     project(&mut conn);
     summaries(&mut conn);
-    drain_atoms(&conn);
     drain(&mut conn);
     let count = |conn: &Connection, kind: &str, id: &str| {
         conn.query_row(
@@ -1181,7 +1152,6 @@ fn runs_v2_open_period_does_not_build_until_its_boundary() {
         (ready, days)
     };
     record(&mut conn, "already-closed-hour", HOUR_MS + 1);
-    drain_atoms(&conn);
     prepare(&mut conn);
     assert_eq!(turn(&conn, 2 * HOUR_MS), (true, false));
     let (_, day_keys, _, _) = counts(&conn);
@@ -1190,7 +1160,6 @@ fn runs_v2_open_period_does_not_build_until_its_boundary() {
     for (n, name) in ["first", "second", "third"].into_iter().enumerate() {
         let now = 2 * HOUR_MS + 1 + i64::try_from(n).unwrap();
         record(&mut conn, name, now);
-        drain_atoms(&conn);
         assert_eq!(
             turn(&conn, now),
             (false, false),
@@ -1203,14 +1172,12 @@ fn runs_v2_open_period_does_not_build_until_its_boundary() {
     assert_eq!(counts(&conn), (0, day_keys, 4, 0));
     record(&mut conn, "last-call", DAY_MS - 1);
     assert_eq!(turn(&conn, DAY_MS - 1), (false, false));
+    assert_eq!(counts(&conn), (1, day_keys, 4, 0));
     assert_eq!(
         turn(&conn, DAY_MS),
-        (false, false),
-        "the day waits for the last hour's atoms"
+        (true, false),
+        "the day waits for its last hour"
     );
-    assert_eq!(counts(&conn), (1, day_keys, 4, 0));
-    drain_atoms(&conn);
-    assert_eq!(turn(&conn, DAY_MS), (true, false));
     assert_eq!(counts(&conn), (0, day_keys, 5, 0));
 
     let mut stale_day = ValuationMaintenance::default();
@@ -1260,7 +1227,6 @@ fn runs_v2_open_period_replies_equal_built_replies() {
     }
     project(&mut conn);
     summaries(&mut conn);
-    drain_atoms(&conn);
     drain(&mut conn);
 
     let now = HOUR_MS + 1000;
@@ -1360,7 +1326,6 @@ fn runs_v2_overflow_delete_uses_indexed_foreign_key_checks() {
         .collect::<Result<_, _>>()
         .unwrap();
     for table in [
-        "summary_atom_cell",
         "valuation_run_cell",
         "valuation_run_day",
         "valuation_run_hour_global",

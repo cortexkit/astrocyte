@@ -94,37 +94,6 @@ fn runs_v2_prepare_bench_copy() {
 
     let started = Instant::now();
     let deadline = started + Duration::from_secs(60 * 60);
-    let mut atoms = AtomMaintenance::default();
-    let mut published = 0;
-    loop {
-        assert!(
-            Instant::now() < deadline,
-            "atom maintenance exceeded one hour"
-        );
-        let tx = conn.unchecked_transaction().unwrap();
-        let ready = atoms.read_chunk(&tx).unwrap();
-        tx.commit().unwrap();
-        if ready {
-            store
-                .with_conn(|conn| {
-                    let tx = conn.unchecked_transaction()?;
-                    assert!(
-                        atoms.publish(&tx).unwrap(),
-                        "atom publication made no progress"
-                    );
-                    tx.commit()
-                })
-                .unwrap();
-            published += 1;
-        } else if !atoms.has_pending() {
-            break;
-        }
-    }
-    assert_eq!(count(&conn, "summary_atom_dirty_hour"), 0);
-    println!("atom cells: {:?} ({published} hours)", started.elapsed());
-
-    let started = Instant::now();
-    let deadline = started + Duration::from_secs(60 * 60);
     store
         .with_conn(|conn| {
             let tx = conn.unchecked_transaction()?;
@@ -243,7 +212,6 @@ pub(super) fn runs_size_report(conn: &Connection) {
     );
     if table_counts.contains_key("runs_extra") {
         let parents = [
-            "summary_atom_cell",
             "valuation_run_cell",
             "valuation_run_day",
             "valuation_run_hour_global",

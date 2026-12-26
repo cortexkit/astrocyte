@@ -1,19 +1,19 @@
 use super::*;
 
 #[test]
-fn atom_tick_publishes_without_a_clean_spend_summary() {
+fn runs_cells_publish_without_a_clean_spend_summary() {
     let state = crate::state::test_state();
     crate::ops::dispatch(&state,"spend.event.ingest",serde_json::json!({
-        "producer":"broca","producer_ref":"atom-budget","run_ref":"run","charge_basis":"metered_api","occurred_at_ms":1,
+        "producer":"broca","producer_ref":"runs-budget","run_ref":"run","charge_basis":"metered_api","occurred_at_ms":1,
         "measurements":[{"role":"input","unit":"token","kind":"billed","source":"fixture","quantity_units":12,"quantity_exponent":0}]
     })).unwrap();
     let counts = || {
         state
             .with_conn(|conn| {
                 conn.query_row(
-                    "SELECT (SELECT count(*) FROM summary_atom_cell c
-                    JOIN execution_local_id k ON k.local_id=c.atom_id WHERE (k.kind,k.name)=('broca','run')),
-                (SELECT count(*) FROM summary_atom_dirty_hour),
+                    "SELECT (SELECT count(*) FROM valuation_run_cell c
+                    JOIN execution_local_id k ON k.local_id=c.owner_id WHERE (k.kind,k.name)=('broca','run')),
+                (SELECT count(*) FROM valuation_run_dirty_hour),
                 (SELECT count(*) FROM summary_dirty_hour)",
                     [],
                     |row| {
@@ -29,16 +29,15 @@ fn atom_tick_publishes_without_a_clean_spend_summary() {
             .unwrap()
     };
     let stop = AtomicBool::new(false);
-    let mut atoms = astrocyte_core::report::AtomMaintenance::default();
-    atom_tick(&state, &mut atoms, &stop, Duration::ZERO, None);
+    let mut valuations = astrocyte_core::report::valuation::ValuationMaintenance::default();
+    valuation_tick(&state, &mut valuations, &stop, Duration::ZERO);
     assert_eq!(counts(), (0, 1, 1));
-    atom_tick(&state, &mut atoms, &stop, Duration::from_secs(1), None);
+    valuation_tick(&state, &mut valuations, &stop, Duration::from_secs(10));
     assert_eq!(counts(), (1, 0, 1));
 }
 
 #[test]
-fn runs_reads_and_notices_stay_current_between_open_hour_rebuilds() {
-    use rusqlite::OptionalExtension;
+fn runs_reads_and_notices_see_a_call_before_its_hour_is_rebuilt() {
     use serde_json::json;
 
     const HOUR: i64 = 3_600_000;
@@ -53,15 +52,12 @@ fn runs_reads_and_notices_stay_current_between_open_hour_rebuilds() {
             "source":"fixture","quantity_units":tokens,"quantity_exponent":0}]
         })).unwrap();
     };
-    let open_dirty = || {
+    let queued = || {
         state
             .with_conn(|conn| {
-                conn.query_row(
-                    "SELECT hour_number FROM summary_atom_dirty_hour ORDER BY hour_number",
-                    [],
-                    |row| row.get::<_, i64>(0),
-                )
-                .optional()
+                conn.query_row("SELECT count(*) FROM valuation_run_dirty_hour", [], |row| {
+                    row.get::<_, i64>(0)
+                })
                 .map_err(|error| error.to_string())
             })
             .unwrap()
@@ -79,12 +75,12 @@ fn runs_reads_and_notices_stay_current_between_open_hour_rebuilds() {
             .clone()
     };
     let stop = AtomicBool::new(false);
-    let mut atoms = astrocyte_core::report::AtomMaintenance::default();
-    let mut tick = |defer| atom_tick(&state, &mut atoms, &stop, Duration::from_secs(5), defer);
+    let mut valuations = astrocyte_core::report::valuation::ValuationMaintenance::default();
+    let mut tick = || valuation_tick(&state, &mut valuations, &stop, Duration::from_secs(10));
 
     ingest("first", HOUR + 1, 12);
-    tick(None);
-    assert_eq!(open_dirty(), None);
+    tick();
+    assert_eq!(queued(), 0);
     assert_eq!(read()["tokens"]["input"], 12);
 
     let notices = state.open_runs_watch().unwrap();
@@ -93,19 +89,14 @@ fn runs_reads_and_notices_stay_current_between_open_hour_rebuilds() {
         notices.has_changed().unwrap(),
         "a committed call notifies before maintenance"
     );
-    ingest("late", HOUR - 1, 100);
-    tick(Some(HOUR + 2_000));
-    assert_eq!(
-        open_dirty(),
-        Some(1),
-        "closed work is rebuilt while the open hour stays dirty"
-    );
+    ingest("earlier-hour", HOUR - 1, 100);
+    assert_eq!(queued(), 2);
     let live = read();
     assert_eq!(live["calls"], 2);
     assert_eq!(live["tokens"]["input"], 32);
 
-    tick(None);
-    assert_eq!(open_dirty(), None);
+    tick();
+    assert_eq!(queued(), 0);
     assert_eq!(read(), live);
 }
 

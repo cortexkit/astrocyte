@@ -1,11 +1,10 @@
 //! Rebuildable hour partitions; source facts remain authoritative.
 pub(crate) mod atoms;
-pub(crate) mod row_diff;
-pub(crate) mod runs_storage;
-pub use atoms::AtomMaintenance;
 mod attribution;
 #[cfg(test)]
 mod copy_bench;
+pub(crate) mod row_diff;
+pub(crate) mod runs_storage;
 pub mod valuation;
 use super::*;
 use row_diff::Table;

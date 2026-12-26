@@ -114,3 +114,61 @@ fn migration_110_values_the_waiting_hours_again_with_what_depends_on_them() {
         })
         .unwrap();
 }
+
+#[test]
+fn migration_110_drops_the_unread_copy_of_a_runs_calls_and_keeps_its_revision() {
+    let (_directory, store) = migration_store();
+    let (before, _) = migration_parts(110);
+    store.migrate("astrocyte", before).unwrap();
+    store
+        .with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO usage_event(event_id,producer,producer_ref,run_ref,occurred_at_ms,recorded_at_ms,charge_basis) VALUES
+                   ('call','broca','call','run',1,1,'metered_api');
+                 INSERT INTO execution_local_id(local_id,kind,name) VALUES(900,'broca','run');
+                 INSERT INTO runs_extra(id) VALUES(1),(2);
+                 INSERT INTO runs_extra_money(extra,currency,hi,lo) VALUES(1,'EUR',0,5),(2,'EUR',0,5);
+                 INSERT INTO summary_atom_cell(kind,hour_number,atom_id,provider,model,calls,unpriced,pending,covered,other_money,extra)
+                   VALUES(0,0,900,0,0,1,0,0,0,1,1);
+                 INSERT INTO valuation_run_cell(kind,hour_number,owner_id,provider,model,attribution,calls,unpriced,pending,covered,other_money,extra,
+                     valued,list_hi,list_lo,base_tokens,unvalued_measurements,unvalued_tokens,no_rate,refused,non_usd,missing_model,valuation_error,
+                     pending_hours,has_extra_weight)
+                   VALUES(0,0,900,0,0,0,1,0,0,0,1,2,1,0,0,0,0,0,0,0,0,0,0,0,0);
+                 DELETE FROM valuation_run_dirty_hour;",
+            )
+        })
+        .unwrap();
+
+    store.migrate("astrocyte", &MIGRATIONS[..=before.len()]).unwrap();
+    store
+        .with_conn(|conn| {
+            let rows = |sql: &str| -> rusqlite::Result<Vec<String>> {
+                conn.prepare(sql)?.query_map([], |row| row.get(0))?.collect()
+            };
+            assert_eq!(
+                rows("SELECT name FROM sqlite_schema WHERE type='table' AND name GLOB 'summary_atom*'")?,
+                ["summary_atom_hour"]
+            );
+            assert_eq!(
+                rows("SELECT name FROM pragma_table_info('summary_atom_hour') ORDER BY cid")?,
+                ["kind", "hour_number", "revision"]
+            );
+            // Only the details of the dropped copy go.
+            for sql in ["SELECT CAST(id AS TEXT) FROM runs_extra", "SELECT CAST(extra AS TEXT) FROM runs_extra_money"] {
+                assert_eq!(rows(sql)?, ["2"], "{sql}");
+            }
+
+            const REVISION: &str = "SELECT CAST(revision AS TEXT) FROM summary_atom_hour";
+            const QUEUE: &str = "SELECT printf('%d:%d',kind,hour_number) FROM valuation_run_dirty_hour";
+            assert_eq!(rows(REVISION)?, ["1"]);
+            assert!(rows(QUEUE)?.is_empty());
+            conn.execute_batch(
+                "INSERT INTO usage_event(event_id,producer,producer_ref,run_ref,occurred_at_ms,recorded_at_ms,charge_basis) VALUES
+                   ('later','broca','later','run',2,2,'metered_api');",
+            )?;
+            assert_eq!(rows(REVISION)?, ["2"], "a new call moves the revision");
+            assert_eq!(rows(QUEUE)?, ["0:0"], "and queues the hour's Runs cells");
+            Ok(())
+        })
+        .unwrap();
+}

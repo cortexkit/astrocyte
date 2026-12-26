@@ -8,16 +8,14 @@ struct Revisions {
 }
 
 fn revisions(conn: &Connection, hour: Hour) -> Result<Option<Revisions>, ReportError> {
-    let sql = format!(
-        "SELECT v.revision,coalesce(a.revision,0),coalesce(h.revision,0)
+    Ok(conn
+        .prepare_cached(
+            "SELECT v.revision,coalesce(a.revision,0),coalesce(h.revision,0)
          FROM valuation_run_dirty_hour d JOIN valuation_hour v USING(kind,hour_number)
          LEFT JOIN attribution_hour a USING(kind,hour_number)
          LEFT JOIN summary_atom_hour h USING(kind,hour_number)
-         WHERE (d.kind,d.hour_number)=(?1,?2) AND {}",
-        atoms::CURRENT
-    );
-    Ok(conn
-        .prepare_cached(&sql)?
+         WHERE (d.kind,d.hour_number)=(?1,?2)",
+        )?
         .query_row(params![hour.kind, hour.number], |row| {
             Ok(Revisions {
                 value: row.get(0)?,
@@ -87,25 +85,22 @@ impl Maintenance {
             // eligible at the start of the following UTC hour.
             let open_hour = now_ms.div_euclid(HOUR_MS);
             let next = |after: Option<Hour>| {
-                let sql = format!(
-                    "SELECT q.kind,q.hour_number FROM valuation_run_dirty_hour q
-                     LEFT JOIN summary_atom_hour h USING(kind,hour_number)
-                     WHERE (?1 IS NULL OR (q.kind,q.hour_number)>(?1,?2))
-                       AND (q.kind<>0 OR q.hour_number<?3) AND {}
-                     ORDER BY q.kind,q.hour_number LIMIT 1",
-                    atoms::CURRENT
-                );
-                conn.prepare_cached(&sql)?
-                    .query_row(
-                        params![after.map(|h| h.kind), after.map(|h| h.number), open_hour],
-                        |row| {
-                            Ok(Hour {
-                                kind: row.get(0)?,
-                                number: row.get(1)?,
-                            })
-                        },
-                    )
-                    .optional()
+                conn.prepare_cached(
+                    "SELECT kind,hour_number FROM valuation_run_dirty_hour
+                     WHERE (?1 IS NULL OR (kind,hour_number)>(?1,?2))
+                       AND (kind<>0 OR hour_number<?3)
+                     ORDER BY kind,hour_number LIMIT 1",
+                )?
+                .query_row(
+                    params![after.map(|h| h.kind), after.map(|h| h.number), open_hour],
+                    |row| {
+                        Ok(Hour {
+                            kind: row.get(0)?,
+                            number: row.get(1)?,
+                        })
+                    },
+                )
+                .optional()
             };
             let picked = match next(self.after)? {
                 None if self.after.is_some() => next(None)?,

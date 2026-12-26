@@ -131,8 +131,8 @@ impl Pending {
         if !schema_present(conn)? {
             return Ok(None);
         }
-        // A closed day still waits if an hour cannot yet build, for example
-        // while the hour's call summaries for individual runs and turns are rebuilt.
+        // A closed day still waits while one of its hours is queued, for
+        // example after a late call.
         let mut stmt = conn.prepare_cached(&format!(
             "SELECT d.day,d.owner_id,k.kind,k.name,d.attribution,d.revision
             FROM valuation_run_day_dirty d CROSS JOIN execution_local_id k ON k.local_id=d.owner_id
@@ -237,10 +237,9 @@ fn read_key(conn: &Connection, key: &Key) -> Result<Built, ReportError> {
          LEFT JOIN summary_atom_hour h ON (h.kind,h.hour_number)=(v.kind,v.hour_number)
          LEFT JOIN attribution_hour a ON (a.kind,a.hour_number)=(v.kind,v.hour_number)
          WHERE c.kind=0 AND c.hour_number BETWEEN ?1 AND ?2{filter}
-         AND {RUN_REVISIONS_CURRENT} AND {}",
+         AND {RUN_REVISIONS_CURRENT}",
         runs_storage::RECORDED,
-        runs_storage::VALUED,
-        atoms::CURRENT
+        runs_storage::VALUED
     ))?;
     let mut rows = stmt.query(rusqlite::params_from_iter(args))?;
     let mut aggregate = Aggregate::default();

@@ -55,9 +55,6 @@ pub(super) const CELL_COLUMNS: &[&str] = &[
     "weight_lo",
 ];
 
-/// Atom cells carry no list value, so they stop at the reference to details.
-pub(super) const RECORDED_COLUMNS: &[&str] = CELL_COLUMNS.split_at(14).0;
-
 const OWNED_DETAILS: &str = "extra IN (SELECT value FROM json_each(?1))";
 pub(super) const DETAIL_TABLES: [Table; 3] = [
     Table {
@@ -143,11 +140,7 @@ fn decode_members<T: serde::de::DeserializeOwned>(json: &str) -> Result<T, Repor
     serde_json::from_str(json).map_err(|_| ReportError::Integrity("invalid Runs fee members"))
 }
 
-pub(super) fn read_recorded(
-    conn: &Connection,
-    row: &Row<'_>,
-    at: usize,
-) -> Result<Figures, ReportError> {
+fn read_recorded(conn: &Connection, row: &Row<'_>, at: usize) -> Result<Figures, ReportError> {
     let mut figures = Figures {
         calls: read_sql_integer(row, at)?,
         unpriced_measurements: read_sql_integer(row, at + 1)?,
@@ -299,21 +292,6 @@ impl<'a> Publication<'a> {
             quantities: Vec::new(),
             weights: Vec::new(),
         })
-    }
-
-    pub(super) fn push_recorded(
-        &mut self,
-        keys: &[i64],
-        figures: &Figures,
-    ) -> Result<(), ReportError> {
-        let values = self.recorded_values(keys, figures, &mut None)?;
-        self.push(keys, values);
-        Ok(())
-    }
-
-    fn push(&mut self, keys: &[i64], values: Vec<Value>) {
-        let keys = keys.iter().copied().map(Value::from);
-        self.rows.push(keys.chain(values).collect());
     }
 
     pub(super) fn finish(self) -> Result<(), ReportError> {
@@ -490,7 +468,8 @@ impl<'a> Publication<'a> {
             (Some(member), Some(hi), Some(lo))
         });
         values.extend([member.into(), hi.into(), lo.into()]);
-        self.push(keys, values);
+        let keys = keys.iter().copied().map(Value::from);
+        self.rows.push(keys.chain(values).collect());
         Ok(())
     }
 }

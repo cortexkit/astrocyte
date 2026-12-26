@@ -440,6 +440,23 @@ END;
 -- Runs reads. Its indexes go with it.
 DROP TABLE summary_run_cell;
 
+-- No page ever read this copy of what an hour's calls recorded for each run.
+-- The Runs reads take it from valuation_run_cell. Dropping a table runs no
+-- delete trigger, so remove the detail rows that only the copy used.
+CREATE TEMP TABLE summary_atom_cell_details AS
+    SELECT extra FROM summary_atom_cell WHERE extra IS NOT NULL;
+DROP TABLE summary_atom_cell;
+DELETE FROM runs_extra WHERE id IN (SELECT extra FROM summary_atom_cell_details);
+DROP TABLE summary_atom_cell_details;
+-- With the copy goes its queue and the mark of the revision it was built at.
+-- summary_atom_hour keeps the revision: a new call or a late payer link moves
+-- it, and the hour's Runs cells are current only at that revision.
+DROP TRIGGER summary_atom_hour_insert;
+DROP TRIGGER summary_atom_hour_update;
+DROP TABLE summary_atom_dirty_hour;
+DROP INDEX summary_atom_hour_stale;
+ALTER TABLE summary_atom_hour DROP COLUMN built_revision;
+
 -- A call that named a model but no provider counted as one whose rate was still
 -- to be fetched. No rate ever came, so its whole hour waited for ever. Value the
 -- waiting hours again. The triggers on the revision queue their attributed

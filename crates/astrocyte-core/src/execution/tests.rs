@@ -6,11 +6,11 @@ use crate::run_event::{record_run_event, Kind, RunEvent, Runner};
 use crate::{store::VmCounter, test_support};
 use serde_json::{json, Value};
 
-mod atom_figures;
 #[path = "read/share/tests.rs"]
 mod fleet_share;
 mod list_v2;
 mod regrouping;
+mod run_figures;
 mod status;
 
 fn write<T>(conn: &Connection, apply: impl FnOnce(&Transaction<'_>) -> T) -> T {

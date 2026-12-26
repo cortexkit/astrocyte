@@ -132,9 +132,7 @@ of one.
 | `summary_quantity` | Each row holds exact quantities for a cell, role, unit and exponent, including covered population, observation counts and stated-quantity counts. | Rebuilds replace these rows. |
 | `summary_money` | Each row holds current-head or adjustment contributions in their actual currency, together with a presence count. | Rebuilds replace these rows. |
 | `summary_cost_frequency` | Each row counts an exact current-head value in the dated, complete, currency-known work-class sample. | Rebuilds replace these rows. |
-| `summary_atom_hour` | Each row tracks the current and built revisions of an atom hour. | Ledger writes and payer links advance the revision; the atom pass records the revision it built. |
-| `summary_atom_dirty_hour` | Each row queues an atom hour independently of spend summaries. | Successful atom publication removes these keys. |
-| `summary_atom_cell` | Each row holds integer recorded counters, currency and token sums by atom ID, model and hour for Runs v2. Provider and model keys use the value dictionary. | The atom pass replaces these rows. |
+| `summary_atom_hour` | Each row holds the revision of what an hour's calls recorded and of the run or turn each call belongs to. The hour's Runs cells are current only at this revision. | Ledger writes and payer links advance the revision. |
 | `summary_audit_state` | The row records the independent audit's cursor, next start time and progress statistics. | The audit updates this row. |
 | `rate_era` | Each row caches one served rate-key segment, including absent and refused intervals, separately from ledger prices. The key `requested_mode` holds the mode of a `<base>-<mode>` name that uses its base's rates. | Refresher publication replaces changed timelines. A new catalog trust period deletes them all. |
 | `rate_model` | Each row records a fetched catalog version and current alias target, a plan provider's public API-card target (its API twin) or the base of a `<base>-<mode>` name; an index finds referring models. | The refresher discovers new models incrementally, continuing between full ticks while pages of 2,000 calls are full, and re-reads them on catalog advances and after a new trust period clears every version. |
@@ -158,9 +156,9 @@ of one.
 | `runs_extra_weight` | Each row holds a nonzero exact fee allocation numerator and an interned plan member for a Runs cell or rollup with multiple members. | Deleted with the detail group. |
 | `runs_figure_state` | The singleton tracks changes to ledger summaries, attribution, rates and plans that invalidate cached Runs totals. | Triggers advance its watermark, and the Runs watch sends a notice when it moves. |
 
-Runs atom builds start for the current hour on full refresher ticks (30 seconds
-apart). Closed and undated backlog keeps rebuilding between ticks. Runs reads
-dirty hours from the ledger, and commit notices do not wait for atom publication.
+Runs cells are built once an hour has ended, also between full refresher ticks.
+Undated calls are built whenever they change. Runs reads the running hour and
+queued hours from the ledger, and commit notices do not wait for a build.
 
 Migration 78 marks built valuation hours for rebuild if they contain a
 Colliculus call with media selectors and a cache-write or reasoning token
@@ -1011,6 +1009,13 @@ Migration 34 added `summary_run_cell`, which held steps, tokens and costs by run
 key, provider, model and hour for the first version of the Runs reads. Version
 0.1.0 was the last to use it, and migration 110 drops it with its indexes.
 
+Migration 90 added `summary_atom_cell`, a copy by hour of what the calls of each
+run and turn recorded, with a queue and a built mark. No page read it, because
+`valuation_run_cell` holds the same figures. Migration 110 drops all three and
+keeps the revision in `summary_atom_hour`. It also puts the dated hours that
+were not valued back into the valuation queue. A call without a provider used
+to hold its hour there, although no rate could ever arrive for it.
+
 ### Execution projection for Runs v2
 
 Model Runner run and Thalamus turn start and end bodies are committed to `run_event`
@@ -1037,7 +1042,7 @@ If the Runs stream (for a lone run) or the Prefrontal job fact reader (for a job
 is no longer current, the row becomes unknown sooner.
 
 Runs v2 combines hourly cells for the execution's atoms, so regrouping does not
-rewrite ledger calls or their hourly figures. Atom and Runs valuation backfills
+rewrite ledger calls or their hourly figures. Runs valuation backfills
 do not invalidate spend summaries. Runs reduces dirty, missing and partial hours
 from base calls, and clean whole days can use day totals. Recorded
 charges, list value and plan-fee allocation use the ledger and the same valuation

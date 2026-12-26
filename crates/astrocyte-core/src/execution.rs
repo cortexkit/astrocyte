@@ -15,7 +15,6 @@ mod row;
 mod status;
 use evidence::Atom;
 
-pub use crate::report::hourly::atoms::{figures, FigureSet, Figures, RecordedFigures};
 pub use key_state::{replaces, retired_since, RetiredKey};
 pub use queue::{drain_batch, has_pending, queued_atoms, DRAIN_BATCH_LIMIT};
 pub use status::{tick_status, GoverningInput, Status, StatusSnapshot};

@@ -95,13 +95,12 @@ impl<'a> Valuer<'a> {
         self.load_explore_hours(from, to)?;
         let mut stmt = self.conn.prepare_cached(&format!(
             "SELECT v.hour_number,
-            CASE WHEN {RUN_REVISIONS_CURRENT} AND {} THEN r.valued END
+            CASE WHEN {RUN_REVISIONS_CURRENT} THEN r.valued END
             FROM valuation_hour v
             LEFT JOIN valuation_run_hour r USING(kind,hour_number)
             LEFT JOIN summary_atom_hour h USING(kind,hour_number)
             LEFT JOIN attribution_hour a USING(kind,hour_number)
-            WHERE v.kind=0 AND v.hour_number BETWEEN ?1 AND ?2",
-            atoms::CURRENT
+            WHERE v.kind=0 AND v.hour_number BETWEEN ?1 AND ?2"
         ))?;
         let first_full = from.div_euclid(HOUR_MS) + i64::from(from.rem_euclid(HOUR_MS) != 0);
         let last_full = to.div_euclid(HOUR_MS) - 1;
