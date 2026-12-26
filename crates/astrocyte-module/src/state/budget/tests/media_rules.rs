@@ -76,8 +76,10 @@ fn placement(state: &SharedState, id: &str, workspace: &str, since: i64) {
         .unwrap();
 }
 
+/// A card whose approval passes a limit or an allowance needs the device check,
+/// also when a rule asks each time anyway. Other cards are approved with one tap.
 #[test]
-fn media_card_presence_requirements_follow_reason_and_capability() {
+fn media_card_presence_requirements_follow_what_is_crossed_and_the_capability() {
     let ask = rule("ask", json!({"project":PROJECT}), "video", json!("ask"));
     let allowance = |limit| {
         rule(
@@ -88,12 +90,19 @@ fn media_card_presence_requirements_follow_reason_and_capability() {
         )
     };
     for (reason, limits, needs_presence) in [
+        ("default_ask", json!({}), false),
+        (
+            "default_ask",
+            json!({"overall":{"day_usd":5},"at_limit":"card"}),
+            false,
+        ),
         (
             "default_ask",
             json!({"overall":{"day_usd":1},"at_limit":"card"}),
-            false,
+            true,
         ),
-        ("rule_ask", json!({"media":[ask, allowance(1)]}), false),
+        ("rule_ask", json!({"media":[ask, allowance(5)]}), false),
+        ("rule_ask", json!({"media":[ask, allowance(1)]}), true),
         ("allowance", json!({"media":[allowance(1)]}), true),
         (
             "limit",

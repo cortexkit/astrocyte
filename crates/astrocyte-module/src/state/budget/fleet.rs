@@ -276,7 +276,7 @@ impl FleetTotals {
 
     /// This computer and the others. A computer that a person has removed isn't
     /// announced to us, and its last record stays on the message bus. So another
-    /// computer is listed only while its record can still count.
+    /// computer is listed only for a month after its last record.
     pub(super) fn computers<'a>(
         &'a self,
         settings: &'a SpendLimits,
@@ -307,7 +307,7 @@ impl FleetTotals {
             })
             .chain(
                 self.counted_remotes()
-                    .filter(move |(_, record)| persist::still_counts(record, now, settings))
+                    .filter(move |(_, record)| persist::is_listed(record, now, settings))
                     .map(move |(_, record)| {
                         let same_calendar = same_calendar(&record.time_zone, periods, now);
                         ComputerStatus {

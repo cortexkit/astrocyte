@@ -360,44 +360,14 @@ fn v2_day_waits_for_a_call_open_across_the_interval_end() {
             source.drain_fast(&state, completed, &stop).unwrap();
         }
 
-        // A user-store call does not carry a plan account. Give the fixture
-        // equivalent plan usage only after the actual source event is read.
-        state
-            .ordered_write(|tx| {
-                assert_eq!(
-                    tx.execute(
-                        "INSERT INTO usage_event
-                            (event_id,producer,producer_lineage,producer_ref,occurred_at_ms,
-                             recorded_at_ms,provider,model,charge_basis,account_ref)
-                         SELECT 'priced-across-end','opencode','fixture','priced-across-end',
-                                occurred_at_ms,recorded_at_ms,provider,model,'subscription_included','acct'
-                         FROM usage_event WHERE producer_ref='across-end' AND occurred_at_ms=?1",
-                        [started],
-                    )
-                    .map_err(|error| error.to_string())?,
-                    1
-                );
-                assert_eq!(
-                    tx.execute(
-                        "INSERT INTO measurement
-                            (event_key,role,unit,kind,source,quantity_units,quantity_exponent)
-                         SELECT priced.event_key,role,unit,kind,source,quantity_units,quantity_exponent
-                         FROM measurement JOIN usage_event actual USING (event_key)
-                         JOIN usage_event priced ON priced.event_id='priced-across-end'
-                         WHERE actual.producer_ref='across-end' AND role='input'",
-                        [],
-                    )
-                    .map_err(|error| error.to_string())?,
-                    1
-                );
-                Ok(((), true))
-            })
-            .unwrap();
         stage.tick(&state, false, completed.max(first_tail));
         let row = sweep_day_report(&state);
         assert_eq!(row["routing_eligible"], json!(true));
         assert_eq!(row["source_backlog"], json!([]));
-        assert_eq!(row["api_nanos"], 410_000_000);
+        // The user's own store doesn't say which plan a call used. So its hour is
+        // left out, which shows that the day was measured with the call.
+        assert_eq!(row["outside_hours"], 1);
+        assert_eq!(row["api_nanos"], 400_000_000);
     }
 }
 

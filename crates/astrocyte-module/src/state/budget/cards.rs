@@ -74,9 +74,11 @@ impl Capabilities {
 }
 
 pub(super) fn finish_media_draft(card: &mut BudgetCard, context: CardContext) {
-    // Keep the advertised presence requirement only for cards filed to
-    // override a limit or allowance. Filing and settlement use the saved flag.
-    card.require_presence &= matches!(media_approval_reason(&context), "allowance" | "limit");
+    // Keep the advertised presence requirement only for cards whose approval
+    // passes a limit or an allowance, also when a rule asks each time anyway.
+    // Filing and settlement use the saved flag.
+    card.require_presence &=
+        !(context.crossed_media.is_empty() && context.crossed_ordinary.is_empty());
     card.media_context = Some(context);
 }
 

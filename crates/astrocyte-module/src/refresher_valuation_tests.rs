@@ -111,6 +111,7 @@ fn runs_subscribe_notifies_when_only_the_list_prices_arrive() {
     const COMPUTER: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     let state = crate::state::test_state();
     state.identify_budget_computer(Some(COMPUTER.parse().unwrap()));
+    state.acknowledge_module_hello();
     state
         .ordered_write(|tx| {
             tx.execute_batch(

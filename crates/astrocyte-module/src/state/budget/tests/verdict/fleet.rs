@@ -163,12 +163,13 @@ fn budget_fleet_counts_every_computer_whose_day_starts_at_the_same_moment() {
     );
 }
 
-/// Nothing tells this computer that a person has removed another one. Its spend of
-/// this month still counts, and it is listed until a month can't count any more.
+/// Nothing tells this computer that a person has removed another one. So it is
+/// listed for a month after its last record, like one that is only switched off.
 #[test]
 fn budget_fleet_computer_without_a_record_for_over_a_month_is_not_listed() {
     let state = tracked_state();
-    receive(&state, &record(PEER, NOW, vec![]), NOW).unwrap();
+    let scopes = vec![json!({"scope":"overall", "month":amounts(1, 0, 0)})];
+    receive(&state, &record(PEER, NOW, scopes), NOW).unwrap();
     let listed = |days: i64| {
         let at = NOW + days * 86_400_000;
         status(&state, at)["computers"]
@@ -178,7 +179,7 @@ fn budget_fleet_computer_without_a_record_for_over_a_month_is_not_listed() {
             .any(|computer| computer["computer"] == PEER)
     };
     assert!(listed(0));
-    assert!(listed(1));
+    assert!(listed(31));
     assert!(!listed(33));
 }
 

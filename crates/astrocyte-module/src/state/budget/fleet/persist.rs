@@ -19,6 +19,13 @@ pub(super) fn month_can_count(record: &Record, now: i64) -> bool {
     now.saturating_sub(record.month_start_ms) <= MAX_MONTH_AGE_MS
 }
 
+/// Whether a computer is still shown with the others: for a month after its last
+/// record, and while that one counts.
+pub(super) fn is_listed(record: &Record, now: i64, settings: &SpendLimits) -> bool {
+    now.saturating_sub(record.written_at_ms) <= MAX_MONTH_AGE_MS
+        || still_counts(record, now, settings)
+}
+
 pub(super) fn still_counts(record: &Record, now: i64, settings: &SpendLimits) -> bool {
     month_can_count(record, now)
         || record.media.iter().any(|row| {

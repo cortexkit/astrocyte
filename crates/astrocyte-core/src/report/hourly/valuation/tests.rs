@@ -1837,7 +1837,9 @@ fn valuation_waits_for_summary_then_uses_second_rate_change_and_fences_rate_publ
     rate(&conn, "B", 5);
     prepare(&mut conn);
     let mut maintenance = ValuationMaintenance::default();
-    assert!(!maintenance.read_chunk(&conn, i64::MAX).unwrap());
+    // In the hour itself, because the Runs figures of an hour that has ended are
+    // built from the ledger and don't wait for its summary.
+    assert!(!maintenance.read_chunk(&conn, 0).unwrap());
     assert!(
         !maintenance.has_pending(),
         "valuation cannot get ahead of a dirty summary"

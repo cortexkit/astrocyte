@@ -2313,10 +2313,11 @@ vendor can bill.
 | `allowance` | A media allowance would be crossed. |
 | `limit` | Only an ordinary spending limit would be crossed. |
 
-New `allowance` and `limit` cards set `require_presence: true` when Cingulate
+New cards that name a crossed allowance or limit, whatever their reason, set
+`require_presence: true` when Cingulate
 advertises presence support, just like ordinary spending limit cards. Without
 that capability, those new cards omit the field. `default_ask` and `rule_ask`
-cards do not require presence, even if an allowance or limit also crosses.
+cards that cross none do not require presence.
 Approval requires a verified presence result only if the card was saved with
 that requirement. Open cards keep their saved requirement.
 
@@ -2384,8 +2385,7 @@ in `stop` mode.
    entries with `computer`, `this`, `time_zone`, `written_at_ms`, `stale`, `limits_match`, and
   an optional `name` from Connected Devices. The local entry's `written_at_ms`
   is null until it publishes. An entry is stale after five minutes. Another
-  computer is listed until 32 days after the start of the month of its last
-  record, or while a one-off media allowance still counts its use: nothing says
+  computer is listed for 32 days after its last record, and while a one-off media allowance still counts its use: nothing says
   that it was removed. Test:
   `budget_fleet_computer_without_a_record_for_over_a_month_is_not_listed`.
    `limits_match` compares the settings fingerprints, and whether the current day

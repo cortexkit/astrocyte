@@ -1225,7 +1225,7 @@ pub(crate) mod tests {
         let state = test_state();
         drain_once(&state, &source(&path), BROCA_SOURCE_KEY, PAGE_LIMIT, 100).unwrap();
         let one = (position.clone(), format!("fact one: {REASON}"));
-        assert_eq!(set_aside_rows(&state), [one.clone()]);
+        assert_eq!(set_aside_rows(&state), std::slice::from_ref(&one));
 
         let earlier_version = test_state();
         earlier_version

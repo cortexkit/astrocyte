@@ -281,7 +281,7 @@ pub(super) fn refresh_report_valuation(state: &SharedState) {
         })
         .unwrap();
     let mut valuations = ValuationMaintenance::default();
-    for _ in 0..8 {
+    for _ in 0..1_000 {
         let ready = state
             .with_conn(|conn| {
                 let tx = conn

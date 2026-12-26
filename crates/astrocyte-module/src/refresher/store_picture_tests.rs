@@ -136,6 +136,13 @@ impl World {
             .unwrap()
     }
 
+    fn runtime(&self, column: &str) -> i64 {
+        let key = self.start().source_key();
+        self.number(&format!(
+            "SELECT {column} FROM source_runtime WHERE source_key='{key}'"
+        ))
+    }
+
     fn calls(&self) -> i64 {
         self.number("SELECT COUNT(*) FROM usage_event")
     }
@@ -166,19 +173,10 @@ fn a_start_does_not_read_a_store_that_nobody_wrote_to() {
         );
         assert!(!source.has_unread_history(), "{layout:?}");
         assert_eq!(world.calls(), 3);
-        assert_eq!(
-            world.number("SELECT last_success_ms FROM source_runtime"),
-            START
-        );
-        assert_eq!(
-            world.number("SELECT pending_known+pending_unknown FROM source_runtime"),
-            0
-        );
+        assert_eq!(world.runtime("last_success_ms"), START);
+        assert_eq!(world.runtime("pending_known+pending_unknown"), 0);
         if layout == Layout::Two {
-            assert_eq!(
-                world.number("SELECT multiplier_covered_through_ms FROM source_runtime"),
-                START
-            );
+            assert_eq!(world.runtime("multiplier_covered_through_ms"), START);
         }
 
         // New calls are found as after a pass that did read, and once.

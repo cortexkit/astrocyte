@@ -159,6 +159,15 @@ fn budget_second_admission_recorded_runs_keep_one_hold_each() {
         params["credential_id"] = json!(key);
         hold(&verdict(state, params, AT)).to_owned()
     };
+    // A run that ends right after the move asks for its hold with the first key, to
+    // give it back. The admission alone decides which hold it is.
+    let asks_to_give_back = |state: &SharedState, its_hold: &str| {
+        let mut last = request(SECOND, 0);
+        last["credential_id"] = json!(OTHER_KEY);
+        let before = reserved(state, SECOND);
+        assert_eq!(hold(&verdict(state, last, AT)), its_hold);
+        assert_eq!(reserved(state, SECOND), before);
+    };
     for (scenario, limited, placed, calls) in [
         (
             "asked-again",
@@ -184,6 +193,7 @@ fn budget_second_admission_recorded_runs_keep_one_hold_each() {
         limits(&state, limited);
         state.reconcile_budget_at(AT, zone("UTC"));
         let mut holds = Vec::new();
+        let mut asked = false;
         for (number, line) in lines(format!("{scenario}.spending.jsonl"))
             .into_iter()
             .enumerate()
@@ -197,6 +207,10 @@ fn budget_second_admission_recorded_runs_keep_one_hold_each() {
             };
             let method = line["request"]["method"].as_str().unwrap();
             let mut params = line["request"]["params"].clone();
+            if method == OP_BUDGET_RELEASE && holds.len() == placed.len() {
+                asks_to_give_back(&state, holds.last().unwrap());
+                asked = true;
+            }
             if let Some(id) = params.get_mut("hold_id") {
                 *id = json!(real(id));
             }
@@ -216,17 +230,9 @@ fn budget_second_admission_recorded_runs_keep_one_hold_each() {
                 assert_eq!(reserved(&state, SECOND), before, "{scenario}: {line}");
             }
         }
-        // A run that ends right after the move still asks for its hold with the first
-        // key. The admission alone decides which hold it is.
-        let mut last = request(SECOND, 0);
-        last["credential_id"] = json!(OTHER_KEY);
-        let before = reserved(&state, SECOND);
-        assert_eq!(
-            hold(&verdict(&state, last, AT)),
-            holds.last().unwrap(),
-            "{scenario}"
-        );
-        assert_eq!(reserved(&state, SECOND), before, "{scenario}");
+        if !asked {
+            asks_to_give_back(&state, holds.last().unwrap());
+        }
         // Afterwards, because the usage often arrives when the hold is already released.
         record(&state, &lines(format!("{scenario}.usage.jsonl")), AT);
         assert_eq!(

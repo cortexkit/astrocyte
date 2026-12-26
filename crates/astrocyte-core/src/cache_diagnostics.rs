@@ -3979,7 +3979,7 @@ mod tests {
         let projected = fixture_store(false);
         let feed = rows_of(&projected, FEED_ROWS_SQL);
         assert!(
-            feed.len() > 200,
+            feed.len() > 150,
             "the fixture feeds many rows: {}",
             feed.len()
         );

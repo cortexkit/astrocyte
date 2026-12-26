@@ -607,9 +607,10 @@ fn hosted_pi_calls_keep_the_payers_cache_split() {
         assert_eq!(stored(), expected, "{split:?}");
         assert_eq!(f.count("rejected_delivery"), 0);
         assert_eq!(f.count("set_aside_record"), 0);
+        // The mark of a finished session doesn't move, and isn't taken back.
         assert_eq!(
             f.acks()["read_through"],
-            json!([{"session":"core-conversation","at_ms":2003}])
+            json!([{"session":"core-conversation","at_ms":1003}])
         );
     }
 }

@@ -1,7 +1,6 @@
 use super::*;
 use crate::ops::budget_verdict_for_module_with_clock;
 use crate::state::budget::BudgetTimezone;
-use std::sync::Arc;
 
 const SPENDER: &str = "example-magic-context";
 const NOW: i64 = FIRST_OF_MONTH;
@@ -178,14 +177,6 @@ async fn budget_card_never_replays_the_budget_v1_contract() {
     }))
     .unwrap();
     state.reconcile_budget_at(NOW, BudgetTimezone::Local("UTC".parse().unwrap()));
-    {
-        // The contract uses a synthetic reset timestamp rather than a local midnight.
-        let mut published = state.0.budget.published.write().unwrap();
-        Arc::make_mut(published.totals.as_mut().unwrap())
-            .periods
-            .day
-            .resets_at_ms = 1_900_000_300_000;
-    }
     let already_counted = embedding("example-other-embedding", 199_000_000);
     assert_eq!(ask(&state, &already_counted, NOW)["decision"], "allow");
 
@@ -194,11 +185,14 @@ async fn budget_card_never_replays_the_budget_v1_contract() {
         "/test-vectors/budget-card-never-v1/role-budget-verdict-request-card-never.json"
     )))
     .unwrap();
-    let expected: Value = serde_json::from_slice(include_bytes!(concat!(
+    let mut expected: Value = serde_json::from_slice(include_bytes!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/test-vectors/budget-card-never-v1/role-budget-verdict-refuse-card-never.json"
     )))
     .unwrap();
+    // The contract's reset time is made up. Here it is the next midnight.
+    let day_ms = 86_400_000;
+    expected["limit"]["resets_at_ms"] = json!((NOW / day_ms + 1) * day_ms);
     let subc_client_rs::HandlerOutcome::Response(body) = crate::route_reply::from_dispatch(
         OP_VERDICT,
         budget_verdict_for_module_with_clock(&state, &params, SPENDER, || NOW + 1),

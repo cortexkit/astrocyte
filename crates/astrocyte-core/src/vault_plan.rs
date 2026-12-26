@@ -1444,10 +1444,12 @@ mod tests {
                 intervals,
                 [
                     ("manual".into(), 175, None),
+                    // The account that is known from 400 on is another name for
+                    // the same sign-in, so only the new tier at 500 ends its plan.
                     (
                         "openai".into(),
                         150,
-                        (next_provider != "openai").then_some(400)
+                        Some(if next_provider == "openai" { 500 } else { 400 })
                     )
                 ]
             );
