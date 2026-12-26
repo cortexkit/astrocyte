@@ -563,6 +563,34 @@ fn vault_plan_opens_with_its_first_call_after_the_sign_in() {
     );
 }
 
+/// A call without a time can't start a fee. It is looked at once, not on every tick,
+/// and so are the millions before it.
+#[test]
+fn vault_plan_that_waits_looks_at_each_call_once() {
+    let state = test_state();
+    let source = CountingPrices {
+        calls: 0.into(),
+        priced: AtomicBool::new(true),
+    };
+    let undated = |reference: &str| {
+        let call = json!({"producer":"broca","producer_lineage":"lineage","producer_ref":reference,
+            "provider":"openai","auth_selection":"oauth:login","charge_basis":"subscription_included",
+            "measurements":[]});
+        ops::dispatch(&state, ops::OP_EVENT_INGEST, call).unwrap();
+    };
+    let mut stage = stage();
+    undated("before");
+    stage.apply(&state, vec![snapshot("pro_200", 100)], Some(&source), 101);
+    stage.tick(&state, Some(&source), 30_101);
+    assert_eq!(source.calls.load(Ordering::Relaxed), 1);
+    undated("after");
+    for now in [60_101, 90_101, 120_101] {
+        stage.tick(&state, Some(&source), now);
+        assert_eq!(source.calls.load(Ordering::Relaxed), 2);
+    }
+    assert!(rows(&state).is_empty());
+}
+
 /// A call names either the sign-in or the account of the plan, and it can name an
 /// account that the sign-in had before.
 #[test]
