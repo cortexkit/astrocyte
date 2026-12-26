@@ -85,6 +85,49 @@ pub(crate) fn assert_set_aside(state: &crate::state::SharedState, source: &str, 
     }).unwrap();
 }
 
+/// Records `earlier` as an earlier version did, reads the files of `source` as
+/// after a start, and checks that each call is the one already recorded: no row
+/// is added or changed, no delivery is rejected, and the source is healthy.
+#[cfg(test)]
+pub(crate) fn assert_recorded_calls_stay(
+    source: &dyn HarnessSource,
+    earlier: &[EventRecordRequest],
+) {
+    let state = crate::state::test_state();
+    let key = source.source_key();
+    ensure_runtime_row(&state, key).unwrap();
+    let tally = record_requests(&state, key, earlier, 1, &|| false).unwrap();
+    assert_eq!(tally.recorded, earlier.len(), "the fixture is recorded");
+    let rows = |sql: &str| {
+        state
+            .with_conn(|conn| {
+                let mut statement = conn.prepare(sql).map_err(|error| error.to_string())?;
+                let rows = statement
+                    .query_map([], |row| row.get::<_, String>(0))
+                    .map_err(|error| error.to_string())?
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .map_err(|error| error.to_string());
+                rows
+            })
+            .unwrap()
+    };
+    let ledger = || {
+        rows(
+            "SELECT json_array(event_id,project_root,session,occurred_at_ms,provider,model)
+             FROM usage_event
+             UNION ALL SELECT json_array(event_key,role,unit,kind,source,quantity_units,
+                 quantity_exponent) FROM measurement ORDER BY 1",
+        )
+    };
+    let recorded = ledger();
+    let stop = AtomicBool::new(false);
+    let problem = source.drain_for_health(&state, 2, &stop).unwrap();
+    let rejected = rows("SELECT incoming_payload FROM rejected_delivery");
+    assert!(rejected.is_empty(), "rejected: {rejected:?}");
+    assert_eq!(problem, None, "health");
+    assert_eq!(ledger(), recorded, "recorded rows");
+}
+
 #[cfg(test)]
 pub(crate) fn assert_good_snapshot(
     state: &crate::state::SharedState,

@@ -51,8 +51,9 @@
 //! added on top, so `reasoning_output_tokens` is inside `output_tokens`. No
 //! record has `cached_input_tokens > input_tokens` (486 have cached input) or
 //! `reasoning_output_tokens > output_tokens`, as a subset relation requires.
-//! `cache_write_input_tokens` is 0 in every record, so whether a cache write
-//! is inside `input_tokens` is NOT established; see [`CodexDerived`].
+//! `cache_write_input_tokens` is 0 in every record. OpenAI's prompt caching page
+//! and Codex's own test (100 input, 40 cached, 60 written) show that a cache write
+//! is inside `input_tokens` as well, beside the cached part.
 
 use super::jsonl_resume::{JsonlResumePoint, PrefixCheck, PREFIX_WINDOW_BYTES};
 use super::normalize_workspace_key;
@@ -255,11 +256,9 @@ pub enum CodexDerived {
     /// The gross counter was not reported: nothing to store.
     Absent,
     /// The gross counter was reported but the disjoint part cannot be known
-    /// without a guess: the counter to subtract is absent, or (for input) a
-    /// non-zero cache write was reported, whose place inside or outside
-    /// `input_tokens` no measured record establishes.
+    /// without a guess, because the counter to subtract is absent.
     Underivable,
-    /// The subtraction would go negative (`cached > input` or
+    /// The subtraction would go negative (`cached + written > input` or
     /// `reasoning > output`), which the nested convention forbids. Stored
     /// without a quantity so it never prices; never clamped.
     Conflicted,
@@ -277,7 +276,9 @@ impl CodexDerived {
 /// Usage of one call in disjoint roles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CodexCallUsage {
-    /// `input_tokens - cached_input_tokens`: uncached input.
+    /// `input_tokens - cached_input_tokens - cache_write_input_tokens`: ordinary
+    /// input. Older versions of Codex don't report the last counter, and then
+    /// nothing is subtracted for it.
     pub input: CodexDerived,
     /// `cached_input_tokens` verbatim.
     pub cache_read: Option<u64>,
@@ -294,17 +295,10 @@ impl CodexCallUsage {
         let input = match (usage.input_tokens, usage.cached_input_tokens) {
             (None, _) => CodexDerived::Absent,
             (Some(_), None) => CodexDerived::Underivable,
-            (Some(input), Some(cached)) => match input.checked_sub(cached) {
-                None => CodexDerived::Conflicted,
-                Some(_)
-                    if usage
-                        .cache_write_input_tokens
-                        .is_some_and(|write| write > 0) =>
-                {
-                    CodexDerived::Underivable
-                }
-                Some(uncached) => CodexDerived::Measured(uncached),
-            },
+            (Some(input), Some(cached)) => input
+                .checked_sub(cached)
+                .and_then(|rest| rest.checked_sub(usage.cache_write_input_tokens.unwrap_or(0)))
+                .map_or(CodexDerived::Conflicted, CodexDerived::Measured),
         };
         let output = match (usage.output_tokens, usage.reasoning_output_tokens) {
             (None, _) => CodexDerived::Absent,
@@ -2080,15 +2074,27 @@ mod tests {
         );
     }
 
-    /// No measured record has a non-zero cache write, so whether it sits
-    /// inside `input_tokens` is unknown and uncached input is not derived.
+    /// Cached and written tokens are both parts of the input. Together they can't
+    /// be more than all of it.
     #[test]
-    fn a_non_zero_cache_write_leaves_input_underivable() {
-        let call = [100, 60, 20, 30, 12];
-        let (_dir, path) = file_with(&(head() + &token_count(3, call, call)));
+    fn cached_and_written_tokens_are_both_subtracted_from_the_input() {
+        for (call, input) in [
+            ([100, 40, 60, 30, 12], CodexDerived::Measured(0)),
+            ([100, 60, 20, 30, 12], CodexDerived::Measured(20)),
+            ([100, 60, 41, 30, 12], CodexDerived::Conflicted),
+        ] {
+            let (_dir, path) = file_with(&(head() + &token_count(3, call, call)));
+            let usage = parse(&path, None).calls[0].usage;
+            assert_eq!(usage.input, input, "{call:?}");
+            assert_eq!(usage.cache_read, Some(call[1]));
+            assert_eq!(usage.cache_write, Some(call[2]));
+        }
+        // Older versions of Codex report no writes.
+        let block = r#"{"input_tokens":100,"cached_input_tokens":60,"output_tokens":30,"reasoning_output_tokens":12,"total_tokens":130}"#;
+        let (_dir, path) = file_with(&(head() + &token_count_raw(3, block, block)));
         let usage = parse(&path, None).calls[0].usage;
-        assert_eq!(usage.input, CodexDerived::Underivable);
-        assert_eq!(usage.cache_write, Some(20));
+        assert_eq!(usage.input, CodexDerived::Measured(40));
+        assert_eq!(usage.cache_write, None);
     }
 
     /// A subagent fork's file starts by replaying its parent's turn,

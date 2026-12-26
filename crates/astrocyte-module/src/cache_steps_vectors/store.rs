@@ -18,7 +18,7 @@ use crate::state::SharedState;
 /// count apart from the visible output.
 pub(super) const OMP: &str = "omp";
 /// Codex: the harness whose reader keeps the model's context window, and
-/// whose implicit prefix cache reports no cache writes.
+/// whose steps here have no cache writes, as with a ChatGPT login.
 pub(super) const CODEX: &str = "codex";
 /// 2026-09-01T00:00:00Z.
 pub(super) const DAY_MS: i64 = 1_788_220_800_000;
@@ -33,8 +33,8 @@ pub(super) struct Step<'a> {
     pub input: Option<u64>,
     pub cache_read: Option<u64>,
     /// Stored as two measurements, the 5-minute and 1-hour lifetimes that a
-    /// reply sums back into one `cache_write`. Codex's implicit prefix cache
-    /// reports none, so its steps leave this `None`.
+    /// reply sums back into one `cache_write`. Codex never states a lifetime, so
+    /// its steps leave this `None`.
     pub cache_write: Option<u64>,
     /// The visible output, stored apart from `reasoning`; a reply serves the
     /// two added together.
@@ -68,11 +68,11 @@ pub(super) fn record(steps: &[Step<'_>], state: &SharedState) {
         }
     };
     let request = |step: &Step<'_>| {
-        // Codex's implicit prefix cache reports no write; a Codex step with one
-        // would be a fixture the reader can never produce.
+        // This fixture divides a write by lifetime, which Codex's reader never
+        // does.
         assert!(
             step.harness != CODEX || step.cache_write.is_none(),
-            "Codex reports no cache write"
+            "Codex states no lifetime of a cache write"
         );
         let mut measurements = Vec::new();
         if let Some(input) = step.input {

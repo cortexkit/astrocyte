@@ -17,7 +17,9 @@ use crate::charge_basis::{decide_event, record_decision_in_tx, DecisionInputs};
 use crate::fact::{event_id, ChargeBasis};
 
 mod budget_stamp;
+mod earlier_forms;
 pub use budget_stamp::EventOwner;
+pub use earlier_forms::{CODEX_INPUT, CODEX_INPUT_BESIDE_WRITE};
 
 #[derive(Debug)]
 pub enum IngestError {
@@ -416,6 +418,9 @@ impl EventPayload {
     /// change or be missing, not from the call's own line. The recorded project
     /// stands, whatever that file says when the call is read again.
     ///
+    /// A call that an earlier version of a file reader recorded in another form is
+    /// restated by the same call in its present form. See [`earlier_forms`].
+    ///
     /// One more exception: a BROCA output stored with reasoning included is
     /// restated by the same output re-sent with reasoning subtracted, which is
     /// how the current wire mapping represents it. See
@@ -458,14 +463,15 @@ impl EventPayload {
         measurements
             .sort_by(|left, right| (&left.role, &left.unit).cmp(&(&right.role, &right.unit)));
         let restated_output = restates_inclusive_output(&self.measurements, &incoming.measurements);
-        self.measurements.len() == measurements.len()
+        (self.measurements.len() == measurements.len()
             && self
                 .measurements
                 .iter()
-                .zip(measurements)
+                .zip(&measurements)
                 .all(|(stored, incoming)| {
-                    stored == incoming || (stored.role == "output" && restated_output.is_some())
-                })
+                    stored == *incoming || (stored.role == "output" && restated_output.is_some())
+                }))
+            || earlier_forms::restated(&incoming.producer, &self.measurements, &measurements)
     }
 
     fn provider_restated_by(&self, incoming: &EventRecordRequest) -> bool {

@@ -1107,9 +1107,10 @@ Context dashboard's:
   with no `retention`. Otherwise, `expected` is that step's cache read plus its
   growth, which is its cache write when positive and otherwise its uncached
   input. `retention` is this step's cache read divided by `expected`.
-- Codex reports no cache writes, so its `retention` is the cache read divided
-  by the cache read plus the uncached input. When that sum is zero, the
-  verdict is `unknown`.
+- For Codex, `retention` is the cache read divided by the step's own `prompt`,
+  which includes the cache write if Codex reports one, as it does for calls paid
+  with an API key. When `prompt` is zero, the verdict is `unknown`. Test:
+  `implicit_cache_verdicts_count_written_tokens_as_not_read`.
 - A cache read of zero is `full_bust`. Otherwise, a `retention` of at least
   0.95 is `stable`, at least 0.80 is `warning`, and anything lower is `bust`.
 - `prompt_dropped` is true when `prompt` is at least 15,000 tokens smaller than

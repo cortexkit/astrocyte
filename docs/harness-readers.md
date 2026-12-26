@@ -1178,7 +1178,7 @@ names the harness field it came from, and `kind` is `billed`. Test:
 | Source key | `input` | `cache_read` | `cache_write` | `output` | `reasoning` |
 |---|---|---|---|---|---|
 | `claude-code` | `input_tokens` | `cache_read_input_tokens` | 5-minute and 1-hour writes as units `token_cache_5m` and `token_cache_1h`; unsplit `cache_creation_input_tokens` as `token` | `output_tokens` | not reported |
-| `codex` | `input_tokens - cached_input_tokens`; underivable beside a non-zero cache write | `cached_input_tokens` | `cache_write_input_tokens` | `output_tokens - reasoning_output_tokens` | `reasoning_output_tokens` |
+| `codex` | `input_tokens - cached_input_tokens - cache_write_input_tokens`; an absent write takes nothing out | `cached_input_tokens` | `cache_write_input_tokens` | `output_tokens - reasoning_output_tokens` | `reasoning_output_tokens` |
 | `opencode` | `input` | `cacheRead` | `cacheWrite` | `output` (excludes reasoning) | `reasoning` |
 | `pi` | `input` | `cacheRead` | `cacheWrite` | `output - reasoning`; a record with reasoning above output is set aside | `reasoning` |
 | `gemini` | `input - cached`; underivable beside non-zero tool tokens or when the parts do not sum to `total` | `cached` | not reported | `output`; underivable when the parts do not sum | `thoughts` |
@@ -1189,13 +1189,22 @@ names the harness field it came from, and `kind` is `billed`. Test:
 | `kimi`, Kimi Code | `inputOther`, which its source says excludes both cache counts | `inputCacheRead` | `inputCacheCreation` | `output`, including reasoning | not reported |
 
 Tests: `disjoint_roles_subtract_cached_input_and_reasoning_output`,
-`a_non_zero_cache_write_leaves_input_underivable`,
+`cached_and_written_tokens_are_both_subtracted_from_the_input`,
 `five_minute_and_one_hour_cache_writes_are_separate_measurements`,
 `reasoning_measurement_is_stored_as_given_not_subtracted`,
 `cached_input_is_subtracted_and_thoughts_kept_apart`,
 `reasoning_is_subtracted_from_output_and_cache_read_kept_apart`,
 `a_status_update_is_one_call_in_disjoint_roles`,
 `a_usage_record_is_one_call_with_what_the_line_says`.
+
+A start reads every file again, so a reader that learns to read another count meets
+calls that an earlier version recorded without it. Such a call is still the same
+call. Its rows stay as they are, and nothing is rejected.
+`astrocyte-core/src/ingest/earlier_forms.rs` lists the older forms:
+
+- Codex calls beside a cache write, whose `input` had no quantity and a source
+  ending `:underivable`. Test:
+  `codex_calls_recorded_without_their_input_stay_the_same_calls`.
 
 ## 5. Provider, model and charge basis
 

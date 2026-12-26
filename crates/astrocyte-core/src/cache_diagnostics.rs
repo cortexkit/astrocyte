@@ -192,9 +192,9 @@ pub enum CacheModel {
     /// cache writes) or the uncached input that becomes cacheable. Retention
     /// is measured against what the previous step should have left cached.
     Explicit,
-    /// Codex: OpenAI's implicit prefix cache never reports writes, and the
-    /// reader stores the uncached part of the input, so retention is the
-    /// cached share of this step's own prompt.
+    /// Codex: OpenAI caches prefixes by itself, and only newer versions report
+    /// what was written. So retention is the cached share of this step's own
+    /// prompt, which includes the written part where it is reported.
     Implicit,
 }
 
@@ -321,7 +321,6 @@ fn derive_step(
         Some(_) if !lead.earlier_steps => (Verdict::ColdStart, None),
         Some(read) => match model {
             CacheModel::Implicit => {
-                let prompt = read.saturating_add(step.input.unwrap_or(0));
                 if prompt == 0 {
                     (Verdict::Unknown, None)
                 } else {
@@ -2328,6 +2327,28 @@ mod tests {
                 (Unknown, None, false),
                 (Unknown, None, false),
                 (Stable, r("1.0000"), false),
+            ]
+        );
+    }
+
+    /// Newer versions of Codex report the tokens written to the cache. They are
+    /// a part of the prompt that wasn't read from it.
+    #[test]
+    fn implicit_cache_verdicts_count_written_tokens_as_not_read() {
+        use Verdict::*;
+        let steps = [
+            counts(Some(5_000), Some(95_000), None),
+            counts(Some(0), Some(10_000), Some(90_000)),
+            counts(Some(0), Some(0), Some(100_000)),
+            counts(Some(1_000), Some(97_000), Some(2_000)),
+        ];
+        assert_eq!(
+            run(CacheModel::Implicit, true, &steps),
+            [
+                (ColdStart, None, false),
+                (Bust, r("0.1000"), false),
+                (FullBust, r("0.0000"), false),
+                (Stable, r("0.9700"), false),
             ]
         );
     }

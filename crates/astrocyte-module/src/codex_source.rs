@@ -16,7 +16,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use astrocyte_core::fact::ChargeBasis;
-use astrocyte_core::ingest::{EventRecordRequest, MeasurementInput, StepDetail};
+use astrocyte_core::ingest::{
+    EventRecordRequest, MeasurementInput, StepDetail, CODEX_INPUT, CODEX_INPUT_BESIDE_WRITE,
+};
 use astrocyte_readers::sessions::codex::{
     independent_thread, is_codex_archive, parse_codex_file_with_stop, CodexCall, CodexDerived,
     CodexParseCounts, CodexResumePoint,
@@ -613,9 +615,19 @@ fn measurement(
 fn map_call(call: CodexCall) -> Result<EventRecordRequest, String> {
     let usage = call.usage;
     let mut measurements = Vec::with_capacity(5);
+    // Without a cache write, or where the input can't be known, the source stays
+    // the one that such calls have always been recorded with.
+    let subtracted = match usage.input {
+        CodexDerived::Measured(_) | CodexDerived::Conflicted
+            if usage.cache_write.is_some_and(|write| write > 0) =>
+        {
+            CODEX_INPUT_BESIDE_WRITE
+        }
+        _ => CODEX_INPUT,
+    };
     measurements.extend(derived_measurement(
         "input",
-        "last_token_usage.input_tokens-cached_input_tokens",
+        &format!("last_token_usage.{subtracted}"),
         usage.input,
     )?);
     for (role, source, quantity) in [
@@ -1092,6 +1104,75 @@ mod tests {
         let full = drain(&CodexSource::at(temp.path()), &state, 300);
         assert_eq!(full.exact_redeliveries, 3);
         assert_eq!(full.quarantined_redeliveries, 0);
+    }
+
+    /// Earlier versions stored the input beside a cache write without a quantity.
+    /// A start reads the same calls again, and they are still the same calls.
+    #[test]
+    fn codex_calls_recorded_without_their_input_stay_the_same_calls() {
+        let temp = TempDir::new().unwrap();
+        let known = [100, 40, 60, 30, 12];
+        let path = write_file(
+            temp.path(),
+            "sessions/a.jsonl",
+            &(session_meta(THREAD, None)
+                + &turn(1, TURN)
+                + &token_count(3, known, known)
+                // More cached and written than there is input, and more cached.
+                + &token_count(4, [200, 100, 110, 60, 24], [100, 60, 50, 30, 12])
+                + &token_count(5, [300, 201, 111, 90, 36], [100, 101, 1, 30, 12])
+                + &request_usage("compact", [400, 300, 20, 20, 5])
+                + "{\"type\":\"compacted\",\"payload\":{}}\n"
+                + &token_count(10, [350, 211, 111, 95, 36], [50, 10, 0, 5, 0])),
+        );
+        let present: Vec<_> = parse_codex_file_resumable(&path, None, CodexPrefixCheck::Full)
+            .calls
+            .into_iter()
+            .map(|call| map_call(call).unwrap())
+            .collect();
+        let input = |request: &EventRecordRequest| {
+            let input = request.measurements.iter().find(|m| m.role == "input");
+            let input = input.unwrap();
+            (input.source.clone(), input.quantity_units)
+        };
+        let beside = |block: &str, end: &str| format!("{block}.{CODEX_INPUT_BESIDE_WRITE}{end}");
+        let mut inputs: Vec<_> = present.iter().map(input).collect();
+        inputs.sort();
+        assert_eq!(
+            inputs,
+            [
+                (format!("last_token_usage.{CODEX_INPUT}"), Some(40)),
+                (beside("last_token_usage", ""), Some(0)),
+                (beside("last_token_usage", ":conflicted"), None),
+                (beside("last_token_usage", ":conflicted"), None),
+                (beside("usage", ""), Some(80)),
+            ]
+        );
+
+        let earlier: Vec<_> = present
+            .into_iter()
+            .map(|mut request| {
+                let read = request.measurements.iter().find(|m| m.role == "cache_read");
+                let too_much_cached = read.unwrap().quantity_units == Some(101);
+                let input = request.measurements.iter_mut().find(|m| m.role == "input");
+                let input = input.unwrap();
+                if let Some((block, _)) = input.source.split_once(&beside("", "")) {
+                    let end = if too_much_cached {
+                        "conflicted"
+                    } else {
+                        "underivable"
+                    };
+                    input.source = format!("{block}.{CODEX_INPUT}:{end}");
+                    input.quantity_units = None;
+                    input.quantity_exponent = None;
+                }
+                request
+            })
+            .collect();
+        crate::refresher::harness_drain::assert_recorded_calls_stay(
+            &CodexSource::at(temp.path()),
+            &earlier,
+        );
     }
 
     #[test]
