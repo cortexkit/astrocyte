@@ -354,6 +354,127 @@ mod tests {
         decode_document(contents.as_bytes()).map(|(_, desired)| desired)
     }
 
+    /// The `INGEST_SOURCES` whose calls Runs doesn't have to know as a harness
+    /// without a runner, each with its reason.
+    const NEVER_UNMANAGED: [(&str, &str); 6] = [
+        (
+            "claude-code-thalamus",
+            "labels its calls with the runner thalamus, under the producer claude-code",
+        ),
+        (
+            "pi-thalamus",
+            "labels its calls with the runner thalamus, under the producer pi",
+        ),
+        (
+            "opencode-thalamus",
+            "labels its calls with the runner thalamus, under the producer opencode",
+        ),
+        (
+            "thalamus-payer",
+            "labels the calls it records with the runner thalamus",
+        ),
+        (
+            "broca",
+            "is a runner: a call of it outside a run is an earlier call, not a harness's",
+        ),
+        (
+            "colliculus",
+            "is the media feed and labels its calls with the runner colliculus",
+        ),
+    ];
+
+    /// Runs hides the calls a harness made without a runner until they are asked
+    /// for. The classifier and the store each keep their own list of those
+    /// harnesses, and a new one is easily missing from either.
+    #[test]
+    fn every_harness_without_a_runner_is_known_to_runs() {
+        use astrocyte_core::ingest::{record_event_in_tx, DeliveryPath, EventRecordRequest};
+        use serde_json::json;
+
+        for (source, _) in NEVER_UNMANAGED {
+            assert!(
+                INGEST_SOURCES.contains(&source),
+                "{source} isn't a source any more; remove it from NEVER_UNMANAGED"
+            );
+        }
+        let harnesses: Vec<_> = INGEST_SOURCES
+            .into_iter()
+            .filter(|source| NEVER_UNMANAGED.iter().all(|(other, _)| other != source))
+            .collect();
+
+        // A fresh copy of a store that ran every migration.
+        let state = crate::state::test_state();
+        let numbered = |kind: &str, harness: &str| -> bool {
+            state
+                .with_conn(|conn| {
+                    conn.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM execution_local_id
+                         WHERE kind=?1 AND name=?2 AND local_id<0)",
+                        [kind, harness],
+                        |row| row.get(0),
+                    )
+                    .map_err(|error| error.to_string())
+                })
+                .unwrap()
+        };
+        let mut missing = Vec::new();
+        for harness in &harnesses {
+            if !numbered("unmanaged", harness) {
+                missing.push(format!("{harness}: no number, kind 'unmanaged'"));
+            }
+            if !numbered("sum-unmanaged", harness) {
+                missing.push(format!("{harness}: no sum partner, kind 'sum-unmanaged'"));
+            }
+        }
+
+        // One call of each harness without a runner, read back through Runs.
+        state.identify_budget_computer(Some("00000000000000000000000000000001".parse().unwrap()));
+        state
+            .ordered_write(|tx| {
+                for harness in &harnesses {
+                    let call: EventRecordRequest = serde_json::from_value(json!({
+                        "producer":harness, "producer_ref":format!("{harness}-call"),
+                        "occurred_at_ms":10, "charge_basis":"unknown",
+                        "measurements":[{"role":"input", "unit":"token", "kind":"billed",
+                            "source":"fixture", "quantity_units":1, "quantity_exponent":0}]
+                    }))
+                    .unwrap();
+                    record_event_in_tx(tx, &call, 100, DeliveryPath::Read)
+                        .map_err(|error| format!("{harness}: {error:?}"))?;
+                }
+                Ok(((), true))
+            })
+            .unwrap();
+        let runs = crate::ops::dispatch(
+            &state,
+            crate::ops::OP_RUNS_LIST,
+            json!({"v":2,"from_ms":0,"to_ms":100,"include_unmanaged":true}),
+        )
+        .unwrap();
+        let shown: Vec<_> = runs["totals"]["unmanaged"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|group| group["harness"].as_str())
+            .collect();
+        for harness in &harnesses {
+            if !shown.contains(harness) {
+                missing.push(format!("{harness}: not in the classifier's list"));
+            }
+        }
+
+        assert!(
+            missing.is_empty(),
+            "Runs doesn't know these harnesses:\n  {}\n\
+             A harness whose calls can have no runner needs three edits:\n\
+             1. its producer in UNMANAGED, in crates/astrocyte-core/src/report/hourly/valuation/execution/cells.rs;\n\
+             2. in a new migration, a row (unused negative local_id, 'unmanaged', producer) in execution_local_id;\n\
+             3. in the same migration, its partner (another unused negative local_id, 'sum-unmanaged', producer).\n\
+             If its calls always have a runner, add it to NEVER_UNMANAGED with the reason.",
+            missing.join("\n  ")
+        );
+    }
+
     #[test]
     fn desired_jsonc_comments_and_trailing_commas_are_accepted() {
         let desired = decode(&format!(
