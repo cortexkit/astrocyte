@@ -242,9 +242,13 @@ fn list_value(state: &SharedState, catalog: &CatalogClient) -> Value {
         .with_conn(|conn| {
             publish(conn, &fetched(history, "openai", MODEL, None).unwrap(), 1).unwrap();
             let mut summaries = SummaryMaintenance::default();
-            assert!(summaries.read_chunk(conn, 10_000).unwrap());
+            assert!(summaries
+                .read_chunk(conn, crate::test_support::AFTER_EVERY_HOUR_MS)
+                .unwrap());
             let tx = conn.unchecked_transaction().unwrap();
-            summaries.publish(&tx, 10_000).unwrap();
+            summaries
+                .publish(&tx, crate::test_support::AFTER_EVERY_HOUR_MS)
+                .unwrap();
             ValuationMaintenance::prepare(&tx).unwrap();
             tx.commit().unwrap();
             let mut valuation = ValuationMaintenance::default();

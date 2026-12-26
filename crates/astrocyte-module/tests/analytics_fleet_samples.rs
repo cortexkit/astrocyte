@@ -129,9 +129,14 @@ fn build_hours(conn: &Connection) {
             std::time::Instant::now() < deadline,
             "summary did not drain"
         );
-        if summaries.read_chunk(conn, 10_000).unwrap() {
+        if summaries
+            .read_chunk(conn, astrocyte_module::test_support::AFTER_EVERY_HOUR_MS)
+            .unwrap()
+        {
             let tx = conn.unchecked_transaction().unwrap();
-            summaries.publish(&tx, 10_000).unwrap();
+            summaries
+                .publish(&tx, astrocyte_module::test_support::AFTER_EVERY_HOUR_MS)
+                .unwrap();
             tx.commit().unwrap();
         }
     }

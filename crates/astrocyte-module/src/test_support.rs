@@ -147,6 +147,10 @@ pub(crate) fn listen_to_problems() -> (LogListener, ProblemLines) {
 /// whole suite until CI cancels it with no message.
 pub const HANG_GUARD: Duration = Duration::from_secs(60);
 
+/// A clock for the maintenance of hourly totals at which every hour of a test has
+/// ended: 2100-01-01T00:00Z.
+pub const AFTER_EVERY_HOUR_MS: i64 = 4_102_444_800_000;
+
 /// How often bounded waits look again. Short against `HANG_GUARD`, and long
 /// enough not to burn a core on a loaded runner.
 const POLL: Duration = Duration::from_millis(10);

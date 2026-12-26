@@ -1024,6 +1024,9 @@ fn attribution_only_backlog_writes_no_main_summary_or_valuation_rows() {
     drain(&mut conn);
     conn.execute("UPDATE summary_audit_state SET next_due_ms=100000", [])
         .unwrap();
+    // The audit writes its own row and is not what is tested here.
+    conn.execute("UPDATE summary_audit_state SET next_due_ms=?1", [i64::MAX])
+        .unwrap();
     conn.execute_batch("CREATE TEMP TABLE main_writes(table_name TEXT);")
         .unwrap();
     for table in [

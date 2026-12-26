@@ -259,7 +259,7 @@ pub(super) fn refresh_report_valuation(state: &SharedState) {
         if state
             .with_conn(|conn| {
                 summaries
-                    .read_chunk(conn, 10_000)
+                    .read_chunk(conn, crate::test_support::AFTER_EVERY_HOUR_MS)
                     .map_err(|error| format!("{error:?}"))
             })
             .unwrap()
@@ -267,7 +267,7 @@ pub(super) fn refresh_report_valuation(state: &SharedState) {
             state
                 .ordered_write(|tx| {
                     summaries
-                        .publish(tx, 10_000)
+                        .publish(tx, crate::test_support::AFTER_EVERY_HOUR_MS)
                         .map_err(|error| format!("{error:?}"))?;
                     Ok(((), true))
                 })
