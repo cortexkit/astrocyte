@@ -507,6 +507,51 @@ fn budget_holds_closed_counts_only_unresolved_metered_measurements_and_their_per
     }
 }
 
+/// Adding up the grants of a hold with this much priced spend overflows, so a
+/// check that succeeds never added them.
+#[test]
+fn budget_holds_skip_a_closed_settled_hold_before_adding_its_grants() {
+    let mut index = HoldIndex::default();
+    index
+        .place(
+            "closed".into(),
+            owner(),
+            grant("closed", 7, "a", NOW - 60 * MINUTE),
+        )
+        .unwrap();
+    index.release("closed", NOW - 45 * MINUTE);
+    index
+        .place("open".into(), owner(), grant("open", 3, "a", NOW))
+        .unwrap();
+    let last_month = periods(NOW).month.start_ms - 1;
+    let overflowing = |earliest_unresolved_ms| {
+        let spend = MatchedSpend {
+            priced_nanos: i128::MIN,
+            earliest_unresolved_ms,
+        };
+        MatchedByRequest::from([("closed".to_owned(), spend)])
+    };
+    for settled in [None, Some(last_month)] {
+        let counted = index
+            .reservations(&overflowing(settled), periods(NOW), NOW)
+            .unwrap();
+        let amounts = ReservationAmounts {
+            held_nanos: i128::from(3 * DOLLAR),
+            estimated_nanos: 0,
+        };
+        let expected = ReservedSpend {
+            day: amounts,
+            month: amounts,
+        };
+        assert_eq!(counted[&Scope::Overall], expected);
+        assert_eq!(counted[&Scope::SignIn("a".into())], expected);
+    }
+    // The same amounts are added once a call of the hold is unresolved.
+    index
+        .reservations(&overflowing(Some(NOW)), periods(NOW), NOW)
+        .unwrap_err();
+}
+
 #[test]
 fn budget_holds_prune_old_uncounted_rows_and_idempotency_survives_only_for_retained_grants() {
     let conn = crate::test_support::conn();

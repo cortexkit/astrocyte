@@ -227,21 +227,30 @@ impl Hold {
         periods: BudgetPeriods,
         now: i64,
     ) -> Result<ReservedSpend, String> {
+        let open = self.is_open(now);
+        // A closed hold counts only in periods containing its earliest unresolved call.
+        let active = |period: PeriodBounds| {
+            matched
+                .earliest_unresolved_ms
+                .is_some_and(|at| (period.start_ms..period.resets_at_ms).contains(&at))
+        };
+        // Closed and settled holds are kept for weeks, so most are such ones. Skip
+        // them before adding up their grants, because every limit check visits
+        // every hold.
+        if !open && !active(periods.day) && !active(periods.month) {
+            return Ok(ReservedSpend::default());
+        }
         let amount = self.reservation(matched)?;
         let in_period = |period: PeriodBounds| {
-            if self.is_open(now) {
+            if open {
                 ReservationAmounts {
                     held_nanos: amount,
                     estimated_nanos: 0,
                 }
             } else {
-                // A closed hold counts only in periods containing its earliest unresolved call.
-                let active = matched
-                    .earliest_unresolved_ms
-                    .is_some_and(|at| (period.start_ms..period.resets_at_ms).contains(&at));
                 ReservationAmounts {
                     held_nanos: 0,
-                    estimated_nanos: if active { amount } else { 0 },
+                    estimated_nanos: if active(period) { amount } else { 0 },
                 }
             }
         };
