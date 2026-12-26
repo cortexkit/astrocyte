@@ -222,9 +222,10 @@ as a complete read of nothing, so the watermark keeps moving: any row written
 later is newer than it. The watermark goes back, or becomes `null`, only after
 the computer's clock was set back: a row written after that can carry an
 earlier `recorded_at_ms` than the last watermark, although astrocyte hasn't
-read it. The harness module therefore deletes by the watermark it has just
-read, never by a higher one kept from before, and deletes nothing while it is
-`null`. A `payer_session` row is deleted with the session's last `payer_record`
+read it. The harness module therefore deletes by its newest answer, also when
+that one is lower than the one before, and deletes nothing while it is `null`.
+It uses an answer for at most 60 seconds, and never after the clock was set back
+since it was read. A `payer_session` row is deleted with the session's last `payer_record`
 row. The harness module never deletes an unread row on a timer.
 
 ## Amendment 2026-11-15: cache-write lifetimes on main rows

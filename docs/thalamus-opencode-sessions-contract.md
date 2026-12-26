@@ -239,8 +239,9 @@ a request with any member is refused `invalid_params`:
   set back. While the pass that stored it lies ahead of the clock, the source
   has no watermark, because a session that ends now gets a `done_at_ms` that the
   watermark could already cover. It has one again after its next complete pass,
-  and that one can be lower than the last one served. For every erase, use the
-  watermark read just before it, never a higher one kept from an earlier read.
+  and that one can be lower than the last one served. An answer may be used for
+  up to 60 seconds, and never after the clock was set back since it was read. The
+  newest answer always replaces the one before, also when it is lower or `null`.
 - T is the lower of these two watermarks when payer ingest is enabled, or
   `null` if either is missing. If payer ingest is off, T is the
   `opencode-thalamus` watermark alone.
