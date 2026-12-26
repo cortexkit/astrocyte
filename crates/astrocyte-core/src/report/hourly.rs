@@ -896,6 +896,33 @@ fn stale_hour_sql(after: Option<Hour>) -> String {
          ORDER BY kind,hour_number LIMIT 1"
     )
 }
+/// The next hour to rebuild after a ledger write. An hour that still runs waits
+/// until it has ended: each new call would make its summary stale again, so every
+/// tick would read all of its calls. Reports take them from the ledger meanwhile.
+fn next_dirty(
+    conn: &Connection,
+    after: Option<Hour>,
+    now_ms: i64,
+) -> Result<Option<Hour>, ReportError> {
+    Ok(conn
+        .query_row(
+            "SELECT kind,hour_number FROM summary_dirty_hour
+             WHERE (?1 IS NULL OR (kind,hour_number)>(?1,?2)) AND NOT (kind=0 AND hour_number>=?3)
+             ORDER BY kind,hour_number LIMIT 1",
+            params![
+                after.map(|hour| hour.kind),
+                after.map(|hour| hour.number),
+                now_ms.div_euclid(HOUR_MS)
+            ],
+            |row| {
+                Ok(Hour {
+                    kind: row.get(0)?,
+                    number: row.get(1)?,
+                })
+            },
+        )
+        .optional()?)
+}
 fn next_stale(conn: &Connection, after: Option<Hour>) -> Result<Option<Hour>, ReportError> {
     let read = |after| {
         conn.query_row(&stale_hour_sql(after), [], |row| {
@@ -1034,7 +1061,7 @@ impl SummaryMaintenance {
                 [now_ms],
                 |row| row.get::<_, bool>(0),
             )?;
-            let mut dirty=conn.query_row("SELECT kind,hour_number FROM summary_dirty_hour WHERE ?1 IS NULL OR kind>?1 OR (kind=?1 AND hour_number>?2) ORDER BY kind,hour_number LIMIT 1",params![self.dirty_after.map(|hour|hour.kind),self.dirty_after.map(|hour|hour.number)],|row|Ok(Hour{kind:row.get(0)?,number:row.get(1)?})).optional()?;
+            let mut dirty = next_dirty(conn, self.dirty_after, now_ms)?;
             let other = if dirty.is_none() {
                 // Give the other queues a turn before retrying any dirty hours
                 // we passed, including hours that exceed the publication budget.
@@ -1049,7 +1076,7 @@ impl SummaryMaintenance {
                 None
             };
             if dirty.is_none() && other.is_none() && self.dirty_after.is_some() {
-                dirty=conn.query_row("SELECT kind,hour_number FROM summary_dirty_hour ORDER BY kind,hour_number LIMIT 1",[],|row|Ok(Hour{kind:row.get(0)?,number:row.get(1)?})).optional()?;
+                dirty = next_dirty(conn, None, now_ms)?;
             }
             let next = dirty.or(other);
             // Counted whether or not this step goes to the audit instead,
@@ -2287,7 +2314,7 @@ mod tests {
     mod split_login_tests;
     use super::*;
     use crate::fact::ChargeBasis;
-    use crate::test_support::conn;
+    use crate::test_support::{conn, AFTER_EVERY_HOUR_MS};
     use crate::{ingest, pricing, subscription};
 
     #[test]
@@ -2404,13 +2431,13 @@ mod tests {
         // VmCounter borrows the connection while counting SQLite instructions.
         // End the read transaction before opening the publish transaction.
         let tx = conn.unchecked_transaction().unwrap();
-        let ready = maintenance.read_chunk(&tx, 10_000).unwrap();
+        let ready = maintenance.read_chunk(&tx, AFTER_EVERY_HOUR_MS).unwrap();
         tx.commit().unwrap();
         if !ready {
             return SummaryOutcome::default();
         }
         let tx = conn.unchecked_transaction().unwrap();
-        let result = maintenance.publish(&tx, 10_000).unwrap();
+        let result = maintenance.publish(&tx, AFTER_EVERY_HOUR_MS).unwrap();
         tx.commit().unwrap();
         result
     }
@@ -2918,6 +2945,42 @@ mod tests {
         compare(&conn);
     }
 
+    /// Each new call would make the summary of the running hour stale again.
+    #[test]
+    fn an_hour_is_built_once_it_has_ended_and_served_from_the_ledger_until_then() {
+        let mut conn = conn();
+        let mut spent = |at: i64, name: &str| {
+            let id = record(&mut conn, name, Some(at), ChargeBasis::MeteredApi, None);
+            priced(&mut conn, &id, "USD", 100);
+        };
+        spent(HOUR_MS / 2, "ended");
+        spent(HOUR_MS + 1, "running");
+        let built = |conn: &Connection, now: i64| {
+            let mut maintenance = SummaryMaintenance::default();
+            // The audit reads every hour and is not what is tested here.
+            conn.execute("UPDATE summary_audit_state SET next_due_ms=?1", [i64::MAX])
+                .unwrap();
+            for _ in 0..10 {
+                if maintenance.read_chunk(conn, now).unwrap() {
+                    let tx = conn.unchecked_transaction().unwrap();
+                    maintenance.publish(&tx, now).unwrap();
+                    tx.commit().unwrap();
+                }
+            }
+            assert!(!maintenance.rebuild_backlog());
+            conn.prepare("SELECT hour_number FROM summary_dirty_hour")
+                .unwrap()
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<i64>>>()
+                .unwrap()
+        };
+        assert_eq!(built(&conn, 2 * HOUR_MS - 1), [1]);
+        compare(&conn);
+        assert_eq!(built(&conn, 2 * HOUR_MS), [0_i64; 0]);
+        compare(&conn);
+    }
+
     #[test]
     fn write_after_reduction_cannot_publish_a_stale_revision() {
         let mut conn = conn();
@@ -2927,11 +2990,11 @@ mod tests {
         adjust(&mut conn, &id, "USD", 10, "first");
         let mut maintenance = SummaryMaintenance::default();
         let tx = conn.unchecked_transaction().unwrap();
-        assert!(maintenance.read_chunk(&tx, 10_000).unwrap());
+        assert!(maintenance.read_chunk(&tx, AFTER_EVERY_HOUR_MS).unwrap());
         tx.commit().unwrap();
         adjust(&mut conn, &id, "USD", 20, "second");
         let tx = conn.transaction().unwrap();
-        let outcome = maintenance.publish(&tx, 10_000).unwrap();
+        let outcome = maintenance.publish(&tx, AFTER_EVERY_HOUR_MS).unwrap();
         tx.commit().unwrap();
         assert_eq!(
             stored(&conn, Hour { kind: 0, number: 0 })
@@ -3441,7 +3504,7 @@ mod tests {
             conn.query_row("SELECT next_due_ms FROM summary_audit_state", [], |row| row
                 .get::<_, i64>(0))
                 .unwrap(),
-            10_000 + 24 * HOUR_MS
+            AFTER_EVERY_HOUR_MS + 24 * HOUR_MS
         );
         conn.execute_batch(&trigger).unwrap();
         compare(&conn);
@@ -4076,13 +4139,13 @@ mod tests {
             let conn = busy_old_hour(later);
             let mut maintenance = SummaryMaintenance::default();
             // The first chunk takes the first CHUNK events of the old hour.
-            assert!(!maintenance.read_chunk(&conn, 10_000).unwrap());
+            assert!(!maintenance.read_chunk(&conn, AFTER_EVERY_HOUR_MS).unwrap());
             assert_eq!(
                 maintenance.pending.as_ref().unwrap().hour,
                 Hour { kind: 0, number: 0 }
             );
             let counter = crate::store::VmCounter::start(&conn);
-            let ready = maintenance.read_chunk(&conn, 10_000).unwrap();
+            let ready = maintenance.read_chunk(&conn, AFTER_EVERY_HOUR_MS).unwrap();
             measured.push(counter.steps());
             let build = maintenance.pending.as_ref().unwrap();
             assert!(ready);

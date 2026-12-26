@@ -720,7 +720,8 @@ dropping a successful computer.
   Each included entry carries `totals` (counts, quantities, `total_nanos`,
   `metered_nanos` and list value by currency), `ingest_freshness`, and
   `data_through_ms` when known (the end of its latest current summary hour,
-  regardless of the report's bounds or filters). Deduced cost and fee diagnostics
+  regardless of the report's bounds or filters). The running hour has no summary
+  yet, so this can be an hour back although the figures have its calls. Deduced cost and fee diagnostics
   are not included in per-computer totals. A token count or unit quantity that only
   some computers state is the sum of theirs, and `unknown_quantities` counts the
   calls that didn't state it, as in the report of one computer (test:

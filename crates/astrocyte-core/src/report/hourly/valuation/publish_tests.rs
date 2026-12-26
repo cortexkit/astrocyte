@@ -2,6 +2,7 @@
 //! leaves exactly what a build from empty tables would.
 use super::*;
 use crate::report::hourly::tests::{adjust, compare, correct_basis};
+use crate::test_support::AFTER_EVERY_HOUR_MS;
 
 /// Every table a publication fills, children before the rows they belong to.
 const DERIVED: [&str; 14] = [
@@ -249,9 +250,9 @@ fn publish(conn: &mut Connection) -> Result<(), ReportError> {
     let mut summary = SummaryMaintenance::default();
     for step in 0.. {
         assert!(step < STEPS, "summaries did not drain");
-        if summary.read_chunk(conn, 1)? {
+        if summary.read_chunk(conn, AFTER_EVERY_HOUR_MS)? {
             let tx = conn.transaction()?;
-            summary.publish(&tx, 1)?;
+            summary.publish(&tx, AFTER_EVERY_HOUR_MS)?;
             tx.commit()?;
         } else if !summary.has_pending() {
             break;

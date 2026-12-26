@@ -2,6 +2,7 @@
 //! hour's Runs cells once those are built.
 use super::*;
 use crate::report::{valuation::ValuationMaintenance, SummaryMaintenance};
+use crate::test_support::AFTER_EVERY_HOUR_MS;
 
 const COMPUTER: &str = "fixture-computer";
 const HOUR: i64 = 3_600_000;
@@ -17,9 +18,9 @@ fn rebuild_hours(conn: &Connection) {
     let mut summaries = SummaryMaintenance::default();
     for step in 0.. {
         assert!(step < 100, "summaries did not drain");
-        if summaries.read_chunk(conn, 100).unwrap() {
+        if summaries.read_chunk(conn, AFTER_EVERY_HOUR_MS).unwrap() {
             write(conn, |tx| {
-                summaries.publish(tx, 100).unwrap();
+                summaries.publish(tx, AFTER_EVERY_HOUR_MS).unwrap();
             });
         } else if !summaries.has_pending() {
             break;

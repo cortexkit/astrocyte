@@ -1,5 +1,7 @@
 use serde_json::{json, Value};
 
+use crate::test_support::AFTER_EVERY_HOUR_MS;
+
 fn read(conn: &Connection, extra: Value) -> Value {
     let mut request = json!({"grouping":[],"grain":"day","timezone":"UTC"});
     request
@@ -118,8 +120,8 @@ fn fill(conn: &mut Connection) {
     loop {
         assert!(std::time::Instant::now() < deadline);
         let tx = conn.transaction().unwrap();
-        if maintenance.read_chunk(&tx, 100).unwrap() {
-            maintenance.publish(&tx, 100).unwrap();
+        if maintenance.read_chunk(&tx, AFTER_EVERY_HOUR_MS).unwrap() {
+            maintenance.publish(&tx, AFTER_EVERY_HOUR_MS).unwrap();
         }
         tx.commit().unwrap();
         if conn

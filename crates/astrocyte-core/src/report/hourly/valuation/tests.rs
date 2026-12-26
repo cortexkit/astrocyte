@@ -3,7 +3,7 @@ use crate::ingest;
 use crate::money::round_nano_num;
 use crate::rate_era::{fetched, publish};
 use crate::subscription::PlanLedger;
-use crate::test_support::conn;
+use crate::test_support::{conn, AFTER_EVERY_HOUR_MS};
 use serde_json::json;
 
 #[path = "attribution_report_tests.rs"]
@@ -848,9 +848,9 @@ fn summaries(conn: &mut Connection) {
         if !dirty {
             return;
         }
-        if maintenance.read_chunk(conn, 10_000).unwrap() {
+        if maintenance.read_chunk(conn, AFTER_EVERY_HOUR_MS).unwrap() {
             let tx = conn.transaction().unwrap();
-            maintenance.publish(&tx, 10_000).unwrap();
+            maintenance.publish(&tx, AFTER_EVERY_HOUR_MS).unwrap();
             tx.commit().unwrap();
         }
     }
@@ -992,10 +992,10 @@ fn attribution_changes_do_not_block_in_flight_main_publication() {
     rate(&conn, "A", 3);
     prepare(&mut conn);
     let mut summary = SummaryMaintenance::default();
-    assert!(summary.read_chunk(&conn, 10_000).unwrap());
+    assert!(summary.read_chunk(&conn, AFTER_EVERY_HOUR_MS).unwrap());
     attribution::bump(&conn, Hour { kind: 0, number: 0 });
     let tx = conn.transaction().unwrap();
-    assert!(summary.publish(&tx, 10_000).unwrap().published);
+    assert!(summary.publish(&tx, AFTER_EVERY_HOUR_MS).unwrap().published);
     tx.commit().unwrap();
     assert!(summary_current(&conn, Hour { kind: 0, number: 0 }).unwrap());
     let mut valued = ValuationMaintenance::default();
@@ -1045,9 +1045,9 @@ fn attribution_only_backlog_writes_no_main_summary_or_valuation_rows() {
     let mut summary = SummaryMaintenance::default();
     for step in 0..100 {
         assert!(step < 99, "attribution summary did not drain");
-        if summary.read_chunk(&conn, 10_000).unwrap() {
+        if summary.read_chunk(&conn, AFTER_EVERY_HOUR_MS).unwrap() {
             let tx = conn.transaction().unwrap();
-            let outcome = summary.publish(&tx, 10_000).unwrap();
+            let outcome = summary.publish(&tx, AFTER_EVERY_HOUR_MS).unwrap();
             if outcome.published {
                 assert!(outcome.attribution_only);
             }
@@ -1105,10 +1105,10 @@ fn attribution_own_revision_fences_summary_and_valuation_publication() {
     drain(&mut conn);
     attribution::bump(&conn, Hour { kind: 0, number: 0 });
     let mut summary = SummaryMaintenance::default();
-    assert!(summary.read_chunk(&conn, 10_000).unwrap());
+    assert!(summary.read_chunk(&conn, AFTER_EVERY_HOUR_MS).unwrap());
     attribution::bump(&conn, Hour { kind: 0, number: 0 });
     let tx = conn.transaction().unwrap();
-    assert!(!summary.publish(&tx, 10_000).unwrap().published);
+    assert!(!summary.publish(&tx, AFTER_EVERY_HOUR_MS).unwrap().published);
     tx.commit().unwrap();
     assert!(attribution::next_summary(&conn, None).unwrap().is_some());
     let mut valued = ValuationMaintenance::default();

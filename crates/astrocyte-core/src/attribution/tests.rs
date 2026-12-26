@@ -1,5 +1,6 @@
 use super::*;
 use crate::report::{self, ReportRequest, SummaryMaintenance};
+use crate::test_support::AFTER_EVERY_HOUR_MS;
 use serde_json::json;
 
 fn conn() -> Connection {
@@ -55,9 +56,9 @@ fn event(
 fn summaries(conn: &mut Connection) {
     let mut builder = SummaryMaintenance::default();
     for _ in 0..100 {
-        if builder.read_chunk(conn, 10_000).unwrap() {
+        if builder.read_chunk(conn, AFTER_EVERY_HOUR_MS).unwrap() {
             let tx = conn.transaction().unwrap();
-            builder.publish(&tx, 10_000).unwrap();
+            builder.publish(&tx, AFTER_EVERY_HOUR_MS).unwrap();
             tx.commit().unwrap();
         } else if !builder.has_pending() {
             return;

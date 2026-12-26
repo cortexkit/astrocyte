@@ -4,6 +4,7 @@ use crate::attribution::{
     append_alias_batch_with, append_aliases, commit_page, commit_page_with, insert_session_ref,
     AliasNames, Aliases, Fact, Page, Publisher, SessionAliases,
 };
+use crate::test_support::AFTER_EVERY_HOUR_MS;
 use serde_json::{json, Value};
 
 fn conn() -> Connection {
@@ -568,9 +569,9 @@ fn event(
 fn summaries(conn: &Connection) {
     let mut builder = crate::report::SummaryMaintenance::default();
     for _ in 0..100 {
-        if builder.read_chunk(conn, 10_000).unwrap() {
+        if builder.read_chunk(conn, AFTER_EVERY_HOUR_MS).unwrap() {
             let tx = conn.unchecked_transaction().unwrap();
-            builder.publish(&tx, 10_000).unwrap();
+            builder.publish(&tx, AFTER_EVERY_HOUR_MS).unwrap();
             tx.commit().unwrap();
         } else if !builder.has_pending() {
             return;

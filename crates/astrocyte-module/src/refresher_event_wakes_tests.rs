@@ -120,7 +120,11 @@ fn runs_subscribe_notifies_after_an_hour_is_rebuilt() {
     crate::step_feed::record_steps_for_test(
         &state,
         "pi",
-        &[crate::step_feed::TestStep::now("summary", "step")],
+        &[crate::step_feed::TestStep {
+            // The running hour is built only after it has ended.
+            occurred_at_ms: crate::state::now_ms() - 60 * 60 * 1_000,
+            ..crate::step_feed::TestStep::now("summary", "step")
+        }],
         false,
     )
     .unwrap();

@@ -1290,6 +1290,11 @@ from it:
 - A new column must be added to its table's description, or it would never be
   written. A test compares every description with the schema.
 
+An hour is built once it has ended. While it runs, each new call would make its
+summary stale again, and every tick would read all of its calls. Reports take them
+from the ledger, as for any dirty hour. Test:
+`an_hour_is_built_once_it_has_ended_and_served_from_the_ledger_until_then`.
+
 The refresher runs this work after normal ingestion, pricing and pricing-queue
 reconciliation. Refresh and audit share a 1.5-second soft maintenance allowance:
 at least one chunk can run, and the observed slowest chunk guides whether

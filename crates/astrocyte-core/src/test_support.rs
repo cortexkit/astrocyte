@@ -6,6 +6,10 @@ use rusqlite::Connection;
 use crate::ingest::MeasurementInput;
 use crate::store::{initialize_connection, MIGRATIONS};
 
+/// A clock for the maintenance of hourly totals at which every hour of a test has
+/// ended: 2100-01-01T00:00Z.
+pub(crate) const AFTER_EVERY_HOUR_MS: i64 = 4_102_444_800_000;
+
 /// An empty store with every migration applied, in memory.
 ///
 /// Running all migrations takes longer than most tests, so they run once per
