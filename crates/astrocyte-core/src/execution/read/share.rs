@@ -1,9 +1,11 @@
 use super::*;
 use crate::fleet_runs::{Read, RunsPart, ShareRow};
+use crate::report::allowances::Billing;
 
 /// Read one computer's share of a fleet page. The caller supplies one read
 /// transaction and the daemon's own machine ID, not an ID from the fleet request.
 /// The fleet read supplies pagination instead of the list request's local cursor.
+/// `billing` is the free part of each key's days, from what every computer used.
 pub fn runs_part(
     conn: &Connection,
     request: &ListRequest,
@@ -11,6 +13,7 @@ pub fn runs_part(
     clock: StatusSnapshot,
     now_ms: i64,
     read: Read<'_>,
+    billing: &Billing,
 ) -> Result<RunsPart, Error> {
     if request.v != 2 || !(1..=200).contains(&read.limit) {
         return Err(Error::Refusal("invalid_request"));
@@ -28,7 +31,8 @@ pub fn runs_part(
     let computer = computer.ok_or(ReportError::Integrity("daemon machine ID unavailable"))?;
     let query = selection::Query::new(&range, clock, now_ms)?;
     let mut valuer = Valuer::new(conn, now_ms)?;
-    let (count, amounts) = refresh::range_amounts(conn, &mut valuer, &range, &query)?;
+    let mut billed = Billed::from(billing);
+    let (count, amounts) = refresh::range_amounts(conn, &mut valuer, &range, &query, &mut billed)?;
     let totals = amounts.share_totals(&range, count)?;
     let retired = read
         .first_revision
@@ -48,7 +52,13 @@ pub fn runs_part(
         let more = candidates.len() > read.limit;
         for candidate in candidates.into_iter().take(read.limit) {
             let values = measure("row_figures", || {
-                amounts::share_row(conn, &mut valuer, &candidate.identity, Some(range.bounds()))
+                amounts::share_row(
+                    conn,
+                    &mut valuer,
+                    &candidate.identity,
+                    Some(range.bounds()),
+                    &mut billed,
+                )
             })?;
             rows.push(measure("row_metadata", || {
                 render(conn, computer, candidate, values, false)

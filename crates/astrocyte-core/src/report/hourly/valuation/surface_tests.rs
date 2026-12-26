@@ -69,6 +69,7 @@ fn runs_list_v2_fee_share_uses_the_unfiltered_day_denominator() {
             Some("computer"),
             StatusSnapshot::default(),
             DAY_MS,
+            chrono_tz::UTC,
         )
         .unwrap(),
     )

@@ -9,11 +9,14 @@ use crate::{
     report::ReportError,
     runs::{self, Error},
 };
+use billed::Billed;
+use chrono_tz::Tz;
 use rusqlite::{params, types::Value, Connection};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 mod amounts;
+mod billed;
 mod detail;
 mod references;
 mod refresh;
@@ -582,15 +585,17 @@ impl Candidate {
 }
 
 /// List current rows and report retirements since the first page of the walk.
-/// The caller supplies the same read transaction for every query on this page.
+/// The caller supplies the same read transaction for every query on this page, and the
+/// time zone whose days and months the keys' allowances follow.
 pub fn list(
     conn: &Connection,
     request: &ListRequest,
     computer: Option<&str>,
     clock: StatusSnapshot,
     now_ms: i64,
+    zone: Tz,
 ) -> Result<ListReply, Error> {
-    list_inner(conn, request, computer, clock, now_ms, None)
+    list_inner(conn, request, computer, clock, now_ms, zone, None)
 }
 
 /// List rows while keeping the filtered totals available for a visible-row refresh.
@@ -600,9 +605,10 @@ pub fn list_cached(
     computer: Option<&str>,
     clock: StatusSnapshot,
     now_ms: i64,
+    zone: Tz,
     cache: &TotalsCache,
 ) -> Result<ListReply, Error> {
-    list_inner(conn, request, computer, clock, now_ms, Some(cache))
+    list_inner(conn, request, computer, clock, now_ms, zone, Some(cache))
 }
 
 fn list_inner(
@@ -611,6 +617,7 @@ fn list_inner(
     computer: Option<&str>,
     clock: StatusSnapshot,
     now_ms: i64,
+    zone: Tz,
     cache: Option<&TotalsCache>,
 ) -> Result<ListReply, Error> {
     if request.v != 2 {
@@ -636,7 +643,8 @@ fn list_inner(
         query.select(conn, after.as_ref().map(Into::into), n)
     })?;
     let mut valuer = Valuer::new(conn, now_ms)?;
-    let figures = refresh::range_figures(conn, &mut valuer, &range, &query, clock, now_ms, cache)?;
+    let figures = refresh::range_figures(conn, &mut valuer, &range, &query, clock, zone, cache)?;
+    let mut billed = figures.billed.clone();
     let mut rows = Vec::new();
     let more = candidates.len() > n;
     for candidate in candidates.into_iter().take(n) {
@@ -646,6 +654,7 @@ fn list_inner(
                 &mut valuer,
                 &candidate.identity,
                 Some((range.bounds(), &figures.allocation)),
+                &mut billed,
             )
         })?;
         rows.push(measure("row_metadata", || {

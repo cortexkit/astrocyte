@@ -11,7 +11,7 @@ use astrocyte_core::{
     fleet_runs::{self, Computer, Reason, RunsPart, Walk},
     quota_history::{quota_part, QuotaHistoryRequest},
     report::{
-        allowances::{Plan, UsagePart},
+        allowances::{Billing, Plan, UsagePart},
         fleet as report, ReportError, ReportRequest,
     },
 };
@@ -68,7 +68,7 @@ pub(crate) fn run_detail(
         SharePart::RunsDetail,
         members(read.params, Some(now))?.into(),
     )?;
-    Session::discover(state)?.detail(state, &read.request, share)
+    Session::discover(state)?.detail(state, &read.request, share, now)
 }
 
 type Refusal = (String, String);
@@ -205,9 +205,52 @@ impl Session {
         mut share: Value,
         now: i64,
     ) -> OpResult {
+        let (billing, rejected) = self.billing(state, now, Some(request))?;
+        if let Some(part) = billing.part() {
+            share["allowance"] = json!(part);
+        }
+        let (entries, mut parts) = self.all_except(share, rejected)?;
+        // Read only after every outbound call has completed. The callee can
+        // take its own reader even while it is asking this computer for a share.
+        let local = state.with_read_op(|conn| {
+            report::read_billed_part(conn, request, now, &billing).map_err(map_report_error)
+        })?;
+        parts.insert(self.local.clone(), local);
+        let mut merged =
+            report::merge(request, now, &self.local, parts).map_err(map_report_error)?;
+        let computers = entries
+            .into_iter()
+            .map(|computer| {
+                let figures = merged.computers.remove(&computer.computer);
+                ReportComputer { computer, figures }
+            })
+            .collect();
+        value(Reply {
+            response: merged.report,
+            computers,
+        })
+    }
+
+    /// The free part of each key's days, from what every computer used. With a report
+    /// it covers the months of the report. A Runs read has none: a run can have calls
+    /// from long before the range, and only its own computer knows from when, so it
+    /// takes every month from the first with an allowance.
+    ///
+    /// The second value holds the computers that gave no usage. The caller must leave
+    /// their calls out.
+    fn billing(
+        &self,
+        state: &SharedState,
+        now: i64,
+        report: Option<&ReportRequest>,
+    ) -> Result<(Billing, BTreeMap<String, Failure>)> {
         let zone = state.allowance_time_zone().zone();
         let (plan, usage) = state.with_read_op(|conn| {
-            let plan = Plan::load(conn, request, zone, Some(now)).map_err(map_report_error)?;
+            let plan = match report {
+                Some(request) => Plan::load(conn, request, zone, Some(now)),
+                None => Plan::up_to(conn, zone, now),
+            }
+            .map_err(map_report_error)?;
             let usage = plan.local_usage(conn).map_err(map_report_error)?;
             Ok((plan, usage))
         })?;
@@ -259,29 +302,7 @@ impl Session {
             }
         }
         let billing = plan.billing(usage, peers).map_err(map_report_error)?;
-        if let Some(part) = billing.part() {
-            share["allowance"] = json!(part);
-        }
-        let (entries, mut parts) = self.all_except(share, rejected)?;
-        // Read only after every outbound call has completed. The callee can
-        // take its own reader even while it is asking this computer for a share.
-        let local = state.with_read_op(|conn| {
-            report::read_billed_part(conn, request, now, &billing).map_err(map_report_error)
-        })?;
-        parts.insert(self.local.clone(), local);
-        let mut merged =
-            report::merge(request, now, &self.local, parts).map_err(map_report_error)?;
-        let computers = entries
-            .into_iter()
-            .map(|computer| {
-                let figures = merged.computers.remove(&computer.computer);
-                ReportComputer { computer, figures }
-            })
-            .collect();
-        value(Reply {
-            response: merged.report,
-            computers,
-        })
+        Ok((billing, rejected))
     }
 
     fn quota(&self, state: &SharedState, request: &QuotaHistoryRequest, share: Value) -> OpResult {
@@ -317,9 +338,13 @@ impl Session {
         let walk =
             Walk::plan(request, &self.local, self.roster.runs_roster()).map_err(map_runs_error)?;
         members.remove("after");
+        let (billing, rejected) = self.billing(state, now, None)?;
+        if let Some(part) = billing.part() {
+            members.insert("allowance".into(), json!(part));
+        }
         let jobs = walk
             .reads()
-            .filter(|read| read.computer != self.local)
+            .filter(|read| read.computer != self.local && !rejected.contains_key(read.computer))
             .map(|read| {
                 let mut members = members.clone();
                 if let Some(position) = read.position {
@@ -338,6 +363,7 @@ impl Session {
         let remotes = self
             .fetch::<RunsPart>(jobs)?
             .into_iter()
+            .chain(rejected.into_iter().map(|(id, failure)| (id, Err(failure))))
             .map(|(id, reply)| {
                 let reply = reply
                     .map_err(|failure| self.roster.computers[&id].with_reason(failure.reason()));
@@ -353,24 +379,45 @@ impl Session {
             })?;
         let status = crate::run_status::snapshot(state, now_ms(), tokio::time::Instant::now());
         let part = state.with_read_op(|conn| {
-            read::runs_part(conn, request, Some(&self.local), status, now, local)
-                .map_err(map_runs_error)
+            read::runs_part(
+                conn,
+                request,
+                Some(&self.local),
+                status,
+                now,
+                local,
+                &billing,
+            )
+            .map_err(map_runs_error)
         })?;
         value(walk.merge(part, remotes).map_err(map_runs_error)?)
     }
 
-    fn detail(&self, state: &SharedState, request: &DetailRequest, share: Value) -> OpResult {
+    fn detail(
+        &self,
+        state: &SharedState,
+        request: &DetailRequest,
+        mut share: Value,
+        now: i64,
+    ) -> OpResult {
         let owner = &request.key.computer;
+        if owner != &self.local && !self.roster.computers.contains_key(owner) {
+            return Err(map_runs_error(astrocyte_core::runs::Error::Refusal(
+                "not_found",
+            )));
+        }
+        let (billing, mut rejected) = self.billing(state, now, None)?;
+        if let Some(failure) = rejected.remove(owner) {
+            return Err(owner_unavailable(failure.reason()));
+        }
+        if let Some(part) = billing.part() {
+            share["allowance"] = json!(part);
+        }
         let detail = if owner == &self.local {
             // The local share handler already projects the owner's row onto
             // fee-free figures. No remote share is needed for a local owner.
             share_read::dispatch_share_read(state, share)?
         } else {
-            if !self.roster.computers.contains_key(owner) {
-                return Err(map_runs_error(astrocyte_core::runs::Error::Refusal(
-                    "not_found",
-                )));
-            }
             let result = self
                 .fetch::<Detail>([(owner.clone(), share)])?
                 .remove(owner);

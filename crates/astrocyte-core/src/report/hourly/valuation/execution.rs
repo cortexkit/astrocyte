@@ -45,7 +45,7 @@ pub(crate) struct Valuer<'a> {
     weights: BTreeMap<i64, DayWeights>,
     resolver: crate::attribution::Resolver,
     cache_current: bool,
-    now_ms: i64,
+    pub(crate) now_ms: i64,
 }
 
 impl<'a> Valuer<'a> {

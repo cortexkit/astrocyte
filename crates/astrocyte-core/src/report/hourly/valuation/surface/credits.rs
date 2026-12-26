@@ -1,11 +1,9 @@
 use super::*;
 use crate::allowance::BilledFraction;
-use crate::report::allowances::Billing;
-
-type Groups = BTreeMap<(NaiveDate, String), (BilledFraction, i128)>;
+use crate::report::allowances::{self, Billing};
 
 #[derive(Default)]
-pub(super) struct Credits(BTreeMap<BucketKey, Groups>);
+pub(super) struct Credits(BTreeMap<BucketKey, allowances::Credits>);
 
 impl Credits {
     pub(super) fn observe(
@@ -16,13 +14,10 @@ impl Credits {
         fraction: BilledFraction,
         list: i128,
     ) -> Result<(), ReportError> {
-        let (_, total) = self
-            .0
+        self.0
             .entry(bucket)
             .or_default()
-            .entry((date, key.to_owned()))
-            .or_insert((fraction, 0));
-        sum(total, list)
+            .observe(date, key, fraction, list)
     }
 
     pub(super) fn apply(
@@ -39,14 +34,7 @@ impl Credits {
             let Some(groups) = credits.remove(&row_key(row, grouping)) else {
                 continue;
             };
-            let mut credit = 0_i128;
-            for (fraction, list) in groups.into_values() {
-                let billed = fraction.apply(list).map_err(ReportError::Allowance)?;
-                sum(
-                    &mut credit,
-                    list.checked_sub(billed).ok_or(ReportError::Arithmetic)?,
-                )?;
-            }
+            let credit = groups.by_day()?;
             subtract(&mut row.total_nanos, credit)?;
             subtract(&mut row.metered_nanos, credit)?;
             sum(&mut total_credit, credit)?;

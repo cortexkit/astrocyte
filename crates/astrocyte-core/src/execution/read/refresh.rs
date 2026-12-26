@@ -34,6 +34,8 @@ pub struct TotalsCache(Mutex<Option<Entry>>);
 pub(super) struct RangeFigures {
     pub(super) totals: Totals,
     pub(super) allocation: Allocation,
+    /// Holds the usage of the range's months, so a row reads only the others it needs.
+    pub(super) billed: Billed,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -71,15 +73,15 @@ pub(super) fn range_figures(
     range: &RangeRequest<'_>,
     query: &selection::Query,
     clock: StatusSnapshot,
-    now_ms: i64,
+    zone: Tz,
     cache: Option<&TotalsCache>,
 ) -> Result<Arc<RangeFigures>, ReportError> {
     let lookup = cache
         .map(|cache| {
-            let scope = range.digest("runs-v2-totals")?;
+            let scope = format!("{} {}", range.digest("runs-v2-totals")?, zone.name());
             let boundary = Boundary {
-                current: totals_cache_stamp(conn, clock, now_ms)?,
-                range_started: now_ms >= range.from_ms,
+                current: totals_cache_stamp(conn, clock, valuer.now_ms)?,
+                range_started: valuer.now_ms >= range.from_ms,
             };
             Ok::<_, ReportError>((cache, scope, boundary))
         })
@@ -95,12 +97,17 @@ pub(super) fn range_figures(
             }
         }
     }
-    let (count, amounts) = range_amounts(conn, valuer, range, query)?;
+    let mut billed = Billed::local(conn, zone)?;
+    let (count, amounts) = range_amounts(conn, valuer, range, query, &mut billed)?;
     let allocation = measure("allocation", || {
         valuer.allocation(range.from_ms, range.to_ms)
     })?;
     let totals = measure("totals", || amounts.totals(range, count, &allocation))?;
-    let figures = Arc::new(RangeFigures { totals, allocation });
+    let figures = Arc::new(RangeFigures {
+        totals,
+        allocation,
+        billed,
+    });
     if let Some((cache, scope, boundary)) = lookup {
         *cache
             .0
@@ -119,20 +126,24 @@ pub(super) fn range_amounts(
     valuer: &mut Valuer<'_>,
     range: &RangeRequest<'_>,
     query: &selection::Query,
+    billed: &mut Billed,
 ) -> Result<(Count, amounts::Range), ReportError> {
     let count = query.count(conn)?;
-    let amounts = measure("range", || amounts::Range::read(conn, valuer, range, query))?;
+    let amounts = measure("range", || {
+        amounts::Range::read(conn, valuer, range, query, billed)
+    })?;
     Ok((count, amounts))
 }
 
 /// Refresh only the supplied keys. Totals cover all matching executions and
-/// ungrouped usage, not just the keys on screen.
+/// ungrouped usage, not just the keys on screen. `zone` is the one `list` takes.
 pub fn rows(
     conn: &Connection,
     request: &RowsRequest,
     computer: Option<&str>,
     clock: StatusSnapshot,
     now_ms: i64,
+    zone: Tz,
     cache: &TotalsCache,
 ) -> Result<RowsReply, Error> {
     if request.v != 2 || request.keys.len() > 200 {
@@ -150,15 +161,8 @@ pub fn rows(
     let computer = computer.ok_or(ReportError::Integrity("daemon machine ID unavailable"))?;
     let query = selection::Query::new(&range, clock, now_ms)?;
     let mut valuer = Valuer::new(conn, now_ms)?;
-    let figures = range_figures(
-        conn,
-        &mut valuer,
-        &range,
-        &query,
-        clock,
-        now_ms,
-        Some(cache),
-    )?;
+    let figures = range_figures(conn, &mut valuer, &range, &query, clock, zone, Some(cache))?;
+    let mut billed = figures.billed.clone();
     let mut reply = RowsReply {
         v: 2,
         revision,
@@ -181,6 +185,7 @@ pub fn rows(
                     &mut valuer,
                     &candidate.identity,
                     Some((range.bounds(), &figures.allocation)),
+                    &mut billed,
                 )?;
                 reply
                     .rows

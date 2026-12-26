@@ -58,8 +58,9 @@ enum Request {
         position: Option<Position>,
         first_revision: Option<i64>,
         figures_only: bool,
+        billing: Billing,
     },
-    RunsDetail(DetailRequest, i64),
+    RunsDetail(DetailRequest, i64, Billing),
     MultiplierHours(MultiplierHoursRequest),
     AllowanceUsage(UsageRequest),
 }
@@ -93,6 +94,15 @@ fn decode_member<T: DeserializeOwned>(
         .transpose()
 }
 
+/// The free part of each key's days, as the asking computer worked it out.
+fn billing(members: &mut Map<String, Value>) -> Result<Billing, Refusal> {
+    Ok(decode_member::<AllowancePart>(members, "allowance")?
+        .map(Billing::from_part)
+        .transpose()
+        .map_err(malformed)?
+        .unwrap_or_default())
+}
+
 fn valuation_clock(members: &mut Map<String, Value>) -> Result<i64, Refusal> {
     decode_member(members, "now_ms")?.ok_or_else(|| malformed("missing now_ms"))
 }
@@ -124,16 +134,13 @@ fn decode(params: Value) -> Result<Request, Refusal> {
     match part {
         SharePart::Report => {
             let now = valuation_clock(&mut members)?;
-            let billing = decode_member::<AllowancePart>(&mut members, "allowance")?
-                .map(Billing::from_part)
-                .transpose()
-                .map_err(malformed)?
-                .unwrap_or_default();
+            let billing = billing(&mut members)?;
             Ok(Request::Report(decode_members(members)?, now, billing))
         }
         SharePart::Quota => Ok(Request::Quota(decode_members(members)?)),
         SharePart::RunsList => {
             let now_ms = valuation_clock(&mut members)?;
+            let billing = billing(&mut members)?;
             let position = decode_member(&mut members, "position")?;
             let first_revision = decode_member(&mut members, "first_revision")?;
             let figures_only = match decode_member(&mut members, "figures_only")? {
@@ -151,10 +158,12 @@ fn decode(params: Value) -> Result<Request, Refusal> {
                 position,
                 first_revision,
                 figures_only,
+                billing,
             })
         }
         SharePart::RunsDetail => {
             let now = valuation_clock(&mut members)?;
+            let billing = billing(&mut members)?;
             members.insert("v".into(), json!(2));
             let request: DetailRequest = decode_members(members)?;
             if request.from_ms.is_some() != request.to_ms.is_some() {
@@ -170,7 +179,7 @@ fn decode(params: Value) -> Result<Request, Refusal> {
                     "invalid_request",
                 )));
             }
-            Ok(Request::RunsDetail(request, now))
+            Ok(Request::RunsDetail(request, now, billing))
         }
         SharePart::MultiplierHours => {
             let request: MultiplierHoursRequest = decode_members(members)?;
@@ -235,6 +244,7 @@ pub fn dispatch_share_read(state: &SharedState, params: Value) -> OpResult {
             position,
             first_revision,
             figures_only,
+            billing,
         } => {
             let status = crate::run_status::snapshot(state, now_ms(), tokio::time::Instant::now());
             let computer = local_computer(state)?;
@@ -255,12 +265,13 @@ pub fn dispatch_share_read(state: &SharedState, params: Value) -> OpResult {
                         figures_only,
                         limit,
                     },
+                    &billing,
                 )
                 .map_err(map_runs_error)
             })?;
             value(part)
         }
-        Request::RunsDetail(request, now) => {
+        Request::RunsDetail(request, now, billing) => {
             let computer = local_computer(state)?;
             if request.key.computer != computer {
                 return Err(map_runs_error(astrocyte_core::runs::Error::Refusal(
@@ -269,7 +280,7 @@ pub fn dispatch_share_read(state: &SharedState, params: Value) -> OpResult {
             }
             let status = crate::run_status::snapshot(state, now_ms(), tokio::time::Instant::now());
             let detail = state.with_read_op(|conn| {
-                read::shared_detail(conn, &request, Some(&computer), status, now)
+                read::shared_detail(conn, &request, Some(&computer), status, now, &billing)
                     .map_err(map_runs_error)
             })?;
             value(detail)
@@ -319,8 +330,7 @@ fn caught_up_at(conn: &rusqlite::Connection) -> Result<i64, Refusal> {
 pub(super) fn params_schema() -> Value {
     let integer = json!({"type":"integer", "minimum": i64::MIN, "maximum": i64::MAX});
     let string = json!({"type":"string"});
-    let mut report = operation_params_schema(super::OP_REPORT);
-    report["properties"]["allowance"] = closed_object(
+    let allowance = closed_object(
         &["time_zone", "fractions"],
         json!({
             "time_zone":string,
@@ -329,9 +339,14 @@ pub(super) fn params_schema() -> Value {
             }}}
         }),
     );
+    let mut report = operation_params_schema(super::OP_REPORT);
+    report["properties"]["allowance"] = allowance.clone();
     let quota = operation_params_schema(super::OP_QUOTA_HISTORY);
     let runs = operation_params_schema(super::OP_RUNS_LIST);
-    let detail = operation_params_schema(super::OP_RUNS_DETAIL);
+    let mut detail = operation_params_schema(super::OP_RUNS_DETAIL);
+    for form in detail["oneOf"].as_array_mut().unwrap() {
+        form["properties"]["allowance"] = allowance.clone();
+    }
     let mut list = part_schema(&runs, SharePart::RunsList, &integer);
     list["properties"].as_object_mut().unwrap().remove("after");
     list["properties"]["position"] = closed_object(
@@ -339,6 +354,7 @@ pub(super) fn params_schema() -> Value {
         json!({"sort_start_ms":integer,"kind":string,"id":string,"computer":string}),
     );
     list["properties"]["first_revision"] = integer.clone();
+    list["properties"]["allowance"] = allowance;
     list["properties"]["figures_only"] = json!({"enum":[true]});
 
     json!({"type":"object", "oneOf":[
@@ -457,19 +473,18 @@ mod tests {
 
     fn original_share_schema() -> Value {
         // Keep the published vectors pinned to their five-part contract. New
-        // allowance parts are covered by the current handler and schema tests.
+        // allowance parts and members are covered by the current handler and
+        // schema tests.
         // The pattern on run keys only states what their decoder always refused.
         let mut schema = published_schema();
         without_patterns(&mut schema);
         let parts = schema["oneOf"].as_array_mut().unwrap();
         parts.retain(|part| part["properties"]["part"]["enum"][0] != "allowance_usage");
         for part in parts {
-            if part["properties"]["part"]["enum"][0] == "report" {
-                part["properties"]
-                    .as_object_mut()
-                    .unwrap()
-                    .remove("allowance");
-            }
+            part["properties"]
+                .as_object_mut()
+                .unwrap()
+                .remove("allowance");
         }
         schema
     }
@@ -602,15 +617,38 @@ mod tests {
                 "malformed"
             );
         }
-        let mut report = json!({"v":1,"part":"report","now_ms":1,"grouping":[],"grain":"day","timezone":"UTC",
-            "allowance":{"time_zone":"UTC","fractions":{"fixture":{"1970-01-01":["1","2"]}}}});
-        assert!(ops::tests::schema_accepts(&schema, &report).is_ok());
-        assert!(dispatch_share_read(&state, report.clone()).is_ok());
-        report["allowance"]["fractions"]["fixture"]["1970-01-01"] = json!(["2", "1"]);
-        assert_eq!(
-            dispatch_share_read(&state, report).unwrap_err().0,
-            "malformed"
-        );
+        for (mut request, known) in [
+            (
+                json!({"v":1,"part":"report","now_ms":1,"grouping":[],"grain":"day","timezone":"UTC"}),
+                true,
+            ),
+            (
+                json!({"v":1,"part":"runs_list","now_ms":1,"from_ms":0,"to_ms":1}),
+                true,
+            ),
+            (
+                json!({"v":1,"part":"runs_detail","now_ms":1,"key":key(COMPUTER)}),
+                false,
+            ),
+            (
+                json!({"v":1,"part":"runs_detail","now_ms":1,"key":key(COMPUTER),"from_ms":0,"to_ms":1}),
+                false,
+            ),
+        ] {
+            request["allowance"] =
+                json!({"time_zone":"UTC","fractions":{"fixture":{"1970-01-01":["1","2"]}}});
+            assert!(ops::tests::schema_accepts(&schema, &request).is_ok());
+            let answer = dispatch_share_read(&state, request.clone());
+            assert_eq!(
+                answer.err().map(|(code, _)| code),
+                (!known).then(|| "not_found".into())
+            );
+            request["allowance"]["fractions"]["fixture"]["1970-01-01"] = json!(["2", "1"]);
+            assert_eq!(
+                dispatch_share_read(&state, request).unwrap_err().0,
+                "malformed"
+            );
+        }
     }
 
     #[test]

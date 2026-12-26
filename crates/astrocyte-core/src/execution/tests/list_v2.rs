@@ -6,7 +6,7 @@ const HOUR: i64 = 3_600_000;
 fn page(conn: &Connection, request: Value, clock: StatusSnapshot, now: i64) -> Value {
     let tx = conn.unchecked_transaction().unwrap();
     let request = serde_json::from_value(request).unwrap();
-    let reply = read::list(&tx, &request, Some(COMPUTER), clock, now).unwrap();
+    let reply = read::list(&tx, &request, Some(COMPUTER), clock, now, chrono_tz::UTC).unwrap();
     serde_json::to_value(reply).unwrap()
 }
 
@@ -377,7 +377,8 @@ fn runs_list_v2_cursor_binds_range_where_and_unmanaged_but_not_page_size() {
                 &request,
                 Some(COMPUTER),
                 StatusSnapshot::default(),
-                250
+                250,
+                chrono_tz::UTC
             ),
             Err(crate::runs::Error::Refusal("invalid_request"))
         ));
@@ -429,6 +430,7 @@ fn runs_list_v2_live_store_copy() {
                     Some(COMPUTER),
                     StatusSnapshot::default(),
                     now,
+                    chrono_tz::UTC,
                 )
             })
         });
@@ -486,7 +488,16 @@ fn runs_rows_v2_live_store_copy() {
     let clock = StatusSnapshot::default();
     let cache = read::TotalsCache::default();
     let tx = conn.unchecked_transaction().unwrap();
-    let listed = read::list_cached(&tx, &list_request, Some(COMPUTER), clock, now, &cache).unwrap();
+    let listed = read::list_cached(
+        &tx,
+        &list_request,
+        Some(COMPUTER),
+        clock,
+        now,
+        chrono_tz::UTC,
+        &cache,
+    )
+    .unwrap();
     assert_eq!(listed.rows.len(), 50);
     tx.commit().unwrap();
     let keys: Vec<_> = listed.rows.iter().map(|r| &r.key).collect();
@@ -498,7 +509,16 @@ fn runs_rows_v2_live_store_copy() {
     for (mode, cache) in [("after_list", &cache), ("empty_totals_cache", &uncached)] {
         let start = Instant::now();
         let tx = conn.unchecked_transaction().unwrap();
-        let reply = read::rows(&tx, &request, Some(COMPUTER), clock, now, cache).unwrap();
+        let reply = read::rows(
+            &tx,
+            &request,
+            Some(COMPUTER),
+            clock,
+            now,
+            chrono_tz::UTC,
+            cache,
+        )
+        .unwrap();
         let bytes = serde_json::to_vec(&reply).unwrap().len();
         tx.commit().unwrap();
         let milliseconds = start.elapsed().as_secs_f64() * 1000.0;
@@ -531,7 +551,16 @@ fn runs_rows_v2_distinguishes_retirement_unknown_and_reattribution() {
             json!({"v":2,"keys":keys,"from_ms":0,"to_ms":250,"where":filter}),
         )
         .unwrap();
-        let reply = read::rows(&tx, &request, Some(COMPUTER), clock, 250, &cache).unwrap();
+        let reply = read::rows(
+            &tx,
+            &request,
+            Some(COMPUTER),
+            clock,
+            250,
+            chrono_tz::UTC,
+            &cache,
+        )
+        .unwrap();
         serde_json::to_value(reply).unwrap()
     };
     record(&conn, "start", "run", "session", Kind::Started, 100);
@@ -606,6 +635,7 @@ fn runs_detail_v2_pages_whole_job_with_or_without_range_figures() {
             Some(COMPUTER),
             StatusSnapshot::default(),
             100,
+            chrono_tz::UTC,
         )
         .map(|reply| serde_json::to_value(reply).unwrap())
     };

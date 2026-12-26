@@ -516,4 +516,10 @@ ALTER TABLE multiplier_observation ADD COLUMN outside_hours INTEGER;
 UPDATE rate_model SET catalog_version=NULL WHERE provider IN (
     'openai-codex','chatgpt_codex','kimi-coding','kimi-code','kimi-for-coding',
     'xai-oauth','google-antigravity','antigravity','google-gemini-cli');
+
+-- The Runs reads take the free part of a key's month off its cost, so a changed
+-- allowance changes their figures without any new call.
+CREATE TRIGGER runs_figure_allowance_changed AFTER INSERT ON vault_allowance_history BEGIN
+    UPDATE runs_figure_state SET watermark=watermark+1 WHERE id=1;
+END;
 "#;

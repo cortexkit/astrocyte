@@ -1,8 +1,14 @@
-use super::{json_text, selection::Query, Count, Model, RangeRequest};
+use super::{
+    billed::{Billed, FreeCall},
+    json_text,
+    selection::Query,
+    Count, Model, RangeRequest,
+};
 use crate::{
     execution::Identity,
     fleet_runs::{self, ExactListValue, Money, ShareTotals},
     report::{
+        allowances::Credits,
         hourly::{
             atoms, runs_storage,
             valuation::{
@@ -104,6 +110,8 @@ pub struct Totals {
     pub running: u64,
     pub unknown: u64,
     cost: Vec<Money>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    allowance_credit: Option<Money>,
     unpriced_measurements: u64,
     pending_measurements: u64,
     deduced: Option<Deduced>,
@@ -124,6 +132,18 @@ struct Amount {
     pending: BTreeSet<Option<i64>>,
     valued_calls: u64,
     weights: Weights,
+    credits: Credits,
+}
+
+/// How the free part of a key's calls is rounded to whole nanos.
+#[derive(Clone, Copy)]
+enum Rounding {
+    /// Once for each key and local date, as `spend.report` rounds, so that Runs and
+    /// Explore show the same totals.
+    ByDay,
+    /// Once over the whole figure, as for list value. A run's share of a day can be a
+    /// fraction of a nano.
+    Once,
 }
 
 fn add<T>(left: &mut T, right: T) -> Result<(), ReportError>
@@ -237,7 +257,33 @@ impl Amount {
         for (member, &weight) in &other.weights.0 {
             self.weights.checked_add(member.clone(), weight)?;
         }
-        Ok(())
+        self.credits.merge(&other.credits)
+    }
+
+    /// Recorded cost less what monthly allowances pay for, and that free part.
+    fn cost(&self, rounding: Rounding) -> Result<(BTreeMap<String, i128>, i64), ReportError> {
+        let mut cost = self.recorded.cost.clone();
+        let credit = match rounding {
+            Rounding::ByDay => Fraction::new(self.credits.by_day()?, 1)?,
+            Rounding::Once => self.credits.exact()?,
+        };
+        if credit == Fraction::default() {
+            return Ok((cost, 0));
+        }
+        let usd = cost.get_mut("USD").ok_or(ReportError::Integrity(
+            "allowance credit without a recorded cost",
+        ))?;
+        let recorded = i64::try_from(*usd).map_err(|_| ReportError::Arithmetic)?;
+        let billed = Fraction::new(*usd, 1)?
+            .checked_add(&credit.checked_mul(&Fraction::new(-1, 1)?)?)?
+            .round()?;
+        *usd = billed.into();
+        Ok((
+            cost,
+            recorded
+                .checked_sub(billed)
+                .ok_or(ReportError::Arithmetic)?,
+        ))
     }
 
     fn exact_list_value(&self) -> ExactListValue {
@@ -250,29 +296,33 @@ impl Amount {
         }
     }
 
-    fn share_usage(&self) -> Result<fleet_runs::Usage<ExactListValue>, ReportError> {
+    fn share_usage(
+        &self,
+        rounding: Rounding,
+    ) -> Result<fleet_runs::Usage<ExactListValue>, ReportError> {
         Ok(fleet_runs::Usage {
             calls: self.recorded.calls,
             tokens: self.recorded.tokens()?.into(),
-            cost: money(&self.recorded.cost)?,
+            cost: money(&self.cost(rounding)?.0)?,
             list_value: self.exact_list_value(),
         })
     }
 
-    fn share_figures(&self) -> Result<fleet_runs::Figures<ExactListValue>, ReportError> {
+    fn share_row_figures(&self) -> Result<fleet_runs::Figures<ExactListValue>, ReportError> {
         Ok(fleet_runs::Figures {
-            usage: self.share_usage()?,
+            usage: self.share_usage(Rounding::Once)?,
             covered_by_plan_calls: self.recorded.covered_by_plan_calls,
         })
     }
 
-    fn render(&self, allocation: &Allocation) -> Result<Figures, ReportError> {
+    fn render(&self, allocation: &Allocation, rounding: Rounding) -> Result<Figures, ReportError> {
         let recorded = &self.recorded;
-        let (deduced, fee_share) = self.deduced(recorded, allocation, &Fraction::default())?;
+        let (cost, _) = self.cost(rounding)?;
+        let (deduced, fee_share) = self.deduced(&cost, allocation, &Fraction::default())?;
         Ok(Figures {
             calls: recorded.calls,
             tokens: recorded.tokens()?,
-            cost: money(&recorded.cost)?,
+            cost: money(&cost)?,
             list_value: self.exact_list_value().render()?,
             deduced,
             fee_share: (fee_share != 0).then(|| usd(fee_share)),
@@ -282,14 +332,14 @@ impl Amount {
 
     fn deduced(
         &self,
-        recorded: &atoms::Figures,
+        cost: &BTreeMap<String, i128>,
         allocation: &Allocation,
         unspread: &Fraction,
     ) -> Result<(Option<Deduced>, i64), ReportError> {
         let (mut share, pending) = allocation.row(&self.weights)?;
         let fee_share = share.fee.round()?;
         share.fee = share.fee.checked_add(unspread)?;
-        let usd_cost = recorded.cost.get("USD").copied();
+        let usd_cost = cost.get("USD").copied();
         let deduced = if usd_cost.is_some() || share.fee != Fraction::default() {
             share.deduced(
                 "USD",
@@ -331,6 +381,17 @@ impl Set {
             .or_default()
             .cached(hour, current, cell)
     }
+
+    fn credit(&mut self, call: &FreeCall) -> Result<(), ReportError> {
+        call.credit(&mut self.total.credits)?;
+        let model = self
+            .models
+            .get_mut(&call.model)
+            .ok_or(ReportError::Integrity(
+                "allowance credit without a run's model",
+            ))?;
+        call.credit(&mut model.credits)
+    }
 }
 
 enum Owner {
@@ -339,10 +400,11 @@ enum Owner {
     Unmanaged(String),
 }
 
+/// Which figures each call belongs to. `calls` is a condition on `c`, a call and its
+/// atom, with its bindings. Calls that the request leaves out are absent.
 fn owners(
     conn: &Connection,
-    from: i64,
-    to: i64,
+    (calls, bindings): (&str, Vec<Value>),
     query: &Query,
     request: &RangeRequest<'_>,
 ) -> Result<BTreeMap<i64, Owner>, ReportError> {
@@ -353,10 +415,10 @@ fn owners(
                                                           substr(c.atom,instr(c.atom,':')+1))
         LEFT JOIN execution_atom a ON a.atom_id=k.local_id
         LEFT JOIN matched m ON m.execution_id=a.execution_id
-        WHERE c.occurred_at_ms>=? AND c.occurred_at_ms<?",
+        WHERE {calls}",
         query.matched()
     ))?;
-    let bindings = query.params.iter().cloned().chain([from.into(), to.into()]);
+    let bindings = query.params.iter().cloned().chain(bindings);
     let mut rows = stmt.query(rusqlite::params_from_iter(bindings))?;
     let mut result = BTreeMap::new();
     while let Some(row) = rows.next()? {
@@ -430,6 +492,7 @@ impl Range {
         valuer: &mut Valuer<'_>,
         request: &RangeRequest<'_>,
         query: &Query,
+        billed: &mut Billed,
     ) -> Result<Self, ReportError> {
         let hours = valuer.ready_hours(request.from_ms, request.to_ms)?;
         let mut result = Self::default();
@@ -466,7 +529,73 @@ impl Range {
             }
             at = end.saturating_add(HOUR_MS);
         }
+        super::measure("range_credits", || {
+            result.credit(conn, valuer, request, query, billed)
+        })?;
         Ok(result)
+    }
+
+    /// Assign the calls that an allowance pays for to the figures that count them,
+    /// whether those came from stored cells or from the calls themselves.
+    fn credit(
+        &mut self,
+        conn: &Connection,
+        valuer: &mut Valuer<'_>,
+        request: &RangeRequest<'_>,
+        query: &Query,
+        billed: &mut Billed,
+    ) -> Result<(), ReportError> {
+        let free = billed.in_range(conn, request.from_ms, request.to_ms)?;
+        let keys: Vec<_> = free.keys().copied().collect();
+        for keys in keys.chunks(5_000) {
+            let selected = (
+                "c.event_key IN (SELECT value FROM json_each(?))",
+                vec![Value::Text(json_text(&keys)?)],
+            );
+            let mut owners = owners(conn, selected, query, request)?;
+            if !request.filters.is_empty() {
+                Self::retain_attributed(valuer, request, &mut owners)?;
+            }
+            for (key, owner) in owners {
+                let amount = match owner {
+                    Owner::Execution => &mut self.executions,
+                    Owner::Earlier(reason) => self.earlier.entry(reason).or_default(),
+                    Owner::Unmanaged(harness) => self.unmanaged.entry(harness).or_default(),
+                };
+                free[&key].credit(&mut amount.credits)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Drop the ungrouped calls that the filters exclude by their own attribution.
+    fn retain_attributed(
+        valuer: &mut Valuer<'_>,
+        request: &RangeRequest<'_>,
+        owners: &mut BTreeMap<i64, Owner>,
+    ) -> Result<(), ReportError> {
+        let ungrouped: Vec<_> = owners
+            .iter()
+            .filter(|(_, owner)| !matches!(owner, Owner::Execution))
+            .map(|(&key, _)| key)
+            .collect();
+        for filter in groups(ungrouped.into_iter()) {
+            valuer.calls(
+                &filter,
+                |_| true,
+                |call| {
+                    if call
+                        .attribution
+                        .as_ref()
+                        .is_none_or(|a| !request.filters.ungrouped(a))
+                    {
+                        owners.remove(&call.key);
+                    }
+                    Ok(())
+                },
+            )?;
+        }
+        Ok(())
     }
 
     fn cached_global_hours(
@@ -602,7 +731,11 @@ impl Range {
         from: i64,
         to: i64,
     ) -> Result<(), ReportError> {
-        let owners = super::measure("range_owners", || owners(conn, from, to, query, request))?;
+        let selected = (
+            "c.occurred_at_ms>=? AND c.occurred_at_ms<?",
+            vec![from.into(), to.into()],
+        );
+        let owners = super::measure("range_owners", || owners(conn, selected, query, request))?;
         let unattributed = |key| {
             !request.filters.is_empty()
                 && matches!(
@@ -923,7 +1056,8 @@ impl Range {
         allocation: &Allocation,
     ) -> Result<Totals, ReportError> {
         let total = self.combined()?;
-        let render = |amount: &Amount| amount.render(allocation).map(Other::from);
+        let (cost, credit) = total.cost(Rounding::ByDay)?;
+        let render = |amount: &Amount| amount.render(allocation, Rounding::ByDay).map(Other::from);
         let earlier_calls = self
             .earlier
             .iter()
@@ -953,13 +1087,14 @@ impl Range {
         } else {
             Fraction::default()
         };
-        let (deduced, _) = total.deduced(&total.recorded, allocation, &Fraction::default())?;
+        let (deduced, _) = total.deduced(&cost, allocation, &Fraction::default())?;
         let unspread = unspread.round()?;
         Ok(Totals {
             executions: count.executions,
             running: count.running,
             unknown: count.unknown,
-            cost: money(&total.recorded.cost)?,
+            cost: money(&cost)?,
+            allowance_credit: (credit != 0).then(|| usd(credit)),
             unpriced_measurements: total.recorded.unpriced_measurements,
             pending_measurements: total.recorded.pending_measurements,
             deduced,
@@ -980,11 +1115,13 @@ impl Range {
         count: Count,
     ) -> Result<ShareTotals, ReportError> {
         let total = self.combined()?;
+        let (cost, credit) = total.cost(Rounding::ByDay)?;
         Ok(ShareTotals {
             executions: count.executions,
             running: count.running,
             unknown: count.unknown,
-            cost: money(&total.recorded.cost)?,
+            cost: money(&cost)?,
+            allowance_credit: (credit != 0).then(|| usd(credit)),
             unpriced_measurements: total.recorded.unpriced_measurements,
             pending_measurements: total.recorded.pending_measurements,
             covered_by_plan_calls: total.recorded.covered_by_plan_calls,
@@ -994,7 +1131,7 @@ impl Range {
                 .map(|(reason, amount)| {
                     Ok(fleet_runs::Earlier {
                         reason: (*reason).into(),
-                        figures: amount.share_usage()?,
+                        figures: amount.share_usage(Rounding::ByDay)?,
                     })
                 })
                 .collect::<Result<_, ReportError>>()?,
@@ -1006,7 +1143,7 @@ impl Range {
                         .map(|(harness, amount)| {
                             Ok(fleet_runs::Unmanaged {
                                 harness: harness.clone(),
-                                figures: amount.share_usage()?,
+                                figures: amount.share_usage(Rounding::ByDay)?,
                             })
                         })
                         .collect::<Result<_, ReportError>>()
@@ -1037,8 +1174,9 @@ pub(super) fn row(
     valuer: &mut Valuer<'_>,
     id: &Identity,
     range: Option<((i64, i64), &Allocation)>,
+    billed: &mut Billed,
 ) -> Result<RowAmounts<Figures>, ReportError> {
-    let values = row_values(conn, valuer, id, range.map(|(bounds, _)| bounds))?;
+    let values = row_values(conn, valuer, id, range.map(|(bounds, _)| bounds), billed)?;
     let owned_allocation;
     let whole_allocation = match range {
         Some((bounds, allocation))
@@ -1059,7 +1197,7 @@ pub(super) fn row(
     values.render(
         range.map(|(_, allocation)| allocation),
         whole_allocation,
-        Amount::render,
+        |amount, allocation| amount.render(allocation, Rounding::Once),
     )
 }
 
@@ -1068,9 +1206,11 @@ pub(super) fn share_row(
     valuer: &mut Valuer<'_>,
     id: &Identity,
     bounds: Option<(i64, i64)>,
+    billed: &mut Billed,
 ) -> Result<RowAmounts<fleet_runs::Figures<ExactListValue>>, ReportError> {
-    row_values(conn, valuer, id, bounds)?
-        .render(bounds.map(|_| ()), (), |amount, ()| amount.share_figures())
+    row_values(conn, valuer, id, bounds, billed)?.render(bounds.map(|_| ()), (), |amount, ()| {
+        amount.share_row_figures()
+    })
 }
 
 struct RowValues {
@@ -1084,8 +1224,10 @@ fn row_values(
     valuer: &mut Valuer<'_>,
     id: &Identity,
     bounds: Option<(i64, i64)>,
+    billed: &mut Billed,
 ) -> Result<RowValues, ReportError> {
     let mut keys = atoms::call_times(conn, id)?;
+    let free = billed.of_run(conn, &keys)?;
     let span = keys.values().flatten().copied().fold(None, |span, at| {
         Some(span.map_or((at, at), |(first, last): (i64, i64)| {
             (first.min(at), last.max(at))
@@ -1152,6 +1294,12 @@ fn row_values(
                 Ok(())
             },
         )?;
+    }
+    for call in free.values() {
+        whole.credit(call)?;
+        if bounds.is_some_and(|(from, to)| (from..to).contains(&call.at)) {
+            ranged.credit(call)?;
+        }
     }
     Ok(RowValues {
         span,

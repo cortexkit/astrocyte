@@ -6,6 +6,7 @@ use crate::run_event::{record_run_event, Kind, RunEvent, Runner};
 use crate::{store::VmCounter, test_support};
 use serde_json::{json, Value};
 
+mod allowance;
 #[path = "read/share/tests.rs"]
 mod fleet_share;
 mod list_v2;

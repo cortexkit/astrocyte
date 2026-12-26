@@ -13,6 +13,7 @@ fn part(conn: &Connection, request: &read::ListRequest, read: Read<'_>) -> RunsP
         StatusSnapshot::default(),
         250,
         read,
+        &crate::report::allowances::Billing::default(),
     )
     .unwrap()
 }

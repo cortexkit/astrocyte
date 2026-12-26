@@ -14,7 +14,7 @@ const QUEUE: &str =
 const BUILT: &str = "SELECT DISTINCT k.kind||':'||k.name AS atom FROM valuation_run_cell c
     JOIN execution_local_id k ON k.local_id=c.owner_id WHERE c.owner_id>0 ORDER BY atom";
 
-fn rebuild_hours(conn: &Connection) {
+pub(super) fn rebuild_hours(conn: &Connection) {
     let mut summaries = SummaryMaintenance::default();
     for step in 0.. {
         assert!(step < 100, "summaries did not drain");
@@ -63,6 +63,7 @@ fn read(conn: &Connection, kind: &str, id: &str, range: (i64, i64)) -> Value {
         Some(COMPUTER),
         StatusSnapshot::default(),
         NOW,
+        chrono_tz::UTC,
     )
     .unwrap();
     serde_json::to_value(reply).unwrap()["row"].take()
@@ -78,6 +79,7 @@ fn totals(conn: &Connection, range: (i64, i64)) -> Value {
         Some(COMPUTER),
         StatusSnapshot::default(),
         NOW,
+        chrono_tz::UTC,
     )
     .unwrap();
     serde_json::to_value(reply).unwrap()["totals"].take()

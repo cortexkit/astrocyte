@@ -359,6 +359,7 @@ fn runs(conn: &Connection, from: i64, to: i64, filters: &Value, include: bool) -
         Some("fixture"),
         StatusSnapshot::default(),
         NOW,
+        chrono_tz::UTC,
     )
     .unwrap();
     let reply = serde_json::to_value(reply).unwrap();
@@ -1242,7 +1243,9 @@ fn runs_v2_open_period_replies_equal_built_replies() {
                 }))
                 .unwrap();
                 let cache = read::TotalsCache::default();
-                let list = read::list_cached(&tx, &request, computer, status, now, &cache).unwrap();
+                let list =
+                    read::list_cached(&tx, &request, computer, status, now, chrono_tz::UTC, &cache)
+                        .unwrap();
                 assert_eq!(list.rows.len(), 1);
                 let key = list.rows[0].key.clone();
                 let rows = read::RowsRequest {
@@ -1253,7 +1256,8 @@ fn runs_v2_open_period_replies_equal_built_replies() {
                     include_unmanaged: true,
                     filters: serde_json::from_value(filter).unwrap(),
                 };
-                let rows = read::rows(&tx, &rows, computer, status, now, &cache).unwrap();
+                let rows =
+                    read::rows(&tx, &rows, computer, status, now, chrono_tz::UTC, &cache).unwrap();
                 let detail = read::DetailRequest {
                     v: 2,
                     key,
@@ -1262,7 +1266,8 @@ fn runs_v2_open_period_replies_equal_built_replies() {
                     limit: None,
                     after: None,
                 };
-                let detail = read::detail(&tx, &detail, computer, status, now).unwrap();
+                let detail =
+                    read::detail(&tx, &detail, computer, status, now, chrono_tz::UTC).unwrap();
                 assert_eq!(detail.items.len(), 2);
                 responses.extend([
                     serde_json::to_vec(&list).unwrap(),

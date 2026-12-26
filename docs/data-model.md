@@ -155,7 +155,7 @@ of one.
 | `runs_extra_money` | Each row holds an exact amount for a currency other than USD, or a USD sum too wide for one integer. | Deleted with the detail group. |
 | `runs_extra_quantity` | Each row holds a token observation that needs an exponent, a wider sum, an uncommon role or unit, or an unknown count. | Deleted with the detail group. |
 | `runs_extra_weight` | Each row holds a nonzero exact fee allocation numerator and an interned plan member for a Runs cell or rollup with multiple members. | Deleted with the detail group. |
-| `runs_figure_state` | The singleton tracks changes to ledger summaries, attribution, rates and plans that invalidate cached Runs totals. | Triggers advance its watermark, and the Runs watch sends a notice when it moves. |
+| `runs_figure_state` | The singleton tracks changes to ledger summaries, attribution, rates, plans and key allowances that invalidate cached Runs totals. | Triggers advance its watermark, and the Runs watch sends a notice when it moves. |
 
 Runs cells are built once an hour has ended, also between full refresher ticks.
 Undated calls are built whenever they change. Runs reads the running hour and
@@ -1058,6 +1058,15 @@ do not invalidate spend summaries. Runs reduces dirty, missing and partial hours
 from base calls, and clean whole days can use day totals. Recorded
 charges, list value and plan-fee allocation use the ledger and the same valuation
 rules as `spend.report`, not client pricing.
+
+The stored cells hold recorded prices and don't name the key that paid. The free
+part of a key's monthly allowance is taken off when a read is made: it reads the
+key's usage in the months concerned, works out the daily fractions as
+`spend.report` does, and looks up the calls that they apply to. It isn't stored,
+because every new call of a month can change the fractions of that month. A
+trigger on `vault_allowance_history` advances the watermark in `runs_figure_state`,
+since a changed allowance records no call. Test:
+`allowance_or_zone_change_replaces_cached_totals`.
 
 A cell or rollup with a single fee plan member stores the dictionary ID and
 exact numerator inline. The dictionary entry retains the full plan member, so

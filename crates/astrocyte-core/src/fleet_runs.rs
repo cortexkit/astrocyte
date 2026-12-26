@@ -197,6 +197,8 @@ pub struct Totals<V> {
     pub running: u64,
     pub unknown: u64,
     pub cost: Vec<Money>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allowance_credit: Option<Money>,
     pub unpriced_measurements: u64,
     pub pending_measurements: u64,
     pub covered_by_plan_calls: u64,
@@ -747,6 +749,7 @@ impl UsageSum {
 struct TotalSum {
     report: Totals<ListValue>,
     cost: CostSum,
+    credit: CostSum,
     earlier: BTreeMap<String, UsageSum>,
     unmanaged: BTreeMap<String, UsageSum>,
 }
@@ -769,6 +772,8 @@ impl TotalSum {
             totals.covered_by_plan_calls,
         )?;
         self.cost.add(totals.cost)?;
+        self.credit
+            .add(totals.allowance_credit.into_iter().collect())?;
         for earlier in totals.earlier_calls {
             self.earlier
                 .entry(earlier.reason)
@@ -786,6 +791,7 @@ impl TotalSum {
 
     fn render(mut self, include_unmanaged: bool) -> Result<Totals<ListValue>, ReportError> {
         self.report.cost = self.cost.render()?;
+        self.report.allowance_credit = self.credit.render()?.pop();
         self.report.earlier_calls = self
             .earlier
             .into_iter()

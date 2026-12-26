@@ -14,6 +14,7 @@ mod v2;
 mod v2_1;
 mod v2_3;
 mod v2_4;
+mod v2_5;
 
 const SESSION: &str = "ses_SyntheticRuns7pUwcjKtrYmEu0ILcUmY92";
 const RUN: &str = "run-sid-7pUwcjKtrYmEu0ILcUmY92";

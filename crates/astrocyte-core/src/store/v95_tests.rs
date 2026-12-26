@@ -48,7 +48,7 @@ fn schema_v95_queues_only_thalamus_atoms_and_backfills_the_host_pair() {
         let request = serde_json::from_value(json!({"v":2,"key":{
             "computer":"fixture-computer","kind":"run","id":{"runner":"thalamus","turn_id":"fixture-turn"},
         }})).unwrap();
-        let reply = read::detail(conn, &request, Some("fixture-computer"), StatusSnapshot::default(), 30).unwrap();
+        let reply = read::detail(conn, &request, Some("fixture-computer"), StatusSnapshot::default(), 30, chrono_tz::UTC).unwrap();
         let reply = serde_json::to_value(reply).unwrap();
         assert_eq!(reply["row"]["transcript"], json!({
             "runner":"thalamus","session_ref":"fixture-bound-ref","run_id":"fixture-host-run",

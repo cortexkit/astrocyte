@@ -1,6 +1,6 @@
 use super::*;
 use crate::fleet_runs::FleetRow;
-use crate::report::hourly::atoms;
+use crate::report::{allowances::Billing, hourly::atoms};
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -33,12 +33,14 @@ struct DetailCursor {
 }
 
 /// A range adds clipped figures without restricting the membership or item walk.
+/// `zone` is the one `list` takes.
 pub fn detail(
     conn: &Connection,
     request: &DetailRequest,
     computer: Option<&str>,
     clock: StatusSnapshot,
     now_ms: i64,
+    zone: Tz,
 ) -> Result<DetailReply<Row>, Error> {
     reply(
         conn,
@@ -55,6 +57,7 @@ pub fn detail(
                 valuer,
                 &candidate.identity,
                 bounds.zip(allocation.as_ref()),
+                &mut Billed::local(conn, zone)?,
             )?;
             candidate.render(conn, computer, values, true)
         },
@@ -63,13 +66,16 @@ pub fn detail(
 
 /// The detail this computer gives the others. The row has no plan fees, so none
 /// are computed: that would value every plan day of the range on each page.
-/// Only the owner serves a run's detail, so its values are already rounded.
+/// Only the owner serves a run's detail, so its values are already rounded. The
+/// computer that asks supplies the free part of each key's days, because it depends on
+/// what every computer used.
 pub fn shared_detail(
     conn: &Connection,
     request: &DetailRequest,
     computer: Option<&str>,
     clock: StatusSnapshot,
     now_ms: i64,
+    billing: &Billing,
 ) -> Result<DetailReply<FleetRow>, Error> {
     reply(
         conn,
@@ -78,7 +84,13 @@ pub fn shared_detail(
         clock,
         now_ms,
         |computer, valuer, candidate, bounds| {
-            let values = amounts::share_row(conn, valuer, &candidate.identity, bounds)?;
+            let values = amounts::share_row(
+                conn,
+                valuer,
+                &candidate.identity,
+                bounds,
+                &mut Billed::from(billing),
+            )?;
             share::render(conn, computer, candidate, values, true)?.render()
         },
     )

@@ -610,6 +610,7 @@ fn op_runs_list(state: &SharedState, params: Value, clock: impl FnOnce() -> i64)
     }
     let status = crate::run_status::snapshot(state, now, tokio::time::Instant::now());
     let computer = state.attested_computer();
+    let zone = state.allowance_time_zone().zone();
     read_value(state, |conn| {
         astrocyte_core::execution::read::list_cached(
             conn,
@@ -617,6 +618,7 @@ fn op_runs_list(state: &SharedState, params: Value, clock: impl FnOnce() -> i64)
             computer.as_deref(),
             status,
             now,
+            zone,
             state.runs_totals(),
         )
         .map(|reply| json!(reply))
@@ -628,6 +630,7 @@ fn op_runs_rows(state: &SharedState, params: Value, now: i64) -> OpResult {
     let request = decode::runs_rows(params)?;
     let status = crate::run_status::snapshot(state, now, tokio::time::Instant::now());
     let computer = state.attested_computer();
+    let zone = state.allowance_time_zone().zone();
     read_value(state, |conn| {
         astrocyte_core::execution::read::rows(
             conn,
@@ -635,6 +638,7 @@ fn op_runs_rows(state: &SharedState, params: Value, now: i64) -> OpResult {
             computer.as_deref(),
             status,
             now,
+            zone,
             state.runs_totals(),
         )
         .map(|reply| json!(reply))
@@ -650,6 +654,7 @@ fn op_runs_detail(state: &SharedState, params: Value, clock: impl FnOnce() -> i6
     }
     let status = crate::run_status::snapshot(state, now, tokio::time::Instant::now());
     let computer = state.attested_computer();
+    let zone = state.allowance_time_zone().zone();
     read_value(state, |conn| {
         astrocyte_core::execution::read::detail(
             conn,
@@ -657,6 +662,7 @@ fn op_runs_detail(state: &SharedState, params: Value, clock: impl FnOnce() -> i6
             computer.as_deref(),
             status,
             now,
+            zone,
         )
         .map(|reply| json!(reply))
         .map_err(map_runs_error)

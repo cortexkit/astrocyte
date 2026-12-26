@@ -1,4 +1,4 @@
-//! Whole-month usage and the fractions applied by spend reports.
+//! Whole-month usage and the fractions applied by spend reports and Runs.
 use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Datelike, Months, NaiveDate, Offset};
@@ -6,7 +6,9 @@ use chrono_tz::Tz;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
-use super::{analytics, ParsedReport, ReportError, ReportRequest};
+use super::{
+    analytics, hourly::valuation::fees::Fraction, ParsedReport, ReportError, ReportRequest,
+};
 use crate::allowance::{
     billed_fraction, format_quantity, parse_quantity, BilledFraction, Days, Setting,
 };
@@ -39,6 +41,12 @@ pub struct UsageTotals(Usage);
 
 fn month_of(date: NaiveDate) -> NaiveDate {
     date.with_day(1).expect("every month has a first day")
+}
+
+pub(crate) fn month_at(zone: Tz, at: i64) -> Result<NaiveDate, ReportError> {
+    local_date(at, zone)
+        .map(month_of)
+        .ok_or(ReportError::Calendar)
 }
 
 fn midnight(zone: Tz, date: NaiveDate) -> Result<i64, ReportError> {
@@ -155,6 +163,7 @@ pub struct AllowancePart {
 type DayFractions = BTreeMap<String, BilledFraction>;
 type BillingDay<'a> = (NaiveDate, &'a DayFractions);
 
+#[derive(Clone)]
 pub struct Billing {
     pub(super) zone: Tz,
     days: BTreeMap<NaiveDate, DayFractions>,
@@ -223,7 +232,47 @@ impl Billing {
         })
     }
 
-    pub(super) fn day(&self, at: i64) -> Result<Option<BillingDay<'_>>, ReportError> {
+    pub(crate) fn in_zone(zone: Tz) -> Self {
+        Self {
+            zone,
+            ..Self::default()
+        }
+    }
+
+    /// Add the days of months that `self` doesn't have yet.
+    pub(crate) fn extend(&mut self, months: Self) {
+        self.days.extend(months.days);
+    }
+
+    /// The part of a range outside which no day has free usage. It has a spare day at
+    /// the end, because a clock change around midnight can bring back a date after the
+    /// next one began.
+    pub(crate) fn free_span(&self, from: i64, to: i64) -> Result<Option<(i64, i64)>, ReportError> {
+        let Some(((&first, _), (&last, _))) =
+            self.days.first_key_value().zip(self.days.last_key_value())
+        else {
+            return Ok(None);
+        };
+        let after = last
+            .succ_opt()
+            .and_then(|next| next.succ_opt())
+            .ok_or(ReportError::Calendar)?;
+        let span = (
+            from.max(midnight(self.zone, first)?),
+            to.min(midnight(self.zone, after)?),
+        );
+        Ok((span.0 < span.1).then_some(span))
+    }
+
+    /// Every key that has a free day.
+    pub(crate) fn keys(&self) -> BTreeSet<&str> {
+        self.days
+            .values()
+            .flat_map(|keys| keys.keys().map(String::as_str))
+            .collect()
+    }
+
+    pub(crate) fn day(&self, at: i64) -> Result<Option<BillingDay<'_>>, ReportError> {
         if self.days.is_empty() {
             return Ok(None);
         }
@@ -268,6 +317,80 @@ impl Billing {
     }
 }
 
+/// List prices of the calls that an allowance pays for in part or in full, by local
+/// date and key.
+#[derive(Clone, Default)]
+pub(crate) struct Credits(BTreeMap<(NaiveDate, String), (BilledFraction, i128)>);
+
+impl Credits {
+    pub(crate) fn observe(
+        &mut self,
+        date: NaiveDate,
+        key: &str,
+        fraction: BilledFraction,
+        list: i128,
+    ) -> Result<(), ReportError> {
+        let (_, total) = self
+            .0
+            .entry((date, key.to_owned()))
+            .or_insert((fraction, 0));
+        *total = total.checked_add(list).ok_or(ReportError::Arithmetic)?;
+        Ok(())
+    }
+
+    pub(crate) fn merge(&mut self, other: &Self) -> Result<(), ReportError> {
+        for ((date, key), &(fraction, list)) in &other.0 {
+            self.observe(*date, key, fraction, list)?;
+        }
+        Ok(())
+    }
+
+    /// The free nanos, with each key's day rounded once.
+    pub(crate) fn by_day(&self) -> Result<i128, ReportError> {
+        self.0.values().try_fold(0_i128, |sum, &(fraction, list)| {
+            let billed = fraction.apply(list).map_err(ReportError::Allowance)?;
+            list.checked_sub(billed)
+                .and_then(|credit| sum.checked_add(credit))
+                .ok_or(ReportError::Arithmetic)
+        })
+    }
+
+    /// The free nanos before any rounding.
+    pub(crate) fn exact(&self) -> Result<Fraction, ReportError> {
+        self.0
+            .values()
+            .try_fold(Fraction::default(), |sum, &(fraction, list)| {
+                let free = Fraction::new(fraction.total - fraction.billed, fraction.total)?;
+                sum.checked_add(&free.checked_mul(&Fraction::new(list, 1)?)?)
+            })
+    }
+}
+
+/// The first month in which any key had an allowance.
+pub(crate) fn first_month(conn: &Connection) -> Result<Option<NaiveDate>, ReportError> {
+    // Historical report readers can still open stores from before the
+    // allowance migration. Those stores have no historical credit to apply.
+    if !conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='vault_allowance_history' AND type='table')",
+        [],
+        |row| row.get::<_, bool>(0),
+    )? {
+        return Ok(None);
+    }
+    let month: Option<String> = conn.query_row(
+        "SELECT MIN(effective_month) FROM vault_allowance_history WHERE amount IS NOT NULL",
+        [],
+        |row| row.get(0),
+    )?;
+    month
+        .map(|month| {
+            format!("{month}-01")
+                .parse()
+                .map_err(|_| ReportError::Integrity("invalid allowance history month"))
+        })
+        .transpose()
+}
+
 pub struct Plan {
     zone: Tz,
     requests: Vec<UsageRequest>,
@@ -281,11 +404,6 @@ impl Plan {
         zone: Tz,
         fleet_now: Option<i64>,
     ) -> Result<Self, ReportError> {
-        let mut plan = Self {
-            zone,
-            requests: Vec::new(),
-            settings: BTreeMap::new(),
-        };
         let mut ordinary = request.clone();
         if ordinary.grain == "range" {
             ordinary.grain = "day".into();
@@ -299,54 +417,66 @@ impl Plan {
                 .retain(|name, _| !analytics::is_attribution_dimension(name));
         }
         let parsed = ParsedReport::new(&ordinary)?;
-        // Historical report readers can still open stores from before the
-        // allowance migration. Those stores have no historical credit to apply.
-        if !conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='vault_allowance_history' AND type='table')",
-            [],
-            |row| row.get::<_, bool>(0),
-        )? {
-            return Ok(plan);
+        if let Some((from, to)) = parsed.range {
+            return Self::between(conn, zone, from, to);
         }
-        let first_history: Option<String> = conn.query_row(
-            "SELECT MIN(effective_month) FROM vault_allowance_history WHERE amount IS NOT NULL",
+        if let Some(now) = fleet_now {
+            return Self::up_to(conn, zone, now);
+        }
+        let (first, last): (Option<i64>, Option<i64>) = conn.query_row(
+            "SELECT MIN(hour_number),MAX(hour_number) FROM summary_hour WHERE kind=0",
             [],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
-        let Some(first_history) = first_history else {
+        let Some((first, last)) = first.zip(last) else {
+            return Ok(Self::empty(zone));
+        };
+        let hour_ms = |hour: i64| hour.checked_mul(3_600_000).ok_or(ReportError::Calendar);
+        let end = last.checked_add(1).ok_or(ReportError::Calendar)?;
+        Self::between(conn, zone, hour_ms(first)?, hour_ms(end)?)
+    }
+
+    fn empty(zone: Tz) -> Self {
+        Self {
+            zone,
+            requests: Vec::new(),
+            settings: BTreeMap::new(),
+        }
+    }
+
+    /// The local months of the instants from `from` up to, but not at, `to`.
+    fn between(conn: &Connection, zone: Tz, from: i64, to: i64) -> Result<Self, ReportError> {
+        Self::months(conn, zone, Some(from), to - 1)
+    }
+
+    pub(crate) fn month(
+        conn: &Connection,
+        zone: Tz,
+        month: NaiveDate,
+    ) -> Result<Self, ReportError> {
+        let at = midnight(zone, month)?;
+        Self::months(conn, zone, Some(at), at)
+    }
+
+    /// Every month from the first with an allowance to the one `now` is in.
+    pub fn up_to(conn: &Connection, zone: Tz, now: i64) -> Result<Self, ReportError> {
+        Self::months(conn, zone, None, now)
+    }
+
+    fn months(
+        conn: &Connection,
+        zone: Tz,
+        from: Option<i64>,
+        last: i64,
+    ) -> Result<Self, ReportError> {
+        let mut plan = Self::empty(zone);
+        let Some(mut month) = first_month(conn)? else {
             return Ok(plan);
         };
-        let first_history: NaiveDate = format!("{first_history}-01")
-            .parse()
-            .map_err(|_| ReportError::Integrity("invalid allowance history month"))?;
-        let date = |instant| {
-            local_date(instant, zone)
-                .map(month_of)
-                .ok_or(ReportError::Calendar)
-        };
-        let (mut month, last) = if let Some((from, to)) = parsed.range {
-            (date(from)?.max(first_history), date(to - 1)?)
-        } else if let Some(now) = fleet_now {
-            (first_history, date(now)?)
-        } else {
-            let (first, last): (Option<i64>, Option<i64>) = conn.query_row(
-                "SELECT MIN(hour_number),MAX(hour_number) FROM summary_hour WHERE kind=0",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )?;
-            let Some((first, last)) = first.zip(last) else {
-                return Ok(plan);
-            };
-            let hour_ms = |hour: i64| hour.checked_mul(3_600_000).ok_or(ReportError::Calendar);
-            (
-                date(hour_ms(first)?)?.max(first_history),
-                date(
-                    hour_ms(last)?
-                        .checked_add(3_599_999)
-                        .ok_or(ReportError::Calendar)?,
-                )?,
-            )
-        };
+        if let Some(from) = from {
+            month = month.max(month_at(zone, from)?);
+        }
+        let last = month_at(zone, last)?;
         let mut batches = BTreeMap::<Vec<UsageKey>, (NaiveDate, usize)>::new();
         while month <= last {
             let settings = crate::allowance::settings_at(conn, &month.format("%Y-%m").to_string())?;

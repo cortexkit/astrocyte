@@ -1744,6 +1744,22 @@ runner label and its producer is `claude-code`, `codex`, `opencode`, `opencode-v
 `pi`, `gemini`, `goose`, `omp` or `kimi`. This can include older Thalamus calls
 recorded before runner labels existed.
 
+`cost` is what is billed, as in [`spend.report`](#spending-and-other-reads): for
+a key with a monthly allowance it is the recorded price less the free part of each
+local day, with the same daily fractions. `totals` includes `allowance_credit
+{currency: "USD", nanos}` when that free part is nonzero, with the meaning it has
+in `spend.report`. For the same range and filters, `totals.cost` equals the
+report's total: totals, `earlier_calls` and `unmanaged` round each key's day once,
+as the report does. A row and its models keep exact sums and round once, so rows
+can differ from the totals by a few nanos. `whole` uses the allowances of the
+months its calls are in, and an undated call stays at its recorded price. `deduced`
+is the billed cost plus the share of plan fees. `list_value` and the amounts of a
+detail's items stay at full price. Tests:
+`allowance_runs_and_earlier_calls_add_up_to_the_spend_report`,
+`allowance_free_run_costs_nothing_and_deduces_nothing`,
+`allowance_run_figures_are_rounded_once`,
+`allowance_whole_run_uses_the_months_of_all_its_calls`.
+
 Start evidence, current input and activity in the last two hours are required
 for `running`. A silent runner death can leave a row running for up to two hours
 after its last activity. The lifecycle reader fetches and records Thalamus turn
@@ -1851,15 +1867,24 @@ computers. An unknown owner is `not_found`; a known but unavailable owner is
 `not_found` or `invalid_request` passes through. Detail has no `revision`,
 including in its entries, and no per-computer totals or `data_through_ms`.
 
+In fleet list and detail, a key's allowance is shared by all computers, as in a
+fleet `spend.report`; `rows` and a list or detail without `computers` count only
+this computer's usage. When there is an allowance, both first ask every computer
+for its usage. A computer that doesn't give it is left out of the list, and a
+detail whose owner doesn't is `computer_unavailable`. Test:
+`runs_leave_out_a_computer_that_does_not_give_its_allowance_usage`.
+
 Fleet list and detail omit fee-derived figures and pending-fee markers from rows,
 models and totals, including `fee_share`, `deduced` and `totals.unspread_fees`.
 Fleet plan-fee figures are available only in fleet `spend.report`.
 
 See [usage-runs-v2.2](../crates/astrocyte-module/test-vectors/usage-runs-v2.2/README.md)
 for exact replies with recorded costs, allocated fees and transcript locators,
+[usage-runs-v2.5](../crates/astrocyte-module/test-vectors/usage-runs-v2.5/README.md)
+for a key with a monthly allowance, on one computer and on several,
 and [usage-runs-v2](../crates/astrocyte-module/test-vectors/usage-runs-v2/README.md)
 for filter examples and matching row counts. The directory names identify
-sample sets; requests for both sets use `v: 2`.
+sample sets; requests for all of them use `v: 2`.
 
 #### `usage.runs.subscribe`
 
@@ -1867,8 +1892,8 @@ Each StreamData body is `{cursor, revision}`. Lifecycle, attribution, membership
 and status-tick changes to the execution revision send notices.
 The cursor also advances when a committed call, a new or superseding
 charge head (the current recorded price row for a measurement), a rebuilt
-summary hour, or a later list price, plan or attribution for recorded calls
-could change Runs reads. A replacement charge preserves the
+summary hour, a changed allowance of a key, or a later list price, plan or
+attribution for recorded calls could change Runs reads. A replacement charge preserves the
 earlier row and becomes the new head. The cursor is a change
 token, not a paging or durable resume cursor; a process restart can repeat a value.
 On opening or reconnecting, read `usage.runs.list`, then re-read on each notice.
@@ -2013,8 +2038,8 @@ See the [share-read-v1 schema and request vectors](../crates/astrocyte-module/te
 |---|---|---|
 | `report` | Public `spend.report` fields except `computers`, plus `now_ms` and optional `allowance`. | Report figures before plan fees, with exact list-value numerators, the fee span, plan records with applicable hand-account aliases and, for a vault plan, the optional `person` that the vault states for its sign-in, whole-day and row weights, non-current pool-days and fetch status. Includes `data_through_ms` and `first_recorded_ms` when known. Older peers may omit `first_recorded_ms`. |
 | `quota` | Public `spend.quota.history` fields except `computers`. | Quota windows, with the optional `person` of [4.5](#45-quota-history-spendquotahistory), and their last accepted sample times, `earliest_sample_ms` and `data_through_ms` when known. |
-| `runs_list` | V2 list fields except `v`, `computers` and `after`, plus `now_ms`, optional `position`, `first_revision` and `figures_only`. | Page after the optional fleet order tuple `{sort_start_ms, kind, id, computer}`, with revision, retirements and exact totals. `figures_only: true` requests figures but no rows; omission means false. `first_revision` is the baseline from the first reply. |
-| `runs_detail` | V2 detail fields except `v` and `computers`, plus `now_ms`. | Local detail; a key owned by another computer is `not_found`. |
+| `runs_list` | V2 list fields except `v`, `computers` and `after`, plus `now_ms`, optional `position`, `first_revision`, `figures_only` and `allowance`. | Page after the optional fleet order tuple `{sort_start_ms, kind, id, computer}`, with revision, retirements and exact totals. `figures_only: true` requests figures but no rows; omission means false. `first_revision` is the baseline from the first reply. |
+| `runs_detail` | V2 detail fields except `v` and `computers`, plus `now_ms` and optional `allowance`. | Local detail; a key owned by another computer is `not_found`. |
 | `multiplier_hours` | `provider`, `interval_start_ms`, `interval_end_ms`, `snapshot_at_ms`, optional `cuts_ms`. | Local slices by account, payer, provider, model and UTC hour or cut, with a unique alias login when known, exact usage and fee figures, diagnostics, slice state (`dirty`, `pending`, `clean`) and the calls' caught-up time. |
 | `allowance_usage` | `keys` (1–64 distinct `{credential, unit}` entries), `time_zone`, `from_ms`, `to_ms` (1–14 whole local months, end exclusive). | An object keyed by credential, with per-local-date `["YYYY-MM-DD", usage]` pairs. Usage is an exact decimal string in the requested unit (`usd` is nanos). Keys with no usage have an empty array. |
 
@@ -2026,20 +2051,24 @@ an overlapping record with the same credential ID, and otherwise counts as a
 copy of the plan that started first. When the records name at most one person,
 the member changes nothing. It never appears in a reply to an app.
 
-For fleet allowance reports, the asker uses its allowance history to ask each
-computer for the whole months needed to price the selected rows. A computer
+For fleet allowance reports and Runs, the asker uses its allowance history to ask
+each computer for the whole months needed to price the selected rows. A computer
 that doesn't answer is excluded, as it is after a failed report read: its rows
 are left out and it is listed as unavailable. It still uses up the shared
 allowance for the current month with the usage it last synced in that month's
 totals record, for a month that started at the same moment, in the same unit. A live answer replaces the synced
 usage. For past months only live answers count. From this usage the asker
 computes the keyed, per-date fractions
-and sends `allowance {time_zone, fractions}` with each report request. The
+and sends `allowance {time_zone, fractions}` with each `report`, `runs_list` and
+`runs_detail` request. An older version refuses the member in a Runs request as
+unknown, so as long as a key has an allowance, that computer is left out of the
+fleet Runs reads as `older_build` until it is updated. The
 sparse `fractions` object maps credential to local date to `[billed, total]`,
 both exact integer strings. The callee applies those fractions only to its own
 calls. A call whose key and date are not listed gets no credit. Unbounded fleet
-queries ask for usage from the first month of known allowance history through
-the current shared-zone month. Future-month calls are still included, at list
+reports ask for usage from the first month of known allowance history through
+the current shared-zone month, and so do Runs reads, because only a run's own
+computer knows how far its calls reach back. Future-month calls are still included, at list
 price. Local reports use only their own usage over their actual range.
 
 `now_ms` is the asker's valuation clock; live run status still uses the callee's
