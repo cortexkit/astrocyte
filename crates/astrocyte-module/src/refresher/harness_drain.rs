@@ -904,6 +904,14 @@ pub(crate) fn record_source_discovery(
             outcome = "present",
             "source store found"
         );
+    } else if was_read_before(state, source_key).unwrap_or(false) {
+        tracing::warn!(
+            target: "drain",
+            source = source_key,
+            path = %path,
+            outcome = "absent",
+            "no source store at the resolved path; the source is not ingested"
+        );
     } else {
         tracing::info!(
             target: "drain",
@@ -913,6 +921,26 @@ pub(crate) fn record_source_discovery(
             "no source store at the resolved path; the source is not ingested"
         );
     }
+}
+
+/// Whether the ledger holds records of a store that belongs to CortexKit itself.
+/// If such a store is missing, it is lost or was moved, not never installed.
+/// Always false for other programs: a person may remove those at any time.
+pub(crate) fn was_read_before(state: &SharedState, source_key: &str) -> Result<bool, String> {
+    let evidence = match source_key {
+        super::broca_source::BROCA_SOURCE_KEY => {
+            "SELECT EXISTS(SELECT 1 FROM usage_event WHERE producer='broca')"
+        }
+        // Most payer rows are no calls of their own, but every read keeps its position.
+        super::thalamus_payer_source::SOURCE_KEY => {
+            "SELECT EXISTS(SELECT 1 FROM thalamus_payer_cursor)"
+        }
+        _ => return Ok(false),
+    };
+    state.with_conn(|conn| {
+        conn.query_row(evidence, [], |row| row.get(0))
+            .map_err(|error| format!("look for earlier records of {source_key}: {error}"))
+    })
 }
 
 pub(crate) fn ensure_runtime_row(state: &SharedState, key: &str) -> Result<(), String> {

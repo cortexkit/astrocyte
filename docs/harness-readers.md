@@ -1547,7 +1547,9 @@ The binding [payer contract](thalamus-payer-records-contract.md) defines the
 read-only `thalamus-payer` source. It is enabled by default and may be excluded
 with `harness_ingest.exclude`. The source resolves the same absolute data home
 as the declared-session readers. An absent store creates no runtime row and
-changes no health. The reader accepts schemas 1 and 2. An unknown schema
+changes no health. If it was read before, the log line about it is a warning, as
+for Model Runner's store when the ledger has its calls. Test:
+`a_store_of_cortexkit_that_disappeared_is_a_warning_once`. The reader accepts schemas 1 and 2. An unknown schema
 version reads nothing and degrades the source. Every external read closes its
 SQLite connection before recording any ledger rows, on every operating system.
 

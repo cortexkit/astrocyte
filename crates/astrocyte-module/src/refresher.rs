@@ -2938,6 +2938,88 @@ mod discovery_logging_tests {
         );
     }
 
+    /// The stores of Model Runner and Third-Party Harnesses are CortexKit's own.
+    /// If the ledger holds their records, a missing store isn't a program that was
+    /// never installed.
+    #[test]
+    fn a_store_of_cortexkit_that_disappeared_is_a_warning_once() {
+        const NAME: &str = "a_store_of_cortexkit_that_disappeared_is_a_warning_once";
+        if std::env::var(CHILD_TEST_ENV).as_deref() == Ok(NAME) {
+            use super::harness_drain::HarnessSource;
+            let handle = cortexkit_log::init_from_env().unwrap();
+            let home = tempfile::tempdir().unwrap();
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            for read_before in [false, true] {
+                let state = crate::state::test_state();
+                if read_before {
+                    state
+                        .ordered_write(|tx| {
+                            tx.execute_batch(
+                                "INSERT INTO usage_event(event_id,producer,producer_ref,recorded_at_ms,charge_basis)
+                                     VALUES('one','broca','one',1,'unknown');
+                                 INSERT INTO thalamus_payer_cursor(singleton,incarnation,through_seq)
+                                     VALUES(1,'first',1);",
+                            )
+                            .map_err(|error| error.to_string())?;
+                            Ok(((), true))
+                        })
+                        .unwrap();
+                }
+                let data_home = home.path().to_path_buf();
+                let broca = super::broca_source::BrocaSource::from_data_home(
+                    data_home.clone(),
+                    stop.clone(),
+                );
+                let payer =
+                    super::thalamus_payer_source::ThalamusPayerSource::from_data_home(data_home);
+                for at in [100, 200] {
+                    super::drain_once(&state, &broca, "broca", 10, at).unwrap();
+                    payer.drain_for_health(&state, at, &stop).unwrap();
+                }
+            }
+            let contents = std::fs::read_to_string(handle.path()).unwrap();
+            let lines: Vec<_> = contents.lines().collect();
+            assert_eq!(lines.len(), 4, "{contents}");
+            for (index, line) in lines.iter().enumerate() {
+                let level = cortexkit_log::parse_line(line).unwrap().level;
+                assert_eq!(
+                    matches!(level, cortexkit_log::ParsedLevel::Warn),
+                    index >= 2,
+                    "{line}"
+                );
+                assert!(
+                    line.contains(["broca", "thalamus-payer"][index % 2]),
+                    "{line}"
+                );
+                assert!(
+                    line.contains("no source store at the resolved path"),
+                    "{line}"
+                );
+            }
+            return;
+        }
+        let home = tempfile::tempdir().unwrap();
+        let output = crate::test_support::output_within(
+            Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    &format!("refresher::discovery_logging_tests::{NAME}"),
+                    "--nocapture",
+                ])
+                .env(CHILD_TEST_ENV, NAME)
+                .env("SUBC_MODULE_ID", "astrocyte")
+                .env("CK_LOG", "trace")
+                .env("XDG_DATA_HOME", home.path()),
+            "missing store log test child",
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("running 1 test"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
     #[test]
     fn store_presence_logs_only_when_it_changes() {
         if std::env::var(CHILD_TEST_ENV).as_deref() == Ok(TEST_NAME) {

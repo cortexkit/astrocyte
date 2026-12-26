@@ -81,6 +81,14 @@ impl ThalamusPayerSource {
         if !mode.is_full() && last.as_ref() == Some(&observed) {
             return Ok(());
         }
+        if mode.is_full() {
+            harness_drain::record_source_discovery(
+                state,
+                SOURCE_KEY,
+                self.path.display(),
+                observed.0.is_some(),
+            );
+        }
         if observed.0.is_none() {
             // A missing store counts as a complete read of nothing, and stores
             // the same watermark a full read would: this pass's time minus
