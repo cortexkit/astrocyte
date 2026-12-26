@@ -136,9 +136,9 @@ of one.
 | `summary_cost_frequency` | Each row counts an exact current-head value in the dated, complete, currency-known work-class sample. | Rebuilds replace these rows. |
 | `summary_atom_hour` | Each row holds the revision of what an hour's calls recorded and of the run or turn each call belongs to. The hour's Runs cells are current only at this revision. | Ledger writes and payer links advance the revision. |
 | `summary_audit_state` | The row records the independent audit's cursor, next start time and progress statistics. | The audit updates this row. |
-| `rate_era` | Each row caches one served rate-key segment, including absent and refused intervals, separately from ledger prices. The key `requested_mode` holds the mode of a `<base>-<mode>` name that uses its base's rates, and the key `time_windows` holds the dated definitions of the provider's price windows, without their evidence. | Refresher publication replaces changed timelines. A new catalog trust period deletes them all. |
+| `rate_era` | Each row caches one served rate-key segment, including absent and refused intervals, separately from ledger prices. The start of a model's first price also decides for which earlier calls it counts. The key `requested_mode` holds the mode of a `<base>-<mode>` name that uses its base's rates, and the key `time_windows` holds the dated definitions of the provider's price windows, without their evidence. | Refresher publication replaces changed timelines. A new catalog trust period deletes them all. |
 | `rate_model` | Each row records a fetched catalog version and current alias target, a plan provider's public API-card target (its API twin), the base of a `<base>-<mode>` name or the vendor's model for a sign-in's name; an index finds referring models. | The refresher discovers new models incrementally, continuing between full ticks while pages of 2,000 calls are full, and re-reads them on catalog advances and after a new trust period clears every version. |
-| `rate_cache_state` | The singleton records fusiform's rates version (its catalog version from a fusiform too old to serve one), cache generation, call-discovery cursor and twin configuration. | The refresher updates this row. |
+| `rate_cache_state` | The singleton records fusiform's rates version (its catalog version from a fusiform too old to serve one), cache generation, call-discovery cursor, twin configuration and whether the rule for a new model's first price was applied to the calls from before migration 110. | The refresher updates this row. |
 | `rate_dirty_hour` | Each row queues a summary-backed hour holding a model whose timeline or reference changed. | Rate publication inserts keys for the model and its referrers; valuation maintenance consumes them. |
 | `valuation_state` | The singleton records synchronized rate, valuation-config and plan-record generations. | Valuation maintenance and plan-record triggers update it. |
 | `valuation_hour` | Each row records an hour's revision, three built generations and independent valuation state. | Ledger and plan triggers invalidate hours; valuation publication completes them. |
@@ -723,9 +723,14 @@ the base by the [mode name rule](subscription-multiplier.md). The recorded name
 does not change. `catalog_entry.mode_name` holds the base and the requested mode.
 A dated read does not show aliases, so a call whose name is a current alias of
 the base, or got its own row only after the call, is also priced by this rule.
-A metered event whose model the catalog does not cover is stored `unpriced` with
-`no_catalog_coverage`, including when the catalog refuses the dated read
-without identifying a history boundary. Fusiform can extend its history
+A metered event is stored `unpriced` with `no_catalog_coverage` when the catalog
+has no row for its model at the time of the call. The catalog says that in two
+ways: it refuses the dated read of a model that it never saw, without identifying a
+history boundary, and its reply is empty for a model that it learned after the
+call. Both store no catalog source and no entry. Up to version 0.1.0 an empty reply
+was stored as `no_rate`; now `no_rate` means that a row exists without the rate.
+A new model's [first price](#the-first-price-of-a-new-model) can still count for
+such an event. Fusiform can extend its history
 backwards, so `catalog_pre_history` requires a status read in the pricing pass
 or a dated refusal that puts the event before the history start. Only
 Fusiform's own history-boundary refusal counts: the `no_coverage` code, whose
@@ -772,7 +777,8 @@ report, the verdict and pricing read heads with `NOT EXISTS`. Tests:
 `basis_correction_supersedes_every_head_preserving_every_prior_column`,
 `mixed_reprice_preserves_priced_head_and_supersedes_only_unpriced_head`.
 
-`pricing_pending` holds calls of known basis with billed measurements that have no head.
+`pricing_pending` holds calls of known basis with billed measurements that have no head,
+and calls whose refusal is to be tried again.
 An event is queued in the transaction that records it and dequeued in the
 transaction that heads its last measurement. A periodic reconciliation
 re-checks the queue against the full ledger. Its final chunk commits
@@ -917,6 +923,58 @@ A served `rate.cache_write` billed as `rate.input` uses the selected input rate
 for plain writes unless an applicable cache-write variant states its own verdict.
 A tier rule must name the same-tier input key, and lifetime-tagged writes still
 require a matching lifetime price.
+
+#### The first price of a new model
+
+A new model is often used before the Model Catalog has it. The first price that the
+catalog gives the model also counts for calls up to three days before it. A missing
+price is mostly some hours late. The reach isn't longer because some vendors give a
+new model away for its first week or two, and the catalog can't mark that.
+
+The ledger, the list value and the subscription multiplier decide with the same
+function (`FirstPrice::instant_for` in `pricing/first_price.rs`) from the model's
+rate history in `rate_era`:
+
+- The catalog had no row at all for the model at the time of the call. If a row said
+  `unpriced`, was withheld or lacked only this rate, that was a statement about the
+  model, and the call keeps its reason. The same holds for all calls after such a row.
+- A price at the very start of the catalog's record is no first price. It says when
+  the record begins, not when the model came. A price borrowed from another provider
+  is none either.
+- The call's own time decides its [price window](#price-windows). If the reply with
+  the first price has window rates and no definition for the model covers the time of
+  the call, the call stays unpriced, because the base price alone could be wrong.
+
+The ledger asks the catalog for the prices at the start of the first price, and the
+charge's `catalog_entry.first_price_from_ms` names that time. The rule follows the
+model whose history prices the call: a `<base>-<mode>` name follows its base. An
+alias, a sign-in's name and a plan on another provider's card have only a list value
+from their target, so for them the rule changes only that.
+
+When the refresher stores a model's history with a new first price, it queues the
+metered calls that were refused for want of a row and have a price now. It also
+queues refused calls of the last three days that have a price of their own time,
+because the catalog on this computer can learn a model later than its record says.
+A refusal that is written after the history was stored queues its call itself. The
+calls are found through the index of metered calls by time
+(`usage_event_budget_occurred`). A catalog update that changes no first price reads
+no call. The new charge supersedes the refusal, and the totals of the spend limits
+and the hourly summaries follow it.
+
+The first pass over the rate histories after migration 110 applies the rule once to
+the metered calls of the last three days, and values the hours again whose list
+value it changes. Older refusals and recorded multiplier rows stay as they are.
+Tests: `the_ledger_charges_what_the_list_value_says_for_random_replies_and_calls`,
+`a_new_models_first_price_counts_for_the_calls_of_the_three_days_before_it`,
+`a_call_with_a_row_at_its_time_keeps_its_refusal`,
+`a_price_at_the_start_of_the_catalogs_record_is_no_first_price`,
+`an_earlier_call_is_placed_in_the_price_window_of_its_own_time`,
+`the_first_price_reaches_every_name_that_is_priced_by_the_new_model`,
+`a_refusal_that_is_written_after_the_first_price_was_cached_is_priced_again`,
+`a_call_from_before_this_computer_knew_the_model_gets_the_price_of_its_time`,
+`an_update_brings_the_first_price_to_the_calls_of_the_last_three_days`,
+`a_catalog_update_looks_for_calls_only_when_a_model_gets_its_first_price`,
+`a_new_models_first_price_reaches_the_days_spending_in_the_limits`.
 
 #### Price windows
 

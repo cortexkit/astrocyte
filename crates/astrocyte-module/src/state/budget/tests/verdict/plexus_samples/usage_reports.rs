@@ -128,7 +128,7 @@ fn plexus_usage_report_unheld_samples_preserve_attribution_without_a_link() {
             1,
             Some("unpriced".into()),
             None,
-            Some("no_rate".into())
+            Some("no_catalog_coverage".into())
         )
     );
 }

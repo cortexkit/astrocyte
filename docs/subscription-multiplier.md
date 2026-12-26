@@ -378,6 +378,10 @@ its own time, also when another computer sends the figures: that computer values
 its calls itself before it adds them up. Days recorded before this keep their
 base-rate values. See [price windows](data-model.md#price-windows).
 
+A call made up to three days before a new model's first price is valued at that
+price, as in the ledger. Days recorded before this keep the tokens as unpriced. See
+[first price](data-model.md#the-first-price-of-a-new-model).
+
 Money uses checked integer arithmetic. API list numerators are summed before
 one half-even rounding of the row total. Independently displayed model lines
 may differ from that total by rounding nanodollars; they are not the source of

@@ -509,11 +509,18 @@ fn list_value(
     let CatalogLookup::Resolved(snapshot) = lookup else {
         panic!("the fake catalog always answers");
     };
+    list_value_at(call, &rates_from_snapshot(&snapshot))
+}
+
+fn list_value_at(
+    call: &EventRecordRequest,
+    rates: &ModelResolution,
+) -> (i128, BTreeMap<usize, String>) {
     let event = EventTokens {
         producer: call.producer.clone(),
-        provider,
-        occurred_at_ms: Some(at),
-        model: Some(model),
+        provider: call.provider.clone().unwrap(),
+        occurred_at_ms: call.occurred_at_ms,
+        model: call.model.clone(),
         mode: call.step_detail.requested_mode.clone(),
         one_request: false,
         roles: call
@@ -530,7 +537,7 @@ fn list_value(
             })
             .collect(),
     };
-    let value = value_event(Some(&rates_from_snapshot(&snapshot)), &event).unwrap();
+    let value = value_event(Some(rates), &event).unwrap();
     let unvalued = value
         .unpriced
         .into_iter()
@@ -670,6 +677,44 @@ fn add_random_window(dice: &mut Dice, fake: &FakeCatalog) {
     reply.withheld.extend(withheld);
 }
 
+/// Lets the model come only after the calls, some of them too early for its first
+/// price, and caches its rate history as the refresher does. In every fourth
+/// history the price windows are first defined after the calls.
+fn add_random_first_price(dice: &mut Dice, conn: &Connection, fake: &FakeCatalog) {
+    const REACH_MS: i64 = 3 * DAY_MS;
+    let call_ms = 700;
+    let first_ms = call_ms
+        + [1, HOUR_MS, REACH_MS, REACH_MS + 1][usize::try_from(dice.below(4)).unwrap()];
+    fake.first_row_ms.store(first_ms, Ordering::SeqCst);
+    fake.refuses_without_row.store(dice.one_in(2), Ordering::SeqCst);
+    let mut reply = fake.response.lock().unwrap();
+    if dice.one_in(4) {
+        for window in &mut reply.time_windows {
+            window.established_at_ms = call_ms + 1;
+        }
+    }
+    let facts = &reply.models["provider/model"];
+    let withheld = reply.withheld.iter().map(|fact| &fact.fact_key);
+    let segments: BTreeMap<_, _> = facts
+        .iter()
+        .map(|(key, value)| (key, json!({"state": "value", "value": value})))
+        .chain(withheld.map(|key| (key, json!({"state": "refused", "reason": "correction"}))))
+        .map(|(key, mut segment)| {
+            segment["from_ms"] = json!(first_ms);
+            segment["until_ms"] = Value::Null;
+            let before = json!({"from_ms": 500, "until_ms": first_ms, "state": "absent"});
+            (key.clone(), json!([before, segment]))
+        })
+        .collect();
+    let history = serde_json::from_value(json!({
+        "source": "fake", "provider_id": RANDOM_MODEL.0, "model_id": RANDOM_MODEL.1,
+        "fact_prefix": "rate.", "served_by_key": segments, "eras": [],
+        "time_windows": reply.time_windows,
+    }))
+    .unwrap();
+    crate::test_support::publish_windows(conn, history);
+}
+
 /// A call whose prompt lies just below, at or above a threshold, or anywhere.
 fn random_call(dice: &mut Dice, reference: &str) -> EventRecordRequest {
     let threshold = RANDOM_THRESHOLDS[usize::try_from(dice.below(3)).unwrap()];
@@ -713,6 +758,9 @@ fn random_call(dice: &mut Dice, reference: &str) -> EventRecordRequest {
 /// - a zero that the provider states beside an own rate above zero is a charge
 ///   of 0 in the ledger and has no list value.
 ///
+/// A third of the calls are older than the model, so that its first price counts for
+/// them or doesn't. Their list value comes from the cached rate history.
+///
 /// The others need a call or a reply that this test does not generate:
 ///
 /// - an event that sums up requests and is above a threshold has a list value at
@@ -737,6 +785,9 @@ fn the_ledger_charges_what_the_list_value_says_for_random_replies_and_calls() {
         window_tier: usize,
         window_of_other_role: usize,
         base_beside_window: usize,
+        first_price: usize,
+        first_price_in_window: usize,
+        no_first_price: usize,
         zero_only_in_ledger: usize,
         neither: usize,
     }
@@ -750,8 +801,18 @@ fn the_ledger_charges_what_the_list_value_says_for_random_replies_and_calls() {
         if windowed {
             add_random_window(&mut dice, &fake);
         }
+        let new_model = case % 3 == 0;
+        if new_model {
+            add_random_first_price(&mut dice, &conn, &fake);
+        }
         let event_id = price_tier_call(&mut conn, &call, fake.clone());
-        let (numerator, unvalued) = list_value(&call, &fake);
+        let (numerator, unvalued) = if new_model {
+            let (provider, model) = RANDOM_MODEL;
+            let rates = crate::rate_era::resolve(&conn, provider, model, 700).unwrap();
+            list_value_at(&call, &rates.unwrap())
+        } else {
+            list_value(&call, &fake)
+        };
         let context = || {
             let reply = fake.response.lock().unwrap().models.clone();
             format!("case {case}: {call:?} against {reply:#?}")
@@ -791,6 +852,12 @@ fn the_ledger_charges_what_the_list_value_says_for_random_replies_and_calls() {
         }
         assert_eq!(charged * NUMERATOR_SCALE, numerator, "{}", context());
 
+        if new_model {
+            let in_window = keys.iter().any(|(_, key)| key.ends_with(".window.peak"));
+            seen.first_price += usize::from(!keys.is_empty());
+            seen.first_price_in_window += usize::from(in_window);
+            seen.no_first_price += usize::from(keys.is_empty());
+        }
         let tiered = |key: &str| key.contains(".above_context.");
         for (role, key) in keys.iter().filter(|(_, key)| tiered(key)) {
             seen.tier += 1;
@@ -820,6 +887,9 @@ fn the_ledger_charges_what_the_list_value_says_for_random_replies_and_calls() {
         window_tier,
         window_of_other_role,
         base_beside_window,
+        first_price,
+        first_price_in_window,
+        no_first_price,
         zero_only_in_ledger,
         neither,
     } = seen;
@@ -834,6 +904,9 @@ fn the_ledger_charges_what_the_list_value_says_for_random_replies_and_calls() {
             window_tier,
             window_of_other_role,
             base_beside_window,
+            first_price,
+            first_price_in_window,
+            no_first_price,
             zero_only_in_ledger,
             neither
         ]

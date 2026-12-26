@@ -3359,7 +3359,7 @@ pub(super) mod tests {
             "subscription_included",
             "claude",
         );
-        // A model this catalog serves no rate for: its head is unpriced for a
+        // A model this catalog has no row for: its head is unpriced for a
         // catalog reason, and resolving it again calls the catalog again.
         seed_account_event(
             &state,
@@ -3371,7 +3371,7 @@ pub(super) mod tests {
         assert_eq!(price_unpriced_events(&state, 1, &NEVER_STOP).unwrap(), 2);
         assert_eq!(
             head(&state, "ev-no-rate").reason.as_deref(),
-            Some("no_rate")
+            Some("no_catalog_coverage")
         );
 
         declare_plan(&state, 1_700_000_000_000);
@@ -3389,7 +3389,7 @@ pub(super) mod tests {
         assert_eq!(head(&state, "ev-covered").outcome, "covered");
         assert_eq!(
             head(&state, "ev-no-rate").reason.as_deref(),
-            Some("no_rate")
+            Some("no_catalog_coverage")
         );
     }
 }

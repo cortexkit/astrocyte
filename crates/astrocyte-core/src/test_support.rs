@@ -54,7 +54,9 @@ pub(crate) fn add_scope_schema_for_historical_summary(conn: &Connection) {
 pub(crate) fn add_pricing_schema_for_historical_report(conn: &Connection) {
     conn.execute_batch(
         "ALTER TABLE credential_subscription ADD COLUMN account_alias_at_open TEXT;
-         ALTER TABLE vault_plan_history ADD COLUMN person_id TEXT;",
+         ALTER TABLE vault_plan_history ADD COLUMN person_id TEXT;
+         CREATE INDEX IF NOT EXISTS usage_event_budget_occurred ON usage_event(occurred_at_ms)
+             WHERE charge_basis='metered_api';",
     )
     .unwrap();
     crate::store::add_requested_mode_schema(conn).unwrap();
@@ -138,6 +140,8 @@ pub(crate) struct TimelineCatalog {
     pub rows: std::collections::BTreeMap<String, serde_json::Value>,
     /// Alias name and target, both `provider/model`.
     pub aliases: Vec<(String, String)>,
+    /// Price window definitions. A dated read serves those established by then.
+    pub windows: Vec<serde_json::Value>,
     pub reads: std::sync::atomic::AtomicUsize,
 }
 
@@ -161,8 +165,18 @@ impl TimelineCatalog {
                 .iter()
                 .map(|(name, target)| ((*name).to_owned(), (*target).to_owned()))
                 .collect(),
+            windows: Vec::new(),
             reads: Default::default(),
         })
+    }
+
+    pub(crate) fn with_windows(
+        rows: &[(&str, serde_json::Value)],
+        windows: Vec<serde_json::Value>,
+    ) -> crate::catalog_client::CatalogClient {
+        let mut catalog = std::sync::Arc::into_inner(Self::with_aliases(rows, &[])).unwrap();
+        catalog.windows = windows;
+        crate::catalog_client::CatalogClient::new(std::sync::Arc::new(catalog), 0)
     }
 }
 
@@ -220,10 +234,15 @@ impl crate::catalog_client::CatalogConnection for TimelineCatalog {
             })
             .into_iter()
             .collect();
+        let windows: Vec<_> = self
+            .windows
+            .iter()
+            .filter(|window| window["established_at_ms"].as_i64().unwrap() <= at)
+            .collect();
         Ok(serde_json::from_value(serde_json::json!({
             "source":"synthetic","resolved_at_ms":at,"catalog_version":1,
             "models":{(name):facts},"withheld":[],"uncertain":[],"fact_overrides":[],
-            "aliased":aliased,
+            "aliased":aliased,"time_windows":windows,
         }))
         .unwrap())
     }
@@ -247,7 +266,7 @@ impl crate::catalog_client::CatalogConnection for TimelineCatalog {
         Ok(serde_json::from_value(serde_json::json!({
             "source":"synthetic","provider_id":request.provider_id,
             "model_id":request.model_id,"fact_prefix":"rate.",
-            "served_by_key":segments,"eras":[],
+            "served_by_key":segments,"eras":[],"time_windows":self.windows,
         }))
         .unwrap())
     }

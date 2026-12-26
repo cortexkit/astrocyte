@@ -135,6 +135,48 @@ pub(super) fn place_call(
     }
 }
 
+/// Whether a model's first price may count for an earlier call. The call's own
+/// time decides its price window. If the reply with the first price has window
+/// rates and no definition for the model was in force at the call, the base price
+/// alone could be wrong, so the call gets none.
+pub(super) fn places_first_price(
+    windows: &[TimeWindowWire],
+    provider: &str,
+    model: &str,
+    has_window_rates: bool,
+    call_ms: i64,
+) -> bool {
+    let defined = || {
+        windows.iter().any(|window| {
+            window.provider == provider
+                && era_covers(window, call_ms)
+                && window
+                    .models
+                    .as_ref()
+                    .is_none_or(|models| models.iter().any(|listed| listed == model))
+        })
+    };
+    place_call(windows, provider, model, call_ms).is_ok() && (!has_window_rates || defined())
+}
+
+/// The instants at which a provider's definitions start or stop being in force,
+/// or at which its token rates start to need one.
+pub(super) fn era_boundaries<'a>(
+    windows: &'a [TimeWindowWire],
+    provider: &'a str,
+) -> impl Iterator<Item = i64> + 'a {
+    let definitions = windows
+        .iter()
+        .filter(move |window| window.provider == provider)
+        .flat_map(|window| [Some(window.established_at_ms), window.until_ms])
+        .flatten();
+    let gaps = super::CATALOG_COVERAGE_GAPS
+        .iter()
+        .filter(move |(gap, _, _, _)| *gap == provider)
+        .map(|(_, _, _, from_ms)| *from_ms);
+    definitions.chain(gaps)
+}
+
 fn era_covers(window: &TimeWindowWire, at_ms: i64) -> bool {
     window.established_at_ms <= at_ms && window.until_ms.is_none_or(|until| at_ms < until)
 }

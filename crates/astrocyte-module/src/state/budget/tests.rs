@@ -22,6 +22,7 @@ const PRUNE: Upkeep = Upkeep {
 };
 
 mod allowances;
+mod first_price;
 mod kept_hours;
 mod long_prompts;
 mod media_rules;

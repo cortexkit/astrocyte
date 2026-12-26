@@ -96,7 +96,7 @@ fn mc_spend_report_other_endpoint_embedding_records_without_a_rate() {
         "other-endpoint-embedding.request.json",
         Some(12),
         None,
-        Err("no_rate"),
+        Err("no_catalog_coverage"),
     );
 }
 

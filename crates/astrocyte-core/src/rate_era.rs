@@ -13,6 +13,11 @@ use crate::catalog_client::{
     CatalogSnapshot,
 };
 use crate::multiplier::{self, ModelResolution, MultiplierError, RateState, ResolvedRates};
+use crate::pricing::first_price::{first_priced_ms, FirstPrice};
+
+mod first_prices;
+pub use first_prices::apply_first_prices_once;
+pub(crate) use first_prices::first_price_for;
 
 type Model = (String, String);
 
@@ -376,12 +381,26 @@ pub fn publish(
         .reference
         .as_ref()
         .map(|target| target.model_id.as_str());
-    let changed = old.as_ref().is_none_or(|(version, provider, model)| {
+    let first_read_or_other_target = old.as_ref().is_none_or(|(version, provider, model)| {
         version.is_none()
             || provider.as_deref() != reference_provider
             || model.as_deref() != reference_model
-    }) || stored_segments(conn, &fetched.provider, &fetched.model)?
-        != fetched.segments;
+    });
+    // Whether calls that were refused for want of a row may have a price now.
+    let (changed, first_priced) = if first_read_or_other_target {
+        let has_prices = first_priced_ms(&fetched.segments).is_some();
+        (true, fetched.reference.is_some() || has_prices)
+    } else {
+        let stored = stored_segments(conn, &fetched.provider, &fetched.model)?;
+        let first_price = |segments: &BTreeMap<_, _>| {
+            let windows = window_definitions(segments)?;
+            let first = FirstPrice::of((&fetched.provider, &fetched.model), segments, &windows);
+            Ok::<_, MultiplierError>((first_priced_ms(segments), first))
+        };
+        let changed = stored != fetched.segments;
+        let first_priced = changed && first_price(&stored)? != first_price(&fetched.segments)?;
+        (changed, first_priced)
+    };
     conn.execute(
         "INSERT INTO rate_model(provider,model,catalog_version,reference_provider,reference_model) VALUES(?1,?2,?3,?4,?5)
          ON CONFLICT(provider,model) DO UPDATE SET catalog_version=excluded.catalog_version,
@@ -418,7 +437,25 @@ pub fn publish(
             [],
         )?;
     }
+    if first_priced {
+        first_prices::enqueue_first_priced(conn, &fetched.provider, &fetched.model)?;
+    }
     Ok(changed)
+}
+
+/// The definitions kept beside the rates, taken out of the segments.
+fn window_definitions(
+    segments: &BTreeMap<String, Vec<HistorySegment>>,
+) -> Result<Vec<TimeWindowWire>, MultiplierError> {
+    segments
+        .get(TIME_WINDOWS_FACT)
+        .into_iter()
+        .flatten()
+        .find_map(|segment| segment.value.clone())
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(catalog_error)
+        .map(Option::unwrap_or_default)
 }
 
 pub fn record_failure(
@@ -553,24 +590,17 @@ impl ModelTimeline {
         model: &str,
     ) -> Result<Option<Self>, MultiplierError> {
         Ok(resolved_model(conn, provider, model)?.map(|model| {
-            let mut boundaries = BTreeSet::from([i64::MIN]);
-            for era in model.segments.values().flatten() {
-                boundaries.insert(era.from_ms);
-                boundaries.extend(era.until_ms);
-            }
-            let boundaries: Vec<_> = boundaries.into_iter().collect();
             Self(
-                boundaries
-                    .iter()
-                    .enumerate()
-                    .map(|(index, from)| {
-                        let snapshot = snapshot_at(&model, *from);
+                model
+                    .eras()
+                    .into_iter()
+                    .map(|(from_ms, until_ms, snapshot)| {
                         let mut resolved = resolution(&snapshot);
                         set_source(&mut resolved, &model);
                         (
                             ResolvedEra {
-                                from_ms: *from,
-                                until_ms: boundaries.get(index + 1).copied(),
+                                from_ms,
+                                until_ms,
                                 resolution: resolved,
                             },
                             snapshot,
@@ -605,6 +635,37 @@ struct ResolvedModel {
     reference: Option<CatalogModel>,
     /// The mode in the recorded name.
     requested_mode: Option<String>,
+}
+
+impl ResolvedModel {
+    /// What the catalog says for the calls of each period, from the beginning of
+    /// time. For calls that the first price counts for, that is what it says at
+    /// the time of that price.
+    fn eras(&self) -> Vec<(i64, Option<i64>, CatalogSnapshot)> {
+        let first = self.first_price();
+        let mut boundaries = BTreeSet::from([i64::MIN]);
+        for era in self.segments.values().flatten() {
+            boundaries.insert(era.from_ms);
+            boundaries.extend(era.until_ms);
+        }
+        boundaries.extend(first.iter().flat_map(FirstPrice::boundaries));
+        let boundaries: Vec<_> = boundaries.into_iter().collect();
+        boundaries
+            .iter()
+            .enumerate()
+            .map(|(index, from_ms)| {
+                let priced_at = first
+                    .as_ref()
+                    .and_then(|first| first.instant_for(*from_ms))
+                    .unwrap_or(*from_ms);
+                (
+                    *from_ms,
+                    boundaries.get(index + 1).copied(),
+                    snapshot_at(self, priced_at),
+                )
+            })
+            .collect()
+    }
 }
 
 fn resolved_model(
@@ -659,19 +720,12 @@ fn resolved_model(
                         model_id: current.1.clone(),
                     });
                 let mut segments = stored_segments(conn, &current.0, &current.1)?;
-                let windows = segments
-                    .remove(TIME_WINDOWS_FACT)
-                    .into_iter()
-                    .flatten()
-                    .find_map(|segment| segment.value);
+                let windows = window_definitions(&segments)?;
+                segments.remove(TIME_WINDOWS_FACT);
                 return Ok(Some(ResolvedModel {
                     source: current,
                     segments,
-                    windows: windows
-                        .map(serde_json::from_value)
-                        .transpose()
-                        .map_err(catalog_error)?
-                        .unwrap_or_default(),
+                    windows,
                     reference,
                     requested_mode,
                 }));
@@ -706,14 +760,8 @@ pub fn resolved_rates(
             }
             return Err(catalog_error(format!("not_yet_valued: {provider}/{model}")));
         };
-        let mut boundaries = BTreeSet::from([i64::MIN]);
-        for era in resolved.segments.values().flatten() {
-            boundaries.insert(era.from_ms);
-            boundaries.extend(era.until_ms);
-        }
-        let boundaries: Vec<_> = boundaries.into_iter().collect();
         let mut eras = Vec::new();
-        for (index, from_ms) in boundaries.iter().enumerate() {
+        for (from_ms, until_ms, snapshot) in resolved.eras() {
             // Routing and the desktop consume the multiplier's stored diagnostic.
             // Preserve its missing-model wording; list_value_event normalizes it to no_rate.
             let mut resolution = if resolved.segments.is_empty() {
@@ -721,7 +769,7 @@ pub fn resolved_rates(
                     reason: "no_catalog_coverage".into(),
                 }
             } else {
-                resolution(&snapshot_at(&resolved, *from_ms))
+                resolution(&snapshot)
             };
             set_source(&mut resolution, &resolved);
             if let ModelResolution::Unpriceable { reason } = &resolution {
@@ -733,8 +781,8 @@ pub fn resolved_rates(
                 }
             }
             eras.push(ResolvedEra {
-                from_ms: *from_ms,
-                until_ms: boundaries.get(index + 1).copied(),
+                from_ms,
+                until_ms,
                 resolution,
             });
         }

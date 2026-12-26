@@ -28,6 +28,7 @@ use crate::money::{round_nano_num, MoneyError, NUMERATOR_SCALE};
 use crate::multiplier::{decode_rates, ModelResolution, UnreadableRate};
 use crate::valuation::{is_one_request, RateSelection, EVENT_ONE_REQUEST_SQL};
 
+pub(crate) mod first_price;
 mod time_window;
 
 pub use time_window::{
@@ -64,8 +65,9 @@ pub enum UnpricedReason {
     MissingCatalogIdentity,
     CatalogPreHistory,
     NoRate,
-    /// Fusiform examined the model and served no row. Mapped verbatim from
-    /// their wire; never produced locally.
+    /// Fusiform had no row for the model at the time of the call: it refused the
+    /// dated read as not covered, or its reply held nothing for the model. Also
+    /// mapped verbatim from a served rate that states this reason.
     NoCatalogCoverage,
     /// No catalog was configured, so nothing examined the model. Distinct
     /// from `NoCatalogCoverage`: that one says a catalog looked and found
@@ -388,6 +390,9 @@ pub struct RepricePlan {
     /// The effective catalog mode, or `None` when no mode was recorded.
     /// A media fact's `speed_mode` takes precedence over the call mode.
     mode: Option<String>,
+    /// The instant of the model's first price, when that price counts for this
+    /// call although the catalog had no row for the model yet. See `first_price`.
+    first_price_ms: Option<i64>,
     targets: Vec<MeasurementPlan>,
     all_measurements: Vec<MeasurementPlan>,
     measurements_preserved: usize,
@@ -629,6 +634,16 @@ fn read_plan_in_tx(
         return Err(PricingError::Refused(PricingRefusal::AlreadyPriced));
     }
     let measurements_preserved = all_measurements.len() - targets.len();
+    let charge_basis = corrected_basis.unwrap_or(event.4);
+    let first_price_ms = match (
+        crate::rate_era::catalog_identity(event.0.as_deref(), event.1.as_deref()),
+        event.3,
+    ) {
+        (Some((provider, model)), Some(at_ms)) if charge_basis == ChargeBasis::MeteredApi => {
+            crate::rate_era::first_price_for(tx, provider, model, at_ms)?
+        }
+        _ => None,
+    };
     Ok(RepricePlan {
         basis_correction: corrected_basis.is_some(),
         event_id: event_id.to_string(),
@@ -640,10 +655,11 @@ fn read_plan_in_tx(
         account_ref: event.2,
         paying_credential: event.10,
         occurred_at_ms: event.3,
-        charge_basis: corrected_basis.unwrap_or(event.4),
+        charge_basis,
         currency: event.5,
         pricing_generation: event.6,
         mode,
+        first_price_ms,
         targets,
         all_measurements,
         measurements_preserved,
@@ -743,16 +759,21 @@ fn resolve_reprice_with_catalog(
             None => unconfigured(plan),
         };
     };
-    let mut read = catalog.get_for_pricing(provider, model, occurred_at_ms)?;
-    let named = if read.has_no_row() {
-        catalog.mode_base_at(provider, model, occurred_at_ms)?
-    } else {
-        None
-    };
+    let (mut read, mut named) = dated_read(catalog, provider, model, occurred_at_ms)?;
+    let mut first_price_ms = None;
+    if let Some(at_ms) = plan.first_price_ms.filter(|_| read.has_no_row()) {
+        let (later, later_name) = dated_read(catalog, provider, model, at_ms)?;
+        let priced_model = later_name.map_or(model, |(base, _)| base);
+        if matches!(&later, CatalogLookup::Resolved(snapshot) if !later.has_no_row()
+            && first_price::reply_places_call(snapshot, provider, priced_model, occurred_at_ms))
+        {
+            (read, named) = (later, later_name);
+            first_price_ms = Some(at_ms);
+        }
+    }
     let named_plan;
     let (plan, model, evidence) = match named {
-        Some((base_read, base, mode)) => {
-            read = base_read;
+        Some((base, mode)) => {
             // The name is only a request, so a mode the record states wins.
             let requested = plan.mode.is_none().then_some(mode);
             named_plan = RepricePlan {
@@ -774,25 +795,21 @@ fn resolve_reprice_with_catalog(
             None,
             None,
         )),
-        // The catalog looked and has no row for the model. Nothing was served,
-        // so no source, instant or entry is recorded, as for pre-history.
-        CatalogLookup::NoCoverage => Ok(unpriced_all(
-            rest,
-            UnpricedReason::NoCatalogCoverage,
-            None,
-            None,
-            None,
-        )),
+        CatalogLookup::NoCoverage => Ok(without_row(rest)),
         CatalogLookup::Resolved(snapshot) => resolve_catalog_snapshot(rest, snapshot, window),
     };
-    let mut resolved =
+    // Without a row no rate waits for a price window, so that comes first.
+    let mut resolved = if read.has_no_row() {
+        without_row(plan)
+    } else {
         match time_window::place_call(read.time_windows(), provider, model, occurred_at_ms) {
             Err(reason) => {
                 refuse_banded_tokens(plan, reason, |rest| lookup(rest, &WindowAt::Unscheduled))?
             }
             Ok(window) => lookup(plan, &window)?,
-        };
-    if let Some(evidence) = evidence {
+        }
+    };
+    if evidence.is_some() || first_price_ms.is_some() {
         for measurement in &mut resolved.measurements {
             if let ChargeDecision::Priced { catalog_entry, .. }
             | ChargeDecision::Unpriced {
@@ -800,12 +817,43 @@ fn resolve_reprice_with_catalog(
                 ..
             } = &mut measurement.decision
             {
-                catalog_entry["mode_name"] = evidence.clone();
+                if let Some(evidence) = &evidence {
+                    catalog_entry["mode_name"] = evidence.clone();
+                }
+                if let Some(at_ms) = first_price_ms {
+                    catalog_entry["first_price_from_ms"] = json!(at_ms);
+                }
             }
         }
     }
     resolved.scheduled_eras = time_window::scheduled_eras(read.time_windows());
     Ok(resolved)
+}
+
+/// The catalog looked and has no row for the model. Nothing was served, so no
+/// source, instant or entry is recorded, as for pre-history.
+fn without_row(plan: &RepricePlan) -> ResolvedReprice {
+    unpriced_all(plan, UnpricedReason::NoCatalogCoverage, None, None, None)
+}
+
+/// The base and the mode of a `<base>-<mode>` name.
+type ModeName<'a> = (&'a str, &'a str);
+
+/// What the catalog had for a recorded name at one instant. For a mode's name
+/// without a row of its own, that is the base's row, with the base and the mode.
+fn dated_read<'a>(
+    catalog: &CatalogClient,
+    provider: &str,
+    model: &'a str,
+    at_ms: i64,
+) -> Result<(CatalogLookup, Option<ModeName<'a>>), PricingError> {
+    let read = catalog.get_for_pricing(provider, model, at_ms)?;
+    if read.has_no_row() {
+        if let Some((base_read, base, mode)) = catalog.mode_base_at(provider, model, at_ms)? {
+            return Ok((base_read, Some((base, mode))));
+        }
+    }
+    Ok((read, None))
 }
 
 /// Refuse a coverage gap's token measurements with its `reason`, and resolve
@@ -997,12 +1045,49 @@ pub fn commit_reprice_in_tx(
     // once every billed measurement has a current head (a row nothing supersedes),
     // which need not be true after pricing just the targets of this plan.
     dequeue_if_fully_headed(tx, &plan.event_id)?;
+    requeue_if_first_price_came(tx, plan, resolved)?;
     Ok(RepriceOutcome {
         event_id: plan.event_id.clone(),
         pricing_generation: u64::try_from(next_generation).unwrap(),
         measurements_repriced: resolved.measurements.len(),
         measurements_preserved: plan.measurements_preserved,
     })
+}
+
+/// Queue a call again that was just refused for want of a row, if the model's
+/// first price was cached after the call's plan was read. Caching it looked for
+/// refused calls and could not find this one yet.
+fn requeue_if_first_price_came(
+    tx: &Transaction<'_>,
+    plan: &RepricePlan,
+    resolved: &ResolvedReprice,
+) -> rusqlite::Result<()> {
+    let refused = resolved.measurements.iter().any(|measurement| {
+        matches!(
+            measurement.decision,
+            ChargeDecision::Unpriced {
+                reason: UnpricedReason::NoCatalogCoverage,
+                ..
+            }
+        )
+    });
+    let (true, None, Some(provider), Some(model), Some(at_ms)) = (
+        refused,
+        plan.first_price_ms,
+        plan.provider.as_deref(),
+        plan.model.as_deref(),
+        plan.occurred_at_ms,
+    ) else {
+        return Ok(());
+    };
+    if crate::rate_era::first_price_for(tx, provider, model, at_ms)?.is_some() {
+        execute_cached(
+            tx,
+            "INSERT OR IGNORE INTO pricing_pending(event_key) VALUES(?1)",
+            [plan.event_key],
+        )?;
+    }
+    Ok(())
 }
 
 #[derive(Default)]
@@ -2715,7 +2800,7 @@ mod tests {
                 Some(3_000_000_000),
                 None,
             ),
-            (BTreeMap::new(), None, Some("no_rate")),
+            (BTreeMap::new(), None, Some("no_catalog_coverage")),
         ] {
             let mut conn = conn();
             let id = record(
@@ -2982,7 +3067,7 @@ mod tests {
     }
 
     use std::collections::BTreeMap;
-    use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
     use fusiform_protocol::{
@@ -3131,6 +3216,11 @@ mod tests {
         calls: AtomicUsize,
         history_begins_at_ms: AtomicI64,
         requests: Mutex<Vec<CatalogGetRequest>>,
+        /// Reads before this instant find no row for the model.
+        first_row_ms: AtomicI64,
+        /// Whether those reads are refused, as for a model that the catalog never
+        /// saw. Otherwise the reply is empty.
+        refuses_without_row: AtomicBool,
     }
 
     impl FakeCatalog {
@@ -3162,6 +3252,8 @@ mod tests {
                 calls: AtomicUsize::new(0),
                 history_begins_at_ms: AtomicI64::new(500),
                 requests: Mutex::new(Vec::new()),
+                first_row_ms: AtomicI64::new(i64::MIN),
+                refuses_without_row: AtomicBool::new(false),
             })
         }
 
@@ -3196,6 +3288,17 @@ mod tests {
             self.requests.lock().unwrap().push(request.clone());
             let mut response = self.response.lock().unwrap().clone();
             response.resolved_at_ms = request.at_ms.unwrap_or(response.resolved_at_ms);
+            if response.resolved_at_ms < self.first_row_ms.load(Ordering::SeqCst) {
+                if self.refuses_without_row.load(Ordering::SeqCst) {
+                    return Err(CatalogCallError {
+                        code: "no_coverage".into(),
+                        message: "unknown model".into(),
+                    });
+                }
+                response.models.clear();
+                response.withheld.clear();
+                response.time_windows.clear();
+            }
             Ok(response)
         }
     }
@@ -3750,7 +3853,10 @@ mod tests {
             Some(CATALOG_COVERAGE_GAPS[0].3),
             vec![measurement("input", Some(1))],
         );
-        let fake = FakeCatalog::new(BTreeMap::from([("rate.input".into(), rate(3_000))]));
+        let fake = reply_for(
+            ("deepseek", "model"),
+            BTreeMap::from([("rate.input".into(), rate(3_000))]),
+        );
         reprice_event(
             &mut conn,
             &event_id,

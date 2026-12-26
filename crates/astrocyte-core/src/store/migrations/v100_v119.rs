@@ -541,4 +541,9 @@ CREATE TABLE media_entry_held (
     seq TEXT PRIMARY KEY CHECK(length(seq)=20),
     held_since_ms INTEGER NOT NULL
 ) STRICT, WITHOUT ROWID;
+
+-- Whether the rule that a new model's first price counts for the calls shortly
+-- before it was applied to the calls and list values that were already there.
+-- The first pass over the rate timelines does that (rate_era/first_prices.rs).
+ALTER TABLE rate_cache_state ADD COLUMN first_prices_applied INTEGER NOT NULL DEFAULT 0;
 "#;
