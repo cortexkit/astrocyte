@@ -1151,7 +1151,7 @@ impl LastingProblem {
         let mut logged = self.lock();
         let is_new = reason.is_some() && *logged != reason;
         if let Some(reason) = reason.as_deref().filter(|_| is_new) {
-            tracing::warn!(target: "drain", source, %reason, "{effect}");
+            tracing::warn!(target: "drain", source, %reason, effect, "some of a source's sessions are not read");
         }
         *logged = reason;
         is_new
