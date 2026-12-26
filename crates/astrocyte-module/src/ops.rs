@@ -247,6 +247,7 @@ fn operation_params_schema(name: &str) -> Value {
     let u32_value = json!({"type": "integer", "minimum": 0, "maximum": u32::MAX});
     let optional_u32 = json!({"type": ["integer", "null"], "minimum": 0, "maximum": u32::MAX});
     let charge_basis = json!({"enum": ["metered_api", "subscription_included", "unknown"]});
+    let step_origin = json!({"enum": ["cortexkit", "unmanaged"]});
     match name {
         OP_SHARE_READ => share_read::params_schema(),
         OP_CORRECTION_INGEST => correction_ingest_schema(),
@@ -437,6 +438,7 @@ fn operation_params_schema(name: &str) -> Value {
         OP_CACHE_SESSIONS => closed_object(
             &[],
             json!({
+                "origin": step_origin,
                 "since_ms": optional_i64,
                 "harness": optional_string,
                 "limit": optional_u32,
@@ -445,6 +447,7 @@ fn operation_params_schema(name: &str) -> Value {
         OP_CACHE_STEPS => closed_object(
             &["harness", "session"],
             json!({
+                "origin": step_origin,
                 "harness": string,
                 "session": string,
                 "limit": optional_u32,
@@ -459,6 +462,7 @@ fn operation_params_schema(name: &str) -> Value {
         OP_STEPS_READ => closed_object(
             &[],
             json!({
+                "origin": step_origin,
                 "after": optional_string, "limit": optional_u32,
                 "harness": optional_string, "session": optional_string,
             }),
@@ -1465,6 +1469,47 @@ mod tests {
     }
 
     #[test]
+    fn outside_steps_require_an_explicit_origin_even_with_the_chat_selected() {
+        let state = test_state();
+        dispatch(
+            &state,
+            OP_EVENT_INGEST,
+            cache_test_event("step", "outside", now_ms(), 42, 0),
+        )
+        .unwrap();
+        let chat = json!({"harness":"pi","session":"outside"});
+        for (op, mut params, rows) in [
+            (OP_CACHE_SESSIONS, json!({"harness":"pi"}), "sessions"),
+            (OP_CACHE_STEPS, chat.clone(), "steps"),
+            (OP_STEPS_READ, chat, "rows"),
+            (OP_STEPS_READ, json!({}), "rows"),
+        ] {
+            let schema = operation_params_schema(op);
+            assert_eq!(
+                dispatch(&state, op, params.clone()).unwrap()[rows],
+                json!([])
+            );
+            params["origin"] = json!("cortexkit");
+            assert_eq!(
+                dispatch(&state, op, params.clone()).unwrap()[rows],
+                json!([])
+            );
+            params["origin"] = json!("unmanaged");
+            let reply = dispatch(&state, op, params.clone()).unwrap();
+            assert_eq!(reply[rows].as_array().unwrap().len(), 1, "{op}: {reply}");
+            for invalid in [json!(null), json!("all"), json!(["unmanaged"])] {
+                params["origin"] = invalid;
+                assert!(schema_accepts(&schema, &params).is_err(), "{op}: {params}");
+                assert_eq!(
+                    dispatch(&state, op, params.clone()).unwrap_err().0,
+                    "malformed",
+                    "{op}: {params}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn regression_cache_diagnostics_counts_token_units_only() {
         let state = test_state();
         dispatch(
@@ -1476,10 +1521,10 @@ mod tests {
         let cache = dispatch(
             &state,
             OP_CACHE_STEPS,
-            json!({"harness":"pi","session":"mixed"}),
+            json!({"harness":"pi","session":"mixed","origin":"unmanaged"}),
         )
         .unwrap();
-        let feed = dispatch(&state, OP_STEPS_READ, json!({})).unwrap();
+        let feed = dispatch(&state, OP_STEPS_READ, json!({"origin":"unmanaged"})).unwrap();
         assert_eq!(cache["steps"][0]["input"], 12);
         assert_eq!(feed["rows"][0]["input"], 12);
     }
@@ -1496,7 +1541,7 @@ mod tests {
         let reply = dispatch(
             &state,
             OP_CACHE_STEPS,
-            json!({"harness":"pi","session":"mixed"}),
+            json!({"harness":"pi","session":"mixed","origin":"unmanaged"}),
         )
         .unwrap();
         assert_eq!(reply["steps"][0]["cache_read"], 0);
@@ -1519,7 +1564,7 @@ mod tests {
             )
             .unwrap();
         }
-        let feed = dispatch(&state, OP_STEPS_READ, json!({})).unwrap();
+        let feed = dispatch(&state, OP_STEPS_READ, json!({"origin":"unmanaged"})).unwrap();
         let rows = feed["rows"].as_array().unwrap();
         assert_eq!(rows.len(), 3, "{feed}");
         assert_eq!(rows[1]["input"], i64::MAX);
@@ -1545,14 +1590,14 @@ mod tests {
             cache_test_event("next", "other", at, 7, 0),
         )
         .unwrap();
-        let feed = dispatch(&state, OP_STEPS_READ, json!({})).unwrap();
+        let feed = dispatch(&state, OP_STEPS_READ, json!({"origin":"unmanaged"})).unwrap();
         assert!(feed["rows"][0].get("input").is_none());
         assert_eq!(feed["rows"][0]["step_ref"], "overflow");
         assert_eq!(feed["rows"][1]["input"], 7);
         let cache = dispatch(
             &state,
             OP_CACHE_STEPS,
-            json!({"harness":"pi","session":"mixed"}),
+            json!({"harness":"pi","session":"mixed","origin":"unmanaged"}),
         )
         .unwrap();
         assert!(cache["steps"][0].get("input").is_none());
@@ -2317,6 +2362,7 @@ mod tests {
                 OP_CACHE_SESSIONS,
                 vec![
                     json!({}),
+                    json!({"origin": "unmanaged"}),
                     json!({"since_ms": null, "harness": "codex", "limit": 5}),
                     json!({"since_ms": null, "harness": null, "limit": null}),
                 ],
@@ -2326,6 +2372,7 @@ mod tests {
                 OP_CACHE_STEPS,
                 vec![
                     json!({"harness": "opencode", "session": "s"}),
+                    json!({"harness": "pi", "session": "s", "origin": "cortexkit"}),
                     json!({"harness": "pi", "session": "s", "limit": 3, "after_cursor": 7}),
                     json!({"harness": "pi", "session": "s", "limit": null, "after_cursor": null}),
                     json!({"harness": "broca", "session": "s", "before_cursor": 7}),
@@ -2351,6 +2398,7 @@ mod tests {
                 OP_STEPS_READ,
                 vec![
                     json!({}),
+                    json!({"origin": "unmanaged"}),
                     json!({"after": "c0", "limit": 5}),
                     json!({"after": null, "limit": null}),
                     json!({"harness": "pi", "session": "s", "limit": 2}),

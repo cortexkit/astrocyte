@@ -133,15 +133,15 @@ Test: `every_operation_name_reaches_its_own_handler`.
 | `spend.reconcile` | read | `statement_id` |
 | `spend.multiplier.report` | read | `from_ms`, `to_ms` |
 | `spend.multiplier.pace` | read | `quota_provider`, `from_ms`, `to_ms`, `plan?`, `pool?` |
-| `usage.cache.sessions` | read | `since_ms?`, `harness?`, `limit?` |
-| `usage.cache.steps` | read | `harness`, `session`, `limit?`, `after_cursor?` or `before_cursor?` |
+| `usage.cache.sessions` | read | `origin?`, `since_ms?`, `harness?`, `limit?` |
+| `usage.cache.steps` | read | `origin?`, `harness`, `session`, `limit?`, `after_cursor?` or `before_cursor?` |
 | `usage.runs.list` | read | `v: 2`, `from_ms`, `to_ms`, `where?`, `include_unmanaged?`, `limit?`, `after?`, `computers?` |
 | `usage.runs.rows` | read | `v: 2`, `keys`, `from_ms`, `to_ms`, `where?`, `include_unmanaged?` |
 | `usage.runs.detail` | read | `v: 2`, `key`, `limit?`, `after?`, `computers?`; optional `from_ms` and `to_ms` together |
 | `usage.runs.subscribe` | read, watch | `v: 2` |
 | `spend.quota.history` | read | `from_ms`, `to_ms`, `grain`, `quota_providers?`, `computers?` |
 | `usage.steps.subscribe` | read, watch | `harness?`, `session?` |
-| `usage.steps.read` | read | `after?`, `limit?`, `harness?`, `session?` |
+| `usage.steps.read` | read | `origin?`, `after?`, `limit?`, `harness?`, `session?` |
 | `usage.speed.read` | read | none |
 | `watermark.get` | read | none |
 | `spend.event.ingest` | write | see §3.1 |
@@ -1027,7 +1027,22 @@ priced is reported with its unpriced population, not as a smaller number.
 
 ### 4.1 Cache diagnostics
 
-These two operations serve harness steps per session, with cache verdicts.
+`usage.cache.sessions`, `usage.cache.steps` and `usage.steps.read` return
+CortexKit usage by default (`"origin": "cortexkit"`). To see only outside usage,
+send `"origin": "unmanaged"`. For example:
+
+```json
+{"origin":"unmanaged","harness":"pi","session":"example-chat","limit":50}
+```
+
+This example reads a page of one chat with `usage.cache.steps` or `usage.steps.read`.
+Omit `session` to list Pi chats with `usage.cache.sessions`. Keep the same origin
+when paging. To switch, start a new read without a cursor. An app can run both
+inside and outside CortexKit: a file alone does not tell which one it was.
+An unknown origin or a null value is refused as `malformed`.
+
+The two `usage.cache` operations show how much of each chat's prompt the model
+reused from its cache and flag steps where that amount dropped unexpectedly.
 The harnesses are `antigravity` and the producers whose events are one
 model step each: `claude-code`, `codex`, `gemini`, `kimi`, `omp`, `opencode` and
 `pi`. `usage.cache.steps` also serves `broca`, the chats on Model Runner. Calls
@@ -1265,6 +1280,7 @@ can take a few seconds to be committed.
 #### `usage.steps.subscribe`
 
 The request is `{}` or `{"harness": "pi", "session": "session-id"}`.
+Notices contain only a cursor. They cover both origins. Choose the origin when reading rows.
 `harness` and `session` are optional, but must come together; one alone is
 refused `invalid_request`. Unknown members are refused `malformed`.
 
@@ -1307,7 +1323,8 @@ returned, not the unrelated rows between them. `through` remains the newest
 cursor across the whole feed. `next` is the last returned row's cursor while
 more matching rows exist up to `through`, and null when no matching rows remain.
 A filtered page is never empty with a non-null `next`. Cursor expiry is unchanged.
-Without a filter, the read and its reply are unchanged.
+The `origin` filter applies before the page limit, including on reads of one session.
+An omitted `origin` selects only CortexKit steps.
 
 Reply:
 
@@ -1504,8 +1521,8 @@ detail `{"through": "<newest cursor>"}`: reload per-session history with
 
 #### `usage.speed.read`
 
-How fast agents produce tokens: all of them together, and one answer of each
-model. The read takes no parameters; an unknown member is refused `malformed`.
+How fast CortexKit agents produce tokens: all of them together, and one answer of each
+model. Outside usage never contributes. The read takes no parameters; an unknown member is refused `malformed`.
 It is answered from memory, so it touches no database and waits for no write.
 An app may ask every few seconds.
 
@@ -1542,8 +1559,10 @@ An app may ask every few seconds.
   `tokens_per_second` divides by it. With nothing covered it is absent. The
   covered time starts when Astrocyte attached to the runners' events. The time
   before that is covered too, as far back as the hour loaded at the start,
-  once every source that records harness steps has finished a read begun after
-  the attachment. After a long stop, the first minutes can still be filling in
+  once the Tracker has read each available store of Third-Party Harnesses
+  (Claude Code, Pi, OpenCode and payer records) in a pass started after attachment.
+  If none is available, coverage grows from attachment. After a long stop,
+  the first minutes can still be filling in
   although they count as covered. If more than 200,000 steps fall into an hour, the oldest are
   dropped and `covered_ms` shrinks accordingly.
 - One gap is not visible in `covered_ms`: a Model Runner step that ended while

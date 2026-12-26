@@ -101,10 +101,17 @@ fn levels(row: &Value) -> [Option<&str>; 2] {
         .map(|name| row.get(name).map(|level| level.as_str().unwrap()))
 }
 
-/// The applied and served levels of every step of a session, from the cache
-/// history and from the live feed, which must agree.
+/// A session started outside CortexKit: both reads hide it by default and
+/// agree on the applied and served levels when the caller selects it.
 fn step_levels(state: &SharedState, harness: &str) -> Vec<[Option<String>; 2]> {
-    let session = json!({"harness":harness, "session":SESSION});
+    let mut session = json!({"harness":harness, "session":SESSION});
+    let hidden = dispatch(state, OP_CACHE_STEPS, session.clone()).unwrap();
+    assert_eq!(hidden["steps"], json!([]));
+    assert!(crate::step_feed::read(state, session.clone())
+        .unwrap_or_else(|_| panic!("feed read refused"))
+        .rows
+        .is_empty());
+    session["origin"] = json!("unmanaged");
     let history = dispatch(state, OP_CACHE_STEPS, session.clone()).unwrap();
     let feed = crate::step_feed::read(state, session)
         .unwrap_or_else(|_| panic!("feed read refused"))
