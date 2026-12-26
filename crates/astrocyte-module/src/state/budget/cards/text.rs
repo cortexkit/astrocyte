@@ -2,6 +2,132 @@
 //! and its facts.
 
 use super::*;
+use astrocyte_core::budget_holds::store::RunQuestion;
+use astrocyte_core::verdict::run_offer::{offer, Offer};
+
+/// Reject a damaged snapshot rather than silently making it an ordinary card
+/// or showing an amount other than the one the original check established.
+pub(super) fn valid_run(card: &BudgetCard, q: &RunQuestion) -> bool {
+    let Some(request) = &card.filing_request else {
+        return false;
+    };
+    let Some(estimate) = card.estimate().filter(|n| *n > 0) else {
+        return false;
+    };
+    let (Ok(limit), Ok(counted), Ok(estimate)) = (
+        u64::try_from(card.limit.limit_nanos),
+        u64::try_from(card.counted_nanos),
+        u64::try_from(estimate),
+    ) else {
+        return false;
+    };
+    if limit == 0
+        || !card.require_presence
+        || !card.further_limits.is_empty()
+        || !matches!(card.limit.period_kind.as_str(), "day" | "month")
+        || !matches!(
+            card.limit.scope.as_str(),
+            "overall" | "alfonso" | "project" | "sign_in"
+        )
+        || card.credential_id.as_deref().is_none_or(str::is_empty)
+        || !matches!(
+            request.spender_module.as_str(),
+            "broca" | "thalamus-harness"
+        )
+        || request.wording.is_some()
+        || !request
+            .balance
+            .is_some_and(|b| b.accounts_for(card.counted_nanos))
+        || card
+            .media_context
+            .as_ref()
+            .is_some_and(|c| c.terms.is_media() || c.terms.covers_run())
+        || q.run_id.is_empty()
+        || q.run_id.chars().count() > 512
+        || subc_protocol::MachineId::parse(&q.computer).is_err()
+        || q.resets_at_ms <= card.created_at_ms
+        || card.created_at_ms < card.limit.period_start_ms
+        || q.projected_nanos <= limit
+        || q.projected_nanos > cortexkit_role_budget::MAX_NANOS
+        || q.run_counted_nanos > counted
+    {
+        return false;
+    }
+    match offer(
+        limit,
+        counted,
+        q.run_counted_nanos,
+        q.projected_nanos,
+        estimate,
+    ) {
+        Offer::Once { extra } => !q.reusable && q.extra_nanos == extra,
+        Offer::Run(terms) => q.reusable && q.extra_nanos == terms.extra(),
+    }
+}
+
+pub(super) fn describe_run(
+    card: &BudgetCard,
+    q: &RunQuestion,
+    params: &mut Value,
+) -> Result<(), &'static str> {
+    if !valid_run(card, q) {
+        return Err("Invalid saved run approval.");
+    }
+    let extra = usd(i64::try_from(q.extra_nanos).map_err(|_| "Invalid approval amount.")?);
+    let limit = &card.limit;
+    let mut prompt = limit_sentence(
+        &limit.scope,
+        &limit.period_kind,
+        limit.limit_nanos,
+        card.counted_nanos,
+    );
+    let step = usd(card.estimated_nanos);
+    prompt.push_str(&format!(" The next step could cost {step}."));
+    if let Some(increase) = card
+        .filing_request
+        .as_ref()
+        .and_then(|r| r.balance)
+        .and_then(|b| b.increase_nanos)
+    {
+        prompt.push_str(&format!(
+            " Including the earlier reservation, this would add {} to the total.",
+            usd(increase)
+        ));
+    }
+    let period = if limit.period_kind == "day" {
+        "today"
+    } else {
+        "this month"
+    };
+    let above = if card.counted_nanos > limit.limit_nanos {
+        format!("above the current total of {}", usd(card.counted_nanos))
+    } else {
+        "over the limit".to_owned()
+    };
+    let facts = params["facts"]
+        .as_array_mut()
+        .ok_or("Missing spending facts.")?;
+    let cost = facts.last_mut().ok_or("Missing estimated step cost.")?;
+    *cost = fact("Estimated step cost", step);
+    if q.reusable {
+        facts.push(fact("Extra for this run only", &extra));
+        prompt.push_str(&format!(
+            " Allow this run to go up to {extra} {above} {period}?"
+        ));
+        params["title"] = json!(format!("Allow up to {extra} extra for this run?"));
+        params["options"][0] =
+            json!({"id":ALLOW_RUN,"label":format!("Allow up to {extra} extra"),"effect":"grant"});
+    } else {
+        facts.push(fact("Extra for this step only", &extra));
+        prompt.push_str(&format!(" Allow only this step, {extra} {above} {period}?"));
+        params["title"] = json!(format!("Allow {extra} extra for this step?"));
+    }
+    params["prompt"] = json!(prompt);
+    if card.explain_no_answer {
+        params["no_answer"] = json!("The step stays blocked without approval.");
+    }
+    Ok(())
+}
 
 pub(super) struct CardText {
     pub(super) title: &'static str,

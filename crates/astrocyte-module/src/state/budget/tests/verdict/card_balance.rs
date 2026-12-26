@@ -312,8 +312,15 @@ async fn budget_card_says_what_a_restored_reservation_adds() {
         (Some(0), "This request could cost $0.00."),
         (None, "The price of this request isn't known."),
     ] {
+        let body = resumed_run(estimate).await;
+        if estimate.is_none() {
+            assert_eq!(
+                body["filing"]["params"]["no_answer"],
+                "The request stays blocked without approval."
+            );
+        }
         assert_eq!(
-            prompt(&resumed_run(estimate).await),
+            prompt(&body),
             format!(
                 "Your $10.00 daily limit has $5.00 left after reservations. {cost} \
                  Including the earlier reservation, this would add $8.00 to the total. \
@@ -332,6 +339,27 @@ async fn budget_card_says_what_a_restored_reservation_adds() {
         "Your $10.00 daily limit has $2.00 left after reservations. \
          This request could cost $3.00. Allow it once?"
     );
+}
+
+#[tokio::test]
+async fn budget_card_counts_the_existing_reservation_on_a_newly_named_sign_in() {
+    let state = asking(json!({
+        "overall": {"day_usd": 20},
+        "sign_in": {"example-sign-in": {"day_usd": 5}}
+    }));
+    let mut placement = asked("first", 4 * DOLLAR);
+    placement.as_object_mut().unwrap().remove("credential_id");
+    let granted = verdict(&state, placement, NOW);
+    let mut step = asked("step", 2 * DOLLAR);
+    step["hold_id"] = json!(hold(&granted));
+    let body = sample(&state, &step, NOW + 1).await;
+    assert_eq!(
+        prompt(&body),
+        "This sign-in's $5.00 daily limit has $5.00 left after reservations. \
+         This request could cost $2.00. Including the earlier reservation, this would add $6.00 to the total. \
+         Allow it once?"
+    );
+    assert_eq!(facts(&body)[2], ("Reserved", "$0.00"));
 }
 
 #[tokio::test]

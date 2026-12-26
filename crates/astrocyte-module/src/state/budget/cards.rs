@@ -46,6 +46,7 @@ const PRESENCE: &str = "consent-card-picks/v1";
 const NO_ANSWER: &str = "card-no-answer/v1";
 const PEER: &str = "cingulate";
 const ALLOW: &str = "allow_once";
+const ALLOW_RUN: &str = "allow_run";
 const DENY: &str = "deny";
 const PEER_TIMEOUT: Duration = Duration::from_secs(2);
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
@@ -163,6 +164,7 @@ pub(super) fn filing_request(request: &Ask, spender: &str) -> CardFilingRequest 
             _ => None,
         },
         balance: None,
+        run: None,
     }
 }
 
@@ -240,6 +242,9 @@ fn period_adjective(period: &str) -> &'static str {
 
 pub(super) fn filing(card: &BudgetCard) -> Result<Value, &'static str> {
     let media = super::media::saved_card_media(card)?;
+    if media.is_some() && run_question(card).is_some() {
+        return Err("Media approval cannot authorize a run.");
+    }
     // The phone's approval list and its notification show only the prompt, so
     // the prompt itself names the limits that the request would pass and says what
     // the request could cost, or that its price isn't known. The tracker knows ids,
@@ -305,8 +310,23 @@ pub(super) fn filing(card: &BudgetCard) -> Result<Value, &'static str> {
     }
     if let Some((context, media)) = media {
         describe_media(card, context, media, &mut params)?;
+    } else if let Some(question) = run_question(card) {
+        text::describe_run(card, question, &mut params)?;
+    } else if card.explain_no_answer
+        && card.estimate().is_none()
+        && card
+            .filing_request
+            .as_ref()
+            .and_then(|r| r.balance)
+            .is_some_and(|b| b.increase_nanos.is_some())
+    {
+        params["no_answer"] = json!("The request stays blocked without approval.");
     }
     Ok(params)
+}
+
+fn run_question(card: &BudgetCard) -> Option<&astrocyte_core::budget_holds::store::RunQuestion> {
+    card.filing_request.as_ref()?.run.as_ref()
 }
 
 fn describe_media(
@@ -491,15 +511,31 @@ impl ConsentRecord {
     fn is_for(&self, card: &BudgetCard) -> bool {
         self.requester_ref.as_deref() == Some(&card.card_id)
             && self.kind.as_deref() == Some("consent")
+            && !self.elicitation_id.is_empty()
+            && card
+                .elicitation_id
+                .as_ref()
+                .is_none_or(|id| id == &self.elicitation_id)
     }
 
     fn outcome(&self, card: &BudgetCard) -> Option<&'static str> {
         if !self.is_for(card) {
             return None;
         }
+        let grant = match run_question(card) {
+            Some(question) if text::valid_run(card, question) => {
+                if question.reusable {
+                    ALLOW_RUN
+                } else {
+                    ALLOW
+                }
+            }
+            Some(_) => return None,
+            None => ALLOW,
+        };
         match self.state.as_str() {
             "answered"
-                if self.answered_choice_id.as_deref() == Some(ALLOW)
+                if self.answered_choice_id.as_deref() == Some(grant)
                     && (!card.require_presence || self.presence.as_deref() == Some("verified")) =>
             {
                 Some("approved")

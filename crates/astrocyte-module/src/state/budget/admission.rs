@@ -464,6 +464,7 @@ impl Published {
                 // A card that replaces another one shows the amounts of its own check.
                 card.filing_request = Some(CardFilingRequest {
                     balance,
+                    run: None,
                     ..filing_request
                 });
                 card.further_limits = crossed[1..].iter().map(|limit| json!(limit)).collect();

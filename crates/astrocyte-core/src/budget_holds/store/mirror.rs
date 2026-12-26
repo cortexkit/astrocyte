@@ -74,6 +74,25 @@ pub struct CardFilingRequest {
     /// whenever a card is sent again under its ID.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub balance: Option<CardBalance>,
+    /// Only direct runner steps can carry an offer. Its absence is always a
+    /// single-request question, including when restoring an older card.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<RunQuestion>,
+}
+
+/// A question, not a grant. Only a verified answer to the corresponding
+/// option can authorize spending. Bind the question to the computer that
+/// checked the limit, even if its store is restored elsewhere.
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunQuestion {
+    pub run_id: String,
+    pub computer: String,
+    pub resets_at_ms: i64,
+    pub run_counted_nanos: u64,
+    pub projected_nanos: u64,
+    pub extra_nanos: u64,
+    pub reusable: bool,
 }
 
 /// What `BudgetCard::counted_nanos` was made of when the card's request was checked,
