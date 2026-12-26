@@ -65,7 +65,7 @@ impl Fixture {
         let env = crate::harness_paths::TestEnv::default()
             .set("HOME", home.as_os_str())
             .set("USERPROFILE", home.as_os_str());
-        self.source.normal_settings = crate::harness_paths::pi_settings(&env);
+        self.source.normal_settings = crate::harness_paths::pi_settings(&env, home);
     }
     fn root(&self) -> Value {
         let mut value: Value = serde_json::from_str(ROOTS).unwrap();
@@ -825,6 +825,22 @@ fn refuses_normal_pi_root_even_when_overridden_inside_private_layout() {
     assert!(f.tick(1001).is_some());
     assert_eq!(f.count("usage_event"), 0);
     assert_eq!(f.acks()["read_through"], json!([]));
+}
+
+/// Pi's own source doesn't follow a setting that names THALAMUS's folder, so the
+/// sessions there stay readable here.
+#[test]
+fn a_named_pi_folder_that_holds_the_declared_ones_refuses_none_of_them() {
+    for above in 1..=3 {
+        let mut f = Fixture::new();
+        let named = f.folder.ancestors().nth(above).unwrap().to_owned();
+        f.name_session_dir(named.to_str().unwrap());
+        f.call();
+        f.declare(vec![f.root()]);
+        assert_eq!(f.tick(1001), None, "{named:?}");
+        assert_eq!(f.count("usage_event"), 1);
+        assert_eq!(f.acks()["read_through"].as_array().unwrap().len(), 1);
+    }
 }
 
 /// Pi's own source can't read a folder below a file, so it holds no declared one.

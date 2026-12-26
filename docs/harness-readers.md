@@ -502,7 +502,14 @@ Each source resolves its store path by these rules, implemented in
   drive paths of Unix shells, as Pi does. The usual folder is still read beside it,
   because it keeps the older sessions. Pi takes a relative folder from wherever it
   was started, so a relative one can't be followed, and neither is a `file:`
-  address: the log says so once, and only the usual folder is read. Pi's settings
+  address: the log says so once, and only the usual folder is read. The same holds
+  for a folder that isn't Pi's alone: the home folder or one that contains it, and
+  one that contains or lies in a folder of Oh My Pi's sessions or thalamus-harness's
+  `pi-sessions`. Otherwise Oh My Pi's calls, which have Pi's format, would count
+  twice, and the sessions thalamus-harness declares would be refused as Pi's own.
+  Tests: `pi_session_dir_holds_only_pi_s_sessions`,
+  `a_pi_session_dir_of_oh_my_pi_is_not_read_as_pi_s`,
+  `a_named_pi_folder_that_holds_the_declared_ones_refuses_none_of_them`. Pi's settings
   inside a project can also name a `sessionDir`; they are not read, so such
   sessions aren't counted. Neither are sessions of a single start with
   `--session-dir`.

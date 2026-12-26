@@ -81,11 +81,12 @@ pub(crate) struct PiThalamusSource {
 
 impl PiThalamusSource {
     pub(crate) fn from_data_home(home: PathBuf) -> Self {
+        let normal_settings = crate::harness_paths::pi_settings(&cortexkit_paths::SystemEnv, &home);
         Self {
             paths: crate::harness_paths::pi_sessions(home),
             normal_root: crate::harness_paths::pi(&cortexkit_paths::SystemEnv)
                 .map_err(|e| e.to_string()),
-            normal_settings: crate::harness_paths::pi_settings(&cortexkit_paths::SystemEnv),
+            normal_settings,
             cache: Mutex::new(Cache::default()),
         }
     }

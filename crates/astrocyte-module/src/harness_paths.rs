@@ -97,28 +97,75 @@ pub(crate) struct PiSettings {
     file: PathBuf,
     /// What `~` stands for.
     home: Option<PathBuf>,
+    /// Oh My Pi writes Pi's format, so its calls would be recorded a second time as
+    /// Pi's.
+    omp: Option<OmpFolders>,
+    /// The folder of Pi sessions that Third-Party Harnesses declares. The
+    /// `pi-thalamus` source refuses sessions that lie in one of Pi's own folders.
+    declared: Option<PathBuf>,
 }
 
 /// `None` when the environment names the session folder, or no folder at all.
-pub(crate) fn pi_settings(env: &impl EnvSource) -> Option<PiSettings> {
+/// `data_home` is the one that holds Third-Party Harnesses' folder of Pi sessions.
+pub(crate) fn pi_settings(env: &impl EnvSource, data_home: &Path) -> Option<PiSettings> {
     if !matches!(env_absolute_path(env, PI_SESSION_VARIABLE), Ok(None)) {
         return None;
     }
     Some(PiSettings {
         file: pi_agent(env).ok()?.join("settings.json"),
         home: with_env(env).home().ok(),
+        omp: omp_folders(env).ok(),
+        declared: data_home
+            .is_absolute()
+            .then(|| data_home.join("cortexkit/thalamus-harness/pi-sessions")),
     })
 }
 
 impl PiSettings {
-    /// The folder that `sessionDir` names now. Pi uses its usual folder when the
-    /// file is missing or isn't valid JSON.
+    /// The folder that `sessionDir` names now, or why it can't be read as Pi's own.
+    /// Pi uses its usual folder when the file is missing or isn't valid JSON.
     pub(crate) fn session_dir(&self) -> Result<Option<PathBuf>, String> {
         let Ok(text) = std::fs::read_to_string(&self.file) else {
             return Ok(None);
         };
         session_dir_in(&text, self.home.as_deref())
+            .and_then(|named| match named {
+                Some(folder) => self.refuse_shared(&folder).map(|()| Some(folder)),
+                None => Ok(None),
+            })
             .map_err(|reason| format!("sessionDir in {} {reason}", self.file.display()))
+    }
+
+    /// Refuse a folder that holds more than Pi's sessions. The home folder also has
+    /// parts that a background program may not list, and is too large to walk on
+    /// every drain.
+    fn refuse_shared(&self, named: &Path) -> Result<(), String> {
+        let real = real_path(named);
+        let home = self.home.as_deref();
+        if let Some(home) = home.filter(|home| real_path(home).starts_with(&real)) {
+            return Err(format!(
+                "must not be the home folder {} or contain it, got {}",
+                home.display(),
+                named.display()
+            ));
+        }
+        let omp = self.omp.iter().flat_map(OmpFolders::all);
+        let others = omp.map(|folder| ("Oh My Pi", folder)).chain(
+            self.declared
+                .clone()
+                .map(|folder| ("Third-Party Harnesses", folder)),
+        );
+        for (reader, folder) in others {
+            let other = real_path(&folder);
+            if real.starts_with(&other) || other.starts_with(&real) {
+                return Err(format!(
+                    "must be apart from {}, whose sessions belong to {reader}, got {}",
+                    folder.display(),
+                    named.display()
+                ));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -264,11 +311,12 @@ pub(crate) fn omp(env: &impl EnvSource) -> Result<PathBuf, PathsError> {
         .join("sessions"))
 }
 
-/// Where Oh My Pi's sessions can be besides `omp`. `OMP_PROFILE`, or `--profile`
-/// for a single start, gives a profile folders of its own. On macOS and Linux both
-/// kinds move to `$XDG_DATA_HOME/omp` once their folder exists there. Which of
-/// them a start used isn't recorded, so all are read.
+/// Where Oh My Pi's sessions can be. `OMP_PROFILE`, or `--profile` for a single
+/// start, gives a profile folders of its own beside the usual one of `omp`. On macOS
+/// and Linux both kinds move to `$XDG_DATA_HOME/omp` once their folder exists there.
+/// Which of them a start used isn't recorded, so all are read.
 pub(crate) struct OmpFolders {
+    pub(crate) usual: PathBuf,
     profiles: PathBuf,
     data: Option<PathBuf>,
 }
@@ -280,13 +328,26 @@ pub(crate) fn omp_folders(env: &impl EnvSource) -> Result<OmpFolders, PathsError
         None
     };
     Ok(OmpFolders {
+        usual: omp(env)?,
         profiles: with_env(env).home()?.join(".omp").join("profiles"),
         data: data.map(|data| data.join("omp")),
     })
 }
 
 impl OmpFolders {
-    /// The session folders these make possible now. They need not exist.
+    /// Every folder that Oh My Pi's source reads now. One that couldn't be listed
+    /// stands for the session folders in it.
+    fn all(&self) -> Vec<PathBuf> {
+        let others = self.sessions();
+        let unlisted = others.unlisted.into_iter().map(|unlisted| unlisted.folder);
+        std::iter::once(self.usual.clone())
+            .chain(others.folders)
+            .chain(unlisted)
+            .collect()
+    }
+
+    /// The session folders besides the usual one that are possible now. They need
+    /// not exist.
     pub(crate) fn sessions(&self) -> OtherFolders {
         let mut others = OtherFolders::default();
         others.add_profiles(&self.profiles, &Path::new("agent").join("sessions"));
@@ -642,6 +703,7 @@ mod tests {
     fn pi_settings_count_only_without_a_session_variable() {
         let home = absolute_root();
         let env = || TestEnv::default().set("HOME", home.as_os_str());
+        let pi_settings = |env: &TestEnv| super::pi_settings(env, &home);
         assert_eq!(
             pi_settings(&env()).unwrap().file,
             join(&home, &[".pi", "agent", "settings.json"])
@@ -655,6 +717,67 @@ mod tests {
         for value in [home.join("sessions"), PathBuf::from("relative")] {
             let env = env().set(PI_SESSION_VARIABLE, value.as_os_str());
             assert!(pi_settings(&env).is_none());
+        }
+    }
+
+    /// A folder that holds more than Pi's sessions is refused, by its real path.
+    #[test]
+    fn pi_session_dir_holds_only_pi_s_sessions() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let home = temp.path().join("home");
+        let env = TestEnv::default()
+            .set("HOME", home.as_os_str())
+            .set("USERPROFILE", home.as_os_str())
+            .set("XDG_DATA_HOME", home.join("xdg").as_os_str());
+        for folder in [
+            ".pi/agent",
+            ".omp/agent/sessions",
+            ".omp/profiles/work/agent/sessions",
+            "xdg/omp/sessions",
+            "data/cortexkit/thalamus-harness/pi-sessions/one",
+        ] {
+            std::fs::create_dir_all(home.join(folder)).unwrap();
+        }
+        let settings = pi_settings(&env, &home.join("data")).unwrap();
+        let named = |folder: &str| {
+            let text = serde_json::json!({ "sessionDir": folder }).to_string();
+            std::fs::write(home.join(".pi/agent/settings.json"), text).unwrap();
+            settings.session_dir()
+        };
+        let above = temp.path().to_str().unwrap();
+        for folder in ["~", "~/", above] {
+            let error = named(folder).unwrap_err();
+            assert!(error.contains("must not be the home folder"), "{error}");
+        }
+        let mut refused = vec![
+            ("~/.omp", "Oh My Pi"),
+            ("~/.omp/agent/sessions", "Oh My Pi"),
+            ("~/.omp/agent/sessions/new", "Oh My Pi"),
+            ("~/.omp/profiles/work/agent/sessions", "Oh My Pi"),
+            ("~/data", "Third-Party Harnesses"),
+            (
+                "~/data/cortexkit/thalamus-harness/pi-sessions/one",
+                "Third-Party Harnesses",
+            ),
+        ];
+        if cfg!(any(target_os = "macos", target_os = "linux")) {
+            refused.push(("~/xdg/omp/sessions", "Oh My Pi"));
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(home.join(".omp/agent"), home.join("link")).unwrap();
+            refused.push(("~/link/sessions", "Oh My Pi"));
+        }
+        for (folder, reader) in refused {
+            let error = named(folder).unwrap_err();
+            assert!(
+                error.contains("must be apart from") && error.contains(reader),
+                "{folder}: {error}"
+            );
+        }
+        for folder in ["moved", ".pi", ".omp-old", ".omp/agent/sessions-of-pi"] {
+            let named = named(&format!("~/{folder}"));
+            assert_eq!(named, Ok(Some(home.join(folder))));
         }
     }
 

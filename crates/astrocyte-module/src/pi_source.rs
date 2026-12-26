@@ -370,17 +370,18 @@ impl PiSource {
         )
     )]
     pub(crate) fn from_environment() -> Self {
-        Self::from_env(&cortexkit_paths::SystemEnv)
+        let data_home = cortexkit_store_types::resolve_data_home();
+        Self::from_env(&cortexkit_paths::SystemEnv, Path::new(&data_home))
     }
 
-    pub(crate) fn from_env(env: &impl cortexkit_paths::EnvSource) -> Self {
+    pub(crate) fn from_env(env: &impl cortexkit_paths::EnvSource, data_home: &Path) -> Self {
         let root = match crate::harness_paths::pi(env) {
             Ok(path) => PiRoot::Path(path),
             Err(error) => PiRoot::Unresolved(error.to_string()),
         };
         Self {
             root,
-            settings: crate::harness_paths::pi_settings(env),
+            settings: crate::harness_paths::pi_settings(env, data_home),
             unfollowed: LastingProblem::default(),
             unlisted: LastingProblem::default(),
             cache: Mutex::new(PiCache::default()),
@@ -2481,7 +2482,7 @@ mod tests {
         let env = crate::harness_paths::TestEnv::default()
             .set("PI_CODING_AGENT_SESSION_DIR", sessions.as_os_str());
         let state = test_state();
-        let outcome = PiSource::from_env(&env)
+        let outcome = PiSource::from_env(&env, &temp.path().join("data"))
             .drain(&state, 100, &NEVER_STOP)
             .unwrap();
         assert!(!outcome.root_absent);
@@ -2512,7 +2513,7 @@ mod tests {
         let env = crate::harness_paths::TestEnv::default()
             .set("HOME", temp.path().as_os_str())
             .set("USERPROFILE", temp.path().as_os_str());
-        let source = PiSource::from_env(&env);
+        let source = PiSource::from_env(&env, &temp.path().join("data"));
         let state = test_state();
         assert_eq!(
             source
@@ -2537,7 +2538,7 @@ mod tests {
         let variable = temp.path().join("variable");
         fs::create_dir(&variable).unwrap();
         let env = env.set("PI_CODING_AGENT_SESSION_DIR", variable.as_os_str());
-        let outcome = PiSource::from_env(&env)
+        let outcome = PiSource::from_env(&env, &temp.path().join("data"))
             .drain(&state, 300, &NEVER_STOP)
             .unwrap();
         assert_eq!((outcome.root_absent, outcome.files_read), (false, 0));
@@ -2559,7 +2560,7 @@ mod tests {
             .set("HOME", temp.path().as_os_str())
             .set("USERPROFILE", temp.path().as_os_str());
         let state = test_state();
-        let source = PiSource::from_env(&env);
+        let source = PiSource::from_env(&env, &temp.path().join("data"));
         let outcome = source.drain(&state, 100, &NEVER_STOP).unwrap();
         assert_eq!(outcome.rows_recorded, 1);
         assert!(outcome.read_errors.is_empty(), "{:?}", outcome.read_errors);
@@ -2569,6 +2570,37 @@ mod tests {
         fs::write(agent.join("settings.json"), "{}").unwrap();
         source.drain(&state, 200, &NEVER_STOP).unwrap();
         assert_eq!(source.unfollowed.logged(), None);
+    }
+
+    /// Oh My Pi's calls belong to its own source, whatever Pi's settings name.
+    #[test]
+    fn a_pi_session_dir_of_oh_my_pi_is_not_read_as_pi_s() {
+        let temp = TempDir::new().unwrap();
+        let agent = temp.path().join(".pi/agent");
+        write_fixture(
+            &agent.join("sessions"),
+            "project",
+            &fixture("pi", "/repo", Some("pi")),
+        );
+        write_fixture(
+            &temp.path().join(".omp/agent/sessions"),
+            "project",
+            &fixture("omp", "/repo", Some("omp")),
+        );
+        let env = crate::harness_paths::TestEnv::default()
+            .set("HOME", temp.path().as_os_str())
+            .set("USERPROFILE", temp.path().as_os_str());
+        let state = test_state();
+        for (at, folder, recorded) in [(100, "~/.omp/agent/sessions", 1), (200, "~", 0)] {
+            let settings = serde_json::json!({ "sessionDir": folder }).to_string();
+            fs::write(agent.join("settings.json"), settings).unwrap();
+            let source = PiSource::from_env(&env, &temp.path().join("data"));
+            let outcome = source.drain(&state, at, &NEVER_STOP).unwrap();
+            assert_eq!(outcome.rows_recorded, recorded, "{folder}");
+            let logged = source.unfollowed.logged().unwrap();
+            assert!(logged.contains("sessionDir"), "{logged}");
+        }
+        assert_eq!(table_count(&state, "usage_event"), 1);
     }
 
     /// The usual folder is read as if the other one weren't named, and the files read
@@ -2585,7 +2617,7 @@ mod tests {
         let env = crate::harness_paths::TestEnv::default()
             .set("HOME", temp.path().as_os_str())
             .set("USERPROFILE", temp.path().as_os_str());
-        let source = PiSource::from_env(&env);
+        let source = PiSource::from_env(&env, &temp.path().join("data"));
         let state = test_state();
         let drain = |at| source.drain(&state, at, &NEVER_STOP).unwrap();
         assert_eq!(drain(100).rows_recorded, 2);

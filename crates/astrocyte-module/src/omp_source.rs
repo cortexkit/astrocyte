@@ -67,10 +67,8 @@ impl OmpSource {
     }
 
     pub(crate) fn from_env(env: &impl cortexkit_paths::EnvSource) -> Self {
-        let paths = crate::harness_paths::omp(env)
-            .and_then(|sessions| Ok((sessions, crate::harness_paths::omp_folders(env)?)));
-        let (root, folders) = match paths {
-            Ok((sessions, folders)) => (OmpRoot::Path(sessions), Some(folders)),
+        let (root, folders) = match crate::harness_paths::omp_folders(env) {
+            Ok(folders) => (OmpRoot::Path(folders.usual.clone()), Some(folders)),
             Err(error) => (OmpRoot::Unresolved(error.to_string()), None),
         };
         Self {
