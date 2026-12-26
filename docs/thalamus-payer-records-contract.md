@@ -266,7 +266,12 @@ measurements and count the call once as `cache_split_mismatch`, exposed as
 `cache_split_mismatches` in THALAMUS payer coverage. They are not errors or
 set-aside records. With no split, the call is recorded exactly as before.
 
-Except for the stopped-step envelope below, any other non-NULL `usage_json` on a
+A `main` row of a request that failed before its provider answered can hold
+`{"usage":{}}`. It counts as a row without counts (since version 0.1.1; earlier
+versions set it aside). Test:
+`a_failed_main_row_without_counts_names_the_payer_of_its_step`.
+
+Except for this form and the stopped-step envelope below, any other non-NULL `usage_json` on a
 transcript-backed `main` row is a contract violation:
 astrocyte sets the row aside as evidence and excludes it from matching, exactly
 as before. This includes missing parts, extra members and malformed values;

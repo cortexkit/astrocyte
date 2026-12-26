@@ -910,8 +910,14 @@ fn main_usage(json: Option<&str>) -> Result<MainUsage, String> {
     } else {
         None
     };
-    // A tier without counters does not change the transcript measurements.
-    let counters = if tier.is_some() && fields.len() == 1 {
+    // A request that failed before its provider answered has an empty `usage`.
+    let no_counts =
+        |usage: &serde_json::Value| usage.as_object().is_some_and(serde_json::Map::is_empty);
+    let counts = fields.len() - usize::from(tier.is_some());
+    // A row without counters does not change the transcript measurements.
+    let counters = if (tier.is_some() && counts == 0)
+        || (counts == 1 && fields.get("usage").is_some_and(no_counts))
+    {
         MainCounters::None
     } else if fields.contains_key("estimated") {
         MainCounters::Stopped(Box::new(decode_stopped_attempt_usage(&value)?))
@@ -1951,6 +1957,60 @@ mod tests {
                 Ok(())
             })
             .unwrap();
+    }
+
+    #[test]
+    fn a_failed_main_row_without_counts_names_the_payer_of_its_step() {
+        let (_home, source, store, state) = fixture();
+        for (step, usage) in [
+            ("failed", json!({"usage":{}})),
+            (
+                "failed-fast",
+                json!({"usage":{}, "service_tier_applied":"fast"}),
+            ),
+            ("wrong", json!({"usage":{"input_tokens":1}})),
+            ("empty", json!({})),
+        ] {
+            let row = json!({
+                "attempt_id":step, "harness":"opencode", "session":"session-a",
+                "request_kind":"main", "step_ref":step, "recorded_at_ms":1_000,
+                "provider":"anthropic", "model":"model-a", "auth_selection":"login-a",
+                "outcome":"failed", "usage_json":usage.to_string(),
+            });
+            insert_recorded_row(&store, &row);
+        }
+        source
+            .drain_for_health(&state, 100_000, &AtomicBool::new(false))
+            .unwrap();
+        let matches = ["failed", "failed-fast", "wrong", "empty"].map(|step| {
+            state
+                .ordered_write(|tx| {
+                    let found = payer_match(tx, "opencode", "session-a", step)?;
+                    let PayerMatch::Found {
+                        auth,
+                        cache_split: CacheSplitMatch::Missing,
+                        stopped_usage: None,
+                        requested_mode,
+                        ..
+                    } = found
+                    else {
+                        return Ok((None, false));
+                    };
+                    Ok((Some((auth, requested_mode)), false))
+                })
+                .unwrap()
+        });
+        let login = |mode: Option<&str>| Some(("login-a".to_owned(), mode.map(str::to_owned)));
+        assert_eq!(matches, [login(None), login(Some("fast")), None, None]);
+        let set_aside: i64 = state
+            .with_conn(|conn| {
+                conn.query_row("SELECT COUNT(*) FROM set_aside_record", [], |row| {
+                    row.get(0)
+                })
+                .map_err(sql)
+            })
+            .unwrap();
+        assert_eq!(set_aside, 2, "wrong counts and an empty object");
     }
 
     #[test]
