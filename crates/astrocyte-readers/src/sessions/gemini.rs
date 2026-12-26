@@ -298,7 +298,7 @@ pub fn is_gemini_chat_recording(path: &Path) -> bool {
     extension_ok && (named_session || in_chats)
 }
 
-/// Result of one [`parse_gemini_json_document`] call.
+/// Result of one [`GeminiDocument::parse`] call.
 #[derive(Debug, Default)]
 pub struct GeminiDocumentParse {
     /// Every call in the document, in document order.
@@ -310,31 +310,63 @@ pub struct GeminiDocumentParse {
     pub counts: GeminiParseCounts,
 }
 
-/// Reads a JSON chat recording once, then hashes and parses those same bytes.
-/// Gemini CLI rewrites the document as the chat grows, so there is no
-/// append-only prefix to resume from; the caller decides from the digest
-/// whether a document changed. Returns `None` when the file cannot be read.
-pub fn read_gemini_json_document(path: &Path) -> Option<GeminiDocumentParse> {
-    let bytes = std::fs::read(path).ok()?;
-    Some(parse_gemini_json_document_bytes(&bytes))
+/// The bytes of a JSON chat recording and their digest, not decoded yet. Gemini CLI
+/// rewrites the document as the chat grows, so there is no append-only prefix to
+/// resume from; the caller decides from the digest whether a document changed.
+pub struct GeminiDocument {
+    bytes: Vec<u8>,
+    pub sha256: [u8; 32],
 }
 
-/// Parses a JSON chat recording in full by delegating to
-/// [`read_gemini_json_document`]. Each parsed token message is emitted again on
-/// every full read; the ledger absorbs those exact redeliveries. Returns
-/// `None` when the file cannot be read.
+impl GeminiDocument {
+    /// Reads the opened file to its end.
+    pub fn read(mut file: impl std::io::Read) -> std::io::Result<Self> {
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        let sha256 = Sha256::digest(&bytes).into();
+        Ok(Self { bytes, sha256 })
+    }
+
+    /// Bytes read and hashed: the whole document.
+    pub fn hashed_bytes(&self) -> u64 {
+        self.bytes.len() as u64
+    }
+
+    /// Decodes every call. Each token message is emitted again on every decode; the
+    /// ledger absorbs those exact redeliveries.
+    pub fn parse(&self) -> GeminiDocumentParse {
+        #[cfg(any(test, feature = "test-support"))]
+        DOCUMENTS_DECODED.with(|decoded| decoded.set(decoded.get() + 1));
+        parse_document(self)
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static DOCUMENTS_DECODED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// JSON recordings this thread has decoded so far.
+#[cfg(any(test, feature = "test-support"))]
+pub fn documents_decoded() -> usize {
+    DOCUMENTS_DECODED.with(std::cell::Cell::get)
+}
+
+/// Reads and decodes a JSON chat recording. Returns `None` when the file cannot be
+/// read.
 pub fn parse_gemini_json_document(path: &Path) -> Option<GeminiDocumentParse> {
-    read_gemini_json_document(path)
+    let file = std::fs::File::open(path).ok()?;
+    Some(GeminiDocument::read(file).ok()?.parse())
 }
 
-fn parse_gemini_json_document_bytes(bytes: &[u8]) -> GeminiDocumentParse {
+fn parse_document(document: &GeminiDocument) -> GeminiDocumentParse {
     let mut parse = GeminiDocumentParse {
-        sha256: Sha256::digest(bytes).into(),
-        hashed_bytes: bytes.len() as u64,
+        sha256: document.sha256,
+        hashed_bytes: document.hashed_bytes(),
         ..GeminiDocumentParse::default()
     };
     parse.counts.documents = 1;
-    let text = String::from_utf8_lossy(bytes);
+    let text = String::from_utf8_lossy(&document.bytes);
     let text = text.trim_start_matches('\u{feff}');
     let Ok(session) = serde_json::from_str::<GeminiSession>(text) else {
         parse.counts.unreadable_documents = 1;

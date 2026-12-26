@@ -22,10 +22,10 @@ use astrocyte_core::ingest::EventRecordRequest;
 use astrocyte_readers::file_identity::{inode_of, same_identity};
 use astrocyte_readers::provider_identity::inferred_provider_from_model;
 #[cfg(test)]
-use astrocyte_readers::sessions::gemini::parse_gemini_json_document;
+use astrocyte_readers::sessions::gemini::{documents_decoded, parse_gemini_json_document};
 use astrocyte_readers::sessions::gemini::{
-    is_gemini_chat_recording, read_gemini_json_document, try_parse_gemini_jsonl_resumable,
-    GeminiCall, GeminiParseCounts, GeminiResumePoint,
+    is_gemini_chat_recording, try_parse_gemini_jsonl_resumable, GeminiCall, GeminiDocument,
+    GeminiParseCounts, GeminiResumePoint,
 };
 use astrocyte_readers::sessions::jsonl_resume::PartLimit;
 
@@ -426,9 +426,9 @@ type DocumentCalls = (Vec<GeminiCall>, GeminiParseCounts);
 
 const FULL_PREFIX_VERIFY_INTERVAL_MS: i64 = 60 * 60 * 1000;
 
-/// Read one JSON document if it may have changed. Returns the mark to keep
-/// and, when the document was parsed, its calls and counts; `None` when the
-/// file could not be read at all (it is read again next drain).
+/// Read one JSON document if it may have changed, and decode it if it did. Returns
+/// the mark to keep and, when the document was decoded, its calls and counts;
+/// `None` when the file could not be read at all (it is read again next drain).
 fn read_document(
     path: &Path,
     previous: Option<&DocumentMark>,
@@ -442,40 +442,35 @@ fn read_document(
         metadata.modified().ok(),
         inode_of(&file, &metadata),
     );
-    if let Some(previous) = previous {
-        let same_stat = previous.len == len
-            && previous.modified == modified
-            && same_identity(inode, previous.inode);
-        let verify_due =
-            recorded_at_ms.saturating_sub(previous.verified_ms) >= FULL_PREFIX_VERIFY_INTERVAL_MS;
-        if same_stat && !verify_due {
-            outcome.documents_unchanged += 1;
-            return Some((previous.clone(), None));
-        }
+    // The previous mark, if nothing but the contents can have changed since.
+    let same_stat = previous.filter(|previous| {
+        previous.len == len && previous.modified == modified && same_identity(inode, previous.inode)
+    });
+    if let Some(verified) = same_stat.filter(|previous| {
+        recorded_at_ms.saturating_sub(previous.verified_ms) < FULL_PREFIX_VERIFY_INTERVAL_MS
+    }) {
+        outcome.documents_unchanged += 1;
+        return Some((verified.clone(), None));
     }
-    let parse = read_gemini_json_document(path)?;
-    outcome.hashed_bytes += parse.hashed_bytes;
-    if let Some(previous) = previous {
-        let same_stat = previous.len == len
-            && previous.modified == modified
-            && same_identity(inode, previous.inode);
-        if same_stat && parse.sha256 == previous.sha256 {
-            outcome.documents_unchanged += 1;
-            return Some((
-                DocumentMark {
-                    verified_ms: recorded_at_ms,
-                    ..previous.clone()
-                },
-                None,
-            ));
-        }
+    let document = GeminiDocument::read(&file).ok()?;
+    outcome.hashed_bytes += document.hashed_bytes();
+    if let Some(unchanged) = same_stat.filter(|previous| previous.sha256 == document.sha256) {
+        outcome.documents_unchanged += 1;
+        return Some((
+            DocumentMark {
+                verified_ms: recorded_at_ms,
+                ..unchanged.clone()
+            },
+            None,
+        ));
     }
     outcome.documents_parsed += 1;
+    let parse = document.parse();
     let mark = DocumentMark {
         len,
         modified,
         inode,
-        sha256: parse.sha256,
+        sha256: document.sha256,
         verified_ms: recorded_at_ms,
     };
     Some((mark, Some((parse.calls, parse.counts))))
@@ -894,7 +889,7 @@ mod tests {
     }
 
     /// The hourly verification re-hashes an unchanged document instead of
-    /// trusting its stat forever, and still does not re-parse it.
+    /// trusting its stat forever, and still does not decode it.
     #[test]
     fn an_unchanged_document_is_re_hashed_on_the_verification_cadence() {
         let temp = TempDir::new().unwrap();
@@ -903,7 +898,9 @@ mod tests {
         let state = test_state();
         let source = GeminiSource::at(temp.path());
         drain(&source, &state, 0);
+        let decoded = documents_decoded();
         let due = drain(&source, &state, FULL_PREFIX_VERIFY_INTERVAL_MS);
+        assert_eq!(documents_decoded(), decoded);
         assert_eq!(due.documents_unchanged, 1);
         assert_eq!(due.hashed_bytes, contents.len() as u64);
         assert_eq!(due.rows_recorded + due.exact_redeliveries, 0);
@@ -930,8 +927,11 @@ mod tests {
         mark.inode = inode_of(&file, &metadata);
         drop(cache);
 
+        let decoded = documents_decoded();
         let outcome = drain(&source, &state, FULL_PREFIX_VERIFY_INTERVAL_MS);
+        assert_eq!(documents_decoded(), decoded + 1);
         assert_eq!(outcome.documents_parsed, 1);
+        assert_eq!(outcome.rows_recorded, 1);
         assert_eq!(outcome.calls_emitted, 1);
         assert_eq!(outcome.hashed_bytes, metadata.len());
     }
