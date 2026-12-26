@@ -988,15 +988,15 @@ fn a_start_reads_the_files_changed_since_the_last_success_first() {
         assert_eq!(progress(&state, kind), (Some(LAST), true));
 
         // The start ends the first pass early. Its batches move the last success,
-        // which must not change the order for the rest of the pass.
+        // which must not change the order for the rest of the pass. The file that
+        // was read to its end before the start isn't read again.
         let source = kind.open(temp.path(), PIECES);
         for (drain, expected) in [
             (1, vec!["a", "c"]),
             (2, vec!["a", "c"]),
             (3, vec!["a", "c", "e"]),
-            (4, vec!["a", "c", "e"]),
-            (5, vec!["a", "c", "e", "b"]),
-            (6, vec!["a", "c", "e", "b", "f"]),
+            (4, vec!["a", "c", "e", "b"]),
+            (5, vec!["a", "c", "e", "b", "f"]),
         ] {
             let now = LAST + 48 * HOUR + drain;
             source.drain_for_health(&state, now, &never).unwrap();

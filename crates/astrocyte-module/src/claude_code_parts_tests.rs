@@ -543,7 +543,8 @@ fn a_branched_chat_repeats_no_call_and_leaves_the_source_healthy() {
                 outcome.exact_redeliveries,
                 outcome.copies_skipped
             ),
-            (1, 3, 3)
+            // The start opens only the new file.
+            (1, 0, 3)
         );
         let events = rows(&state, EVENTS);
         assert_eq!(events[..3], recorded);
