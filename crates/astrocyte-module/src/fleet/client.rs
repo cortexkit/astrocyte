@@ -8,7 +8,7 @@ use subc_client_rs::{CallError, OutcomeUnknownCause};
 use subc_protocol::{ErrorBody, RouteTarget};
 use tokio::{sync::Mutex, time::Instant};
 
-use super::roster::Roster;
+use super::roster::{Remote, Roster};
 use crate::{
     ops::OP_SHARE_READ,
     peer_exchange::{self, PeerAccess},
@@ -227,7 +227,12 @@ pub(crate) async fn fetch_with_budget<T: DeserializeOwned>(
         };
         note_computer(&id, &reply);
         let reply = reply.map_err(|failure| {
-            if failure.reason() == Reason::NotShared && roster.computers[&id].sharing_is_unknown() {
+            // A computer that isn't in the roster any more shares nothing.
+            let unknown = roster
+                .computers
+                .get(&id)
+                .is_some_and(Remote::sharing_is_unknown);
+            if unknown && failure.reason() == Reason::NotShared {
                 Failure::Roster(Reason::Error)
             } else {
                 failure
