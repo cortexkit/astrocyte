@@ -642,6 +642,117 @@ fn budget_limit_events_keep_both_day_and_month_cards_on_the_first() {
     }
 }
 
+/// Both looks at the catalog in one check name Approvals, and a reply without it
+/// means that no approvals are available.
+#[tokio::test]
+async fn budget_card_check_asks_the_daemon_for_approvals_only() {
+    use crate::test_support::{fake_daemon, read_peer_request, HANG_GUARD};
+    use subc_protocol::{Flags, Frame, FrameType, Priority};
+    use subc_transport::{auth::authenticate_server, write_frame};
+    use tokio::io::AsyncWriteExt;
+
+    let (listener, path, connection) = fake_daemon("budget-cards", 51, 52);
+    let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+    let (stop, mut stopped) = tokio::sync::oneshot::channel::<()>();
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let received = asked.clone();
+    let fake = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        authenticate_server(
+            &mut stream,
+            &connection.key,
+            &connection.daemon_id,
+            &connection.daemon_ver,
+            HANG_GUARD,
+        )
+        .await
+        .unwrap();
+        loop {
+            let request = tokio::select! {
+                _ = &mut stopped => break,
+                request = read_peer_request(&mut stream) => request.unwrap(),
+            };
+            let body: Value = serde_json::from_slice(&request.body).unwrap();
+            let reply = if body["op"] == "catalog.list" {
+                let earlier = {
+                    let mut received = received.lock().unwrap();
+                    received.push(body);
+                    received.len() - 1
+                };
+                // Approvals stops after the first check.
+                let modules = if earlier < 2 {
+                    json!([{"module_id": PEER, "state": "running", "roles": [], "control_ops": [],
+                        "capabilities": {"provides": [REQUESTER]}}])
+                } else {
+                    json!([])
+                };
+                json!({"op":"catalog.list", "generation":1, "modules":modules, "subc_ops":[]})
+            } else if body["op"] == "route.open" {
+                json!({"op":"route.open", "route_channel":7, "route_epoch":1})
+            } else if body["method"] == "consent.answers" {
+                json!({"result":{"records":[]}})
+            } else {
+                assert_eq!(body["method"], "consent.request");
+                json!({"result":{"elicitation_id":"el_1"}})
+            };
+            let frame = Frame::build(
+                FrameType::Response,
+                Flags::new(false, Priority::Passive, false),
+                request.header.channel,
+                request.header.epoch,
+                request.header.corr,
+                serde_json::to_vec(&reply).unwrap(),
+            )
+            .unwrap();
+            write_frame(&mut stream, &frame).await.unwrap();
+            stream.flush().await.unwrap();
+        }
+    });
+
+    let state = test_state();
+    prepare(&state, 100, 100);
+    state.publish_card_capabilities(Some(Capabilities::default()));
+    // A media request that no rule covers waits for approval on any day.
+    let reply = verdict(
+        &state,
+        json!({"request_id":"video", "kind":"media", "agent_id":"sage",
+            "est_cost_nanos":ONE_DOLLAR, "media":{"kind":"video", "use":"alfonso",
+                "provider":"Provider A", "model":"Model B", "output":"one video"}}),
+        FIRST_OF_MONTH,
+    );
+    assert_eq!(reply["decision"], "ask");
+    assert!(state.flush_budget_mirror().unwrap());
+    state.publish_card_capabilities(None);
+    let available = || {
+        let published = state.0.budget.published.read().unwrap();
+        published.card_capabilities.is_some()
+    };
+
+    let mut consumer = Some(
+        PeerAccess::Fixture(path.clone())
+            .connect(HANG_GUARD)
+            .await
+            .unwrap(),
+    );
+    assert!(state.card_tick(&mut consumer).await.is_ok());
+    assert!(available());
+    state.with_budget_ledger(|ledger, _, _| {
+        let card = &ledger.cards()[reply["card_id"].as_str().unwrap()];
+        assert_eq!(card.elicitation_id.as_deref(), Some("el_1"));
+    });
+    assert!(state.card_tick(&mut consumer).await.is_ok());
+    assert!(!available());
+    let one_module = json!({"op":"catalog.list", "module_id":PEER});
+    assert_eq!(*asked.lock().unwrap(), vec![one_module; 3]);
+
+    stop.send(()).unwrap();
+    tokio::time::timeout(HANG_GUARD, fake)
+        .await
+        .unwrap()
+        .unwrap();
+    std::fs::remove_file(path).unwrap();
+}
+
 #[test]
 fn budget_card_uses_cingulate_catalog_and_published_card_samples() {
     macro_rules! sample {
@@ -654,10 +765,10 @@ fn budget_card_uses_cingulate_catalog_and_published_card_samples() {
         };
     }
     let advertised = |module: &str, state: &str, provides: &[&str]| {
-        serde_json::from_value(json!({"generation": 1, "modules": [{
+        serde_json::from_value::<Vec<subc_client_rs::CatalogEntry>>(json!([{
             "module_id": module, "state": state, "roles": [], "control_ops": [],
             "capabilities": {"provides": provides}
-        }]}))
+        }]))
         .unwrap()
     };
     assert!(Capabilities::from_catalog(&advertised("other", "running", &[REQUESTER])).is_none());

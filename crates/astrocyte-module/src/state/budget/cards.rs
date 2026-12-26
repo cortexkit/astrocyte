@@ -56,9 +56,8 @@ pub(super) struct Capabilities {
 }
 
 impl Capabilities {
-    fn from_catalog(catalog: &subc_client_rs::CatalogList) -> Option<Self> {
-        let cingulate = catalog
-            .modules
+    fn from_catalog(modules: &[subc_client_rs::CatalogEntry]) -> Option<Self> {
+        let cingulate = modules
             .iter()
             .find(|module| module.module_id == PEER && module.is_running() && module.ready)?;
         let provides = &cingulate.capabilities.as_ref()?.provides;
@@ -515,6 +514,17 @@ fn is_missing_card(code: &str) -> bool {
     matches!(code, "elicitation_not_found" | "elicitation_not_owner")
 }
 
+/// What Approvals offers, or `None` while it isn't running. This is asked every
+/// two seconds, so it asks for that one module: the list of all modules is
+/// hundreds of kilobytes, and the daemon builds it anew for each request.
+async fn read_capabilities(consumer: &SubcConsumer) -> Result<Option<Capabilities>, Unavailable> {
+    let catalog = tokio::time::timeout(PEER_TIMEOUT, consumer.catalog_snapshot(Some(PEER)))
+        .await
+        .map_err(|_| Unavailable::Peer)?
+        .map_err(|_| Unavailable::Peer)?;
+    Ok(Capabilities::from_catalog(&catalog.modules))
+}
+
 async fn open_card_route(consumer: &SubcConsumer) -> Result<RouteHandle, Unavailable> {
     tokio::time::timeout(
         PEER_TIMEOUT,
@@ -617,11 +627,7 @@ impl SharedState {
             );
         }
         let subc = consumer.as_ref().expect("consumer was just connected");
-        let catalog = tokio::time::timeout(PEER_TIMEOUT, subc.catalog_list())
-            .await
-            .map_err(|_| Unavailable::Peer)?
-            .map_err(|_| Unavailable::Peer)?;
-        let capabilities = Capabilities::from_catalog(&catalog);
+        let capabilities = read_capabilities(subc).await?;
         self.publish_card_capabilities(capabilities);
         if capabilities.is_none() {
             return Ok(());
@@ -631,11 +637,7 @@ impl SharedState {
             let handle = open_card_route(subc).await?;
             // A route handle cannot resend after Cingulate is replaced. Recheck
             // the catalog after opening so the capability observation covers the bind.
-            let catalog = tokio::time::timeout(PEER_TIMEOUT, subc.catalog_list())
-                .await
-                .map_err(|_| Unavailable::Peer)?
-                .map_err(|_| Unavailable::Peer)?;
-            let capabilities = Capabilities::from_catalog(&catalog);
+            let capabilities = read_capabilities(subc).await?;
             self.publish_card_capabilities(capabilities);
             let Some(capabilities) = capabilities else {
                 return Ok(());
