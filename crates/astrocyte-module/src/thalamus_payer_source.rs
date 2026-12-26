@@ -6,7 +6,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
     Mutex,
 };
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use astrocyte_core::{
     attempt_usage::{decode_attempt_usage, decode_stopped_attempt_usage, StoppedAttemptUsage},
@@ -53,6 +53,33 @@ fn stamp(path: &Path) -> Result<Stamp, String> {
     Ok(Stamp(one(path)?, one(Path::new(&wal))?))
 }
 
+/// A stopped or failed module may still have rows to deliver. Only a complete
+/// listing without the module ends the wait when its store has disappeared.
+fn payer_module_removed(state: &SharedState) -> bool {
+    let Some(access) = state.catalog_access() else {
+        return false;
+    };
+    let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    else {
+        return false;
+    };
+    const BUDGET: Duration = Duration::from_secs(1);
+    runtime.block_on(async {
+        let reply = tokio::time::timeout(BUDGET, async {
+            let consumer = access.connect(BUDGET).await.ok()?;
+            let catalog = consumer
+                .catalog_snapshot(Some("thalamus-harness"))
+                .await
+                .ok()?;
+            Some(catalog.catalog_complete == Some(true) && catalog.modules.is_empty())
+        })
+        .await;
+        matches!(reply, Ok(Some(true)))
+    })
+}
+
 pub(crate) struct ThalamusPayerSource {
     path: PathBuf,
     last_read: Mutex<Option<Stamp>>,
@@ -95,24 +122,28 @@ impl ThalamusPayerSource {
             );
         }
         if observed.0.is_none() {
-            // A missing store counts as a complete read of nothing, and stores
-            // the same watermark a full read would: this pass's time minus
-            // 60 s. Any row THALAMUS writes later is newer than that, so the
-            // watermark can't let THALAMUS delete a row astrocyte hasn't read.
             if mode.is_full() {
+                let seen = harness_drain::was_read_before(state, SOURCE_KEY)?;
+                // Ask only while a call actually waits. Do not let a missing
+                // disk, a daemon still starting or a failed read release it.
+                let no_more_rows = !seen
+                    || (state.payer_waiting().values().any(|&count| count > 0)
+                        && payer_module_removed(state));
                 state.ordered_write(|tx| {
                     tx.execute(
                         "DELETE FROM source_runtime WHERE source_key=?1",
                         [SOURCE_KEY],
                     )
                     .map_err(sql)?;
-                    store_watermark_in_tx(tx, at)?;
+                    // A missing *previously read* store can return with old
+                    // unread rows even after uninstall. Do not authorize deletion.
+                    if !seen {
+                        store_watermark_in_tx(tx, at)?;
+                    }
                     Ok(((), true))
                 })?;
                 state.set_aside_watch().forget(SOURCE_KEY);
-                // A store that was read before is gone, not empty. The calls that
-                // wait for a payer record wait until it is back.
-                if !harness_drain::was_read_before(state, SOURCE_KEY)? {
+                if no_more_rows {
                     state.note_payer_read(at);
                 }
             }
@@ -2014,8 +2045,94 @@ mod tests {
         assert_eq!(set_aside, 2, "wrong counts and an empty object");
     }
 
+    #[tokio::test]
+    async fn a_missing_payer_store_needs_a_complete_module_listing_to_end_a_wait() {
+        use crate::test_support::{fake_daemon, read_peer_request, HANG_GUARD};
+        use serde_json::json;
+        use subc_protocol::{Flags, Frame, FrameType, Priority};
+        use subc_transport::{auth::authenticate_server, write_frame};
+        use tokio::io::AsyncWriteExt;
+
+        let (_home, source, store, state) = fixture();
+        let stop = AtomicBool::new(false);
+        source.drain_for_health(&state, 100_000, &stop).unwrap();
+        drop(store);
+        std::fs::remove_file(&source.path).unwrap();
+        session_watermark(&state, 1_000_000);
+        state.set_payer_waiting("pi", 1);
+        let (listener, path, connection) = fake_daemon("payer-removal", 51, 52);
+        state.install_test_catalog_path(path.clone());
+        let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+        let fake = tokio::spawn(async move {
+            for (known, listed) in [
+                (None, false),
+                (Some(false), false),
+                (Some(true), true),
+                (Some(true), false),
+            ] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                authenticate_server(
+                    &mut stream,
+                    &connection.key,
+                    &connection.daemon_id,
+                    &connection.daemon_ver,
+                    HANG_GUARD,
+                )
+                .await
+                .unwrap();
+                let request = read_peer_request(&mut stream).await.unwrap();
+                assert_eq!(
+                    serde_json::from_slice::<serde_json::Value>(&request.body).unwrap(),
+                    json!({"op":"catalog.list", "module_id":"thalamus-harness"})
+                );
+                let mut reply =
+                    json!({"op":"catalog.list", "generation":1, "modules":[],"subc_ops":[]});
+                if let Some(known) = known {
+                    reply["catalog_complete"] = json!(known);
+                }
+                if listed {
+                    reply["modules"] = json!([{"module_id":"thalamus-harness", "state":"stopped", "roles":[], "control_ops":[]}]);
+                }
+                let frame = Frame::build(
+                    FrameType::Response,
+                    Flags::new(false, Priority::Passive, false),
+                    request.header.channel,
+                    request.header.epoch,
+                    request.header.corr,
+                    serde_json::to_vec(&reply).unwrap(),
+                )
+                .unwrap();
+                write_frame(&mut stream, &frame).await.unwrap();
+                stream.flush().await.unwrap();
+            }
+        });
+        let checks = tokio::task::spawn_blocking(move || {
+            for now in [200_000, 300_000, 400_000, 500_000] {
+                source.drain_for_health(&state, now, &stop).unwrap();
+                assert_eq!(
+                    state.payer_read_at(),
+                    Some(if now == 500_000 { now } else { 100_000 })
+                );
+                assert_eq!(
+                    served_watermark(&state),
+                    json!(40_000),
+                    "an uninstall does not permit deletion"
+                );
+            }
+        });
+        tokio::time::timeout(HANG_GUARD, checks)
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(HANG_GUARD, fake)
+            .await
+            .unwrap()
+            .unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
+
     #[test]
-    fn only_a_payer_store_that_was_never_there_counts_as_read_when_it_is_missing() {
+    fn only_a_payer_store_that_was_never_there_counts_as_read_when_the_module_is_unknown() {
         let absent = TempDir::new().unwrap();
         let state = test_state();
         ThalamusPayerSource::from_data_home(absent.path().to_path_buf())
@@ -2037,8 +2154,19 @@ mod tests {
         assert_eq!(state.payer_read_at(), Some(100_000), "a new schema");
         drop(store);
         std::fs::remove_file(&source.path).unwrap();
+        state.set_payer_waiting("pi", 1);
+        let before = state
+            .with_conn(|conn| read_marks::current(conn, SOURCE_KEY, 300_000))
+            .unwrap();
+        assert_eq!(before, Some(40_000));
         source.drain_for_health(&state, 300_000, &stop).unwrap();
         assert_eq!(state.payer_read_at(), Some(100_000), "gone");
+        assert_eq!(
+            state
+                .with_conn(|conn| read_marks::current(conn, SOURCE_KEY, 300_000))
+                .unwrap(),
+            before
+        );
     }
 
     #[test]

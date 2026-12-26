@@ -194,7 +194,9 @@ and reading continues.
   counts those calls, and health does not change. While the store can't be read,
   for example after a new `schema_version`, or is gone after it was read before,
   the calls keep waiting and hold back the session watermark, so THALAMUS deletes
-  none of their sessions.
+  none of their sessions. If the file is absent and the service confirms that
+  Third-Party Harnesses is no longer installed, the usual ten-minute wait can
+  end. A stopped or failed module still counts as installed.
   A call from a session store listed by THALAMUS in `roots.json` also waits if payer ingestion is enabled but no completed payer snapshot began after the call started.
 - **A row-less row** is recorded as its own call: producer `thalamus-harness`,
   the session as lineage, `attempt_id` as the producer reference, measurements
@@ -221,9 +223,11 @@ and astrocyte's `watermark.get` (served under `log-read-watermark/v1`) is at or
 past the row's `recorded_at_ms` plus 60 seconds. Astrocyte's watermark does not
 pass a payer row until that row is committed in astrocyte's own store,
 including a `main` row still waiting for its transcript call, which astrocyte
-keeps itself. While the store doesn't exist, astrocyte counts each full pass
-as a complete read of nothing, so the watermark keeps moving: any row written
-later is newer than it. The watermark goes back, or becomes `null`, only after
+keeps itself. Before the store first appears, astrocyte counts each full pass
+as a complete read of nothing. If a previously read store goes missing, its
+mark no longer advances, even after uninstall: old rows may return with it.
+At startup the watermark is `null` until the first complete pass. During
+operation the watermark goes back, or becomes `null`, only after
 the computer's clock was set back: a row written after that can carry an
 earlier `recorded_at_ms` than the last watermark, although astrocyte hasn't
 read it. The harness module therefore deletes by its newest answer, also when
