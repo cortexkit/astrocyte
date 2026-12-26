@@ -17,13 +17,14 @@ use std::sync::Mutex;
 
 use astrocyte_readers::sessions::opencode::OpenCodeReadError;
 use astrocyte_readers::sessions::opencode_v2;
-use rusqlite::{params, OptionalExtension};
+use rusqlite::params;
 use serde::Deserialize;
 
 use super::declared_roots::{self, Contained, RootsFile};
 use super::harness_drain::{self, DrainMode, HarnessSource};
 use super::opencode_source::{CursorHome, OpenCodeSource, ReadOptions, SessionOptions};
 use super::opencode_v2_source::OpenCodeV2Source;
+use super::read_marks;
 use super::SourceDrainError;
 use crate::state::SharedState;
 
@@ -477,7 +478,10 @@ impl OpenCodeThalamusSource {
                         multiplier_covered_through_ms,
                         stores.as_ref(),
                     )?;
-                    store_watermark_in_tx(tx, watermark, at)
+                    match watermark {
+                        Some(watermark) => read_marks::store_in_tx(tx, SOURCE_KEY, watermark, at),
+                        None => Ok(()),
+                    }
                 });
                 Ok(((), Some(mark)))
             })
@@ -740,42 +744,6 @@ fn record_pass_in_tx(
     Ok(())
 }
 
-/// Move the stored watermark forward to `watermark`, never back: a clock
-/// that stepped backwards cannot lower it.
-fn store_watermark_in_tx(
-    tx: &rusqlite::Transaction<'_>,
-    watermark: Option<i64>,
-    at: i64,
-) -> Result<(), String> {
-    let Some(watermark) = watermark else {
-        return Ok(());
-    };
-    tx.execute(
-        "INSERT INTO read_watermark (source_key,watermark_ms,updated_at_ms) VALUES (?1,?2,?3)
-         ON CONFLICT(source_key) DO UPDATE SET
-             watermark_ms=MAX(watermark_ms,excluded.watermark_ms),
-             updated_at_ms=excluded.updated_at_ms",
-        params![SOURCE_KEY, watermark, at],
-    )
-    .map_err(|e| format!("store {SOURCE_KEY} read watermark: {e}"))?;
-    Ok(())
-}
-
-/// The read watermark in Unix milliseconds: every call in a declared folder
-/// whose `done_at_ms` is at or before it has been recorded. `None` until the
-/// first complete pass. `watermark.get` reads it on the store's read-only
-/// connection (see `ops::watermark_get`).
-pub(crate) fn watermark_ms(connection: &rusqlite::Connection) -> Result<Option<i64>, String> {
-    connection
-        .query_row(
-            "SELECT watermark_ms FROM read_watermark WHERE source_key=?1",
-            [SOURCE_KEY],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(|e| format!("read {SOURCE_KEY} read watermark: {e}"))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -785,7 +753,7 @@ mod tests {
     use astrocyte_core::catalog_client::{CatalogCallError, CatalogClient, CatalogConnection};
     use astrocyte_readers::sessions::opencode_v2::QUIET_WINDOW;
     use fusiform_protocol::{CatalogGetRequest, CatalogGetResponse, StatusRequest, StatusResponse};
-    use rusqlite::Connection;
+    use rusqlite::{Connection, OptionalExtension};
     use serde_json::{json, Value};
     use std::fs;
     use std::sync::Arc;
@@ -1076,8 +1044,11 @@ mod tests {
             self.events().into_iter().map(|event| event.0).collect()
         }
 
+        /// The stored watermark, also when it lies ahead of the clock.
         fn watermark(&self) -> Option<i64> {
-            self.state.with_conn(watermark_ms).unwrap()
+            self.state
+                .with_conn(|conn| read_marks::current(conn, SOURCE_KEY, i64::MAX))
+                .unwrap()
         }
 
         fn degraded(&self) -> Option<String> {
@@ -2775,7 +2746,7 @@ mod tests {
     }
 
     #[test]
-    fn the_watermark_never_goes_backwards_across_a_restart() {
+    fn a_complete_pass_after_the_clock_was_set_back_replaces_the_watermark() {
         for layout in LAYOUTS {
             let mut f = Fixture::new();
             f.call(ONE, layout, "one", true, CREATED);
@@ -2783,9 +2754,14 @@ mod tests {
             f.tick(T0);
             assert_eq!(f.watermark(), Some(T0 - WATERMARK_MARGIN_MS));
             f.restart();
-            // The clock stepped back across the restart.
+            // The clock was set back across the restart. A session that ends now
+            // gets a time that the earlier watermark already covers.
             f.tick(T0 - 10 * TICK);
-            assert_eq!(f.watermark(), Some(T0 - WATERMARK_MARGIN_MS), "{layout:?}");
+            assert_eq!(
+                f.watermark(),
+                Some(T0 - 10 * TICK - WATERMARK_MARGIN_MS),
+                "{layout:?}"
+            );
             assert_eq!(f.runtime(), Some((Some(T0 - 10 * TICK), false)));
             f.tick(T0 + TICK);
             assert_eq!(f.watermark(), Some(T0 + TICK - WATERMARK_MARGIN_MS));

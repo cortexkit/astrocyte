@@ -90,7 +90,7 @@ of one.
 | `thalamus_payer_coverage` | Each row identifies one payer coverage exception, so replay cannot count it twice. | insert once per kind and identity |
 | `set_aside_record` | Each row records an unreadable producer record by source and locator, including its reason and observation times. | upsert |
 | `declared_store_cursor` | Each row records the durable read position of one store that another module declared, per source and on-disk layout. In either cursor table, when only the device or volume component of `file_identity` changes, OpenCode keeps its position only if the cursor's message still exists and any saved message IDs for the oldest row to recheck and last row covered by a sweep still match at their saved rowids. | upsert; deleted when the store is no longer declared |
-| `read_watermark` | Each row records a reader source's read watermark, the time before which everything in its declared stores is recorded. | upsert that only moves forward |
+| `read_watermark` | Each row records a reader source's read watermark, the time before which everything in its declared stores is recorded. | upsert by each complete pass; delete when the clock was set back behind it |
 | `capacity_runtime` | The row records whether the capacity axis is disabled, configured but unavailable, or active. Quota events that bring no new reading move its times at most once in 30 seconds. | upsert |
 | `capacity_window` | Each row records a provider account's latest QTA quota window. | upsert |
 | `capacity_observation` | Each row records the latest capacity observation for an identity. | upsert |
@@ -502,15 +502,19 @@ replays nothing. Other sources leave both columns empty. Test:
 `schema_v80_adds_an_empty_sweep_mark_and_keeps_cursors`.
 
 `read_watermark` holds one row per reader source. `watermark_ms` is the
-greater of the stored value and the start of the source's latest complete pass
-over every declared store minus 60 seconds. It is written only in the
-transaction that records that pass, after every store's own transaction has
-committed. Because the writer keeps the greater value, the watermark never
-decreases, so neither a restart nor a clock that stepped back can lower it. `updated_at_ms` is when a complete
-pass last confirmed it. No row means no complete pass yet. Excluding the
+start of the source's latest complete pass over every declared store minus 60
+seconds, and `updated_at_ms` is that start. Both are written only in the
+transaction that records the pass, after every store's own transaction has
+committed. Each complete pass replaces them, so a restart keeps the watermark
+and a pass after the clock was set back lowers it. While `updated_at_ms` lies
+ahead of the clock the source counts as having no watermark, because new logs
+can carry times that the row already covers. A full refresher tick deletes such
+a row, so it can't come back when the clock has caught up. No row means no
+complete pass yet, or none since the clock was set back. Excluding the
 source in `harness_ingest`, or the roots file disappearing, leaves the row
 unchanged. Tests: `the_watermark_is_set_only_after_the_pass_commits`,
-`the_watermark_never_goes_backwards_across_a_restart`,
+`a_complete_pass_after_the_clock_was_set_back_replaces_the_watermark`,
+`a_full_tick_deletes_marks_ahead_of_the_clock`,
 `the_watermark_is_none_before_the_first_complete_pass`.
 
 ## Event identity

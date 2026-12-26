@@ -873,8 +873,9 @@ Rules that affect what is recorded:
 - After every complete pass over the declared folders and shared stores, the
   source stores one read watermark (`read_watermark`, see the
   [data model](data-model.md)) in the transaction that records the pass. The
-  stored value is the greater of the value already stored and the pass's
-  start minus 60 seconds.
+  stored value is the pass's start minus 60 seconds. A watermark whose pass lies
+  ahead of the clock, because the clock was set back, isn't served, and the next
+  full tick deletes it.
   A pass is complete, and moves the watermark, only when the roots file was
   usable, every `done` folder has been read by a full pass to its high water,
   every newly `done` shared session has had its final full pass, and every
@@ -1269,7 +1270,8 @@ no call and increments coverage's `unmatched_main_rows`.
 A payer row arriving after its call was recorded is counted and never rewrites
 that event. Coverage exposes those exceptions and current per-reader wait counts.
 The served THALAMUS watermark is the lower of the session source's and payer
-source's committed pass watermarks, and is null until both have a complete pass.
+source's committed pass watermarks, and is null until both have a complete pass,
+also after the computer's clock was set back.
 An absent payer store counts as an empty full pass: its watermark advances
 without a runtime row or health change. Excluding `thalamus-payer` instead serves
 the session watermark alone.

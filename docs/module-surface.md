@@ -1641,7 +1641,10 @@ The names and wire types are the `watermark` module of
 - Reply `{"watermark_ms": <u64>}`, the minimum of the stored `opencode-thalamus`
   and `thalamus-payer` pass watermarks, read in one snapshot on the
   read-only connection; `{"watermark_ms": null}` (present, not omitted)
-  until both sources have committed a complete read pass. Each payer pass uses
+  until both sources have committed a complete read pass. The value goes back, or
+  becomes null, only after the computer's clock was set back: a source whose last
+  complete pass lies ahead of the clock has no watermark until its next one, and
+  a full refresher tick deletes the stored row. Each payer pass uses
   its start minus 60 seconds and advances only after all mirror pages commit;
   a full pass that finds no payer store publishes the same safe empty-pass
   watermark without creating a runtime row or changing health. Fast absent-store
@@ -1660,6 +1663,11 @@ Tests: `watermark_get_answers_thalamus_harness_as_the_crate_vectors_pin`,
 `manifest_provides_the_log_read_watermark_capability`.
 The minimum and rollback rules are covered by
 `watermark_requires_both_committed_passes_and_serves_the_lower_value`.
+A clock that was set back is covered by
+`watermark_is_null_while_a_mark_lies_ahead_of_the_clock`,
+`a_full_tick_deletes_marks_ahead_of_the_clock`,
+`a_session_that_ended_after_the_clock_was_set_back_is_not_released_unread` and
+`payer_watermark_follows_a_complete_pass_after_the_clock_was_set_back`.
 Absent, excluded and newly appearing payer stores are covered by
 `payer_watermark_absent_store_full_pass_serves_session_progress_without_a_lane`,
 `payer_watermark_excluded_source_serves_only_session_progress` and

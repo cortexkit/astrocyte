@@ -234,8 +234,13 @@ a request with any member is refused `invalid_params`:
   whose `done_at_ms` is at or before this watermark has been recorded.
 - The `thalamus-payer` watermark is the start of its most recent complete
   payer pass, minus 60 seconds. It advances only after all pages commit.
-  The two source watermarks are stored separately and never move backwards,
-  including across restarts.
+  The two source watermarks are stored separately and survive restarts.
+- A watermark goes back, or becomes `null`, only after the computer's clock was
+  set back. While the pass that stored it lies ahead of the clock, the source
+  has no watermark, because a session that ends now gets a `done_at_ms` that the
+  watermark could already cover. It has one again after its next complete pass,
+  and that one can be lower than the last one served. For every erase, use the
+  watermark read just before it, never a higher one kept from an earlier read.
 - T is the lower of these two watermarks when payer ingest is enabled, or
   `null` if either is missing. If payer ingest is off, T is the
   `opencode-thalamus` watermark alone.
@@ -250,8 +255,8 @@ a request with any member is refused `invalid_params`:
 - A complete pass runs on every 30-second refresher tick. A `done` folder or shared session
   can therefore normally be erased about two to three minutes after its
   `done_at_ms`.
-- `{watermark_ms: null}` means at least one required watermark is missing:
-  erase nothing.
+- `{watermark_ms: null}` means at least one required watermark is missing,
+  also when an earlier read returned a value: erase nothing.
 - Astrocyte answers only the `thalamus-harness` principal the daemon attested
   when the route was bound. Any other caller, and every caller while
   `opencode-thalamus` is excluded in `harness_ingest` (or `enabled` is

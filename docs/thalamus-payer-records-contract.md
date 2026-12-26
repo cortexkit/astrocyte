@@ -219,8 +219,13 @@ pass a payer row until that row is committed in astrocyte's own store,
 including a `main` row still waiting for its transcript call, which astrocyte
 keeps itself. While the store doesn't exist, astrocyte counts each full pass
 as a complete read of nothing, so the watermark keeps moving: any row written
-later is newer than it. A `payer_session` row is deleted with the session's last
-`payer_record` row. The harness module never deletes an unread row on a timer.
+later is newer than it. The watermark goes back, or becomes `null`, only after
+the computer's clock was set back: a row written after that can carry an
+earlier `recorded_at_ms` than the last watermark, although astrocyte hasn't
+read it. The harness module therefore deletes by the watermark it has just
+read, never by a higher one kept from before, and deletes nothing while it is
+`null`. A `payer_session` row is deleted with the session's last `payer_record`
+row. The harness module never deletes an unread row on a timer.
 
 ## Amendment 2026-11-15: cache-write lifetimes on main rows
 

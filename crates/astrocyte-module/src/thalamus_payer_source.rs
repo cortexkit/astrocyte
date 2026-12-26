@@ -18,7 +18,7 @@ use rusqlite::{params, OptionalExtension, Transaction};
 
 use super::{
     harness_drain::{self, DrainMode, HarnessSource},
-    SetAsideRecord, SourceDrainError,
+    read_marks, SetAsideRecord, SourceDrainError,
 };
 use crate::state::SharedState;
 
@@ -287,8 +287,7 @@ fn sql(error: rusqlite::Error) -> String {
 }
 
 fn store_watermark_in_tx(tx: &Transaction<'_>, at: i64) -> Result<(), String> {
-    tx.execute("INSERT INTO read_watermark(source_key,watermark_ms,updated_at_ms) VALUES (?1,?2,?3) ON CONFLICT(source_key) DO UPDATE SET watermark_ms=MAX(watermark_ms,excluded.watermark_ms),updated_at_ms=excluded.updated_at_ms",params![SOURCE_KEY,at.saturating_sub(60_000),at]).map_err(sql)?;
-    Ok(())
+    read_marks::store_in_tx(tx, SOURCE_KEY, at.saturating_sub(60_000), at)
 }
 
 fn read_page(
@@ -1134,6 +1133,28 @@ mod tests {
                 Ok(())
             })
             .unwrap();
+    }
+
+    /// With and without a payer store, a complete pass after the clock was set
+    /// back lowers the mark, since rows written from now on carry earlier times.
+    #[test]
+    fn payer_watermark_follows_a_complete_pass_after_the_clock_was_set_back() {
+        let stored = |state: &SharedState| {
+            state
+                .with_conn(|conn| read_marks::current(conn, SOURCE_KEY, i64::MAX))
+                .unwrap()
+        };
+        let absent_home = TempDir::new().unwrap();
+        let absent = ThalamusPayerSource::from_data_home(absent_home.path().to_path_buf());
+        let (_home, present, _store, state) = fixture();
+        for (source, state) in [(absent, test_state()), (present, state)] {
+            for (at, expected) in [(500_000, 440_000), (200_000, 140_000)] {
+                source
+                    .drain_for_health(&state, at, &AtomicBool::new(false))
+                    .unwrap();
+                assert_eq!(stored(&state), Some(expected));
+            }
+        }
     }
 
     #[test]

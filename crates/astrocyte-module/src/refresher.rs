@@ -83,6 +83,8 @@ mod multiplier_stage;
 mod pricing;
 #[path = "refresher/queue.rs"]
 mod queue;
+#[path = "refresher/read_marks.rs"]
+pub(crate) mod read_marks;
 #[path = "refresher/source_drain.rs"]
 mod source_drain;
 #[path = "refresher/summaries.rs"]
@@ -1090,6 +1092,11 @@ fn run_tick(
     #[cfg(all(test, target_os = "linux"))]
     let _measurement = fast_lane_measure::cycle(false);
     catalog_wake_tick(state, pending_catalog, multiplier, stop, true);
+    // Before the sources are read, so that a complete pass in this tick stores
+    // its mark afterwards.
+    if let Err(error) = read_marks::drop_ahead_of_clock(state, current_time_ms()) {
+        tracing::warn!(%error, "could not delete read watermarks ahead of the clock");
+    }
     let failed = run_iteration_all(
         state,
         producers,

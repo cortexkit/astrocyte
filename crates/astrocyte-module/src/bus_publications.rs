@@ -70,6 +70,13 @@ impl Control {
     pub(crate) fn clear_multiplier_for_test(&self) {
         self.desired.lock().unwrap().multiplier = None;
     }
+    /// The read watermark value that the bucket holds once this is published.
+    #[cfg(test)]
+    pub(crate) fn staged_watermark_for_test(&self) -> Option<Value> {
+        let desired = self.desired.lock().unwrap();
+        let bytes = desired.watermark.as_ref()?.as_ref()?;
+        Some(serde_json::from_slice(bytes).unwrap())
+    }
     fn update(&self, change: impl FnOnce(&mut Desired) -> bool) {
         let mut desired = self.desired.lock().unwrap_or_else(|p| p.into_inner());
         if change(&mut desired) {
@@ -521,8 +528,9 @@ pub(crate) fn publish_watermark_on_connection(
         module_id: "thalamus-harness".into(),
     };
     let desired = state.desired_config();
-    let result = crate::ops::watermark_source(&desired, Some(&principal))
-        .and_then(|source| crate::ops::watermark_on_connection(connection, &desired, source));
+    let result = crate::ops::watermark_source(&desired, Some(&principal)).and_then(|source| {
+        crate::ops::watermark_on_connection(connection, &desired, source, state.dispatch_now_ms())
+    });
     match result {
         Ok(value) => {
             log_streak(

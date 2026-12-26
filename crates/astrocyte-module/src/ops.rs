@@ -20,7 +20,6 @@ use cortexkit_role_budget::{
 use cortexkit_role_llm_runner::watermark::{
     WatermarkReply, WatermarkRequest, NOT_A_READ_SOURCE, WATERMARK_GET,
 };
-use rusqlite::OptionalExtension;
 use serde_json::{json, Value};
 use subc_protocol::Principal;
 
@@ -1510,8 +1509,6 @@ pub(crate) struct ReadSource {
     module_id: &'static str,
     /// The source's key in `harness_ingest.exclude` and `read_watermark`.
     source_key: &'static str,
-    /// The stored watermark, read inside a read transaction.
-    watermark_ms: fn(&rusqlite::Connection) -> Result<Option<i64>, String>,
 }
 
 /// Who `watermark.get` answers, and with which source. A caller only ever
@@ -1521,13 +1518,13 @@ pub(crate) struct ReadSource {
 const READ_SOURCES: [ReadSource; 1] = [ReadSource {
     module_id: "thalamus-harness",
     source_key: opencode_thalamus_source::SOURCE_KEY,
-    watermark_ms: opencode_thalamus_source::watermark_ms,
 }];
 
 /// `watermark.get` for the route's bind principal: the lower of the two
 /// watermarks its session reader and payer reader store, each written only
 /// when a read of its whole store has committed. It is `null` until both
-/// have one. Excluding the payer reader serves the session watermark alone. A
+/// have one, and again after the clock was set back, until both have finished
+/// a read since then. Excluding the payer reader serves the session watermark alone. A
 /// caller with no row in `READ_SOURCES` (a local app, any other module, no
 /// principal) and a source excluded in `harness_ingest` are both refused
 /// `not_a_read_source`. A member in the request is refused `invalid_params`,
@@ -1546,7 +1543,7 @@ pub fn watermark_get(
     let desired = state.desired_config();
     let source = watermark_source(&desired, principal)?;
     read_value(state, |connection| {
-        watermark_on_connection(connection, &desired, source)
+        watermark_on_connection(connection, &desired, source, state.dispatch_now_ms())
     })
 }
 
@@ -1584,22 +1581,22 @@ pub(crate) fn watermark_on_connection(
     connection: &rusqlite::Connection,
     desired: &crate::config::AstrocyteConfig,
     source: &ReadSource,
+    now_ms: i64,
 ) -> OpResult {
-    let sessions = (source.watermark_ms)(connection).map_err(|error| ("internal".into(), error))?;
+    use crate::refresher::{read_marks, thalamus_payer_source};
+
+    let mark = |source_key| {
+        read_marks::current(connection, source_key, now_ms)
+            .map_err(|error| -> (String, String) { ("internal".into(), error) })
+    };
+    let sessions = mark(source.source_key)?;
     let stored = if !desired
         .harness_ingest
-        .ingests(crate::refresher::thalamus_payer_source::SOURCE_KEY)
+        .ingests(thalamus_payer_source::SOURCE_KEY)
     {
         sessions
     } else {
-        let payer = connection
-            .query_row(
-                "SELECT watermark_ms FROM read_watermark WHERE source_key='thalamus-payer'",
-                [],
-                |row| row.get::<_, i64>(0),
-            )
-            .optional()
-            .map_err(|error| ("internal".into(), error.to_string()))?;
+        let payer = mark(thalamus_payer_source::SOURCE_KEY)?;
         sessions
             .zip(payer)
             .map(|(sessions, payer)| sessions.min(payer))
@@ -1818,6 +1815,45 @@ mod tests {
             Ok(((),true))
         }).unwrap();
         assert_eq!(watermark(), json!(200000));
+    }
+
+    /// The clock was set back after both sources had finished a pass. Times
+    /// before the stored marks can now belong to logs that nobody has read, so
+    /// neither mark may release anything until its source finishes a new pass.
+    #[test]
+    fn watermark_is_null_while_a_mark_lies_ahead_of_the_clock() {
+        const NOW: i64 = 200_000;
+        let state = test_state();
+        state.set_dispatch_now_for_test(NOW);
+        let principal = Principal::Reserved {
+            module_id: "thalamus-harness".into(),
+        };
+        let store = |key: &str, read_at: i64| {
+            state
+                .ordered_write(|tx| {
+                    crate::refresher::read_marks::store_in_tx(tx, key, read_at - 60_000, read_at)?;
+                    Ok(((), true))
+                })
+                .unwrap();
+            let served = watermark_get(&state, Some(&principal), json!({})).unwrap();
+            assert_eq!(
+                state
+                    .bus_publications()
+                    .staged_watermark_for_test()
+                    .as_ref(),
+                Some(&served)
+            );
+            served["watermark_ms"].clone()
+        };
+        store("opencode-thalamus", 500_000);
+        assert_eq!(store("thalamus-payer", 500_000), Value::Null);
+        assert_eq!(
+            store("opencode-thalamus", NOW),
+            Value::Null,
+            "the payer rows have not been read since the clock was set back"
+        );
+        assert_eq!(store("thalamus-payer", NOW - 1), json!(NOW - 60_001));
+        assert_eq!(store("opencode-thalamus", NOW + 1), Value::Null);
     }
 
     #[test]

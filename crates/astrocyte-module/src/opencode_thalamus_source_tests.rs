@@ -152,6 +152,8 @@ fn watermark_get_waits_for_worker_store_while_other_stores_keep_recording() {
         f.entry(ONE, false),
     ]);
 
+    // The passes below happen at fixed times that can lie ahead of the real clock.
+    f.state.set_dispatch_now_for_test(T0 + 2 * TICK);
     fs::rename(&db, &saved).unwrap();
     fs::write(&db, [7_u8; 4096]).unwrap();
     f.tick(T0);
@@ -180,6 +182,45 @@ fn watermark_get_waits_for_worker_store_while_other_stores_keep_recording() {
         ]
     );
     assert_eq!(watermark(), released);
+}
+
+/// The clock is set back by five minutes after a complete pass, and then a
+/// session makes its last call and ends. Its time lies before the watermark of
+/// that pass, but the call is unread, so the watermark must not release it.
+#[test]
+fn a_session_that_ended_after_the_clock_was_set_back_is_not_released_unread() {
+    for layout in LAYOUTS {
+        let f = Fixture::new();
+        let now = T0 - 10 * TICK;
+        f.state.set_dispatch_now_for_test(now);
+        let served = || {
+            let caller = subc_protocol::Principal::Reserved {
+                module_id: "thalamus-harness".into(),
+            };
+            crate::ops::watermark_get(&f.state, Some(&caller), json!({})).unwrap()["watermark_ms"]
+                .clone()
+        };
+        f.call(ONE, layout, "one", true, CREATED);
+        f.declare(vec![f.entry(ONE, true)]);
+        f.tick(T0);
+        assert!(f.watermark().unwrap() > now + WATERMARK_MARGIN_MS);
+
+        f.call(TWO, layout, "two", true, now);
+        let mut ended = f.entry(TWO, true);
+        ended["done_at_ms"] = json!(now);
+        f.declare(vec![f.entry(ONE, true), ended]);
+        let database = f.database(TWO);
+        let readable = fs::read(&database).unwrap();
+        fs::write(&database, [7_u8; 4096]).unwrap();
+        f.tick(now);
+        assert_eq!(f.refs(), ["one"], "{layout:?}");
+        assert_eq!(served(), Value::Null, "{layout:?}");
+
+        fs::write(&database, readable).unwrap();
+        f.tick(now);
+        assert_eq!(f.refs(), ["one", "two"], "{layout:?}");
+        assert_eq!(served(), json!(now - WATERMARK_MARGIN_MS), "{layout:?}");
+    }
 }
 
 #[test]
