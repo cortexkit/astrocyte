@@ -9,6 +9,7 @@
 
 //! SQLite driver for OpenCode's current `message` schema.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -149,6 +150,21 @@ pub struct OpenCodeOpenRow {
     pub updated_at_ms: i64,
 }
 
+/// What a full page read does besides reading calls.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OpenCodePageOptions {
+    /// Only the file's device changed, so check that the saved cursor's message
+    /// still exists before the page uses that cursor.
+    pub check_remount: bool,
+    /// Fill in the page's `sessions_created`.
+    pub sessions_created: bool,
+}
+
+/// When sessions were created, by session id. `None` is the answer for a
+/// session that is not in the store or has no stored time. A session without an
+/// entry was not looked up.
+pub type OpenCodeSessionsCreated = BTreeMap<String, Option<i64>>;
+
 /// The result of one tail read.
 #[derive(Debug, Clone, PartialEq)]
 pub struct OpenCodeTailPage {
@@ -161,6 +177,9 @@ pub struct OpenCodeTailPage {
     pub scanned_through_rowid: i64,
     /// Rows with final tokens, from new rows and from re-read open rows.
     pub messages: Vec<OpenCodeMessage>,
+    /// For the sessions of the completed calls in `messages`, in the same
+    /// snapshot. Empty unless the reader was asked for them.
+    pub sessions_created: OpenCodeSessionsCreated,
     /// Assistant rows, new or re-read, whose tokens are still not final.
     pub open_rows: Vec<OpenCodeOpenRow>,
     /// The id at the smallest rowid, in this read's snapshot.
@@ -179,6 +198,9 @@ pub struct OpenCodePage {
     pub emitted: OpenCodeTotals,
     pub emitted_after_cursor: OpenCodeTotals,
     pub messages: Vec<OpenCodeMessage>,
+    /// For the sessions of the completed calls in `messages`, in the same
+    /// snapshot. Empty unless the reader was asked for them.
+    pub sessions_created: OpenCodeSessionsCreated,
     /// The id at the smallest rowid, in the same snapshot as the page. A
     /// later tail read that finds a different one is reading another store.
     pub front_row_id: Option<String>,
@@ -197,9 +219,20 @@ impl OpenCodePage {
             emitted: OpenCodeTotals::default(),
             emitted_after_cursor: OpenCodeTotals::default(),
             messages: Vec::new(),
+            sessions_created: OpenCodeSessionsCreated::new(),
             front_row_id: None,
             cost: OpenCodeScanCost::default(),
         }
+    }
+
+    /// Call this in the snapshot that the page was read from.
+    pub(super) fn add_sessions_created(
+        &mut self,
+        connection: &Connection,
+        stop: &AtomicBool,
+    ) -> Result<(), OpenCodeReadError> {
+        self.sessions_created = sessions_created(connection, &self.messages, &mut self.cost, stop)?;
+        Ok(())
     }
 }
 
@@ -313,7 +346,7 @@ where
 pub(super) fn read_page(
     db_path: &Path,
     since: Option<&OpenCodeCursor>,
-    check_remount: bool,
+    options: OpenCodePageOptions,
     limit: usize,
     stop: &AtomicBool,
 ) -> Result<OpenCodePage, OpenCodeReadError> {
@@ -321,7 +354,11 @@ pub(super) fn read_page(
         return Err("OpenCode page limit must be positive".to_string().into());
     }
     with_read_snapshot(db_path, stop, |connection| {
-        read_snapshot(connection, since, check_remount, limit, stop).map(|(page, _)| page)
+        let (mut page, _) = read_snapshot(connection, since, options.check_remount, limit, stop)?;
+        if options.sessions_created {
+            page.add_sessions_created(connection, stop)?;
+        }
+        Ok(page)
     })
 }
 
@@ -333,7 +370,7 @@ pub(super) fn read_tail(
     if request.limit == 0 {
         return Err("OpenCode tail limit must be positive".to_string().into());
     }
-    OpenCodeTailReader::open(db_path)?.read(db_path, request, stop)
+    OpenCodeTailReader::open(db_path)?.read(db_path, request, false, stop)
 }
 
 /// A read-only tail connection. Each read ends its snapshot before returning,
@@ -354,17 +391,24 @@ impl OpenCodeTailReader {
         })
     }
 
+    /// `sessions_created` fills in the page's member of that name.
     pub fn read(
         &self,
         db_path: &Path,
         request: &OpenCodeTailRequest<'_>,
+        sessions_created: bool,
         stop: &AtomicBool,
     ) -> Result<OpenCodeTailPage, OpenCodeReadError> {
         if request.limit == 0 {
             return Err("OpenCode tail limit must be positive".to_string().into());
         }
         in_read_snapshot(&self.connection, db_path, stop, |connection| {
-            read_tail_snapshot(connection, request, stop)
+            let mut page = read_tail_snapshot(connection, request, stop)?;
+            if sessions_created {
+                page.sessions_created =
+                    self::sessions_created(connection, &page.messages, &mut page.cost, stop)?;
+            }
+            Ok(page)
         })
     }
 }
@@ -844,6 +888,7 @@ fn read_tail_snapshot(
         start_rowid,
         scanned_through_rowid: through,
         messages: Vec::new(),
+        sessions_created: OpenCodeSessionsCreated::new(),
         open_rows: Vec::new(),
         front_row_id: read_front_row_id(connection, &mut cost, stop)?,
         cost: OpenCodeScanCost::default(),
@@ -1037,52 +1082,99 @@ fn map_stored(
     })
 }
 
-/// When an OpenCode store's sessions were created, read by primary key.
+/// Of `session` (OpenCode 1) and `session_v2` (OpenCode 2), the tables this
+/// store has with a created time. A migrated store has both.
+fn session_time_tables(connection: &Connection) -> rusqlite::Result<Vec<&'static str>> {
+    let mut tables = Vec::new();
+    for table in ["session", "session_v2"] {
+        if connection.column_exists(None, table, "time_created")? {
+            tables.push(table);
+        }
+    }
+    Ok(tables)
+}
+
+/// The session's created time, or `None` when the store no longer has the
+/// session or never stored a time for it. If both tables have the session,
+/// the earlier time counts.
+fn session_created_ms(
+    connection: &Connection,
+    tables: &[&str],
+    cost: &mut OpenCodeScanCost,
+    session: &str,
+) -> rusqlite::Result<Option<i64>> {
+    let mut earliest: Option<i64> = None;
+    for table in tables {
+        let created: Option<i64> = counted_query_row(
+            connection,
+            cost,
+            &format!(
+                "SELECT time_created FROM {table}
+                 WHERE id=?1 AND typeof(time_created)='integer'"
+            ),
+            [session],
+            |row| row.get(0),
+        )
+        .optional()?;
+        earliest = earliest.into_iter().chain(created).min();
+    }
+    Ok(earliest)
+}
+
+/// When the sessions of the completed calls in `messages` were created, one
+/// lookup by primary key for each session and table.
+pub(super) fn sessions_created<'a>(
+    connection: &Connection,
+    messages: impl IntoIterator<Item = &'a OpenCodeMessage>,
+    cost: &mut OpenCodeScanCost,
+    stop: &AtomicBool,
+) -> Result<OpenCodeSessionsCreated, OpenCodeReadError> {
+    let sessions: BTreeSet<&str> = messages
+        .into_iter()
+        .filter(|message| message.completed_at_ms.is_some())
+        .map(|message| message.session_id.as_str())
+        .collect();
+    let mut created = OpenCodeSessionsCreated::new();
+    if sessions.is_empty() {
+        return Ok(created);
+    }
+    let tables = session_time_tables(connection)
+        .map_err(|error| sqlite_error(stop, "find OpenCode session tables", error))?;
+    for session in sessions {
+        if stop.load(Ordering::Relaxed) {
+            return Err(OpenCodeReadError::Stopped);
+        }
+        let time = session_created_ms(connection, &tables, cost, session).map_err(|error| {
+            sqlite_error(stop, "read an OpenCode session's created time", error)
+        })?;
+        created.insert(session.to_owned(), time);
+    }
+    Ok(created)
+}
+
+/// A connection for the created times of sessions that were not on a page. It
+/// sees the store as it is now, not as it was when the page was read.
 #[derive(Debug)]
 pub struct OpenCodeSessionTimes {
     connection: Connection,
-    /// Of `session` (OpenCode 1) and `session_v2` (OpenCode 2), the tables this
-    /// store has with a created time. A migrated store has both.
-    tables: Vec<String>,
+    tables: Vec<&'static str>,
 }
 
 impl OpenCodeSessionTimes {
     pub fn open(db_path: &Path) -> Result<Self, String> {
         let connection =
             super::sqlite_read::open_read_connection(readonly_uri(db_path)?, db_path, "OpenCode")?;
-        let read = || {
-            connection
-                .prepare(
-                    "SELECT m.name FROM sqlite_schema m, pragma_table_info(m.name) c
-                     WHERE m.type='table' AND m.name IN ('session','session_v2')
-                       AND c.name='time_created'",
-                )?
-                .query_map([], |row| row.get(0))?
-                .collect::<rusqlite::Result<Vec<String>>>()
-        };
-        let tables = read().map_err(|error| format!("find OpenCode session tables: {error}"))?;
+        let tables = session_time_tables(&connection)
+            .map_err(|error| format!("find OpenCode session tables: {error}"))?;
         Ok(Self { connection, tables })
     }
 
-    /// The session's created time, or `None` when the store no longer has the
-    /// session or never stored a time for it. If both tables have the session,
-    /// the earlier time counts.
+    /// `None` when the store no longer has the session or never stored a time
+    /// for it.
     pub fn created_ms(&self, session: &str) -> Result<Option<i64>, String> {
-        let mut earliest: Option<i64> = None;
-        for table in &self.tables {
-            let created: Option<i64> = self
-                .connection
-                .prepare_cached(&format!(
-                    "SELECT time_created FROM {table}
-                     WHERE id=?1 AND typeof(time_created)='integer'"
-                ))
-                .and_then(|mut statement| {
-                    statement.query_row([session], |row| row.get(0)).optional()
-                })
-                .map_err(|error| format!("read an OpenCode session's created time: {error}"))?;
-            earliest = earliest.into_iter().chain(created).min();
-        }
-        Ok(earliest)
+        let mut cost = OpenCodeScanCost::default();
+        session_created_ms(&self.connection, &self.tables, &mut cost, session)
+            .map_err(|error| format!("read an OpenCode session's created time: {error}"))
     }
 }
 
@@ -1174,7 +1266,14 @@ mod tests {
             let time = i64::try_from(ordinal + 1).unwrap();
             conn.execute("INSERT INTO message VALUES (?1,'s',?2,?2,?3)", params![id, time, data]).unwrap();
         }
-        let page = read_page(&path, None, false, 10, &AtomicBool::new(false)).unwrap();
+        let page = read_page(
+            &path,
+            None,
+            OpenCodePageOptions::default(),
+            10,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
         assert_eq!(
             page.messages
                 .iter()
@@ -1191,6 +1290,75 @@ mod tests {
         );
         assert_eq!(page.high_water_ordinal, 5);
         assert_eq!(page.consumed_ordinal, 5);
+    }
+
+    /// A session that was read and is not there has an entry without a time. A
+    /// session that was not read has no entry.
+    #[test]
+    fn a_page_brings_the_created_times_of_its_completed_calls_sessions() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("opencode.db");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE message(id TEXT PRIMARY KEY,session_id TEXT NOT NULL,time_created INTEGER NOT NULL,time_updated INTEGER NOT NULL,data TEXT NOT NULL);
+             CREATE TABLE session(id TEXT PRIMARY KEY,time_created INTEGER);
+             CREATE TABLE session_v2(id TEXT PRIMARY KEY,time_created INTEGER);
+             INSERT INTO session VALUES ('both',700),('no-time',NULL),('unfinished',1),('no-calls',1);
+             INSERT INTO session_v2 VALUES ('both',600),('second-only',800);",
+        )
+        .unwrap();
+        for (session, time) in [
+            ("both", r#"{"created":1,"completed":2}"#),
+            ("second-only", r#"{"created":1,"completed":2}"#),
+            ("no-time", r#"{"created":1,"completed":2}"#),
+            ("deleted", r#"{"created":1,"completed":2}"#),
+            ("unfinished", r#"{"created":1}"#),
+        ] {
+            let data = format!(
+                r#"{{"role":"assistant","providerID":"p","modelID":"m","tokens":{{"input":1}},"finish":"stop","time":{time}}}"#
+            );
+            conn.execute(
+                "INSERT INTO message VALUES ('call-'||?1,?1,1,2,?2)",
+                params![session, data],
+            )
+            .unwrap();
+        }
+        let expected: OpenCodeSessionsCreated = [
+            ("both", Some(600)),
+            ("second-only", Some(800)),
+            ("no-time", None),
+            ("deleted", None),
+        ]
+        .into_iter()
+        .map(|(session, created)| (session.to_owned(), created))
+        .collect();
+        let stop = AtomicBool::new(false);
+        let request = OpenCodeTailRequest {
+            after_rowid: None,
+            seed_rows: 10,
+            seed_at_most: None,
+            open_rowids: &[],
+            limit: 10,
+        };
+        for asked in [true, false] {
+            let options = OpenCodePageOptions {
+                sessions_created: asked,
+                ..OpenCodePageOptions::default()
+            };
+            let page = read_page(&path, None, options, 10, &stop).unwrap();
+            let tail = OpenCodeTailReader::open(&path)
+                .unwrap()
+                .read(&path, &request, asked, &stop)
+                .unwrap();
+            assert_eq!((page.messages.len(), tail.messages.len()), (5, 5));
+            let expected = if asked {
+                expected.clone()
+            } else {
+                OpenCodeSessionsCreated::new()
+            };
+            assert_eq!(page.sessions_created, expected);
+            assert_eq!(tail.sessions_created, expected);
+        }
     }
 
     /// More rows than a page share the cursor's update time. The cursor must
@@ -1215,13 +1383,20 @@ mod tests {
         )
         .unwrap();
         let stop = AtomicBool::new(false);
-        let first = read_page(&path, None, false, 4, &stop).unwrap();
+        let first = read_page(&path, None, OpenCodePageOptions::default(), 4, &stop).unwrap();
         assert_eq!(first.consumed_ordinal, 10);
         let cursor = OpenCodeCursor {
             lineage: first.lineage.clone(),
             ordinal: first.consumed_ordinal,
         };
-        let second = read_page(&path, Some(&cursor), false, 4, &stop).unwrap();
+        let second = read_page(
+            &path,
+            Some(&cursor),
+            OpenCodePageOptions::default(),
+            4,
+            &stop,
+        )
+        .unwrap();
         assert_eq!(second.consumed_ordinal, 20, "the cursor must pass the tie");
         assert!(second.messages.iter().any(|row| row.id == "later"));
         assert_eq!(

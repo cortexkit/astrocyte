@@ -1,6 +1,6 @@
 //! OpenCode's on-disk SQLite producer and ledger ingest mapping.
 
-use super::forked_copies::{log_skipped, OpenCodeCopies};
+use super::forked_copies::{log_skipped, OpenCodeCopies, PageStore};
 use super::full_pass_schedule::{read_clock, FullPassSchedule};
 use super::harness_drain::DrainMode;
 use super::thalamus_payer_join::{self, Resolution, WaitQueue, WaitingCall};
@@ -16,13 +16,11 @@ use astrocyte_core::fact::ChargeBasis;
 use astrocyte_core::ingest::{EventRecordRequest, RecordDisposition, StepDetail};
 use astrocyte_readers::file_identity::{file_identity, same_identity};
 #[cfg(test)]
+use astrocyte_readers::sessions::opencode::{read_opencode_page, read_opencode_page_with_options};
 use astrocyte_readers::sessions::opencode::{
-    read_opencode_page, read_opencode_page_with_identity_check,
-};
-use astrocyte_readers::sessions::opencode::{
-    read_opencode_page_with_list, OpenCodeCursor, OpenCodeMessage, OpenCodePage, OpenCodeReadError,
-    OpenCodeRowList, OpenCodeScanCost, OpenCodeTailPage, OpenCodeTailReader, OpenCodeTailRequest,
-    OpenCodeTotals,
+    read_opencode_page_with_list, OpenCodeCursor, OpenCodeMessage, OpenCodePage,
+    OpenCodePageOptions, OpenCodeReadError, OpenCodeRowList, OpenCodeScanCost, OpenCodeTailPage,
+    OpenCodeTailReader, OpenCodeTailRequest, OpenCodeTotals,
 };
 use astrocyte_readers::sessions::opencode_v2::SweepMark;
 use rusqlite::params;
@@ -84,6 +82,12 @@ impl CursorHome {
                 ..
             }
         )
+    }
+
+    /// Whether the reader looks for calls that a fork copied. The owner of a
+    /// declared store states where copied history ends instead.
+    pub(crate) fn finds_copies(&self) -> bool {
+        matches!(self, Self::Runtime(_))
     }
 
     /// The key set-aside evidence is filed under.
@@ -1056,11 +1060,12 @@ impl OpenCodeSource {
         if cache.reader.is_none() {
             cache.reader = Some(OpenCodeTailReader::open(root).map_err(read_error)?);
         }
-        let read = cache
-            .reader
-            .as_ref()
-            .expect("opened tail reader")
-            .read(root, &request, stop);
+        let read = cache.reader.as_ref().expect("opened tail reader").read(
+            root,
+            &request,
+            self.home.finds_copies(),
+            stop,
+        );
         if !self.home.retains_connection() {
             cache.reader = None;
         }
@@ -1124,7 +1129,10 @@ impl OpenCodeSource {
         let committed = commit_page_in_lane(
             state,
             &self.home,
-            Some(root),
+            Some(PageStore {
+                database: root,
+                sessions_created: &page.sessions_created,
+            }),
             &requests,
             &set_aside,
             None,
@@ -1218,7 +1226,10 @@ impl OpenCodeSource {
         let committed = commit_page_in_lane(
             state,
             &self.home,
-            Some(root),
+            Some(PageStore {
+                database: root,
+                sessions_created: &page.sessions_created,
+            }),
             &requests,
             &set_aside,
             Some(&PageCursor {
@@ -1283,25 +1294,15 @@ impl OpenCodeSource {
         row_list: &mut Option<OpenCodeRowList>,
         stop: &AtomicBool,
     ) -> Result<OpenCodePage, OpenCodeReadError> {
+        let options = OpenCodePageOptions {
+            check_remount,
+            sessions_created: self.home.finds_copies(),
+        };
         #[cfg(test)]
         if self.scans_every_page {
-            return read_opencode_page_with_identity_check(
-                root,
-                cursor,
-                check_remount,
-                page_limit,
-                stop,
-            );
+            return read_opencode_page_with_options(root, cursor, options, page_limit, stop);
         }
-        read_opencode_page_with_list(
-            root,
-            cursor,
-            check_remount,
-            page_limit,
-            now_ms,
-            row_list,
-            stop,
-        )
+        read_opencode_page_with_list(root, cursor, options, page_limit, now_ms, row_list, stop)
     }
 
     fn skip_v2_only_store(
@@ -1525,7 +1526,7 @@ fn commit_page_with_evidence(
 fn commit_page_in_lane(
     state: &SharedState,
     home: &CursorHome,
-    database: Option<&Path>,
+    store: Option<PageStore<'_>>,
     calls: &[WaitingCall],
     set_aside: &[crate::refresher::SetAsideRecord],
     cursor: Option<&PageCursor<'_>>,
@@ -1559,7 +1560,7 @@ fn commit_page_in_lane(
         )?;
         let mut dispositions =
             vec![RecordDisposition::ExactRedelivery; resolution.already_recorded];
-        let mut copies = OpenCodeCopies::new(home, database, calls);
+        let mut copies = OpenCodeCopies::new(home, store, calls);
         for request in &resolution.ready {
             if stop_requested() {
                 stopped = true;
@@ -2202,6 +2203,62 @@ mod tests {
             );
             assert_eq!(recorded(&state), [2, 26, 2, 2], "{order}");
         }
+    }
+
+    /// The page brings the fork's created time, so the copies are recognised
+    /// although OpenCode deletes the fork before they are recorded, and the
+    /// store is not opened while the ledger is locked.
+    #[test]
+    fn opencode_copies_are_skipped_when_the_fork_is_deleted_after_the_read() {
+        use super::super::forked_copies::test_seam;
+        use astrocyte_readers::read_io;
+        for one_page in [true, false] {
+            let (_temp, path, db) = fork_database();
+            let state = test_state();
+            let source = OpenCodeSource::at(&path);
+            insert_original(&db);
+            if !one_page {
+                source.drain(&state, 10_000, &NEVER_STOP).unwrap();
+            }
+            insert_fork(&db);
+            test_seam::take_lookups();
+            test_seam::after_next_page_read(move || {
+                db.execute_batch(
+                    "DELETE FROM message WHERE session_id='forked';
+                     DELETE FROM session WHERE id='forked';",
+                )
+                .unwrap();
+                read_io::reset_counts();
+            });
+            let outcome = source.drain(&state, 10_001, &NEVER_STOP).unwrap();
+            assert_eq!(recorded(&state), [2, 26, 2, 2], "one page: {one_page}");
+            assert_eq!(outcome.copies_skipped, 2);
+            assert_eq!(test_seam::take_lookups(), 0);
+            assert_eq!(read_io::counts().connection_opens, 0);
+            if one_page {
+                assert_eq!(runtime_cursor(&state), ("msg-a1".into(), 5_002, 5_002));
+            }
+        }
+    }
+
+    /// The copies were recorded from an earlier page, so only a lookup can say
+    /// that their session is younger than the calls. One is enough for both.
+    #[test]
+    fn a_session_outside_the_opencode_page_is_looked_up_once() {
+        use super::super::forked_copies::test_seam;
+        let (_temp, path, db) = fork_database();
+        let state = test_state();
+        let source = OpenCodeSource::at(&path);
+        insert_fork(&db);
+        source.drain(&state, 10_000, &NEVER_STOP).unwrap();
+        // The first tail reads the newest rows again. The next one starts after
+        // them, so its page holds the original calls alone.
+        source.drain(&state, 10_001, &NEVER_STOP).unwrap();
+        insert_original(&db);
+        test_seam::take_lookups();
+        let outcome = source.drain(&state, 10_002, &NEVER_STOP).unwrap();
+        assert_eq!(outcome.copies_skipped, 2);
+        assert_eq!(test_seam::take_lookups(), 1);
     }
 
     #[test]

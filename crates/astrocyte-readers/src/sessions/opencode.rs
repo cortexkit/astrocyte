@@ -16,8 +16,9 @@ use crate::TokenBreakdown;
 
 pub use super::opencode_row_list::{read_opencode_page_with_list, OpenCodeRowList};
 pub use super::opencode_schema::{
-    OpenCodeCursor, OpenCodeOpenRow, OpenCodePage, OpenCodeReadError, OpenCodeScanCost,
-    OpenCodeSessionTimes, OpenCodeTailPage, OpenCodeTailReader, OpenCodeTailRequest,
+    OpenCodeCursor, OpenCodeOpenRow, OpenCodePage, OpenCodePageOptions, OpenCodeReadError,
+    OpenCodeScanCost, OpenCodeSessionTimes, OpenCodeSessionsCreated, OpenCodeTailPage,
+    OpenCodeTailReader, OpenCodeTailRequest,
 };
 
 /// A usage-bearing message read from OpenCode's `message` or `session_message`
@@ -92,19 +93,18 @@ pub fn read_opencode_page(
     limit: usize,
     stop: &AtomicBool,
 ) -> Result<OpenCodePage, OpenCodeReadError> {
-    read_opencode_page_with_identity_check(db_path, since, false, limit, stop)
+    read_opencode_page_with_options(db_path, since, OpenCodePageOptions::default(), limit, stop)
 }
 
-/// If only the device changed, verify that the saved cursor's message still
-/// exists in the same read transaction that uses the cursor.
-pub fn read_opencode_page_with_identity_check(
+/// `options` add work in the same read transaction as the page.
+pub fn read_opencode_page_with_options(
     db_path: &Path,
     since: Option<&OpenCodeCursor>,
-    check_remount: bool,
+    options: OpenCodePageOptions,
     limit: usize,
     stop: &AtomicBool,
 ) -> Result<OpenCodePage, OpenCodeReadError> {
-    super::opencode_schema::read_page(db_path, since, check_remount, limit, stop)
+    super::opencode_schema::read_page(db_path, since, options, limit, stop)
 }
 
 /// Read the newest rows and re-read known open rows by rowid, at a cost that

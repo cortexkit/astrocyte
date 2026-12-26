@@ -21,7 +21,7 @@ use astrocyte_readers::sessions::opencode_v2::{
     TailPending, TailReader, TimeLimit,
 };
 
-use super::forked_copies::{log_skipped, OpenCodeCopies};
+use super::forked_copies::{log_skipped, OpenCodeCopies, PageStore};
 use super::full_pass_schedule::{read_clock, FullPassSchedule};
 use super::harness_drain::{self, DrainMode, HarnessSource};
 use super::opencode_source::{
@@ -534,6 +534,7 @@ impl OpenCodeV2Source {
             // store's chats sent and who paid it, compactions included, and
             // `thalamus-payer` counts them from there.
             skip_compactions: self.home.joins_payer(),
+            read_created: self.home.finds_copies(),
         };
         let identity = if mode.is_full() {
             signature.identity_key()
@@ -1155,7 +1156,11 @@ fn commit(
             super::thalamus_payer_join::snapshot_wait_enabled(state),
         )?;
         outcome.skipped_recorded += resolution.already_recorded;
-        let mut copies = OpenCodeCopies::new(home, database, &calls);
+        let store = database.zip(page).map(|(database, page)| PageStore {
+            database,
+            sessions_created: &page.sessions_created,
+        });
+        let mut copies = OpenCodeCopies::new(home, store, &calls);
         for request in &resolution.ready {
             if stop.load(Ordering::Relaxed) {
                 stopped = true;
@@ -1506,6 +1511,49 @@ pub(crate) mod tests {
                 0
             );
             assert_eq!(snapshot(&state), before);
+        }
+    }
+
+    /// The page brings the fork's created time, so the copies are recognised
+    /// although OpenCode deletes the fork before they are recorded, and the
+    /// store is not opened while the ledger is locked.
+    #[test]
+    fn opencode_2_copies_are_skipped_when_the_fork_is_deleted_after_the_read() {
+        use super::super::forked_copies::test_seam;
+        for one_page in [true, false] {
+            let (_temp, path, conn) = fork_database([Some(500), Some(5_000)]);
+            let state = test_state();
+            let source = OpenCodeV2Source::at(&path);
+            let insert_both = |session: &str| {
+                for created in [1_000, 2_000] {
+                    insert_in_session(&conn, &format!("{session}_{created}"), session, created);
+                }
+            };
+            insert_both("original");
+            if !one_page {
+                source.drain(&state, 10_000, &STOP).unwrap();
+            }
+            insert_both("forked");
+            test_seam::take_lookups();
+            test_seam::after_next_page_read(move || {
+                conn.execute_batch(
+                    "DELETE FROM session_message WHERE session_id='forked';
+                     DELETE FROM session_v2 WHERE id='forked';",
+                )
+                .unwrap();
+                read_io::reset_counts();
+            });
+            let outcome = source.drain(&state, 10_001, &STOP).unwrap();
+            let rows =
+                ["usage_event", "step_detail", "step_message"].map(|table| count(&state, table));
+            assert_eq!(rows, [2, 2, 2], "one page: {one_page}");
+            assert_eq!(quantity(&state, "output"), 26);
+            assert_eq!(outcome.skipped_copies, 2);
+            assert_eq!(test_seam::take_lookups(), 0);
+            assert_eq!(read_io::counts().connection_opens, 0);
+            if one_page {
+                assert_eq!(runtime(&state), ("original_1000".into(), 2_001, 2_001));
+            }
         }
     }
 

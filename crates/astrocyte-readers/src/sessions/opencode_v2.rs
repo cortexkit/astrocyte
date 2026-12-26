@@ -12,11 +12,13 @@ use std::time::Duration;
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
 use serde::Deserialize;
 
-use super::opencode::{OpenCodeCursor, OpenCodeMessage, OpenCodeReadError, OpenCodeScanCost};
+use super::opencode::{
+    OpenCodeCursor, OpenCodeMessage, OpenCodeReadError, OpenCodeScanCost, OpenCodeSessionsCreated,
+};
 use super::opencode_schema::{
     counted_query_row, in_read_snapshot, readonly_uri, remount_matches,
-    session_message_id_at as message_id_at, sqlite_error, with_read_snapshot, OpenCodeSetAside,
-    OpenCodeTailRequest, V2_LINEAGE_LOOKUP,
+    session_message_id_at as message_id_at, sessions_created, sqlite_error, with_read_snapshot,
+    OpenCodeSetAside, OpenCodeTailRequest, V2_LINEAGE_LOOKUP,
 };
 use crate::TokenBreakdown;
 
@@ -88,11 +90,16 @@ pub struct SessionPolicy {
     /// Another source records the compactions of this session. Their rows then
     /// hold no call: they're neither recorded nor waited for.
     pub skip_compactions: bool,
+    /// Fill in [`Page::sessions_created`] for this session.
+    pub read_created: bool,
 }
 
 #[derive(Debug, Default)]
 pub struct Page {
     pub messages: Vec<OpenCodeMessage>,
+    /// For the sessions of the completed calls in `messages`, in the same
+    /// snapshot. Holds only sessions whose policy asks for it.
+    pub sessions_created: OpenCodeSessionsCreated,
     pub set_aside: Vec<OpenCodeSetAside>,
     pub open_rows: Vec<SweepMark<String>>,
     /// Calls without tokens that have been quiet for more than
@@ -155,6 +162,23 @@ pub struct Page {
     pub lost_rows: bool,
     pub sweep_coverage: SweepCoverage,
     pub continuation: Option<FullProgress>,
+}
+
+impl Page {
+    /// Call this in the snapshot that the page was read from.
+    fn add_sessions_created(
+        &mut self,
+        connection: &Connection,
+        stop: &AtomicBool,
+        sessions: &dyn Fn(&str) -> SessionPolicy,
+    ) -> Result<(), OpenCodeReadError> {
+        let asked = self
+            .messages
+            .iter()
+            .filter(|message| sessions(&message.session_id).read_created);
+        self.sessions_created = sessions_created(connection, asked, &mut self.cost, stop)?;
+        Ok(())
+    }
 }
 
 #[derive(Debug, Default)]
@@ -667,6 +691,7 @@ pub fn read_page_with_lineage(
         page.consumed = progress.resume_at();
         page.high_water = progress.observed_high_water;
         sweep.read(&mut page, progress, continued.is_some(), limit)?;
+        page.add_sessions_created(connection, stop, sessions)?;
         Ok(Some(page))
     })
 }
@@ -1725,6 +1750,7 @@ fn read_tail_snapshot(
         }
         page.cost.add_statement(&lookup);
     }
+    page.add_sessions_created(connection, stop, sessions)?;
     Ok(Some(page))
 }
 

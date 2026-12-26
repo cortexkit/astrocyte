@@ -20,7 +20,8 @@ use rusqlite::{params, Connection, OptionalExtension};
 
 use super::opencode_schema::{
     add_page_row, counted_query_row, eligible_row, read_front_row_id, read_snapshot, sqlite_error,
-    with_read_snapshot, OpenCodeCursor, OpenCodePage, OpenCodeReadError, OpenCodeScanCost, PageRow,
+    with_read_snapshot, OpenCodeCursor, OpenCodePage, OpenCodePageOptions, OpenCodeReadError,
+    OpenCodeScanCost, PageRow,
 };
 
 /// The list leaves out rows updated within this time before the read.
@@ -70,11 +71,11 @@ impl std::fmt::Debug for OpenCodeRowList {
 /// Afterwards `list` holds what the next page may use, or `None`.
 ///
 /// `now_ms` is the time of this read. The other arguments are those of
-/// `read_opencode_page_with_identity_check`.
+/// `read_opencode_page_with_options`.
 pub fn read_opencode_page_with_list(
     db_path: &Path,
     since: Option<&OpenCodeCursor>,
-    check_remount: bool,
+    options: OpenCodePageOptions,
     limit: usize,
     now_ms: i64,
     list: &mut Option<OpenCodeRowList>,
@@ -86,20 +87,27 @@ pub fn read_opencode_page_with_list(
     let previous = list.take();
     with_read_snapshot(db_path, stop, |connection| {
         let mut cost = OpenCodeScanCost::default();
-        if let Some(mut current) = previous.filter(|_| !check_remount) {
+        if let Some(mut current) = previous.filter(|_| !options.check_remount) {
             if let Some(mut page) = current.read_page(connection, since, limit, &mut cost, stop)? {
                 page.cost = cost;
+                if options.sessions_created {
+                    page.add_sessions_created(connection, stop)?;
+                }
                 *list = Some(current);
                 return Ok(page);
             }
         }
-        let (mut page, lower) = read_snapshot(connection, since, check_remount, limit, stop)?;
+        let (mut page, lower) =
+            read_snapshot(connection, since, options.check_remount, limit, stop)?;
         if page.consumed_ordinal < page.high_water_ordinal {
             let through = now_ms.saturating_sub(SETTLED_AFTER_MS);
             *list = OpenCodeRowList::collect(connection, &page, lower, through, &mut cost, stop)?
                 .filter(|list| list.rows_after(page.consumed_ordinal) > limit);
         }
         page.cost.add_assign_saturating(&cost);
+        if options.sessions_created {
+            page.add_sessions_created(connection, stop)?;
+        }
         Ok(page)
     })
 }
@@ -398,12 +406,16 @@ fn newest_rowid(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sessions::opencode::read_opencode_page;
+    use crate::sessions::opencode::read_opencode_page_with_options;
     use tempfile::TempDir;
 
     static NEVER_STOP: AtomicBool = AtomicBool::new(false);
     /// Later than every row the tests list by at least the settling time.
     const NOW: i64 = 1_800_000_000_000;
+    const OPTIONS: OpenCodePageOptions = OpenCodePageOptions {
+        check_remount: false,
+        sessions_created: true,
+    };
 
     struct Store {
         path: std::path::PathBuf,
@@ -448,7 +460,7 @@ mod tests {
             limit: usize,
             list: &mut Option<OpenCodeRowList>,
         ) -> OpenCodePage {
-            read_opencode_page_with_list(&self.path, since, false, limit, NOW, list, &NEVER_STOP)
+            read_opencode_page_with_list(&self.path, since, OPTIONS, limit, NOW, list, &NEVER_STOP)
                 .unwrap()
         }
 
@@ -519,8 +531,15 @@ mod tests {
                 let since = cursor(&page);
                 from_list += usize::from(list.is_some());
                 page = store.page(Some(&since), 50, &mut list);
-                let mut scanned =
-                    read_opencode_page(&store.path, Some(&since), 50, &NEVER_STOP).unwrap();
+                let mut scanned = read_opencode_page_with_options(
+                    &store.path,
+                    Some(&since),
+                    OPTIONS,
+                    50,
+                    &NEVER_STOP,
+                )
+                .unwrap();
+                assert!(page.sessions_created.contains_key("session"));
                 scanned.cost = page.cost;
                 assert_eq!(page, scanned, "tie {tie}");
             }

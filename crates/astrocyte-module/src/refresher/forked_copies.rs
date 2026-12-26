@@ -16,7 +16,7 @@ use std::path::Path;
 use astrocyte_core::fact::event_id;
 use astrocyte_core::ingest::EventRecordRequest;
 use astrocyte_core::opencode_provider;
-use astrocyte_readers::sessions::opencode::OpenCodeSessionTimes;
+use astrocyte_readers::sessions::opencode::{OpenCodeSessionTimes, OpenCodeSessionsCreated};
 use rusqlite::{params, OptionalExtension, Transaction};
 
 use super::opencode_source::CursorHome;
@@ -200,30 +200,68 @@ pub(crate) fn log_skipped(source: &str, copies: usize) {
 pub(crate) struct OpenCodeCopies<'a> {
     /// `None` for a store another module declared. Its owner states where the
     /// copied history ends, and that cutoff is applied while reading.
-    database: Option<&'a Path>,
+    store: Option<PageStore<'a>>,
     /// References of the calls that have a completed time. OpenCode 2 forks
     /// only completed calls, and an unfinished call's counts can still change.
     completed: HashSet<&'a str>,
-    sessions: Option<OpenCodeSessionTimes>,
+    /// Sessions looked up for this page because it did not bring their times.
+    looked_up: OpenCodeSessionsCreated,
+    source: Option<OpenCodeSessionTimes>,
     pub(crate) skipped: usize,
+}
+
+/// The store a page was read from, and what the page says about its sessions.
+#[derive(Clone, Copy)]
+pub(crate) struct PageStore<'a> {
+    pub(crate) database: &'a Path,
+    pub(crate) sessions_created: &'a OpenCodeSessionsCreated,
 }
 
 impl<'a> OpenCodeCopies<'a> {
     pub(crate) fn new(
         home: &CursorHome,
-        database: Option<&'a Path>,
+        store: Option<PageStore<'a>>,
         calls: &'a [WaitingCall],
     ) -> Self {
+        #[cfg(test)]
+        test_seam::page_was_read();
         Self {
-            database: database.filter(|_| matches!(home, CursorHome::Runtime(_))),
+            store: store.filter(|_| home.finds_copies()),
             completed: calls
                 .iter()
                 .filter(|call| call.completed_at_ms.is_some())
                 .map(|call| call.request.producer_ref.as_str())
                 .collect(),
-            sessions: None,
+            looked_up: OpenCodeSessionsCreated::new(),
+            source: None,
             skipped: 0,
         }
+    }
+
+    /// When the session was created, or `None` if that is not known. The page
+    /// brings this for the sessions of its own completed calls. OpenCode can
+    /// have deleted a session since the page was read, and looking it up opens
+    /// OpenCode's database while the ledger is locked, so only a session that
+    /// the page does not cover is looked up, once.
+    fn created_ms(&mut self, store: PageStore<'_>, session: &str) -> Result<Option<i64>, String> {
+        let known = store
+            .sessions_created
+            .get(session)
+            .or_else(|| self.looked_up.get(session));
+        if let Some(created) = known {
+            return Ok(*created);
+        }
+        #[cfg(test)]
+        test_seam::looked_up();
+        let source = match &self.source {
+            Some(source) => source,
+            None => self
+                .source
+                .insert(OpenCodeSessionTimes::open(store.database)?),
+        };
+        let created = source.created_ms(session)?;
+        self.looked_up.insert(session.to_owned(), created);
+        Ok(created)
     }
 
     /// Whether to skip `request` as a copy of a recorded call. Counts the skip.
@@ -232,7 +270,7 @@ impl<'a> OpenCodeCopies<'a> {
         tx: &Transaction<'_>,
         request: &EventRecordRequest,
     ) -> Result<bool, String> {
-        let Some(database) = self.database else {
+        let Some(store) = self.store else {
             return Ok(false);
         };
         if !self.completed.contains(request.producer_ref.as_str()) {
@@ -253,21 +291,50 @@ impl<'a> OpenCodeCopies<'a> {
         if originals.is_empty() || already_recorded(tx, request)? {
             return Ok(false);
         }
-        let times = match &self.sessions {
-            Some(times) => times,
-            None => self.sessions.insert(OpenCodeSessionTimes::open(database)?),
-        };
         for session in request
             .session
             .iter()
             .chain(originals.iter().map(|original| &original.session))
         {
-            if times.created_ms(session)? > request.occurred_at_ms {
+            if self.created_ms(store, session)? > request.occurred_at_ms {
                 self.skipped += 1;
                 return Ok(true);
             }
         }
         Ok(false)
+    }
+}
+
+/// Lets a test change the store between the read of a page and the copy check,
+/// and count the sessions that the check then looks up in the store.
+#[cfg(test)]
+pub(crate) mod test_seam {
+    use std::cell::{Cell, RefCell};
+
+    thread_local! {
+        static AFTER_READ: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+        static LOOKUPS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// Run `change` once, after this thread has read its next OpenCode page.
+    pub(crate) fn after_next_page_read(change: impl FnOnce() + 'static) {
+        AFTER_READ.with(|slot| *slot.borrow_mut() = Some(Box::new(change)));
+    }
+
+    pub(super) fn page_was_read() {
+        let change = AFTER_READ.with(|slot| slot.borrow_mut().take());
+        if let Some(change) = change {
+            change();
+        }
+    }
+
+    pub(super) fn looked_up() {
+        LOOKUPS.with(|lookups| lookups.set(lookups.get() + 1));
+    }
+
+    /// The lookups on this thread since the last call.
+    pub(crate) fn take_lookups() -> usize {
+        LOOKUPS.with(Cell::take)
     }
 }
 

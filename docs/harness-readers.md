@@ -689,9 +689,15 @@ Rules that affect what is recorded:
   this check existed stay in the ledger and re-read as exact redeliveries. The
   check covers the user's own stores only. A declared store has its owner's
   cutoff for copied history instead. The lookup is one seek in the
-  `usage_event_multiplier_scope_time` index, and session times are read from the
-  OpenCode store only after a stored call matches. Tests:
+  `usage_event_multiplier_scope_time` index. A page brings the created times of
+  its completed calls' sessions, read in the same snapshot as the calls, so a fork
+  that OpenCode deletes before the page is recorded is still recognised. Only when
+  a stored call matches and its session is not on the page is that session's time
+  looked up in the OpenCode store, at most once per page. Tests:
   `a_forked_opencode_session_counts_each_call_once`,
+  `opencode_copies_are_skipped_when_the_fork_is_deleted_after_the_read`,
+  `opencode_2_copies_are_skipped_when_the_fork_is_deleted_after_the_read`,
+  `a_session_outside_the_opencode_page_is_looked_up_once`,
   `a_forked_opencode_2_session_counts_each_call_once`,
   `an_opencode_2_fork_of_a_migrated_call_is_skipped`,
   `identical_opencode_calls_in_the_same_millisecond_are_both_counted`,
