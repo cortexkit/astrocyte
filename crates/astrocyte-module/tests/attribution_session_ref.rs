@@ -1,7 +1,7 @@
 use cortexkit_role_llm_runner::{session_ref, SessionIdentity};
 
 #[test]
-fn attribution_session_ref_matches_real_claude_roots_pair() {
+fn attribution_session_ref_matches_claude_roots_pair() {
     let case: serde_json::Value = serde_json::from_str(include_str!(
         "../../astrocyte-core/test-vectors/attribution-joins-v1/claude-roots.json"
     ))

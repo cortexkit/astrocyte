@@ -619,7 +619,7 @@ mod tests {
     }
 
     #[test]
-    fn attribution_claude_roots_append_owner_uuid_and_real_reference_pairs() {
+    fn attribution_claude_roots_append_owner_uuid_and_reference_pairs() {
         let f = Fixture::new();
         let case: Value = serde_json::from_str(include_str!(
             "../../astrocyte-core/test-vectors/attribution-joins-v1/claude-roots.json"
