@@ -970,6 +970,27 @@ mod ledger {
     }
 
     #[test]
+    fn plan_credit_damaged_evidence_cannot_turn_into_an_unmarked_repeat() {
+        for damage in [
+            "DROP TABLE plan_credit",
+            "PRAGMA ignore_check_constraints=ON; INSERT INTO plan_credit SELECT event_key,2,NULL FROM usage_event",
+            "PRAGMA ignore_check_constraints=ON; INSERT INTO plan_credit SELECT event_key,0,NULL FROM usage_event",
+            "PRAGMA ignore_check_constraints=ON; INSERT INTO plan_credit SELECT event_key,1,2 FROM usage_event",
+        ] {
+            let conn = crate::test_support::conn();
+            let original = event("durable", "openai", "chatgpt:openai", "subscription_included");
+            let first = record(&conn,&original,100,DeliveryPath::Read,None);
+            assert_eq!(first.disposition, RecordDisposition::Recorded);
+            conn.execute_batch(damage).unwrap();
+            let tx = conn.unchecked_transaction().unwrap();
+            let before = tx.total_changes();
+            let result = ingest::record_event_in_tx(&tx,&original,101,DeliveryPath::Read);
+            assert!(matches!(result,Err(ingest::IngestError::Store(_))),"{damage}: {result:?}");
+            assert_eq!(tx.total_changes(), before);
+        }
+    }
+
+    #[test]
     fn plan_credit_first_delivery_performs_no_per_event_evidence_lookup() {
         use std::cell::RefCell;
         use std::ffi::CStr;
@@ -982,6 +1003,8 @@ mod ledger {
             text: *mut c_void,
         ) -> c_int {
             if mask == rusqlite::ffi::SQLITE_TRACE_STMT && !text.is_null() {
+                // The connection calls synchronously while `log` is live. The
+                // guard unregisters the callback even if the operation panics.
                 let list = &*ctx.cast::<RefCell<Vec<String>>>();
                 let sql = CStr::from_ptr(text.cast::<c_char>())
                     .to_string_lossy()

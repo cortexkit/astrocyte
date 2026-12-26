@@ -1353,7 +1353,15 @@ fn load_event_payload(
     let Some((event_id, event_key, mut payload)) = stored else {
         return Ok(None);
     };
-    payload.plan_credit = load_plan_credit(tx, event_key)?;
+    // Test the stored sign-in, not the retry. A retry can omit or change the
+    // very evidence it must be compared against.
+    let paying = payload
+        .resolved_credential
+        .as_deref()
+        .or(payload.auth_selection.as_deref());
+    if plan_credit::is_eligible_pair(payload.provider.as_deref(), paying) {
+        payload.plan_credit = load_plan_credit(tx, event_key)?;
+    }
     payload.charge_basis = producer_basis(tx, event_key, payload.charge_basis)?;
     if let Some(media) = payload.media.as_mut().filter(|_| include_media_caller) {
         media.caller = crate::media::read_caller(tx, event_key)?;
@@ -1413,29 +1421,25 @@ fn producer_basis(
 const PLAN_CREDIT_SQL: &str =
     "SELECT paid_credits,provider_paid_credits FROM plan_credit WHERE event_key=?1";
 
-/// The stored credit evidence of a recorded event, if it has any. Called only
-/// after the `usage_event` lookup found an existing event, so a first delivery
-/// never queries `plan_credit`. On a historical fixture schema from before
-/// migration 116 there is no `plan_credit` table and no event has stored credit
-/// evidence, so redelivery on that schema compares against `None`.
-fn load_plan_credit(tx: &Transaction<'_>, event_key: i64) -> rusqlite::Result<Option<PlanCredit>> {
-    let mut statement = match tx.prepare_cached(PLAN_CREDIT_SQL) {
-        Ok(statement) => statement,
-        Err(rusqlite::Error::SqliteFailure(_, Some(message)))
-            if message.contains("no such table: plan_credit") =>
-        {
-            return Ok(None);
-        }
-        Err(error) => return Err(error),
-    };
-    let stored = statement
+/// No row means no evidence. A failed lookup or an invalid row is a store error.
+pub(crate) fn load_plan_credit(
+    conn: &Connection,
+    event_key: i64,
+) -> rusqlite::Result<Option<PlanCredit>> {
+    conn.prepare_cached(PLAN_CREDIT_SQL)?
         .query_row([event_key], |row| {
-            Ok((row.get::<_, bool>(0)?, row.get::<_, Option<bool>>(1)?))
+            let flag = |index| match row.get::<_, Option<i64>>(index)? {
+                None => Ok(None),
+                Some(0) => Ok(Some(false)),
+                Some(1) => Ok(Some(true)),
+                Some(other) => Err(rusqlite::Error::IntegralValueOutOfRange(index, other)),
+            };
+            let paid = flag(0)?
+                .ok_or_else(|| stored_value_error(0, "plan_credit.paid_credits", "null"))?;
+            PlanCredit::new(paid, flag(1)?)
+                .ok_or_else(|| stored_value_error(0, "plan_credit", "no marks"))
         })
-        .optional()?;
-    Ok(stored.and_then(|(paid_credits, provider_paid_credits)| {
-        PlanCredit::new(paid_credits, provider_paid_credits)
-    }))
+        .optional()
 }
 
 fn insert_plan_credit(
@@ -1446,7 +1450,7 @@ fn insert_plan_credit(
     execute_cached(
         tx,
         "INSERT INTO plan_credit(event_key,paid_credits,provider_paid_credits)
-         SELECT event_key,?2,?3 FROM usage_event WHERE event_id=?1",
+         VALUES((SELECT event_key FROM usage_event WHERE event_id=?1),?2,?3)",
         params![event_id, credit.paid_credits, credit.provider_paid_credits],
     )?;
     Ok(())

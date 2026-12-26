@@ -77,7 +77,7 @@ pub fn evidence_for_event(
     )
 }
 
-fn is_eligible_pair(provider: Option<&str>, credential: Option<&str>) -> bool {
+pub(crate) fn is_eligible_pair(provider: Option<&str>, credential: Option<&str>) -> bool {
     let Some(credential) = credential else {
         return false;
     };

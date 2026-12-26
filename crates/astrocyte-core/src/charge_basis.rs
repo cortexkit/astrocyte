@@ -492,9 +492,6 @@ pub(crate) fn plan_credit_decision<'a>(
     credit: PlanCredit,
 ) -> Option<EventDecision<'a>> {
     let method = credential_sign_in_method(paying_credential(event)?)?;
-    if method.is_empty() {
-        return None;
-    }
     Some(EventDecision {
         basis: if credit.is_paid() {
             ChargeBasis::MeteredApi

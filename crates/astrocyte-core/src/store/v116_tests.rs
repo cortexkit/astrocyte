@@ -15,10 +15,10 @@ fn v116_seed_payer_row(conn: &Connection, attempt_id: &str) -> rusqlite::Result<
 fn plan_credit_migration_116_is_sequential_and_creates_immutable_checked_table() {
     let (_, migration) = migration_parts(116);
     assert_eq!(migration.version, 116);
-    assert_eq!(MIGRATIONS.last().map(|m| m.version), Some(116));
+    let latest = MIGRATIONS.last().unwrap().version;
     let manifest: serde_json::Value =
         serde_json::from_str(include_str!("../../../../release-manifest.json")).unwrap();
-    assert_eq!(manifest["stores"]["store.db"], serde_json::json!(116));
+    assert_eq!(manifest["stores"]["store.db"], serde_json::json!(latest));
 
     let (_directory, store) = migration_store();
     let (before, _) = migration_parts(116);
@@ -37,7 +37,7 @@ fn plan_credit_migration_116_is_sequential_and_creates_immutable_checked_table()
         })
         .unwrap();
 
-    let outcome = store.migrate("astrocyte", MIGRATIONS).unwrap();
+    let outcome = store.migrate("astrocyte", &MIGRATIONS[..=before.len()]).unwrap();
     assert_eq!((outcome.applied, outcome.recorded), (1, 116));
 
     store
@@ -216,7 +216,7 @@ fn plan_credit_migration_116_payer_columns_allow_only_spec_values_and_no_backfil
         })
         .unwrap();
 
-    assert_eq!(store.migrate("astrocyte", MIGRATIONS).unwrap().applied, 1);
+    assert_eq!(store.migrate("astrocyte", &MIGRATIONS[..=before.len()]).unwrap().applied, 1);
     store
         .with_conn(|conn| {
             conn.pragma_update(None, "foreign_keys", true)?;
@@ -464,7 +464,7 @@ fn plan_credit_migration_116_upgrade_keeps_115_counts_prices_and_stays_sparse() 
         })
         .unwrap();
 
-    let outcome = store.migrate("astrocyte", MIGRATIONS).unwrap();
+    let outcome = store.migrate("astrocyte", &MIGRATIONS[..=before.len()]).unwrap();
     assert_eq!((outcome.applied, outcome.recorded), (1, 116));
     assert_eq!(snapshot(&store), before_upgrade, "upgrade changed ledger rows");
     store
