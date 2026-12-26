@@ -3,6 +3,7 @@
 
 import hashlib
 import io
+import json
 from pathlib import Path
 import re
 import shutil
@@ -231,19 +232,29 @@ class ReleaseChecks(unittest.TestCase):
     def test_tag_takes_the_one_set_of_packages_that_was_made_by_hand(self):
         commit = "a1" * 20
 
-        def tested_run(*artifacts, **changes):
-            def github(path):
+        def tested_run(*artifacts, page_size=100, **changes):
+            def gh(args, *, text):
+                self.assertTrue(text)
+                self.assertEqual(args[:2], ["gh", "api"])
+                path = args[-1]
                 if "/artifacts?" in path:
-                    return dict(artifacts=[
-                        dict(expired=expired, workflow_run=dict(id=run, head_sha=sha))
-                        for run, sha, expired in artifacts
-                    ])
+                    pages = [
+                        dict(artifacts=[
+                            dict(expired=expired, workflow_run=dict(id=run, head_sha=sha))
+                            for run, sha, expired in artifacts[start:start + page_size]
+                        ])
+                        for start in range(0, len(artifacts), page_size)
+                    ]
+                    # Without these, gh prints the first page only.
+                    all_pages = args[2:-1] == ["--paginate", "--slurp"]
+                    return json.dumps(pages if all_pages else pages[0])
                 run = int(path.rsplit("/", 1)[1])
-                return dict(id=run, event="workflow_dispatch", conclusion="success",
-                            path=".github/workflows/release.yml@refs/heads/master",
-                            head_repository=dict(full_name="owner/repo")) | changes
+                return json.dumps(dict(
+                    id=run, event="workflow_dispatch", conclusion="success",
+                    path=".github/workflows/release.yml@refs/heads/master",
+                    head_repository=dict(full_name="owner/repo")) | changes)
 
-            with patch.object(release, "github", side_effect=github):
+            with patch.object(release.subprocess, "check_output", side_effect=gh):
                 return release.tested_run("owner/repo", commit)
 
         other = "b2" * 20
@@ -263,6 +274,10 @@ class ReleaseChecks(unittest.TestCase):
         for second in (9, 7):
             with self.subTest(second=second), self.assertRaisesRegex(ValueError, "2 sets of packages"):
                 tested_run((7, commit, False), (second, commit, False))
+        # The second set is only on the list's next page.
+        with self.assertRaisesRegex(ValueError, "2 sets of packages"):
+            tested_run((7, commit, False), (8, other, False), (9, commit, False), page_size=2)
+        self.assertEqual(tested_run((8, other, False), (7, commit, False), page_size=1), 7)
         with self.assertRaisesRegex(ValueError, "full commit"):
             release.tested_run("owner/repo", commit[:12])
 

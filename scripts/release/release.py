@@ -194,6 +194,11 @@ def github(path):
     return json.loads(subprocess.check_output(["gh", "api", path], text=True))
 
 
+def github_pages(path):
+    """Every page of a list."""
+    return json.loads(subprocess.check_output(["gh", "api", "--paginate", "--slurp", path], text=True))
+
+
 def tested_run(repo, commit):
     """The id of the run that made this commit's packages.
 
@@ -202,7 +207,8 @@ def tested_run(repo, commit):
     """
     if not re.fullmatch(r"[0-9a-f]{40}", commit):
         raise ValueError(f"expected a full commit, got {commit!r}")
-    artifacts = github(f"repos/{repo}/actions/artifacts?name=release-assets&per_page=100")["artifacts"]
+    pages = github_pages(f"repos/{repo}/actions/artifacts?name=release-assets&per_page=100")
+    artifacts = [artifact for page in pages for artifact in page["artifacts"]]
     made = []
     for artifact in artifacts:
         if artifact["expired"] or artifact["workflow_run"]["head_sha"] != commit:
@@ -221,9 +227,7 @@ def tested_run(repo, commit):
 def releases_for(repo, tag):
     # The by-tag release API is for published releases. With contents write
     # permission, the list endpoint also includes drafts.
-    pages = json.loads(subprocess.check_output(
-        ["gh", "api", "--paginate", "--slurp", f"repos/{repo}/releases?per_page=100"], text=True
-    ))
+    pages = github_pages(f"repos/{repo}/releases?per_page=100")
     return [release for page in pages for release in page if release["tag_name"] == tag]
 
 
