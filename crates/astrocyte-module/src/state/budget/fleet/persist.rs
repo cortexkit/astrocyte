@@ -114,7 +114,7 @@ impl SharedState {
     }
 
     fn write_fleet_totals(&self, now: i64, stored: &mut StoredFleet) -> Result<(), String> {
-        let (settings, records, computers) = {
+        let (settings, records, cutoffs, computers) = {
             let desired = self
                 .0
                 .desired
@@ -135,10 +135,22 @@ impl SharedState {
             (
                 desired.config.spend_limits.clone(),
                 fleet.remotes.clone(),
+                fleet.replacement_cutoffs.clone(),
                 fleet.history[saved..].to_vec(),
             )
         };
         let keep = |received: &Received| still_counts(&received.record, now, &settings);
+        // When a computer's ledger file is copied to a new computer, that one
+        // names the old computer and the time of the change. The old computer's
+        // record counts only if it was written after that time, or its spend
+        // would count twice. When the saved copy and the current one lie on
+        // different sides of that time, a restart would change whether the spend
+        // counts, so the current one is saved at once, not within the hour.
+        let replaced = |id: &MachineId, received: &Received| {
+            cutoffs
+                .get(id)
+                .is_some_and(|cutoff| received.record.written_at_ms <= *cutoff)
+        };
         let upserts: BTreeMap<_, _> = records
             .into_iter()
             .filter(|(id, received)| {
@@ -150,6 +162,7 @@ impl SharedState {
                                 .written_at_ms
                                 .saturating_sub(prior.record.written_at_ms)
                                 > SAVE_HEARTBEAT_MS
+                                || replaced(id, prior) != replaced(id, received)
                                 || !same_payload(&received.text, &prior.text))
                     })
             })

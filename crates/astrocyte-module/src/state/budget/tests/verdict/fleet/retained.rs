@@ -242,6 +242,69 @@ fn budget_fleet_moved_ledger_counts_once_unless_old_computer_writes_later() {
     assert_eq!(totals()["computers"].as_array().unwrap().len(), 3);
 }
 
+/// A computer's ledger file was copied to a new computer, which replaces it. Then
+/// the old computer was used again and published the same totals with a later
+/// time. Only that time says that it counts again, so a restart without the hub
+/// must still know it. The new computer's record can arrive before or after it.
+#[test]
+fn budget_fleet_computer_that_returned_after_a_move_counts_after_a_restart() {
+    const MOVED: i64 = NOW + 60_000;
+    const RETURNED: i64 = NOW + 120_000;
+    let returning = |when| {
+        let mut record = peer_record(OWN, when, 6);
+        record["allowance_usage"] =
+            json!({"example-credential":{"unit":"request","days":[[1,"2"]]}});
+        record
+    };
+    let mut replacing = peer_record(OTHER, NOW + 1, 5);
+    replacing["replaces"] = json!([{"computer":OWN,"until_ms":MOVED}]);
+
+    for replacement_first in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let b = leased_test_state(&dir);
+        configure(&b, PEER, "keep_going", NOW);
+        assert!(receive(&b, &returning(NOW), NOW).unwrap());
+        b.save_fleet_totals(NOW).unwrap();
+        let mut later = [returning(RETURNED), replacing.clone()];
+        if replacement_first {
+            later.reverse();
+        }
+        for record in &later {
+            assert!(receive(&b, record, RETURNED).unwrap());
+            b.save_fleet_totals(RETURNED).unwrap();
+        }
+
+        let counted = |state: &SharedState| {
+            let status = status(state, RETURNED + 1);
+            let usage = state.synced_allowance_usage(
+                &Default::default(),
+                &[("example-credential", "request")],
+                BudgetPeriods::at(NOW, zone("UTC").zone()).unwrap(),
+            );
+            (
+                status["overall"]["month"]["by_computer"].clone(),
+                status["computers"].as_array().unwrap().len(),
+                usage,
+            )
+        };
+        let before = counted(&b);
+        assert_eq!(before.0[OWN], amounts(6, 0, 0));
+        assert_eq!(before.0[OTHER], amounts(5, 0, 0));
+        drop(b);
+
+        let b = leased_test_state(&dir);
+        configure(&b, PEER, "keep_going", RETURNED + 1);
+        assert_eq!(
+            counted(&b),
+            before,
+            "replacement received first: {replacement_first}"
+        );
+        let reply = verdict(&b, request("after-restart", 1), RETURNED + 1);
+        assert_eq!(reply["decision"], "refuse");
+        assert_eq!(reply["limit"]["spent_nanos"], 11 * DOLLAR);
+    }
+}
+
 #[test]
 fn budget_fleet_restored_computer_ignores_its_earlier_computers_hub_record() {
     let dir = tempfile::tempdir().unwrap();

@@ -1525,7 +1525,13 @@ plus the reasoning of the run's own calls, and leaves every other total as it is
 computer. The `record` column keeps the received JSON text, including fields
 only a newer Tracker understands; `received_at_ms` records when it arrived.
 A refresher tick batches changes and removes old months unless a record still
-matches a one-off media allowance in the current settings.
+matches a one-off media allowance in the current settings. A record that differs
+from the saved one only in its time is saved at most once an hour, except when
+the new time changes whether the record counts. When a computer's ledger file is
+copied to a new computer, the new one replaces the old one from that time on. If
+the old computer publishes again later, its spend counts again, also after a
+restart without the hub. Test:
+`budget_fleet_computer_that_returned_after_a_move_counts_after_a_restart`.
 
 `ledger_computer` records the local ledger's computer IDs in order, keyed by
 `since_ms`. When the ledger moves, its new computer uses this history to tell
