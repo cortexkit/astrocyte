@@ -205,6 +205,8 @@ Records one usage event pushed by a peer. Required: `producer` and
 `auth_selection`, `budget_request_id`. Optional integers: `occurred_at_ms`, `emitted_at_ms`,
 `attempt_ordinal`. `measurements` defaults to empty; each item has `role`,
 `unit`, `kind`, `source` and optional `quantity_units`, `quantity_exponent`.
+A `project_root` that begins with a Windows drive is stored with the drive letter
+in upper case, and redelivery ignores the case of that letter.
 
 `charge_basis` is optional: `metered_api`, `subscription_included` or
 `unknown`. Omission records `unknown` as the producer basis. For a new call,
@@ -548,7 +550,11 @@ dropping a successful computer.
   reports. Fees still use the whole unfiltered UTC day for each subscription
   pool; attribution filters select only row weights, never fee denominators.
 
-  `project` is the folder the call ran in, as recorded in `project_root`; its
+  `project` is the folder the call ran in, as recorded in `project_root`. A
+  filter on a Windows folder finds it under both cases of the drive letter,
+  because calls recorded by earlier versions can have either; a report still
+  shows such days as two rows. Test:
+  `a_report_filter_finds_both_spellings_of_a_drive`. Its
   existing `hierarchy_resolution: "unavailable"` is unchanged. `project_id` is
   the project the publisher named for the session, run or flow. It has no
   `hierarchy_resolution` member. Combining legacy `project` with an attribution

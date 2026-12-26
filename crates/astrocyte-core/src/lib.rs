@@ -31,6 +31,7 @@ pub mod multiplier;
 pub mod opencode_compaction;
 pub mod opencode_provider;
 pub mod pricing;
+mod project_root;
 pub mod quota_history;
 pub mod quota_retention;
 mod quota_series;

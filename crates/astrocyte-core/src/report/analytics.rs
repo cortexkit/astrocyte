@@ -114,7 +114,12 @@ impl ParsedReport {
                         name.clone(),
                     )));
                 }
-                Ok((dimension, values.clone()))
+                let values = if dimension == Grouping::Project {
+                    crate::project_root::both_spellings(values)
+                } else {
+                    values.clone()
+                };
+                Ok((dimension, values))
             })
             .collect::<Result<Vec<_>, ReportError>>()?;
         let range = match (request.from_ms, request.to_ms) {

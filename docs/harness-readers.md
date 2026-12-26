@@ -936,6 +936,14 @@ Rules that affect what is recorded:
   assistant timestamps and fallback identities are unchanged; request-start
   timestamps are not adopted.
   Pi calls in declared payer sessions take the session's `owner_principal` as work class; already recorded calls are not changed on reread.
+- Windows doesn't distinguish `c:\` from `C:\`, and one harness can write both:
+  VS Code starts Claude Code with `c:`, a terminal with `C:`. So the ledger stores
+  the drive letter of every call's `project_root` in upper case, whichever reader or
+  peer it comes from. The rest of the path keeps its case. Calls recorded by
+  earlier versions keep their letter and re-read as exact redeliveries, so older
+  days can still show one folder as two projects (`project_root.rs`). Tests:
+  `a_new_call_is_recorded_with_a_capital_drive_letter`,
+  `a_call_recorded_with_a_small_drive_letter_stays_the_same_call`.
 - Goose writes one `usage_ledger` row per model request since version 1.45
   (schema version 15), and each row is one event, recorded at the next full tick.
   Rows are read by `id`, 2,000 per drain. The position lives in the process, so a

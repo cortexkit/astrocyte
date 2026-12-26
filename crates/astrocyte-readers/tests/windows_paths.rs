@@ -46,9 +46,9 @@ fn pi_session_under_a_lower_case_drive_letter_keeps_its_case() {
 }
 
 /// The spellings a Windows producer may record for the same directory, and
-/// the key each one becomes today. Drive-letter case is kept, so `C:` and
-/// `c:` are different keys; folding them together would merge workspace
-/// groups and is not done here.
+/// the key each one becomes today. The reader keeps the case of a drive letter,
+/// so `C:` and `c:` are different keys here. The ledger writes the letter in
+/// upper case when it takes in a call.
 #[test]
 fn unc_and_drive_letter_spellings_normalize_as_recorded() {
     for (raw, key) in [

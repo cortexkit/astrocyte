@@ -15,6 +15,7 @@ use serde_json::json;
 use crate::canon::{canonical_hash, jcs_serialize, CanonError};
 use crate::charge_basis::{decide_event, record_decision_in_tx, DecisionInputs};
 use crate::fact::{event_id, ChargeBasis};
+use crate::project_root;
 
 mod budget_stamp;
 mod earlier_forms;
@@ -412,6 +413,9 @@ impl EventPayload {
     /// When a correction left no record of the producer's charge basis, that
     /// field is not compared. Every other field must still match.
     ///
+    /// Two project roots that differ only in the case of a Windows drive letter are
+    /// one folder. See [`project_root`].
+    ///
     /// A call stored under its harness's name for a paid account, such as
     /// `google-platform`, is restated by the same call under the vendor's name,
     /// which is how the readers map it now. See [`crate::opencode_provider`].
@@ -435,7 +439,11 @@ impl EventPayload {
         if self.media.as_ref() != media
             || self.prior_event_ref != incoming.prior_event_ref
             || self.harness != incoming.harness
-            || (self.project_root != incoming.project_root && incoming.producer != "kimi")
+            || (incoming.producer != "kimi"
+                && !project_root::same(
+                    self.project_root.as_deref(),
+                    incoming.project_root.as_deref(),
+                ))
             || self.session != incoming.session
             || self.run_ref != incoming.run_ref
             || self.flow_ref != incoming.flow_ref
@@ -629,6 +637,15 @@ pub fn record_event_with_facts_in_tx(
     basis_inputs: Option<DecisionInputs<'_>>,
 ) -> Result<EventRecordOutcome, IngestError> {
     validate_event_request(request, recorded_at_ms)?;
+    let folded = request
+        .project_root
+        .as_deref()
+        .and_then(project_root::with_capital_drive)
+        .map(|root| EventRecordRequest {
+            project_root: Some(root),
+            ..request.clone()
+        });
+    let request = folded.as_ref().unwrap_or(request);
     // Payer reads can name a hold without supplying any owner fields.
     let stamps_budget =
         delivery == DeliveryPath::Pushed || media.is_some() || request.budget_request_id.is_some();
