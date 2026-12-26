@@ -4423,28 +4423,19 @@ mod tests {
         let position = projection_position();
         let mut upgraded = Connection::open_in_memory().unwrap();
         initialize_connection(&upgraded).unwrap();
-        // The fixture is recorded by today's ingest code, which writes every
-        // usage_event column. Columns added after the projection migration
-        // (version 46's resolved_credential, version 50's runner) must exist
-        // before recording, so those migrations run early here and are skipped
-        // in the later pass. They touch usage_event's columns and update guard
-        // and the summary cache, never the projection, so the order does not
-        // change what this test compares.
-        const RECORDER_COLUMNS: &[u32] = &[46, 50];
-        for migration in &MIGRATIONS[..position] {
-            upgraded.execute_batch(migration.statements).unwrap();
-        }
-        for migration in MIGRATIONS[position..]
-            .iter()
-            .filter(|migration| RECORDER_COLUMNS.contains(&migration.version))
-        {
-            upgraded.execute_batch(migration.statements).unwrap();
+        // Today's recorder needs the event columns through version 50. Defer
+        // only the cache projection until after recording. In particular, 48
+        // and 49 replace summary_cell before 50 adds its runner column.
+        let through_recorder = MIGRATIONS.partition_point(|m| m.version <= 50);
+        assert!(position < through_recorder);
+        for (index, migration) in MIGRATIONS[..through_recorder].iter().enumerate() {
+            if index != position {
+                upgraded.execute_batch(migration.statements).unwrap();
+            }
         }
         record_fixture(&mut upgraded, None);
-        for migration in MIGRATIONS[position..]
-            .iter()
-            .filter(|migration| !RECORDER_COLUMNS.contains(&migration.version))
-        {
+        upgraded.execute_batch(MIGRATIONS[position].statements).unwrap();
+        for migration in &MIGRATIONS[through_recorder..] {
             upgraded.execute_batch(migration.statements).unwrap();
         }
         let mut maintained = conn();
