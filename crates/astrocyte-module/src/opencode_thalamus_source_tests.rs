@@ -1198,6 +1198,64 @@ fn sessions_that_end_during_a_pass_share_the_next_one() {
     );
 }
 
+/// While the roots file can't be used, stores are read with the old list. A session
+/// that ends then is not known to have ended, so what was read meanwhile must not
+/// count as covering it.
+#[test]
+fn a_session_that_ends_while_the_roots_file_is_unusable_is_not_released_unread() {
+    use astrocyte_readers::sessions::opencode_v2::set_sweep_limits_for_tests;
+
+    let f = Fixture::new();
+    let database = f.shared_path().join("opencode.db");
+    // The open call at the front makes every pass start there, so that the first
+    // drain of a pass doesn't reach the one at the back.
+    f.shared_call("busy", "front", false, T0);
+    fill(&database, Layout::V2, 1_500, T0 + 1);
+    f.shared_call("ending", "back", false, T0 + 2_000);
+    let declare = |ended: bool| {
+        f.declare(vec![f.shared_entry(vec![
+            Fixture::shared_session("busy", false),
+            Fixture::shared_session("ending", ended),
+        ])]);
+    };
+    set_sweep_limits_for_tests(Some((500, 1_000)));
+    let mut at = T0;
+    declare(false);
+    f.tick(at);
+    while f.source.has_unread_history() {
+        at += TICK;
+        assert!(at < T0 + 100 * TICK, "the first pass never ended");
+        f.tick(at);
+    }
+    let covered = Some(at - WATERMARK_MARGIN_MS);
+    assert_eq!(f.watermark(), covered);
+
+    fs::write(&f.roots, "{").unwrap();
+    for _ in 0..6 {
+        at += TICK;
+        f.tick(at);
+        assert!(f.degraded().is_some());
+        assert_eq!(f.watermark(), covered);
+    }
+
+    declare(true);
+    at += TICK;
+    f.tick(at);
+    assert!(
+        !f.refs().contains(&"back".into()),
+        "the pass took one drain"
+    );
+    assert_eq!(f.watermark(), covered, "released before its call was read");
+    let began = at;
+    while f.watermark() == covered {
+        at += TICK;
+        assert!(at < began + 100 * TICK, "the settling pass never ended");
+        f.tick(at);
+    }
+    set_sweep_limits_for_tests(None);
+    assert!(f.refs().contains(&"back".into()));
+}
+
 /// OpenCode 1's table needs one drain and OpenCode 2's many. The first is not
 /// read again while the second goes on.
 #[test]

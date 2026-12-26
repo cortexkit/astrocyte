@@ -422,6 +422,10 @@ impl OpenCodeThalamusSource {
             // the pass cannot release the watermark.
             if !seen.insert(canonical.clone()) {
                 complete = false;
+                // Sessions that only this entry names can have ended unnoticed.
+                if let Some(read) = cache.folders.get_mut(&canonical) {
+                    read.covered_from = None;
+                }
                 problems.push(format!(
                     "two OpenCode session entries resolve to one folder: {}",
                     canonical.display()
@@ -462,9 +466,11 @@ impl OpenCodeThalamusSource {
             }
             let read = read_folder(reader, entry, &database, state, at, stop, other_waiting);
             payer_waiting = other_waiting + reader.payer_waiting();
-            if !matches!(read, Ok(FolderRead::Read { .. })) {
+            if !declarations_known || !matches!(read, Ok(FolderRead::Read { .. })) {
                 // While this folder is left out, the watermark can move past
-                // what it had covered. It must cover later times to count again.
+                // what it had covered. And without a usable list nobody knows
+                // which sessions have ended since, so this read covered none of
+                // them. The folder must cover later times to count again.
                 reader.covered_from = None;
             }
             match read {
