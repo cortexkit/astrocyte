@@ -15,6 +15,7 @@
 //! cursor before the newest expired one is refused `cursor_expired`, and the
 //! client reloads per-session history with `usage.cache.steps`.
 
+use cortexkit_usage_steps::Cause;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -165,18 +166,34 @@ impl FeedFilter {
 // stepped back, an expired row can follow a live one, beyond the point up to
 // which cursors are refused. The unary plus keeps SQLite from choosing the index
 // on `committed_at_ms`, with which it would sort a whole day for one page.
-const READ_SQL: &str = "SELECT f.feed_cursor,f.row_json FROM step_feed f
-    WHERE f.feed_cursor>?1 AND f.feed_cursor<=?2 AND +f.committed_at_ms>=?4
-      AND NOT EXISTS (SELECT 1 FROM step_feed n WHERE n.harness=f.harness
-          AND n.step_ref=f.step_ref AND n.feed_cursor>f.feed_cursor AND n.feed_cursor<=?2)
-    ORDER BY f.feed_cursor LIMIT ?3";
+// Select the bounded page before joining any evidence. The outer ordering can
+// then sort at most one page and its lookahead, never the retained feed.
+macro_rules! read_sql {
+    ($filter:literal) => {
+        concat!(
+            "WITH page AS MATERIALIZED (
+                SELECT f.feed_cursor,f.row_json,f.harness,f.step_ref FROM step_feed f
+                WHERE f.feed_cursor>?1 AND f.feed_cursor<=?2 AND +f.committed_at_ms>=?4 ",
+            $filter,
+            " AND NOT EXISTS (SELECT 1 FROM step_feed n WHERE n.harness=f.harness
+                    AND n.step_ref=f.step_ref AND n.feed_cursor>f.feed_cursor AND n.feed_cursor<=?2)
+                ORDER BY f.feed_cursor LIMIT ?3
+            )
+            SELECT page.feed_cursor,page.row_json,e.runner,e.facts_json,t.value,s.value,
+                (SELECT cause FROM step_cause WHERE harness=page.harness AND step_ref=page.step_ref
+                    ORDER BY cause_key DESC LIMIT 1)
+            FROM page
+            LEFT JOIN step_evidence e ON e.harness=page.harness AND e.step_ref=page.step_ref
+                AND e.recorded_at_ms>=?5
+            LEFT JOIN step_digest t ON t.digest_key=e.tools_key
+            LEFT JOIN step_digest s ON s.digest_key=e.system_key
+            ORDER BY page.feed_cursor"
+        )
+    };
+}
 
-const FILTERED_READ_SQL: &str = "SELECT f.feed_cursor,f.row_json FROM step_feed f
-    WHERE f.feed_cursor>?1 AND f.feed_cursor<=?2 AND +f.committed_at_ms>=?4
-      AND f.harness=?5 AND f.session=?6
-      AND NOT EXISTS (SELECT 1 FROM step_feed n WHERE n.harness=f.harness
-          AND n.step_ref=f.step_ref AND n.feed_cursor>f.feed_cursor AND n.feed_cursor<=?2)
-    ORDER BY f.feed_cursor LIMIT ?3";
+const READ_SQL: &str = read_sql!("");
+const FILTERED_READ_SQL: &str = read_sql!("AND f.harness=?6 AND f.session=?7");
 
 /// One `usage.steps.read` reply.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -1102,79 +1119,100 @@ pub fn read(
         }));
     }
     let fetch = i64::from(limit) + 1;
-    let decode_row =
-        |row: &rusqlite::Row<'_>| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?));
-    let mut rows = if let Some(filter) = filter {
-        conn.prepare_cached(FILTERED_READ_SQL)?
-            .query_map(
-                params![
-                    after,
-                    through,
-                    fetch,
-                    window_start,
-                    filter.harness,
-                    filter.session
-                ],
-                decode_row,
-            )?
-            .collect::<rusqlite::Result<Vec<_>>>()?
+    let evidence_start = now_ms.saturating_sub(evidence::EVIDENCE_WINDOW_MS);
+    let mut statement = conn.prepare_cached(if filter.is_some() {
+        FILTERED_READ_SQL
     } else {
-        conn.prepare_cached(READ_SQL)?
-            .query_map(params![after, through, fetch, window_start], decode_row)?
-            .collect::<rusqlite::Result<Vec<_>>>()?
-    };
-    let more = rows.len() > usize::try_from(limit).unwrap_or(usize::MAX);
-    rows.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
-    let next = if more {
-        rows.last().map(|(cursor, _)| encode_cursor(*cursor))
+        READ_SQL
+    })?;
+    let mut joined = if let Some(filter) = filter {
+        statement.query(params![
+            after,
+            through,
+            fetch,
+            window_start,
+            evidence_start,
+            filter.harness,
+            filter.session
+        ])?
     } else {
-        None
+        statement.query(params![after, through, fetch, window_start, evidence_start])?
     };
-    let rows = rows
-        .into_iter()
-        .map(|(cursor, body)| {
-            let mut row: Map<String, Value> = serde_json::from_str(&body).map_err(|error| {
-                rusqlite::Error::FromSqlConversionFailure(
-                    1,
-                    rusqlite::types::Type::Text,
-                    Box::new(error),
-                )
-            })?;
-            row.insert("cursor".into(), Value::from(encode_cursor(cursor)));
-            // Only the file harnesses use ledger identities for their feed rows.
-            if row["source"] == FeedSource::File.wire_name()
-                && cache::CACHE_HARNESSES.contains(&row["harness"].as_str().unwrap())
-            {
-                let recorded = recorded_for_file(conn, &row)?;
-                for (name, value) in [
-                    ("run_id", recorded.run_id),
-                    ("service_tier_applied", recorded.service_tier_applied),
-                    ("service_tier_served", recorded.service_tier_served),
-                ] {
-                    row.remove(name);
-                    if let Some(value) = value {
-                        row.insert(name.into(), Value::from(value));
-                    }
-                }
-            }
-            evidence::hydrate(conn, &mut row, now_ms)?;
-            row.remove("cause");
-            if let Some(cause) = evidence::cause(
-                conn,
-                row["harness"].as_str().unwrap(),
-                row["step_ref"].as_str().unwrap(),
-            )? {
-                row.insert("cause".into(), Value::from(cause.as_str()));
-            }
-            Ok(Value::Object(row))
-        })
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+    let mut rows = Vec::new();
+    let mut last_cursor = None;
+    let mut next = None;
+    while let Some(joined) = joined.next()? {
+        // The extra row only establishes that another page exists. Decode its
+        // body and evidence only when it becomes a visible row on a later read.
+        if rows.len() == limit {
+            next = last_cursor.map(encode_cursor);
+            break;
+        }
+        let cursor = joined.get(0)?;
+        let body: String = joined.get(1)?;
+        let mut row = decode_read_row(conn, cursor, &body)?;
+        // The evidence row's runner is not served, but it still has to decode as text.
+        let _: Option<String> = joined.get(2)?;
+        if let Some(facts) = joined.get::<_, Option<String>>(3)? {
+            evidence::apply_map_facts(&mut row, &facts, joined.get(4)?, joined.get(5)?)?;
+        }
+        let cause: Option<String> = joined.get(6)?;
+        set_read_cause(&mut row, cause.as_deref().map(Cause::from_wire));
+        rows.push(Value::Object(row));
+        last_cursor = Some(cursor);
+    }
     Ok(FeedPage {
         rows,
         next,
         through: encode_cursor(through),
     })
 }
+
+fn decode_read_row(
+    conn: &Connection,
+    cursor: i64,
+    body: &str,
+) -> rusqlite::Result<Map<String, Value>> {
+    let bad_body = |error| {
+        rusqlite::Error::FromSqlConversionFailure(1, rusqlite::types::Type::Text, Box::new(error))
+    };
+    let mut row: Map<String, Value> = serde_json::from_str(body).map_err(bad_body)?;
+    row.insert("cursor".into(), Value::from(encode_cursor(cursor)));
+    let invalid_identity = || bad_body(serde::de::Error::custom("feed row has no string identity"));
+    let harness = row
+        .get("harness")
+        .and_then(Value::as_str)
+        .ok_or_else(invalid_identity)?;
+    if row.get("step_ref").and_then(Value::as_str).is_none() {
+        return Err(invalid_identity());
+    }
+    // For file steps, the recorded call supplies the run ID and service tiers.
+    if row["source"] == FeedSource::File.wire_name() && cache::CACHE_HARNESSES.contains(&harness) {
+        let recorded = recorded_for_file(conn, &row)?;
+        for (name, value) in [
+            ("run_id", recorded.run_id),
+            ("service_tier_applied", recorded.service_tier_applied),
+            ("service_tier_served", recorded.service_tier_served),
+        ] {
+            row.remove(name);
+            if let Some(value) = value {
+                row.insert(name.into(), Value::from(value));
+            }
+        }
+    }
+    Ok(row)
+}
+
+fn set_read_cause(row: &mut Map<String, Value>, cause: Option<Cause>) {
+    row.remove("cause");
+    if let Some(cause) = cause {
+        row.insert("cause".into(), Value::from(cause.as_str()));
+    }
+}
+
+#[cfg(test)]
+mod read_tests;
 
 #[cfg(test)]
 mod tests {
@@ -2120,7 +2158,7 @@ mod tests {
         let plan = conn
             .prepare(&format!("EXPLAIN QUERY PLAN {FILTERED_READ_SQL}"))
             .unwrap()
-            .query_map(params![0, 100, 3, 0, "pi", "chosen"], |row| {
+            .query_map(params![0, 100, 3, 0, 0, "pi", "chosen"], |row| {
                 row.get::<_, String>(3)
             })
             .unwrap()
@@ -2135,7 +2173,9 @@ mod tests {
             "filtered read must seek its session cursor index: {plan:?}"
         );
         assert!(
-            !plan.iter().any(|line| line.contains("SCAN ")),
+            plan.iter()
+                .filter(|line| line.contains("SCAN "))
+                .all(|line| line == "SCAN page"),
             "filtered read must not scan step_feed: {plan:?}"
         );
     }

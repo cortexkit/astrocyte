@@ -122,7 +122,17 @@ pub(crate) fn hydrate(
     let Some((runner, facts, tools, system)) = stored else {
         return Ok(None);
     };
-    let facts: Map<String, Value> = serde_json::from_str(&facts).map_err(json_error)?;
+    apply_map_facts(row, &facts, tools, system)?;
+    Ok(runner)
+}
+
+pub(crate) fn apply_map_facts(
+    row: &mut Map<String, Value>,
+    facts: &str,
+    tools: Option<String>,
+    system: Option<String>,
+) -> rusqlite::Result<()> {
+    let facts: Map<String, Value> = serde_json::from_str(facts).map_err(json_error)?;
     row.extend(facts);
     if let Some(tools) = tools {
         row.insert("tools_digest".into(), tools.into());
@@ -130,7 +140,7 @@ pub(crate) fn hydrate(
     if let Some(system) = system {
         row.insert("system_digest".into(), system.into());
     }
-    Ok(runner)
+    Ok(())
 }
 
 pub fn cause(conn: &Connection, harness: &str, step_ref: &str) -> rusqlite::Result<Option<Cause>> {
