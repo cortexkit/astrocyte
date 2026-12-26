@@ -598,23 +598,27 @@ CREATE TABLE opencode_position (
     looked_at_ms INTEGER,
     -- A higher version in the program reads the store once more.
     reader_version INTEGER NOT NULL,
+    -- Imported sweep marks need one look back for untracked quiet tools.
+    rewind_sleeping_tools INTEGER NOT NULL DEFAULT 0 CHECK(rewind_sleeping_tools IN (0,1)),
     PRIMARY KEY(source_key,store_path,layout),
     CHECK(look_from<=look_through)
 ) STRICT, WITHOUT ROWID;
 
 -- OpenCode 2 kept a mark, up to which every row was read, and the oldest row with
--- an open call. Read on before that call, so that all open ones are found again.
+-- an open call. Read on before that call, and ask the reader to look back for
+-- quiet tools once, because their rows were not included in the open floor.
 -- OpenCode 1 kept only a time, which names no row, so it is read once more.
-INSERT INTO opencode_position
+INSERT INTO opencode_position(source_key,store_path,layout,read_rowid,anchors,open,
+                              look_from,look_through,looked_at_ms,reader_version,rewind_sleeping_tools)
 SELECT source_key,'','opencode-2',
        max(0,min(sweep_mark_rowid,ifnull(open_row_floor-1,sweep_mark_rowid))),
-       json_array(json_array(sweep_mark_rowid,sweep_mark_id)),'{}',0,0,NULL,1
+       json_array(json_array(sweep_mark_rowid,sweep_mark_id)),'{}',0,0,NULL,1,1
 FROM source_runtime
 WHERE source_key='opencode-v2' AND sweep_mark_rowid IS NOT NULL AND sweep_mark_id IS NOT NULL
 UNION ALL
 SELECT source_key,store_path,'opencode-2',
        max(0,min(sweep_mark_rowid,ifnull(open_row_floor-1,sweep_mark_rowid))),
-       json_array(json_array(sweep_mark_rowid,sweep_mark_id)),'{}',0,0,NULL,1
+       json_array(json_array(sweep_mark_rowid,sweep_mark_id)),'{}',0,0,NULL,1,1
 FROM declared_store_cursor
 WHERE layout='opencode-2' AND sweep_mark_rowid IS NOT NULL AND sweep_mark_id IS NOT NULL;
 

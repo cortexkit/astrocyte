@@ -162,6 +162,9 @@ pub struct ReadRequest<'a> {
     pub read_rowid: i64,
     /// Oldest first. A position above 0 needs at least one.
     pub anchors: &'a [Anchor],
+    /// Once after importing an OpenCode 2 sweep mark, also read from before the
+    /// lowest rowid created at or after this time, looking for untracked quiet tools.
+    pub rewind_sleeping_since_ms: Option<i64>,
     /// Open calls to look up by message ID, and when each was first seen.
     pub open: &'a [(&'a str, i64)],
     /// Rows to read again, after the first rowid through the second. They are read
@@ -282,6 +285,23 @@ struct Snapshot<'a> {
     row: RowContext<'a>,
 }
 
+// A partial index can omit the oldest qualifying row; an index that doesn't
+// lead with time_created cannot seek straight to the time range.
+const TIME_INDEX: &str = "SELECT i.name FROM pragma_index_list('session_message') AS i
+    WHERE i.partial=0 AND EXISTS(
+        SELECT 1 FROM pragma_index_xinfo(i.name) AS c
+        WHERE c.seqno=0 AND c.name='time_created' AND c.coll='BINARY' COLLATE NOCASE
+    ) ORDER BY (i.name='session_message_time_created_idx') DESC LIMIT 1";
+
+fn sleeping_floor_sql(index: &str) -> String {
+    // Force the covering time range; SQLite can otherwise walk old rowids for MIN.
+    let index = index.replace('"', "\"\"");
+    format!(
+        "SELECT MIN(rowid) FROM session_message INDEXED BY \"{index}\"
+         WHERE time_created COLLATE BINARY>=?1"
+    )
+}
+
 impl Snapshot<'_> {
     fn read(
         &self,
@@ -296,7 +316,13 @@ impl Snapshot<'_> {
             |row| row.get(0),
         )
         .map_err(|error| self.failed("read OpenCode's largest rowid", error))?;
-        let (continuity, start) = self.place(request, &mut cost)?;
+        let (continuity, mut start) = self.place(request, &mut cost)?;
+        if let Some(since) = request
+            .rewind_sleeping_since_ms
+            .filter(|_| self.layout == Layout::V2 && start > 0)
+        {
+            start = self.rewind_sleeping_tools(start, since, &mut cost)?;
+        }
         let mut budget = Budget::start(request.limits);
         let mut new = Rows::default();
         let mut last_rows = VecDeque::with_capacity(RECENT_ANCHORS + 1);
@@ -343,6 +369,31 @@ impl Snapshot<'_> {
 
     fn failed(&self, context: &str, error: rusqlite::Error) -> OpenCodeReadError {
         sqlite_error(self.row.stop, context, error)
+    }
+
+    fn rewind_sleeping_tools(
+        &self,
+        start: i64,
+        since: i64,
+        cost: &mut OpenCodeScanCost,
+    ) -> Result<i64, OpenCodeReadError> {
+        let index: Option<String> =
+            counted_query_row(self.row.connection, cost, TIME_INDEX, [], |row| row.get(0))
+                .optional()
+                .map_err(|error| self.failed("find OpenCode's creation time index", error))?;
+        let Some(index) = index else {
+            // Read in ordinary pages rather than scan all timestamps before page one.
+            return Ok(0);
+        };
+        let earliest: Option<i64> = counted_query_row(
+            self.row.connection,
+            cost,
+            &sleeping_floor_sql(&index),
+            [since],
+            |row| row.get(0),
+        )
+        .map_err(|error| self.failed("find OpenCode's earliest recent rowid", error))?;
+        Ok(earliest.map_or(start, |rowid| start.min(rowid.saturating_sub(1).max(0))))
     }
 
     /// Where to read on. The newest anchor decides unless it is gone; then the
@@ -679,6 +730,7 @@ mod tests {
                     &ReadRequest {
                         read_rowid: 0,
                         anchors: &[],
+                        rewind_sleeping_since_ms: None,
                         open: &[],
                         look: None,
                         limits,
@@ -695,6 +747,7 @@ mod tests {
                     &ReadRequest {
                         read_rowid: 3,
                         anchors: &anchors,
+                        rewind_sleeping_since_ms: None,
                         open: &[],
                         look: None,
                         limits,
@@ -765,6 +818,7 @@ mod tests {
                     &ReadRequest {
                         read_rowid: 6,
                         anchors: &anchors,
+                        rewind_sleeping_since_ms: None,
                         open: &[],
                         look: None,
                         limits: limits(100, usize::MAX, &clock),
@@ -850,6 +904,7 @@ mod tests {
                         &ReadRequest {
                             read_rowid: if open.is_empty() { 0 } else { 8 },
                             anchors: if open.is_empty() { &[] } else { &first_row },
+                            rewind_sleeping_since_ms: None,
                             open,
                             look: None,
                             limits: limits(100, usize::MAX, &clock),
@@ -945,6 +1000,7 @@ mod tests {
                 &ReadRequest {
                     read_rowid: 0,
                     anchors: &[],
+                    rewind_sleeping_since_ms: None,
                     open: &[],
                     look: None,
                     limits: limits(100, usize::MAX, &clock),
@@ -1005,5 +1061,86 @@ mod tests {
                 .unwrap();
             assert_eq!(plan, [expected], "{sql}");
         }
+    }
+
+    #[test]
+    fn opencode_2_upgrade_finds_the_floor_in_a_covering_time_range() {
+        let (_temp, _path, conn) = store();
+        let index = "session_message_time_created_idx";
+        conn.execute_batch(
+            "CREATE INDEX session_message_time_created_idx ON session_message(time_created)",
+        )
+        .unwrap();
+        let plan = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {}", sleeping_floor_sql(index)))
+            .unwrap()
+            .query_map([10], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(
+            plan,
+            ["SEARCH session_message USING COVERING INDEX session_message_time_created_idx (time_created>?)"]
+        );
+    }
+
+    #[test]
+    fn opencode_2_upgrade_respects_the_floor_and_anchor_and_includes_future_rows() {
+        let (_temp, path, conn) = store();
+        for id in ["one", "two", "future", "recent", "five", "mark"] {
+            insert(&conn, Layout::V2, id, false);
+        }
+        conn.execute_batch(
+            "UPDATE session_message SET time_created=100 WHERE id='future';
+             UPDATE session_message SET time_created=9 WHERE id='recent';
+             CREATE INDEX session_message_time_created_idx ON session_message(time_created);",
+        )
+        .unwrap();
+        let anchors = [Anchor {
+            rowid: 6,
+            message_id: "mark".into(),
+        }];
+        let read_from = |read_rowid, since| {
+            read(
+                &path,
+                Layout::V2,
+                &ReadRequest {
+                    read_rowid,
+                    anchors: &anchors,
+                    rewind_sleeping_since_ms: Some(since),
+                    open: &[],
+                    look: None,
+                    limits: limits(1, usize::MAX, &|| Duration::ZERO),
+                    check_store: true,
+                },
+            )
+        };
+
+        // The lowest rowid can have a later time than the next one.
+        let page = read_from(6, 9);
+        assert_eq!((page.start, page.read_rowid), (2, 3));
+        assert_eq!(read_from(6, 10).start, 2);
+        assert_eq!(read_from(6, 101).start, 6);
+        assert_eq!(read_from(1, 9).start, 1);
+
+        conn.execute_batch(
+            "DROP INDEX session_message_time_created_idx;
+             CREATE INDEX session_message_time_created_idx ON session_message(time_created)
+                 WHERE time_created>100;
+             CREATE INDEX session_and_time ON session_message(session_id,time_created);",
+        )
+        .unwrap();
+        assert_eq!(read_from(6, 9).start, 0);
+
+        conn.execute_batch(
+            r#"CREATE INDEX "by""time" ON session_message(time_created DESC);
+               UPDATE session_message SET rowid=7 WHERE id='mark';"#,
+        )
+        .unwrap();
+        let page = read_from(6, 9);
+        assert_eq!((page.continuity, page.start), (Continuity::Renumbered, 0));
+        conn.execute_batch("UPDATE session_message SET rowid=6 WHERE id='mark'")
+            .unwrap();
+        assert_eq!(read_from(6, 9).start, 2);
     }
 }

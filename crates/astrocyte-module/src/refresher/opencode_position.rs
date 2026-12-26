@@ -13,7 +13,7 @@ use super::opencode_follow::StoreHome;
 pub(super) const HOUR_MS: i64 = 60 * 60 * 1_000;
 pub(super) const DAY_MS: i64 = 24 * HOUR_MS;
 /// How long a call that isn't final is looked up again.
-const OPEN_DAYS_MS: i64 = 7 * DAY_MS;
+pub(super) const OPEN_DAYS_MS: i64 = 7 * DAY_MS;
 /// How many of those calls are kept. When there are more, the oldest go.
 pub(super) const OPEN_CAP: usize = 4_096;
 /// How many of the rows read last belong to the first second look, since they can
@@ -57,11 +57,13 @@ pub(super) struct Position {
     pub look_through: i64,
     /// `None` until the store was read to its end once.
     pub looked_at_ms: Option<i64>,
+    /// The old sweep mark did not account for quiet tools.
+    pub rewind_sleeping_tools: bool,
 }
 
 impl Position {
     /// `None` for a store that was never read. A position of an older reader
-    /// version keeps only its open calls.
+    /// version starts over, keeping its open calls.
     pub(super) fn load(
         connection: &rusqlite::Connection,
         home: &StoreHome,
@@ -69,7 +71,8 @@ impl Position {
     ) -> Result<Option<Self>, String> {
         let row = connection
             .query_row(
-                "SELECT read_rowid,anchors,open,look_from,look_through,looked_at_ms,reader_version
+                "SELECT read_rowid,anchors,open,look_from,look_through,looked_at_ms,reader_version,
+                        rewind_sleeping_tools
                  FROM opencode_position WHERE source_key=?1 AND store_path=?2 AND layout=?3",
                 params![home.source_key(), home.store_path(), layout_name(layout)],
                 |row| {
@@ -81,6 +84,7 @@ impl Position {
                             look_from: row.get(3)?,
                             look_through: row.get(4)?,
                             looked_at_ms: row.get(5)?,
+                            rewind_sleeping_tools: row.get(7)?,
                         },
                         row.get::<_, String>(1)?,
                         row.get::<_, String>(2)?,
@@ -108,6 +112,7 @@ impl Position {
         if version < reader_version(layout) {
             return Ok(Some(Self {
                 open,
+                rewind_sleeping_tools: position.rewind_sleeping_tools,
                 ..Self::default()
             }));
         }
@@ -145,8 +150,8 @@ impl Position {
             .collect();
         tx.prepare_cached(
             "INSERT OR REPLACE INTO opencode_position(source_key,store_path,layout,read_rowid,
-               anchors,open,look_from,look_through,looked_at_ms,reader_version)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+               anchors,open,look_from,look_through,looked_at_ms,reader_version,rewind_sleeping_tools)
+              VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
         )
         .and_then(|mut statement| {
             statement.execute(params![
@@ -160,6 +165,7 @@ impl Position {
                 self.look_through,
                 self.looked_at_ms,
                 reader_version(layout),
+                self.rewind_sleeping_tools,
             ])
         })
         .map(|_| ())
@@ -174,6 +180,7 @@ impl Position {
         self.anchors =
             astrocyte_readers::sessions::opencode_rows::next_anchors(&self.anchors, read);
         self.read_rowid = read.read_rowid;
+        self.rewind_sleeping_tools = false;
         match read.continuity {
             Continuity::Same => {}
             Continuity::TopDeleted => {

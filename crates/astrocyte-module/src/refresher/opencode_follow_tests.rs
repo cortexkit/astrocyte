@@ -214,6 +214,32 @@ impl World {
     fn position(&self) -> i64 {
         self.ledger("SELECT read_rowid FROM opencode_position")
     }
+
+    fn ledger_sql(&self, sql: &str) {
+        self.state
+            .with_conn(|conn| conn.execute_batch(sql).map_err(|error| error.to_string()))
+            .unwrap();
+    }
+
+    fn import_sweep_mark(&self, home: &StoreHome, rowid: i64, id: &str) {
+        // Use the position left by migration 112; its test covers the legacy tables.
+        self.ledger_sql("DELETE FROM opencode_position");
+        self.state
+            .with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO opencode_position(source_key,store_path,layout,read_rowid,anchors,
+                        open,look_from,look_through,reader_version,rewind_sleeping_tools)
+                     VALUES(?1,?2,'opencode-2',?3,json_array(json_array(?3,?4)),'{}',0,0,1,1)",
+                    params![home.source_key(), home.store_path(), rowid, id],
+                )
+                .map_err(|error| error.to_string())
+            })
+            .unwrap();
+    }
+
+    fn upgrade_pending(&self) -> bool {
+        self.ledger("SELECT rewind_sleeping_tools FROM opencode_position")
+    }
 }
 
 fn probe(reader: &Follower) -> Probe {
@@ -234,6 +260,117 @@ impl Drop for Pages {
     fn drop(&mut self) {
         test_seam::set_page_limits(None);
     }
+}
+
+#[test]
+fn opencode_2_upgrade_recovers_quiet_tools_in_user_and_declared_stores() {
+    let _pages = Pages::of(400, 2_000);
+    let old_rows = 5_000;
+    let quiet_at = START - 2 * HOUR_MS;
+    for home in [
+        StoreHome::Runtime(super::opencode_v2_source::SOURCE_KEY),
+        StoreHome::Declared {
+            source_key: super::opencode_thalamus_source::SOURCE_KEY,
+            store: "/declared/chat".into(),
+        },
+    ] {
+        let world = World {
+            state: super::thalamus_payer_join::test_state_without_payer_source(),
+            ..World::new(Layout::V2)
+        };
+        let reader = || Follower::new(Layout::V2, Ok(world.path()), home.clone());
+
+        world.call("already-recorded", START - MINUTE);
+        assert_eq!(world.full(&reader(), START).recorded, 1);
+        world.sql("DELETE FROM t WHERE id='already-recorded'");
+        world.users("old", old_rows, START - 8 * DAY_MS);
+        world.running_without_tokens("quiet-tool", quiet_at);
+        world.call("already-recorded", START - MINUTE);
+        world.users("tail", 2_100, START);
+        world.sql("CREATE INDEX session_message_time_created_idx ON t (time_created)");
+        let mark = old_rows + 2_102;
+        world.import_sweep_mark(&home, mark, "tail-2099");
+
+        let mut first = Follower::new(
+            Layout::V2,
+            Ok(world.folder.path().join("absent.db")),
+            home.clone(),
+        );
+        assert!(world.full(&first, START).absent);
+        first.save_position(&world.state).unwrap();
+        assert!(world.upgrade_pending());
+        first.retarget(world.path());
+
+        world.ledger_sql(
+            "CREATE TRIGGER refuse BEFORE INSERT ON opencode_position
+             BEGIN SELECT RAISE(ABORT,'refuse first upgrade page'); END;",
+        );
+        let failed = first.drain(
+            &world.state,
+            START,
+            &STOP,
+            DrainMode::Full,
+            &ReadOptions::default(),
+        );
+        assert!(matches!(failed, Err(SourceDrainError::Failed(reason))
+            if reason.contains("refuse first upgrade page")));
+        assert_eq!(world.position(), mark);
+        assert!(world.upgrade_pending());
+        world.ledger_sql("DROP TRIGGER refuse");
+
+        let page = world.full(&first, START);
+        assert_eq!((page.recorded, page.skipped_recorded), (0, 1), "{home:?}");
+        assert_eq!(probe(&first).open, 1, "{home:?}");
+        assert_eq!(world.position(), old_rows + 400);
+        assert!(!world.upgrade_pending());
+        assert!(page.cost.fullscan_steps < 100, "{:?}", page.cost);
+
+        let restarted = reader();
+        assert_eq!(world.full(&restarted, START).skipped_recorded, 0);
+        assert_eq!(world.position(), old_rows + 800);
+        assert_eq!(world.read_all(&restarted, START), 0);
+        assert_eq!(
+            probe(&restarted).look,
+            (mark - 2_000, mark - 2_000, Some(START))
+        );
+        assert_eq!(probe(&restarted).open, 1);
+
+        let completed = START + 10 * MINUTE;
+        world.finish("quiet-tool", quiet_at, completed);
+        assert_eq!(world.full(&restarted, completed + HOUR_MS).recorded, 1);
+        assert_eq!(world.recorded(), ["already-recorded", "quiet-tool"]);
+
+        // A settled restart doesn't need a time index and must not replay old calls.
+        world.sql("DROP INDEX session_message_time_created_idx");
+        let settled = reader();
+        let idle = world.full(&settled, completed + HOUR_MS + 1);
+        assert_eq!((idle.recorded, idle.skipped_recorded), (0, 0));
+        assert_eq!(probe(&settled).read_rowid, mark);
+        assert!(idle.cost.vm_steps < 2_000, "{:?}", idle.cost);
+        assert_eq!(world.recorded(), ["already-recorded", "quiet-tool"]);
+    }
+}
+
+#[test]
+fn opencode_2_upgrade_without_a_time_index_pages_from_zero_only_once() {
+    let _pages = Pages::of(5, 2_000);
+    let world = World::new(Layout::V2);
+    world.running_without_tokens("quiet-tool", START - 2 * HOUR_MS);
+    world.users("tail", 10, START);
+    world.import_sweep_mark(&StoreHome::Runtime(world.key()), 11, "tail-9");
+
+    let first = world.reader();
+    assert_eq!(world.full(&first, START).recorded, 0);
+    assert_eq!(world.position(), 5);
+    assert!(!world.upgrade_pending());
+    assert_eq!(probe(&first).open, 1);
+
+    let restarted = world.reader();
+    assert_eq!(world.full(&restarted, START).recorded, 0);
+    assert_eq!(world.position(), 10);
+    assert_eq!(world.read_all(&restarted, START), 0);
+    assert_eq!(world.position(), 11);
+    assert_eq!(probe(&restarted).open, 1);
 }
 
 #[test]

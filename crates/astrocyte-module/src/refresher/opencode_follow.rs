@@ -36,7 +36,7 @@ use rusqlite::{params, OptionalExtension, Transaction};
 use super::forked_copies::{log_skipped, OpenCodeCopies, PageStore};
 use super::harness_drain::{self, DrainMode, Mark};
 use super::opencode_calls::{map_message, producer_ref};
-use super::opencode_position::{OpenRow, OpenRows, Position, HOUR_MS, OPEN_CAP};
+use super::opencode_position::{OpenRow, OpenRows, Position, HOUR_MS, OPEN_CAP, OPEN_DAYS_MS};
 use super::thalamus_payer_join::{self, Resolution, WaitQueue, WaitingCall};
 use super::{SetAsideRecord, SourceDrainError};
 use crate::state::SharedState;
@@ -690,6 +690,7 @@ impl Follower {
         if known_version
             && view.looked_up
             && !view.unread
+            && !position.rewind_sleeping_tools
             && look.is_none()
             // Advance clamps the schedule after a clock change, even if the
             // database has not changed since the clock was set back.
@@ -707,6 +708,9 @@ impl Follower {
             &ReadRequest {
                 read_rowid: position.read_rowid,
                 anchors: &position.anchors,
+                rewind_sleeping_since_ms: position
+                    .rewind_sleeping_tools
+                    .then(|| now.saturating_sub(OPEN_DAYS_MS)),
                 open: &open,
                 look,
                 limits: page_limits(),
@@ -972,7 +976,10 @@ impl Follower {
                 || !(0..SAVE_MS).contains(&now.saturating_sub(at))
                 || cache.view.as_ref().is_none_or(|known| {
                     let look = |position: &Position| (position.look_from, position.looked_at_ms);
-                    look(&known.position) != look(&view.position)
+                    // A restart after a committed page must continue from its new
+                    // anchor, not repeat the upgrade rewind.
+                    known.position.rewind_sleeping_tools != view.position.rewind_sleeping_tools
+                        || look(&known.position) != look(&view.position)
                 })
         };
         let key = self.home.runtime_key();

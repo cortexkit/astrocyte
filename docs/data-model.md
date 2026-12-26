@@ -1753,11 +1753,20 @@ them. No recorded call changes.
 Migration 112 adds the table `opencode_position` and fills it from what
 was saved before. OpenCode 2 had a mark, up to which every row was read, and the row of
 its oldest open call. It goes on from the mark, or from just before that call if it is
-lower, with the marked row as its only anchor. OpenCode 1 had only a time, which names
-no row, so its stores are read once more. So are OpenCode 2 stores without a mark. The
-calls in them are recorded already and come back unchanged.
+lower, with the marked row as its only anchor. The imported position also asks the
+first read to recover quiet tools that the old mark did not track. It looks up the
+lowest rowid with a creation time in the past seven days or later, using OpenCode's
+creation-time index in the same read-only snapshot as the anchors and first page.
+The read starts at the earlier of the usual position and one row before that row.
+If no row qualifies, the start is unchanged. Without a suitable index it starts at
+zero once, in ordinary pages. The first page's commit clears the marker along with
+saving progress, so a restart continues where that page ended. The daily second look
+is unchanged.
+
+OpenCode 1 had only a time, which names no row, so its stores are read once more. So
+are OpenCode 2 stores without a mark. Calls already recorded come back unchanged.
 
 It then drops `declared_store_cursor`, and from
 `source_runtime` the columns `open_row_floor`, `open_row_floor_id`, `sweep_mark_rowid`,
 `sweep_mark_id` and `file_identity`. It changes no recorded call, quantity or charge.
-Test: `migration_112_keeps_the_place_in_each_opencode_2_store`.
+Test: `migration_112_opencode_2_upgrade_keeps_the_place_in_each_store`.

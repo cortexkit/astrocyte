@@ -1,7 +1,6 @@
-
 /// Where step 112 resumes reading each store that step 111 left.
 #[test]
-fn migration_112_keeps_the_place_in_each_opencode_2_store() {
+fn migration_112_opencode_2_upgrade_keeps_the_place_in_each_store() {
     // The mark, the oldest open row, and the position that follows from them.
     let stores = [
         ("mark and floor", Some(90), Some(40), Some(39)),
@@ -37,14 +36,17 @@ fn migration_112_keeps_the_place_in_each_opencode_2_store() {
                 )
             })
             .unwrap();
-        let outcome = store.migrate("astrocyte", &MIGRATIONS[..=before.len()]).unwrap();
+        let outcome = store
+            .migrate("astrocyte", &MIGRATIONS[..=before.len()])
+            .unwrap();
         assert_eq!((outcome.applied, outcome.recorded), (1, 112));
         store
             .with_conn(|conn| {
                 let rows: Vec<String> = conn
                     .prepare(
                         "SELECT json_array(source_key,store_path,layout,read_rowid,json(anchors),
-                           json(open),look_from,look_through,looked_at_ms,reader_version)
+                           json(open),look_from,look_through,looked_at_ms,reader_version,
+                           rewind_sleeping_tools)
                          FROM opencode_position ORDER BY source_key",
                     )?
                     .query_map([], |row| row.get(0))?
@@ -54,12 +56,23 @@ fn migration_112_keeps_the_place_in_each_opencode_2_store() {
                     .flat_map(|rowid| {
                         [("opencode-thalamus", "/heads/one"), ("opencode-v2", "")].map(|(key, path)| {
                             format!(
-                                r#"["{key}","{path}","opencode-2",{rowid},[[90,"mark"]],{{}},0,0,null,1]"#
+                                r#"["{key}","{path}","opencode-2",{rowid},[[90,"mark"]],{{}},0,0,null,1,1]"#
                             )
                         })
                     })
                     .collect();
                 assert_eq!(rows, expected, "{name}");
+                assert_eq!(
+                    conn.query_row(
+                        "INSERT INTO opencode_position(source_key,store_path,layout,read_rowid,
+                             anchors,open,look_from,look_through,reader_version)
+                         VALUES('fresh','','opencode-2',0,'[]','{}',0,0,1)
+                         RETURNING rewind_sleeping_tools",
+                        [],
+                        |row| row.get::<_, i64>(0),
+                    )?,
+                    0,
+                );
                 // What the sources' rows say stays until the next read.
                 let runtime: Vec<String> = conn
                     .prepare(

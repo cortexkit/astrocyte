@@ -63,6 +63,7 @@ mod tests {
                 &ReadRequest {
                     read_rowid: 0,
                     anchors: &[],
+                    rewind_sleeping_since_ms: None,
                     open: &[],
                     look: None,
                     limits: PageLimits {
