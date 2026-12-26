@@ -185,9 +185,6 @@ pub(super) fn summary_tick_within(
             });
             match result {
                 Ok(outcome) => {
-                    if outcome.published && !outcome.attribution_only {
-                        state.runs_summary_committed();
-                    }
                     if outcome.deferred {
                         tracing::warn!(target: "summary", hour=?outcome.hour,
                             "hour exceeds bounded summary publication; retaining live aggregation");

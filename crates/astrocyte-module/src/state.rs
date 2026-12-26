@@ -1252,15 +1252,6 @@ impl SharedState {
         self.0.runs_feed.subscribers()
     }
 
-    pub(crate) fn runs_summary_committed(&self) {
-        if let Err(error) = self.with_conn(|conn| {
-            self.0.runs_feed.summary_committed(conn);
-            Ok(())
-        }) {
-            tracing::warn!(%error, "runs summary notice unavailable");
-        }
-    }
-
     pub(crate) fn bus_publications(&self) -> &crate::bus_publications::Control {
         &self.0.step_feed.publications
     }

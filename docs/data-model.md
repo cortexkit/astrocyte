@@ -156,7 +156,7 @@ of one.
 | `runs_extra_money` | Each row holds an exact amount for a currency other than USD, or a USD sum too wide for one integer. | Deleted with the detail group. |
 | `runs_extra_quantity` | Each row holds a token observation that needs an exponent, a wider sum, an uncommon role or unit, or an unknown count. | Deleted with the detail group. |
 | `runs_extra_weight` | Each row holds a nonzero exact fee allocation numerator and an interned plan member for a Runs cell or rollup with multiple members. | Deleted with the detail group. |
-| `runs_figure_state` | The singleton tracks changes to ledger summaries, attribution, rates and plans that invalidate cached Runs totals. | Triggers advance its watermark. |
+| `runs_figure_state` | The singleton tracks changes to ledger summaries, attribution, rates and plans that invalidate cached Runs totals. | Triggers advance its watermark, and the Runs watch sends a notice when it moves. |
 
 Runs atom builds start for the current hour on full refresher ticks (30 seconds
 apart). Closed and undated backlog keeps rebuilding between ticks. Runs reads

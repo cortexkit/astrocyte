@@ -109,6 +109,88 @@ fn runs_reads_and_notices_stay_current_between_open_hour_rebuilds() {
     assert_eq!(read(), live);
 }
 
+/// The refresher publishes an hour's summary first and its list prices later.
+/// The prices can be the last change before the ledger goes idle, so an open
+/// Runs page learns about them only if the watch counts them as a change.
+#[test]
+fn runs_subscribe_notifies_when_only_the_list_prices_arrive() {
+    use serde_json::json;
+
+    const HOUR: i64 = 3_600_000;
+    const COMPUTER: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let state = crate::state::test_state();
+    state.identify_budget_computer(Some(COMPUTER.parse().unwrap()));
+    state
+        .ordered_write(|tx| {
+            tx.execute_batch(
+                r#"INSERT INTO rate_model(provider,model,catalog_version) VALUES('provider','model',1);
+                INSERT INTO rate_era(provider,model,fact_key,from_ms,until_ms,segment)
+                    VALUES('provider','model','rate.input',0,NULL,
+                        '{"from_ms":0,"until_ms":null,"state":"value","value":{"state":"priced","units":2000000000,"exponent":9,"currency":"USD","unit_provenance":{"kind":"stated"}}}');"#,
+            )
+            .map_err(|error| error.to_string())?;
+            Ok(((), false))
+        })
+        .unwrap();
+    crate::ops::dispatch(
+        &state,
+        "spend.event.ingest",
+        json!({
+            "producer":"broca","producer_ref":"call","run_ref":"run","charge_basis":"metered_api",
+            "provider":"provider","model":"model","occurred_at_ms":HOUR + 1,
+            "measurements":[{"role":"input","unit":"token","kind":"billed","source":"fixture",
+                "quantity_units":100,"quantity_exponent":0}]
+        }),
+    )
+    .unwrap();
+    let list_value = || {
+        crate::ops::dispatch_with_clock(
+            &state,
+            crate::ops::OP_RUNS_DETAIL,
+            json!({"v":2,"from_ms":HOUR,"to_ms":2*HOUR,"key":{
+                "computer":COMPUTER,"kind":"run","id":{"runner":"broca","run_id":"run"}
+            }}),
+            || 3 * HOUR,
+        )
+        .unwrap()["row"]["range"]["list_value"]
+            .clone()
+    };
+    let stop = AtomicBool::new(false);
+    let budget = Duration::from_secs(5);
+    let mut valuations = astrocyte_core::report::valuation::ValuationMaintenance::default();
+    let mut atoms = astrocyte_core::report::AtomMaintenance::default();
+    // The first valuation also records its format. Do that now, so that the
+    // prices are the only change after the page opens.
+    valuation_tick(&state, &mut valuations, &stop, Duration::ZERO);
+    summary_tick_within(
+        &state,
+        &mut astrocyte_core::report::SummaryMaintenance::default(),
+        &stop,
+        budget,
+    );
+    atom_tick(&state, &mut atoms, &stop, budget, None);
+
+    let notices = state.open_runs_watch().unwrap();
+    let opened = notices.borrow().clone();
+    let waiting = list_value();
+    assert_eq!(waiting["not_yet_valued_hours"], 1, "{waiting}");
+    assert_eq!(waiting["nanos"], 0);
+
+    valuation_tick(&state, &mut valuations, &stop, budget);
+    let priced = list_value();
+    assert_eq!(priced["not_yet_valued_hours"], 0, "{priced}");
+    assert_eq!(priced["nanos"], 200_000);
+    let after = notices.borrow().clone();
+    assert_ne!(after, opened, "the prices arrived without a notice");
+    assert!(after.cursor.starts_with("runs2:"));
+
+    // Nothing is left to do, so neither the refresher nor a commit without a
+    // change notifies again.
+    valuation_tick(&state, &mut valuations, &stop, budget);
+    state.ordered_write(|_| Ok(((), true))).unwrap();
+    assert_eq!(*notices.borrow(), after, "an idle ledger notified");
+}
+
 #[test]
 fn valuation_tick_has_its_own_budget_after_summary_maintenance() {
     let state = crate::state::test_state();

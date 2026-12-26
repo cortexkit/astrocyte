@@ -285,7 +285,14 @@ async fn analytics_phone_samples_match_served_handlers_and_sha256sums() {
         detail["reply"]["result"]["items"].as_array().unwrap().len(),
         1
     );
-    let notice = fleet.watch_notice().await;
+    let mut notice = fleet.watch_notice().await;
+    // The cursor is opaque. Its fourth part follows the figures' watermark, but
+    // the published fixture was recorded when that part was zero here.
+    let cursor = notice["reply"]["cursor"].as_str().unwrap().to_owned();
+    let mut parts: Vec<_> = cursor.split(':').collect();
+    assert_eq!(parts.len(), 5, "{cursor}");
+    parts[3] = "0000000000000000";
+    notice["reply"]["cursor"] = json!(parts.join(":"));
     fleet.finish().await;
 
     check_samples(json!({

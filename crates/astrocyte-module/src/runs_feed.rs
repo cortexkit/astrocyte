@@ -1,9 +1,6 @@
 //! A held change notice for Runs, sharing the step watch's admission and slots.
 
-use std::sync::{
-    atomic::{AtomicU64, Ordering},
-    Arc, Mutex,
-};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rusqlite::Connection;
@@ -21,7 +18,8 @@ use crate::{
 const INTERVAL: Duration = Duration::from_secs(2);
 // Both primary keys are append-only. SQLite answers each MAX with an indexed
 // seek, not a scan of the ledger, even when a commit inserted no billable call.
-const WATERMARK: &str = "SELECT COALESCE((SELECT MAX(event_key) FROM usage_event),0), COALESCE((SELECT MAX(charge_key) FROM priced_charge),0), (SELECT revision FROM execution_revision WHERE id=1)";
+// The other two tables hold one row each.
+const WATERMARK: &str = "SELECT COALESCE((SELECT MAX(event_key) FROM usage_event),0), COALESCE((SELECT MAX(charge_key) FROM priced_charge),0), f.watermark, r.revision FROM runs_figure_state f JOIN execution_revision r ON r.id=1 WHERE f.id=1";
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub(crate) struct Notice {
@@ -29,12 +27,13 @@ pub(crate) struct Notice {
     revision: i64,
 }
 
-/// The newest event and charge keys, the rebuilt summary hours counted since
-/// the process started, and the execution revision.
-type Mark = (i64, i64, u64, i64);
+/// The newest event and charge keys, the watermark of the figures Runs caches,
+/// and the execution revision. The watermark moves when an hour's summary is
+/// rebuilt and when its list prices arrive, which can be the last change
+/// before the ledger goes idle.
+type Mark = (i64, i64, i64, i64);
 
 pub(crate) struct Hub {
-    summary: AtomicU64,
     notices: watch::Sender<Notice>,
     last: Mutex<Option<Mark>>,
 }
@@ -42,7 +41,6 @@ pub(crate) struct Hub {
 impl Default for Hub {
     fn default() -> Self {
         Self {
-            summary: AtomicU64::new(0),
             notices: watch::channel(Notice::default()).0,
             last: Mutex::new(None),
         }
@@ -55,23 +53,21 @@ impl Hub {
         self.notices.receiver_count()
     }
     fn snapshot(&self, conn: &Connection) -> Result<(), String> {
-        let (event, charge, revision): (i64, i64, i64) = conn
+        let mark: Mark = conn
             .query_row(WATERMARK, [], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
             })
             .map_err(|error| error.to_string())?;
-        let summary = self.summary.load(Ordering::Relaxed);
         let mut last = self
             .last
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mark = (event, charge, summary, revision);
         if last.as_ref() != Some(&mark) {
-            // This is a process-held watch, not a durable resume position. The
-            // summary counter restarts with the process and can repeat a cursor;
+            let (event, charge, figures, revision) = mark;
+            // This is a process-held watch, not a durable resume position:
             // subscribers reconnect and re-read rather than resume across restarts.
             self.notices.send_replace(Notice {
-                cursor: format!("runs2:{event:016x}:{charge:016x}:{summary:016x}:{revision:016x}"),
+                cursor: format!("runs2:{event:016x}:{charge:016x}:{figures:016x}:{revision:016x}"),
                 revision,
             });
             *last = Some(mark);
@@ -86,11 +82,6 @@ impl Hub {
         if let Err(error) = self.snapshot(conn) {
             tracing::warn!(%error, "runs change watermark unavailable");
         }
-    }
-
-    pub(crate) fn summary_committed(&self, conn: &Connection) {
-        self.summary.fetch_add(1, Ordering::Relaxed);
-        self.committed(conn);
     }
 
     pub(crate) fn open(&self, conn: &Connection) -> Result<watch::Receiver<Notice>, String> {

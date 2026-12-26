@@ -128,21 +128,23 @@ async fn runs_subscribe_emits_execution_revision_after_lifecycle_commit() {
 #[test]
 fn runs_subscribe_watermark_uses_fixed_indexed_steps() {
     let conn = Connection::open_in_memory().unwrap();
-    conn.execute_batch("CREATE TABLE usage_event(event_key INTEGER PRIMARY KEY); CREATE TABLE priced_charge(charge_key INTEGER PRIMARY KEY); CREATE TABLE execution_revision(id INTEGER PRIMARY KEY,revision INTEGER NOT NULL); INSERT INTO usage_event VALUES(1); INSERT INTO priced_charge VALUES(1); INSERT INTO execution_revision VALUES(1,7);").unwrap();
+    conn.execute_batch("CREATE TABLE usage_event(event_key INTEGER PRIMARY KEY); CREATE TABLE priced_charge(charge_key INTEGER PRIMARY KEY); CREATE TABLE runs_figure_state(id INTEGER PRIMARY KEY,watermark INTEGER NOT NULL); CREATE TABLE execution_revision(id INTEGER PRIMARY KEY,revision INTEGER NOT NULL); INSERT INTO usage_event VALUES(1); INSERT INTO priced_charge VALUES(1); INSERT INTO runs_figure_state VALUES(1,5); INSERT INTO execution_revision VALUES(1,7);").unwrap();
     let steps = || {
         let mut statement = conn.prepare(WATERMARK).unwrap();
-        let keys: (i64, i64, i64) = statement
-            .query_row([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        let mark: Mark = statement
+            .query_row([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
             .unwrap();
         (
-            keys,
+            mark,
             statement.get_status(rusqlite::StatementStatus::VmStep),
         )
     };
     let small = steps();
     conn.execute_batch("WITH RECURSIVE n(x) AS (VALUES(2) UNION ALL SELECT x+1 FROM n WHERE x<10000) INSERT INTO usage_event SELECT x FROM n; INSERT INTO priced_charge SELECT event_key FROM usage_event WHERE event_key>1;").unwrap();
     let large = steps();
-    assert_eq!(large.0, (10000, 10000, 7));
+    assert_eq!(large.0, (10000, 10000, 5, 7));
     assert_eq!(small.1, large.1, "watermark must not scan the ledger");
     assert!(large.1 < 50);
 }
@@ -175,10 +177,11 @@ fn runs_subscribe_new_and_superseding_charge_heads_notify() {
             Ok(((),true))
         }).unwrap();
         assert_ne!(*notices.borrow(), initial);
-        assert!(notices
-            .borrow()
-            .cursor
-            .contains(&format!(":{generation:016x}:0000000000000000:")));
+        let charge = format!("{generation:016x}");
+        assert_eq!(
+            notices.borrow().cursor.split(':').nth(2),
+            Some(charge.as_str())
+        );
     }
     let (charges, heads): (i64,i64) = state.with_conn(|conn| conn.query_row("SELECT count(*),sum(NOT EXISTS(SELECT 1 FROM priced_charge newer WHERE newer.supersedes=c.charge_key)) FROM priced_charge c", [], |row| Ok((row.get(0)?,row.get(1)?))).map_err(|error| error.to_string())).unwrap();
     assert_eq!((charges, heads), (2, 1));
