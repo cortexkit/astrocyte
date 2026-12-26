@@ -3,7 +3,7 @@
 use super::{closed_object, map_report_error, map_runs_error, operation_params_schema, OpResult};
 use crate::state::{now_ms, SharedState};
 use astrocyte_core::{
-    execution::read::{self, DetailReply, DetailRequest, ListRequest},
+    execution::read::{self, DetailRequest, ListRequest},
     fleet_runs::{self, Position},
     multiplier::fleet::{read_multiplier_hours, MultiplierHoursRequest},
     quota_history::{quota_part, QuotaHistoryRequest},
@@ -269,9 +269,10 @@ pub fn dispatch_share_read(state: &SharedState, params: Value) -> OpResult {
             }
             let status = crate::run_status::snapshot(state, now_ms(), tokio::time::Instant::now());
             let detail = state.with_read_op(|conn| {
-                read::detail(conn, &request, Some(&computer), status, now).map_err(map_runs_error)
+                read::shared_detail(conn, &request, Some(&computer), status, now)
+                    .map_err(map_runs_error)
             })?;
-            detail_value(detail)
+            value(detail)
         }
         Request::MultiplierHours(request) => {
             let part = state.with_read_op(|conn| {
@@ -296,34 +297,6 @@ fn value(part: impl Serialize) -> OpResult {
             "internal".into(),
             format!("cannot encode spending share: {error}"),
         )
-    })
-}
-
-fn detail_value(detail: DetailReply) -> OpResult {
-    // Only the computer that owns a run serves its detail. There are no list
-    // values from other computers to add, so the owner's rounded values stand.
-    // Project the server's own row through the same figure type as fleet list
-    // rows. That type has no fee share or deduced cost, including in models.
-    let row: fleet_runs::Row<Value> =
-        serde_json::from_value(value(detail.row)?).map_err(|error| {
-            (
-                "internal".into(),
-                format!("cannot project spending share detail: {error}"),
-            )
-        })?;
-    #[derive(Serialize)]
-    struct Detail {
-        v: u32,
-        row: fleet_runs::Row<Value>,
-        items: Vec<astrocyte_core::runs::DetailItem>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        next: Option<String>,
-    }
-    value(Detail {
-        v: detail.v,
-        row,
-        items: detail.items,
-        next: detail.next,
     })
 }
 

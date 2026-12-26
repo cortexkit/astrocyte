@@ -1067,10 +1067,10 @@ pub(super) fn share_row(
     conn: &Connection,
     valuer: &mut Valuer<'_>,
     id: &Identity,
-    bounds: (i64, i64),
+    bounds: Option<(i64, i64)>,
 ) -> Result<RowAmounts<fleet_runs::Figures<ExactListValue>>, ReportError> {
-    row_values(conn, valuer, id, Some(bounds))?
-        .render(Some(()), (), |amount, ()| amount.share_figures())
+    row_values(conn, valuer, id, bounds)?
+        .render(bounds.map(|_| ()), (), |amount, ()| amount.share_figures())
 }
 
 struct RowValues {

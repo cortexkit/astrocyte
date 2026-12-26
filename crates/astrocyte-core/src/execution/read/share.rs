@@ -48,10 +48,10 @@ pub fn runs_part(
         let more = candidates.len() > read.limit;
         for candidate in candidates.into_iter().take(read.limit) {
             let values = measure("row_figures", || {
-                amounts::share_row(conn, &mut valuer, &candidate.identity, range.bounds())
+                amounts::share_row(conn, &mut valuer, &candidate.identity, Some(range.bounds()))
             })?;
             rows.push(measure("row_metadata", || {
-                render(conn, computer, candidate, values)
+                render(conn, computer, candidate, values, false)
             })?);
         }
         // The merger only needs to know whether this computer has more rows;
@@ -71,11 +71,12 @@ pub fn runs_part(
     })
 }
 
-fn render(
+pub(super) fn render(
     conn: &Connection,
     computer: &str,
     candidate: Candidate,
     values: amounts::RowAmounts<crate::fleet_runs::Figures<crate::fleet_runs::ExactListValue>>,
+    with_references: bool,
 ) -> Result<ShareRow, ReportError> {
     #[derive(Serialize)]
     struct Metadata {
@@ -92,7 +93,7 @@ fn render(
         timing,
         status,
         metadata,
-    } = candidate.header(conn, computer, values.no_calls, false)?;
+    } = candidate.header(conn, computer, values.no_calls, with_references)?;
     let serde_json::Value::Object(metadata) = serde_json::to_value(Metadata {
         timing,
         status,

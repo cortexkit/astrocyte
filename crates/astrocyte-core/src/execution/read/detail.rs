@@ -1,4 +1,5 @@
 use super::*;
+use crate::fleet_runs::FleetRow;
 use crate::report::hourly::atoms;
 
 #[derive(Debug, Deserialize)]
@@ -15,9 +16,9 @@ pub struct DetailRequest {
 }
 
 #[derive(Debug, Serialize)]
-pub struct DetailReply {
+pub struct DetailReply<R> {
     pub v: u32,
-    pub row: Row,
+    pub row: R,
     pub items: Vec<runs::DetailItem>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next: Option<String>,
@@ -38,7 +39,61 @@ pub fn detail(
     computer: Option<&str>,
     clock: StatusSnapshot,
     now_ms: i64,
-) -> Result<DetailReply, Error> {
+) -> Result<DetailReply<Row>, Error> {
+    reply(
+        conn,
+        request,
+        computer,
+        clock,
+        now_ms,
+        |computer, valuer, candidate, bounds| {
+            let allocation = bounds
+                .map(|(from, to)| valuer.allocation(from, to))
+                .transpose()?;
+            let values = amounts::row(
+                conn,
+                valuer,
+                &candidate.identity,
+                bounds.zip(allocation.as_ref()),
+            )?;
+            candidate.render(conn, computer, values, true)
+        },
+    )
+}
+
+/// The detail this computer gives the others. The row has no plan fees, so none
+/// are computed: that would value every plan day of the range on each page.
+/// Only the owner serves a run's detail, so its values are already rounded.
+pub fn shared_detail(
+    conn: &Connection,
+    request: &DetailRequest,
+    computer: Option<&str>,
+    clock: StatusSnapshot,
+    now_ms: i64,
+) -> Result<DetailReply<FleetRow>, Error> {
+    reply(
+        conn,
+        request,
+        computer,
+        clock,
+        now_ms,
+        |computer, valuer, candidate, bounds| {
+            let values = amounts::share_row(conn, valuer, &candidate.identity, bounds)?;
+            share::render(conn, computer, candidate, values, true)?.render()
+        },
+    )
+}
+
+/// Everything about a detail except how its row is valued. `row` receives this
+/// computer's ID, the valuer, the run and the requested range.
+fn reply<R>(
+    conn: &Connection,
+    request: &DetailRequest,
+    computer: Option<&str>,
+    clock: StatusSnapshot,
+    now_ms: i64,
+    row: impl FnOnce(&str, &mut Valuer<'_>, Candidate, Option<(i64, i64)>) -> Result<R, ReportError>,
+) -> Result<DetailReply<R>, Error> {
     if request.v != 2 {
         return Err(Error::Refusal("invalid_request"));
     }
@@ -67,16 +122,7 @@ pub fn detail(
     let candidate = selection::lookup_whole(conn, &request.key.identity, clock)?
         .ok_or(Error::Refusal("not_found"))?;
     let mut valuer = Valuer::new(conn, now_ms)?;
-    let allocation = bounds
-        .map(|(from, to)| valuer.allocation(from, to))
-        .transpose()?;
-    let values = amounts::row(
-        conn,
-        &mut valuer,
-        &candidate.identity,
-        bounds.zip(allocation.as_ref()),
-    )?;
-    let row = candidate.render(conn, computer, values, true)?;
+    let row = row(computer, &mut valuer, candidate, bounds)?;
 
     let mut page: Vec<_> = atoms::call_times(conn, &request.key.identity)?
         .into_iter()

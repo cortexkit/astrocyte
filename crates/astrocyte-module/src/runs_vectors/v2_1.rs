@@ -2,7 +2,10 @@ use super::{
     check::Vectors,
     v2::{broca_key, call, commit_facts, fixture, key, lifecycle, read, read_at, rows, save, NOW},
 };
-use crate::{ops, state::SharedState};
+use crate::{
+    ops,
+    state::{SharedState, TableReads},
+};
 use astrocyte_core::{
     attribution::{self, Page, Publisher},
     execution,
@@ -363,6 +366,66 @@ fn money_vectors(vectors: &mut Vectors) {
     );
     assert_eq!(&model["result"]["row"], model_row);
     save(vectors, "detail-model-runner.json", &model);
+}
+
+fn remove_fees(figures: &mut Value) {
+    let figures = figures.as_object_mut().unwrap();
+    figures.remove("fee_share").unwrap();
+    figures.remove("deduced").unwrap();
+}
+
+/// The detail that another computer gets is the local one without its fee
+/// figures, and no page of it may read the weights that divide a plan's fee.
+#[test]
+fn runs_detail_share_equals_the_local_detail_without_computing_fees() {
+    let state = money_fixture();
+    // This call is on the second day and its list value is not in the summaries
+    // yet, so both replies must agree on a pending figure too.
+    let late = DAY_MS + 5;
+    record_money_call(&state, "sample-late", "sample-covered-run", late, None);
+    let weights = TableReads::watch(&state, "valuation_cell");
+
+    let job = key("job", json!({"job_kind":"worker","id":PAID_JOB}));
+    for (range, periods) in [
+        (
+            json!({"from_ms":0,"to_ms":RANGE_END}),
+            &["range", "whole"][..],
+        ),
+        (json!({}), &["whole"][..]),
+    ] {
+        let mut request = range;
+        request["key"] = job.clone();
+        request["limit"] = json!(2);
+        for items in [2, 1] {
+            let mut share_request = request.clone();
+            share_request["v"] = json!(1);
+            share_request["part"] = json!("runs_detail");
+            share_request["now_ms"] = json!(RANGE_END);
+            let (read_weights, shared) =
+                weights.during(|| ops::dispatch_share_read(&state, share_request).unwrap());
+            assert!(!read_weights, "a shared run detail read plan fee weights");
+
+            let mut local_request = request.clone();
+            local_request["v"] = json!(2);
+            let (read_weights, reply) =
+                weights.during(|| read_at(&state, ops::OP_RUNS_DETAIL, local_request, RANGE_END));
+            assert!(read_weights, "the local detail divides the plan's fee");
+            let mut local = reply["result"].clone();
+            assert_eq!(local["row"]["whole"]["calls"], 3);
+            for period in periods {
+                let row = &mut local["row"];
+                assert!(row[period]["fee_share"]["nanos"].as_i64().unwrap() > 0);
+                remove_fees(&mut row[period]);
+                remove_fees(&mut row["models"][0][period]);
+            }
+            assert_eq!(shared, local);
+            assert_eq!(shared["items"].as_array().unwrap().len(), items);
+            assert_eq!(shared.get("next").is_some(), items == 2);
+            if let Some(next) = shared.get("next") {
+                request["after"] = next.clone();
+            }
+        }
+    }
 }
 
 fn diagnostics_vector(vectors: &mut Vectors) {

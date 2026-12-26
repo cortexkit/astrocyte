@@ -1635,6 +1635,59 @@ pub fn test_state() -> SharedState {
     state
 }
 
+/// Tells whether a read of a [`test_state`] uses one table.
+#[cfg(test)]
+pub(crate) struct TableReads {
+    state: SharedState,
+    seen: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[cfg(test)]
+impl TableReads {
+    pub(crate) fn watch(state: &SharedState, table: &'static str) -> Self {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let StateStore::Direct(connection) = &state.0.store else {
+            panic!("only the in-memory test state has one connection");
+        };
+        let seen = Arc::new(AtomicBool::new(false));
+        let reads = Arc::clone(&seen);
+        connection
+            .lock()
+            .unwrap()
+            .authorizer(Some(move |context: AuthContext<'_>| {
+                if matches!(context.action, AuthAction::Read { table_name, .. } if table_name == table)
+                {
+                    reads.store(true, Ordering::SeqCst);
+                }
+                Authorization::Allow
+            }))
+            .unwrap();
+        Self {
+            state: state.clone(),
+            seen,
+        }
+    }
+
+    /// Run `read` and return whether it used the table, with its result.
+    pub(crate) fn during<T>(&self, read: impl FnOnce() -> T) -> (bool, T) {
+        use std::sync::atomic::Ordering;
+
+        // SQLite asks only while it prepares a statement, so a cached one
+        // would read the table unseen.
+        self.state
+            .with_conn(|conn| {
+                conn.flush_prepared_statement_cache();
+                Ok(())
+            })
+            .unwrap();
+        self.seen.store(false, Ordering::SeqCst);
+        let value = read();
+        (self.seen.load(Ordering::SeqCst), value)
+    }
+}
+
 /// What was decided at intake about how each call is billed (per use, covered by
 /// a plan, or unknown), in the order the calls were recorded.
 #[cfg(any(test, feature = "test-support"))]

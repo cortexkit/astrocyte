@@ -20,7 +20,7 @@ mod refresh;
 mod selection;
 mod share;
 pub use amounts::{Figures, Totals};
-pub use detail::{detail, DetailReply, DetailRequest};
+pub use detail::{detail, shared_detail, DetailReply, DetailRequest};
 pub use refresh::{rows, RowsReply, RowsRequest, TotalsCache};
 pub use share::runs_part;
 
