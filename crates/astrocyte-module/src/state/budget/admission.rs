@@ -124,8 +124,10 @@ impl SharedState {
             return Err(malformed("hold_id"));
         }
         // A spender that gave its hold back without spending asks again when its
-        // plan changed, perhaps for another sign-in. The old hold reserves nothing
-        // more, so returning it would let the request pass unchecked.
+        // plan changed, perhaps for another sign-in. The old hold is over, so
+        // returning it would let the request pass unchecked. For two minutes it
+        // still reserves its amount for usage that arrives late. That isn't waited
+        // for: who asks again says that nothing was spent.
         if request.hold_id.is_none() && !published.matched.contains_key(&request.request_id) {
             published.ledger.holds.forget_released(&request.request_id);
         }

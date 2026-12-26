@@ -589,10 +589,9 @@ fn sum_tokens(into: &mut Tokens, from: &Tokens) -> Result<(), ReportError> {
         (&mut into.cache_write_5m, from.cache_write_5m),
         (&mut into.cache_write_1h, from.cache_write_1h),
     ] {
-        *a = match (*a, b) {
-            (Some(a), Some(b)) => Some(a.checked_add(b).ok_or(ReportError::Arithmetic)?),
-            _ => None,
-        };
+        if let Some(b) = b {
+            add_count(a.get_or_insert(0), b)?;
+        }
     }
     Ok(())
 }
@@ -600,13 +599,15 @@ fn sum_tokens(into: &mut Tokens, from: &Tokens) -> Result<(), ReportError> {
 #[derive(Default)]
 struct UnitSum {
     quantity: DecimalSum,
-    stated: usize,
     unknown_quantities: u64,
 }
 
+/// Adds what the computers state, as the report of one computer adds what its
+/// calls state. A count that only some of them have is the sum of those, and
+/// `unknown_quantities` says how many calls are missing from it. A count that
+/// none of them has stays absent.
 #[derive(Default)]
 struct UsageSum {
-    contributions: usize,
     tokens: Tokens,
     units: BTreeMap<(String, String), UnitSum>,
     unknown_quantities: BTreeMap<String, u64>,
@@ -614,13 +615,7 @@ struct UsageSum {
 
 impl UsageSum {
     fn add(&mut self, usage: &Figures) -> Result<(), ReportError> {
-        // A missing role on a contributing computer is not a stated zero.
-        if self.contributions == 0 {
-            self.tokens = usage.tokens.clone();
-        } else {
-            sum_tokens(&mut self.tokens, &usage.tokens)?;
-        }
-        sum(&mut self.contributions, 1)?;
+        sum_tokens(&mut self.tokens, &usage.tokens)?;
         for Unit(unit) in &usage.units {
             let total = self
                 .units
@@ -628,7 +623,6 @@ impl UsageSum {
                 .or_default();
             if let Some(q) = &unit.quantity {
                 total.quantity.add(q.units, q.exponent)?;
-                sum(&mut total.stated, 1)?;
             }
             add_count(&mut total.unknown_quantities, unit.unknown_quantities)?;
         }
@@ -640,7 +634,7 @@ impl UsageSum {
             .units
             .into_iter()
             .map(|((role, unit), total)| {
-                let quantity = if total.stated == self.contributions {
+                let quantity = if total.quantity.initialized {
                     Some(Quantity {
                         units: nanos(total.quantity.units)?,
                         exponent: total.quantity.exponent,
@@ -1212,7 +1206,7 @@ mod tests {
     }
 
     #[test]
-    fn report_fleet_adds_exact_value_and_propagates_unstated_roles_not_zero() {
+    fn report_fleet_adds_exact_value_and_what_only_one_computer_states() {
         let req = request("day", &["provider"]);
         let mut a = empty_part(None);
         let mut b = empty_part(None);
@@ -1254,7 +1248,7 @@ mod tests {
         )
         .unwrap();
         let output = serde_json::to_value(merged.report).unwrap();
-        for (index, currency, amount, input) in [(0, "EUR", 7, Some(3)), (1, "USD", 17, None)] {
+        for (index, currency, amount, input) in [(0, "EUR", 7, Some(3)), (1, "USD", 17, Some(12))] {
             for entry in [&output["rows"][index], &output["totals"][index]] {
                 assert_eq!(entry["currency"], currency);
                 assert_eq!(entry["total_nanos"], amount);
@@ -1286,7 +1280,16 @@ mod tests {
             output["rows"][0]["units"][0]["quantity"],
             json!({"units":14,"exponent":-1})
         );
-        assert!(output["rows"][1]["units"][0].get("quantity").is_none());
+        // Only one computer states these. The other's calls are counted as unknown.
+        assert_eq!(
+            output["rows"][1]["units"],
+            json!([{"role":"media","unit":"second","quantity":{"units":7,"exponent":-1},
+                "unknown_quantities":1}])
+        );
+        // Nobody states these, so nothing makes them zero.
+        for role in ["reasoning", "cache_read", "cache_write"] {
+            assert!(output["rows"][1]["tokens"].get(role).is_none(), "{role}");
+        }
         assert_eq!(
             output["undated"],
             json!({"events_undated":2,"events_report_total":14,"reasons":{"missing_occurred_at":2}})

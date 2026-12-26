@@ -205,12 +205,19 @@ impl<'a> WirePath<'a> {
     /// `state.json` is written whole, so another read can succeed.
     fn project_root(&self) -> io::Result<Option<String>> {
         let mut text = String::new();
-        let mut file = crate::read_io::open(self.session.join("state.json"))?;
+        // Earlier versions kept the file one folder deeper and called the member
+        // `workDir`. Kimi Code changes both only when it opens the session again.
+        let mut file = match crate::read_io::open(self.session.join("state.json")) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                crate::read_io::open(self.session.join("session-meta").join("state.json"))?
+            }
+            opened => opened?,
+        };
         io::Read::read_to_string(&mut file, &mut text)?;
         let state: Value = serde_json::from_str(&text)?;
-        Ok(state
-            .get("cwd")
-            .and_then(Value::as_str)
+        Ok(["cwd", "workDir"]
+            .iter()
+            .find_map(|member| state.get(member).and_then(Value::as_str))
             .and_then(normalize_workspace_key))
     }
 }
@@ -270,10 +277,11 @@ fn parse_line(
             "the usage record has no time, so the call can't be told from others".into(),
         ));
     };
-    let prefix = if text(&line.usage_scope) == Some("session") {
-        OPERATION_PREFIX
-    } else {
-        ""
+    // Only a turn's requests are steps of the chat. The prefix becomes a part of
+    // the call's identity, so a scope that isn't known yet gets it from the start.
+    let prefix = match text(&line.usage_scope) {
+        None | Some("turn") => "",
+        Some(_) => OPERATION_PREFIX,
     };
     let (provider, model) = provider_and_model(text(&line.model));
     Some(KimiCodeRecord {
@@ -530,6 +538,8 @@ mod tests {
             line(TIME, r#","usageScope":"session""#),
             line(TIME + 1, ""),
             line(TIME, ""),
+            line(TIME + 2, r#","usageScope":"prediction""#),
+            line(TIME + 3, r#","usageScope":"one that nobody knows yet""#),
         ]
         .concat();
         let expected = [
@@ -537,6 +547,8 @@ mod tests {
             "kimi:operation:main:1790000000000:3",
             "main:1790000000001:1",
             "main:1790000000000:4",
+            "kimi:operation:main:1790000000002:1",
+            "kimi:operation:main:1790000000003:1",
         ];
         let (_home, path) = wire(&contents);
         let whole = parse(&path);
@@ -637,6 +649,38 @@ mod tests {
         assert_eq!(call(&third, 1).project_root.as_deref(), Some("/work/p"));
         let fourth = parse_part(&path, Some(third.resume), usize::MAX, &wait);
         assert!(fourth.records.is_empty());
+    }
+
+    #[test]
+    fn a_session_of_an_earlier_version_keeps_its_project() {
+        for (place, state, project) in [
+            ("state.json", r#"{"workDir":"/work/old"}"#, "/work/old"),
+            (
+                "session-meta/state.json",
+                r#"{"workDir":"/work/older"}"#,
+                "/work/older",
+            ),
+            (
+                "session-meta/state.json",
+                r#"{"cwd":"/work/moved"}"#,
+                "/work/moved",
+            ),
+            (
+                "state.json",
+                r#"{"workDir":"/work/old","cwd":"/work/new"}"#,
+                "/work/new",
+            ),
+        ] {
+            let (_home, path) = wire(&line(TIME, ""));
+            std::fs::remove_file(state_file(&path)).unwrap();
+            let file = state_file(&path).with_file_name(place);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, state).unwrap();
+            assert_eq!(
+                call(&parse(&path), 0).project_root.as_deref(),
+                Some(project)
+            );
+        }
     }
 
     #[test]

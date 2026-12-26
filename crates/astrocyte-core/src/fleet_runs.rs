@@ -699,13 +699,12 @@ impl CostSum {
 
 impl Tokens {
     fn add(&mut self, other: Self) -> Result<(), ReportError> {
-        // A group missing entirely does not contribute, but an unstated
-        // count in a contributing group cannot be treated as zero.
+        // As in one ledger, a count is the sum of what is stated, and it is
+        // absent if nobody states it.
         fn stated(left: &mut Option<u64>, right: Option<u64>) -> Result<(), ReportError> {
-            *left = match (*left, right) {
-                (Some(a), Some(b)) => Some(a.checked_add(b).ok_or(ReportError::Arithmetic)?),
-                _ => None,
-            };
+            if let Some(right) = right {
+                add(left.get_or_insert(0), right)?;
+            }
             Ok(())
         }
         stated(&mut self.counts.input, other.counts.input)?;
@@ -721,7 +720,7 @@ impl Tokens {
 #[derive(Default)]
 struct UsageSum {
     calls: u64,
-    tokens: Option<Tokens>,
+    tokens: Tokens,
     cost: CostSum,
     list_value: ExactListValue,
 }
@@ -729,11 +728,7 @@ struct UsageSum {
 impl UsageSum {
     fn add(&mut self, usage: Usage<ExactListValue>) -> Result<(), ReportError> {
         add(&mut self.calls, usage.calls)?;
-        if let Some(tokens) = &mut self.tokens {
-            tokens.add(usage.tokens)?;
-        } else {
-            self.tokens = Some(usage.tokens);
-        }
+        self.tokens.add(usage.tokens)?;
         self.cost.add(usage.cost)?;
         self.list_value.add(usage.list_value)
     }
@@ -741,7 +736,7 @@ impl UsageSum {
     fn render(self) -> Result<Usage<ListValue>, ReportError> {
         Ok(Usage {
             calls: self.calls,
-            tokens: self.tokens.unwrap_or_default(),
+            tokens: self.tokens,
             cost: self.cost.render()?,
             list_value: self.list_value.render()?,
         })
@@ -855,6 +850,25 @@ mod tests {
             "deduced": {"currency": "USD", "nanos": 17, "pending_days": 2},
             "fee_share": {"currency": "USD", "nanos": 10}
         })
+    }
+
+    /// One computer used Claude Code, which reports cache writes, and the other one
+    /// Gemini CLI, which reports reasoning instead.
+    #[test]
+    fn a_count_that_only_one_computer_states_is_in_the_total() {
+        let mut sum = UsageSum::default();
+        for tokens in [
+            json!({"input": 3, "cache_write": 100, "cache_write_1h": 100}),
+            json!({"input": 4, "reasoning": 5}),
+        ] {
+            let mut usage = figures();
+            usage["tokens"] = tokens;
+            sum.add(serde_json::from_value(usage).unwrap()).unwrap();
+        }
+        assert_eq!(
+            json!(sum.render().unwrap().tokens),
+            json!({"input": 7, "reasoning": 5, "cache_write": 100, "cache_write_1h": 100})
+        );
     }
 
     fn row(computer: &str, start: i64) -> ShareRow {

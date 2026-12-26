@@ -196,7 +196,23 @@ pub fn map_known_usage(
 
         let (stale_since, stale_class) = match &entry.stale {
             Some(stale) => {
-                validate_preserved_reading(entry.fetched_at.as_deref(), &stale.since)?;
+                if let Err(reason) =
+                    validate_preserved_reading(entry.fetched_at.as_deref(), &stale.since)
+                {
+                    // Insula takes both times from its clock, so they contradict each
+                    // other if the clock was set back between them. That is no reason
+                    // to lose every other account's reading.
+                    degraded_entries = degraded_entries
+                        .checked_add(1)
+                        .ok_or_else(|| "degraded entry count overflow".to_string())?;
+                    tracing::warn!(
+                        provider = %entry.provider,
+                        account_ref = entry.account.as_deref(),
+                        %reason,
+                        "discarding a kept capacity reading"
+                    );
+                    continue;
+                }
                 (Some(stale.since.clone()), stale.class.clone())
             }
             None => (None, None),
@@ -942,30 +958,31 @@ mod tests {
     }
 
     #[test]
-    fn serialized_impossible_preserved_chronology_is_refused_before_persistence() {
+    fn a_kept_reading_with_impossible_times_costs_no_other_reading() {
         use astrocyte_core::capacity::apply_snapshot_in_tx;
 
         let raw = r#"[{"provider":"codex","account":"account-a","source":"oauth",
             "fetchedAt":"2026-08-13T12:00:00Z",
             "usage":{"primary":{"usedPercent":10.0}},
-            "stale":{"since":"2026-08-13T11:59:59Z","class":"upstream_unavailable"}}]"#;
+            "stale":{"since":"2026-08-13T11:59:59Z","class":"upstream_unavailable"}},
+            {"provider":"claude","account":"account-b","source":"oauth",
+            "fetchedAt":"2026-08-13T12:00:00Z","usage":{"primary":{"usedPercent":20.0}}}]"#;
         let entries: Vec<ProviderUsage> = serde_json::from_str(raw).unwrap();
-        let mapped = map_usage_array(&entries, None);
+        let snapshot = map_usage_array(&entries, None).unwrap();
+        assert_eq!(snapshot.degraded_entries, 1);
         let mut conn = capacity_conn();
-        if let Ok(snapshot) = &mapped {
-            let tx = conn.transaction().unwrap();
-            apply_snapshot_in_tx(&tx, snapshot, 1_000).unwrap();
-            tx.commit().unwrap();
-        }
+        let tx = conn.transaction().unwrap();
+        apply_snapshot_in_tx(&tx, &snapshot, 1_000).unwrap();
+        tx.commit().unwrap();
 
-        assert_eq!(
-            mapped.unwrap_err(),
-            "capacity stale.since must be later than fetchedAt"
-        );
-        let rows: i64 = conn
-            .query_row("SELECT COUNT(*) FROM capacity_window", [], |row| row.get(0))
+        let stored: Vec<(String, f64)> = conn
+            .prepare("SELECT account_ref,used_percent FROM capacity_window")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
             .unwrap();
-        assert_eq!(rows, 0, "an impossible preserved reading must not persist");
+        assert_eq!(stored, [("account-b".to_string(), 20.0)]);
     }
 
     #[test]

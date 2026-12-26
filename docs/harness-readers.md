@@ -535,7 +535,7 @@ The `thalamus-payer` source records row-less calls as producer `thalamus-harness
 | `thalamus-payer` | THALAMUS payer facts and calls absent from transcripts | `<data home>/cortexkit/thalamus-harness/payer/payer.db` |
 | `pi` | Pi | `PI_CODING_AGENT_SESSION_DIR`, else `sessions` in the agent folder (`PI_CODING_AGENT_DIR` or `~/.pi/agent`) and the `sessionDir` of its `settings.json`, `**/*.jsonl` |
 | `pi-thalamus` | Pi sessions declared by thalamus-harness | Every `*.jsonl` under each declared private Pi session folder |
-| `gemini` | Gemini CLI | `<GEMINI_CLI_HOME or ~>/.gemini/tmp/`, `session-*.json(l)`, files in `chats/`, and subagents' files in `chats/<session>/` |
+| `gemini` | Gemini CLI | `<GEMINI_CLI_HOME or ~>/.gemini/tmp/`, and `.cache/.gemini/tmp/` in the same home for its macOS sandbox, `session-*.json(l)`, files in `chats/`, and subagents' files in `chats/<session>/` |
 | `goose` | Goose | `GOOSE_PATH_ROOT/data/`, else the platform data directory, `sessions/sessions.db`, tables `usage_ledger` and `sessions` |
 | `omp` | Oh My Pi | `sessions/**/*.jsonl` in `~/.omp/agent`, each `~/.omp/profiles/*/agent` and, on macOS and Linux, `$XDG_DATA_HOME/omp` and each `$XDG_DATA_HOME/omp/profiles/*` |
 | `kimi` | Kimi CLI | `<KIMI_SHARE_DIR or ~/.kimi>/sessions/<group>/<session>/wire.jsonl` |
@@ -548,7 +548,15 @@ Each source resolves its store path by these rules, implemented in
 - `~` is `HOME`, or `USERPROFILE` on Windows. The XDG data home is
   `XDG_DATA_HOME`, else `~/.local/share`, on every OS, as OpenCode itself
   resolves it.
-- An override variable that is set but empty counts as unset.
+- An override variable that is set but empty counts as unset. The module sees the
+  variables of the CortexKit service, not those of the user's shell: on macOS and
+  Linux a variable that is only set in `.zshrc` or `.bashrc` is missing here, and
+  the source then looks in the usual folder.
+- Gemini CLI writes to `.cache/.gemini` while it runs in macOS's own sandbox. In a
+  Docker or Podman sandbox it writes to a folder that goes away with the container,
+  so those calls can't be read. Tests:
+  `production_home_override_drains_from_the_dot_gemini_layout`,
+  `a_gemini_sandbox_folder_that_cannot_be_listed_costs_only_its_own_chats`.
 - A relative override is refused, never joined to the working directory, and
   so is a home that cannot be resolved. The source's drain then fails with the
   reason and its health is degraded. Tests:
@@ -660,7 +668,7 @@ Each source resolves its store path by these rules, implemented in
 | `omp` | One assistant message with usage | entry `id` | session header `id` |
 | `omp` | One `model_usage` entry with usage: a call beside the chat | `omp:operation:<entry id>` | session header `id` |
 | `kimi` | Kimi CLI: one `StatusUpdate` record | `payload.message_id` | session directory name |
-| `kimi` | Kimi Code: one `usage.record` line with tokens | `<agent>:<time>:<n>`, with `kimi:operation:` before it if `usageScope` is `session` | session directory name |
+| `kimi` | Kimi Code: one `usage.record` line with tokens | `<agent>:<time>:<n>`, with `kimi:operation:` before it if `usageScope` is there and isn't `turn` | session directory name |
 | `broca` | One unmarked session or `system_one` spend fact | `fact_id` | none |
 | `broca` | One share of a model attempt, or one unmeasured call if the attempt contains no shares | `model_attempt:<fact_id>:<zero-based share position>` (position 0 for an unmeasured call) | none |
 
@@ -872,16 +880,20 @@ Rules that affect what is recorded:
   there were. Tests: `lines_with_one_time_are_numbered_across_parts_and_scopes`,
   `a_file_cut_back_to_its_valid_beginning_keeps_the_references`,
   `an_undated_line_is_set_aside_and_an_empty_one_skipped`.
-- `usageScope` is `turn` for a step of the chat and `session` for Kimi Code's other
-  calls, such as summaries and titles. Those are recorded, but they are no steps: the
+- `usageScope` is `turn` for a step of the chat. Kimi Code's other calls have
+  `session`, such as summaries and titles, or `prediction`, for a guess at the next
+  prompt. Those are recorded, but they are no steps, and neither is a call with a
+  scope that this version doesn't know: the
   step feed, the cache reads and the speed figure leave them out, as they do
   OpenCode's compactions. A line without a scope is a step. Test:
   `a_kimi_code_call_outside_a_turn_is_no_step_of_the_chat`.
-- A Kimi Code call's project is the `cwd` in its session's `state.json`. While that
-  file is missing or can't be read, calls wait up to ten minutes from their time, as
+- A Kimi Code call's project is the `cwd` in its session's `state.json`. Earlier
+  versions called it `workDir` and kept the file in `session-meta/`; Kimi Code
+  changes both only when it opens the session again. While that file is missing or can't be read, calls wait up to ten minutes from their time, as
   others wait for a payer record, and are then recorded without a project. A
   session can change its folder later. The recorded project stands, and the call read
   again is an exact redelivery (`EventPayload::restated_by`). Tests:
+  `a_session_of_an_earlier_version_keeps_its_project`,
   `a_call_waits_for_its_project_only_for_a_while`,
   `the_recorded_project_of_a_kimi_code_call_stands`.
 - Kimi Code says of some counts that they are its own `estimated` ones, or `partial`

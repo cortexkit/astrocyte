@@ -52,10 +52,8 @@ impl SharedState {
         let mut writer = Publisher::default();
         let mut reader = Reader::new(own.clone());
         let mut last_hub = None;
-        let mut report_unavailable = true;
         loop {
             if let Ok(hub) = connect(&access, &own, &opts).await {
-                report_unavailable = true;
                 let mut changes = hub.connection_changes();
                 loop {
                     if let Some(hub_id) = hub.hub().map(|reference| reference.id().to_owned()) {
@@ -88,9 +86,8 @@ impl SharedState {
                     }
                 }
             }
-            if report_unavailable {
+            if !std::mem::replace(&mut writer.outage_logged, true) {
                 tracing::info!("Spend totals hub unavailable; retaining last known fleet totals");
-                report_unavailable = false;
             }
             sleep(READ_BACKSTOP).await;
         }
@@ -167,12 +164,14 @@ struct Publisher {
     /// connection was made. `Reader` skips it.
     own_record_read: bool,
     last_name_read: Option<(Instant, Option<String>)>,
+    /// Whether the log says that the hub or the bucket is out of reach. It outlives
+    /// a connection, because an outage often ends with a new one.
+    outage_logged: bool,
 }
 
 impl Publisher {
     async fn run(&mut self, state: &SharedState, js: &jetstream::Context, access: &PeerAccess) {
         let mut consumer = None;
-        let mut reported_unavailable = false;
         loop {
             if let Ok(Ok(bucket)) = timeout(IO_TIMEOUT, js.get_key_value(SPEND_TOTALS_BUCKET)).await
             {
@@ -192,18 +191,17 @@ impl Publisher {
                     {
                         break;
                     }
-                    if std::mem::take(&mut reported_unavailable) {
-                        tracing::info!("Spend totals bucket available again");
+                    if std::mem::take(&mut self.outage_logged) {
+                        tracing::info!("Spend totals are exchanged again");
                     }
                     let next = self.last_attempt.map_or(started, |last| started.max(last));
                     sleep_until(next + PUT_SPACING).await;
                 }
             }
-            if !reported_unavailable {
+            if !std::mem::replace(&mut self.outage_logged, true) {
                 tracing::info!(
                     "Spend totals bucket unavailable; retaining last known fleet totals"
                 );
-                reported_unavailable = true;
             }
             sleep(READ_BACKSTOP).await;
         }

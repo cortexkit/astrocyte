@@ -184,6 +184,12 @@ impl Control {
     ) -> Option<PollTicket> {
         let mut inner = self.0.lock().unwrap_or_else(|p| p.into_inner());
         let healthy = mode(&mut inner, now);
+        // A time ahead of the clock says that the clock was set back. Until it has
+        // caught up, `submit` takes every notice for one that the last full read
+        // covers, so another full read has to bring its boundary back.
+        let due = |last: Option<i64>, interval: i64| {
+            last.is_none_or(|last| last > now || now.saturating_sub(last) >= interval)
+        };
         // Empty pulls prove broker health, not producer liveness. Refresh a quiet reading
         // one cadence before its unchanged freshness horizon, and never later than ten minutes.
         let freshness_due = freshness.is_none_or(|freshness| {
@@ -191,16 +197,12 @@ impl Control {
                 .horizon_ms()
                 .saturating_sub(freshness.effective_cadence_ms)
                 .clamp(0, BACKSTOP_MS);
-            freshness
-                .last_success_ms
-                .is_none_or(|last| now.saturating_sub(last) >= interval)
+            due(freshness.last_success_ms, interval)
         });
         if !healthy
             || freshness_due
             || inner.owed != inner.fulfilled
-            || inner
-                .last_snapshot_ms
-                .is_none_or(|last| now.saturating_sub(last) >= BACKSTOP_MS)
+            || due(inner.last_snapshot_ms, BACKSTOP_MS)
         {
             inner.snapshot_in_flight = true;
             Some(PollTicket {
@@ -886,15 +888,8 @@ pub(crate) mod tests;
 mod unmetered_tests;
 
 #[cfg(test)]
-#[test]
-fn a_slow_quota_batch_does_not_make_an_attached_reader_fall_back_to_polling() {
-    use astrocyte_core::capacity::CapacityFreshness;
-    use std::cell::Cell;
-
-    let control = Control::default();
-    let now = Cell::new(10_000);
-    let exp = 600;
-    let snapshot = CapacitySnapshot {
+fn empty_snapshot() -> CapacitySnapshot {
+    CapacitySnapshot {
         windows: Vec::new(),
         person_windows: Vec::new(),
         people: Default::default(),
@@ -903,19 +898,36 @@ fn a_slow_quota_batch_does_not_make_an_attached_reader_fall_back_to_polling() {
         windowless_entries: Vec::new(),
         complete_providers: None,
         degraded_entries: 0,
-    };
-    let ticket = control.poll_ticket(now.get(), None).unwrap();
-    control.finish_poll(ticket, Some(&snapshot));
-    let freshness = CapacityFreshness {
+    }
+}
+
+/// A reader whose full read at `now` was committed.
+#[cfg(test)]
+fn polled(now: i64) -> (Control, astrocyte_core::capacity::CapacityFreshness) {
+    let control = Control::default();
+    let ticket = control.poll_ticket(now, None).unwrap();
+    control.finish_poll(ticket, Some(&empty_snapshot()));
+    let freshness = astrocyte_core::capacity::CapacityFreshness {
         runtime_variant: "active".into(),
         effective_cadence_ms: 30_000,
         changed_at_ms: None,
-        enabled_at_ms: Some(now.get()),
-        last_success_ms: Some(now.get()),
-        last_attempt_ms: Some(now.get()),
+        enabled_at_ms: Some(now),
+        last_success_ms: Some(now),
+        last_attempt_ms: Some(now),
         degraded_entries: 0,
         detail: None,
     };
+    (control, freshness)
+}
+
+#[cfg(test)]
+#[test]
+fn a_slow_quota_batch_does_not_make_an_attached_reader_fall_back_to_polling() {
+    use std::cell::Cell;
+
+    let now = Cell::new(10_000);
+    let exp = 600;
+    let (control, freshness) = polled(now.get());
     let runtime = tokio::runtime::Builder::new_current_thread()
         .build()
         .unwrap();
@@ -941,4 +953,35 @@ fn a_slow_quota_batch_does_not_make_an_attached_reader_fall_back_to_polling() {
             .is_some(),
         "an idle reader without new activity still falls back"
     );
+}
+
+/// The last full read lies ahead of a clock that was set back. Until then every
+/// notice counts as covered by it, so a new one is due at once.
+#[cfg(test)]
+#[test]
+fn a_quota_read_ahead_of_the_clock_is_repeated_at_once() {
+    const BEFORE: i64 = 7_200_000;
+    const NOW: i64 = 3_600_000;
+    let (control, mut freshness) = polled(BEFORE);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let pull_at = |now: i64| {
+        runtime
+            .block_on(control.process_batch(1_000_000, || now, async { Ok(()) }))
+            .unwrap();
+    };
+    pull_at(BEFORE);
+    assert!(control.poll_ticket(BEFORE, Some(&freshness)).is_none());
+    pull_at(NOW);
+    freshness.last_success_ms = Some(NOW);
+    let ticket = control
+        .poll_ticket(NOW, Some(&freshness))
+        .expect("the boundary lies ahead");
+    control.finish_poll(ticket, None);
+    let ticket = control.poll_ticket(NOW, Some(&freshness)).unwrap();
+    control.finish_poll(ticket, Some(&empty_snapshot()));
+    assert!(control.poll_ticket(NOW, Some(&freshness)).is_none());
+    freshness.last_success_ms = Some(BEFORE);
+    assert!(control.poll_ticket(NOW, Some(&freshness)).is_some());
 }

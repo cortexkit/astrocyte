@@ -261,6 +261,15 @@ pub(crate) fn gemini(env: &impl EnvSource) -> Result<PathBuf, PathsError> {
     Ok(home.join(".gemini").join("tmp"))
 }
 
+/// Where Gemini CLI writes instead of its `usual` folder while it runs in the
+/// sandbox of macOS, whose profile forbids the usual one. In a container it writes
+/// to a folder that goes away with it. Source: config/storage.ts:92-108 in the same
+/// package, from v0.61.0 on.
+pub(crate) fn gemini_in_sandbox(usual: &Path) -> Option<PathBuf> {
+    let home = usual.parent()?.parent()?;
+    Some(home.join(".cache").join(".gemini").join("tmp"))
+}
+
 // Goose's sessions database is `<data>/sessions/sessions.db`, where `<data>` is
 // `GOOSE_PATH_ROOT/data` when set; otherwise `<XDG data home>/goose` on macOS
 // and Linux, and `%APPDATA%\Block\goose\data` on Windows. Goose resolves this

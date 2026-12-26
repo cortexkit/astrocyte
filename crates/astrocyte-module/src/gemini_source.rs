@@ -1,7 +1,8 @@
 //! Gemini CLI's on-disk session producer and ledger ingest mapping.
 //!
 //! Reads chat recordings below `$GEMINI_CLI_HOME/.gemini/tmp/` (else
-//! `~/.gemini/tmp/`) that the reader's layout filter accepts. A JSONL
+//! `~/.gemini/tmp/`), and below `.cache/.gemini/tmp/` in the same home, where Gemini
+//! CLI writes in its macOS sandbox, that the reader's layout filter accepts. A JSONL
 //! recording is appended to and resumes from its byte offset. A JSON
 //! recording is rewritten in full by Gemini CLI, so it has no append-only
 //! prefix: it is re-read whole when its length, mtime or inode changed, and
@@ -29,14 +30,17 @@ use astrocyte_readers::sessions::gemini::{
 };
 use astrocyte_readers::sessions::jsonl_resume::PartLimit;
 
+use crate::harness_paths::{session_folders, OtherFolders, SessionFolders};
+#[cfg(test)]
+use crate::refresher::harness_drain::files_below;
 use crate::refresher::harness_drain::read_batches::{
     read_in_batches, retain_paths, with_cache, BatchReader, FilePart, ReadPass, RecentFirst,
     StagedFiles,
 };
 use crate::refresher::harness_drain::{
-    derived_measurement, files_below, health_reason, present_root_in_lane,
-    record_requests_and_progress, verbatim_measurement, Coverage, DrainMode, FileStat,
-    HarnessSource, ResumeCache, SourceRoot as GeminiRoot, WindowSchedule,
+    derived_measurement, health_reason, present_root_in_lane, record_requests_and_progress,
+    session_files, verbatim_measurement, Coverage, DrainMode, FileStat, HarnessSource, ResumeCache,
+    SourceRoot as GeminiRoot, WindowSchedule,
 };
 use crate::refresher::{SetAsideRecord, SourceDrainError};
 use crate::state::SharedState;
@@ -91,6 +95,8 @@ struct GeminiCache {
 /// A process-local incremental view over Gemini CLI's chat recordings.
 pub(crate) struct GeminiSource {
     root: GeminiRoot,
+    /// Read together with the root if it exists.
+    sandbox: Option<PathBuf>,
     cache: Mutex<GeminiCache>,
     pub(crate) pass: ReadPass<GeminiDrainOutcome>,
 }
@@ -112,8 +118,13 @@ impl GeminiSource {
             Ok(path) => GeminiRoot::Path(path),
             Err(error) => GeminiRoot::Unresolved(error.to_string()),
         };
+        let sandbox = match &root {
+            GeminiRoot::Path(usual) => crate::harness_paths::gemini_in_sandbox(usual),
+            GeminiRoot::Unresolved(_) => None,
+        };
         Self {
             root,
+            sandbox,
             cache: Mutex::new(GeminiCache::default()),
             pass: ReadPass::default(),
         }
@@ -144,6 +155,7 @@ impl GeminiSource {
         };
         Self {
             root,
+            sandbox: None,
             cache: Mutex::new(GeminiCache::default()),
             pass: ReadPass::default(),
         }
@@ -154,6 +166,7 @@ impl GeminiSource {
     pub(crate) fn at(tmp_root: impl Into<PathBuf>) -> Self {
         Self {
             root: GeminiRoot::Path(tmp_root.into()),
+            sandbox: None,
             cache: Mutex::new(GeminiCache::default()),
             pass: ReadPass::default(),
         }
@@ -181,8 +194,19 @@ impl GeminiSource {
         if mode.is_full() {
             self.pass.begin_drain();
         }
-        let Some(root) =
-            present_root_in_lane(state, GEMINI_SOURCE_KEY, &self.root, "Gemini CLI", mode)?
+        let folders = match &self.root {
+            GeminiRoot::Path(usual) if mode.is_full() => {
+                let others = OtherFolders {
+                    folders: self.sandbox.iter().cloned().collect(),
+                    unlisted: Vec::new(),
+                };
+                session_folders(usual, others)
+            }
+            _ => SessionFolders::default(),
+        };
+        let first = folders.first().map(|path| GeminiRoot::Path(path.into()));
+        let root = first.as_ref().unwrap_or(&self.root);
+        let Some(root) = present_root_in_lane(state, GEMINI_SOURCE_KEY, root, "Gemini CLI", mode)?
         else {
             self.pass.reset();
             return Ok(GeminiDrainOutcome {
@@ -191,9 +215,12 @@ impl GeminiSource {
             });
         };
         with_cache(&self.cache, "Gemini CLI", |cache| {
+            let mut unlisted = Vec::new();
             let mut files = mode
                 .files(&cache.jsonl.windows, recorded_at_ms, || {
-                    files_below(root, &is_gemini_chat_recording)
+                    let found = session_files(folders, &is_gemini_chat_recording)?;
+                    unlisted = found.unlisted;
+                    Ok(found.files)
                 })
                 .map_err(|error| format!("read Gemini CLI root {}: {error}", root.display()))?;
             if mode.is_full() {
@@ -215,6 +242,9 @@ impl GeminiSource {
             let lane = self.pass.lane(mode);
             let mut outcome = read_in_batches(&mut reader, lane, &files, stop)?;
             outcome.files_found = files.len();
+            outcome
+                .read_errors
+                .extend(unlisted.into_iter().map(|gap| gap.reason));
             Ok(outcome)
         })
     }
@@ -848,24 +878,59 @@ mod tests {
 
     #[test]
     fn production_home_override_drains_from_the_dot_gemini_layout() {
+        const USUAL: &str = ".gemini/tmp";
+        const SANDBOX: &str = ".cache/.gemini/tmp";
+        for folders in [&[USUAL][..], &[SANDBOX], &[USUAL, SANDBOX]] {
+            let temp = TempDir::new().unwrap();
+            for folder in folders {
+                write_file(
+                    &temp.path().join(folder),
+                    DOC,
+                    &document(&[message("override", [10, 3, 4, 1, 0])]),
+                );
+            }
+            let env = crate::harness_paths::TestEnv::default()
+                .set("GEMINI_CLI_HOME", temp.path().as_os_str());
+            let state = test_state();
+            let source = GeminiSource::from_env(&env);
+            let outcome = drain(&source, &state, 0);
+            assert_eq!(outcome.files_found, folders.len(), "{folders:?}");
+            assert_eq!(outcome.rows_recorded, 1, "a copied session counts once");
+            assert_eq!(outcome.read_errors, Vec::<String>::new());
+            assert_eq!(quantities(&state, "override")["input"], Some(6));
+            crate::step_feed::assert_message_ids_for_test(
+                &state,
+                "gemini",
+                &[("override", "override")],
+            );
+            assert_eq!(drain(&source, &state, 1).rows_recorded, 0);
+        }
+    }
+
+    /// The sandbox's folder costs only its own chats, and health says so.
+    #[cfg(unix)]
+    #[test]
+    fn a_gemini_sandbox_folder_that_cannot_be_listed_costs_only_its_own_chats() {
+        use std::os::unix::fs::PermissionsExt;
+
         let temp = TempDir::new().unwrap();
-        let root = temp.path().join(".gemini/tmp");
-        write_file(
-            &root,
-            DOC,
-            &document(&[message("override", [10, 3, 4, 1, 0])]),
-        );
+        let usual = temp.path().join(".gemini/tmp");
+        write_file(&usual, DOC, &document(&[message("m1", [10, 3, 4, 1, 0])]));
+        let sandbox = temp.path().join(".cache/.gemini/tmp");
+        std::fs::create_dir_all(&sandbox).unwrap();
+        std::fs::set_permissions(&sandbox, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read_dir(&sandbox).is_ok() {
+            return; // Root may list everything.
+        }
         let env = crate::harness_paths::TestEnv::default()
             .set("GEMINI_CLI_HOME", temp.path().as_os_str());
-        let state = test_state();
-        let outcome = drain(&GeminiSource::from_env(&env), &state, 0);
+        let outcome = drain(&GeminiSource::from_env(&env), &test_state(), 0);
+        std::fs::set_permissions(&sandbox, std::fs::Permissions::from_mode(0o700)).unwrap();
         assert_eq!(outcome.rows_recorded, 1);
-        assert_eq!(quantities(&state, "override")["input"], Some(6));
-        crate::step_feed::assert_message_ids_for_test(
-            &state,
-            "gemini",
-            &[("override", "override")],
-        );
+        let [reason] = &outcome.read_errors[..] else {
+            panic!("{:?}", outcome.read_errors);
+        };
+        assert!(reason.contains("tmp"), "{reason}");
     }
 
     #[test]

@@ -721,7 +721,10 @@ dropping a successful computer.
   `metered_nanos` and list value by currency), `ingest_freshness`, and
   `data_through_ms` when known (the end of its latest current summary hour,
   regardless of the report's bounds or filters). Deduced cost and fee diagnostics
-  are not included in per-computer totals. Top-level `ingest_freshness` still
+  are not included in per-computer totals. A token count or unit quantity that only
+  some computers state is the sum of theirs, and `unknown_quantities` counts the
+  calls that didn't state it, as in the report of one computer (test:
+  `report_fleet_adds_exact_value_and_what_only_one_computer_states`). Top-level `ingest_freshness` still
   describes this computer. The fleet adds counts, quantities, recorded spend
   and attribution coverage from the included computers, and sums exact
   list-value numerators before rounding. Per-computer list values round
