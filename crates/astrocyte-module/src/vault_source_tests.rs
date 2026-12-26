@@ -145,6 +145,38 @@ fn vault_since_date_only_changes_append_once_and_leave_same_key_ledger_untouched
     assert_eq!(history_starts(&state), vec![200, 50, 25]);
 }
 
+/// Another account signs in under the same id, and the person states since when
+/// it has its plan. That is before the running plan's first call.
+#[test]
+fn vault_plan_with_an_older_start_replaces_the_running_one_from_when_it_was_seen() {
+    let state = test_state();
+    ingest(&state, 100);
+    let prices = Prices(vec![("pro_200", 20_000), ("plus", 2_000)]);
+    let mut stage = stage();
+    let mut apply = |reply: Value, now| {
+        stage.apply(&state, vec![decode_listing(reply, now)], Some(&prices), now);
+    };
+    apply(listing(&["openai"], Some("pro_200"), Some(200)), 300);
+    let mut other = listing(&["openai"], Some("plus"), Some(400));
+    other["result"]["credentials"][0]["account_id"] = json!("company");
+    other["result"]["credentials"][0]["plan_tier_since_ms"] = json!(50);
+    apply(other.clone(), 500);
+    let expected: Vec<LedgerRow> = vec![
+        (
+            "openai/pro_200".into(),
+            100,
+            Some(500),
+            20_000,
+            Some("vault".into()),
+        ),
+        ("openai/plus".into(), 500, None, 2_000, Some("vault".into())),
+    ];
+    assert_eq!(rows(&state), expected);
+    apply(other, 600);
+    assert_eq!(rows(&state), expected);
+    assert!(report(&state).get("reconciliation_refusals").is_none());
+}
+
 #[test]
 fn vault_since_invalid_values_fall_back_and_are_reported_without_hiding_plans() {
     let state = test_state();

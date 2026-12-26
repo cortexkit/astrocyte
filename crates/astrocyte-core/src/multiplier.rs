@@ -435,7 +435,19 @@ fn resolve_rate_inputs(
         models: BTreeMap::new(),
         eras: BTreeMap::new(),
     };
-    for (provider, model) in models {
+    // A sign-in's name is looked up as the vendor's model, and gets its answer.
+    let sign_ins: BTreeMap<_, _> = models
+        .iter()
+        .filter_map(|recorded| {
+            let target = crate::sign_in_names::catalog_model(&recorded.0, &recorded.1)?;
+            Some((recorded, target))
+        })
+        .collect();
+    let asked: BTreeSet<_> = models
+        .iter()
+        .map(|recorded| sign_ins.get(recorded).unwrap_or(recorded))
+        .collect();
+    for (provider, model) in asked {
         // Reasoning levels on the wire are not catalog identities. Prefer an
         // exact row, and only retry a missing row for the two supported levels.
         let lookup = catalog.get(provider, model, at_ms);
@@ -595,6 +607,19 @@ fn resolve_rate_inputs(
         resolved
             .models
             .insert((provider.clone(), model.clone()), resolution);
+    }
+    for (recorded, target) in sign_ins {
+        if let Some(identities) = identities.as_deref_mut() {
+            identities.record_sign_in((&recorded.0, &recorded.1), (&target.0, &target.1));
+        }
+        let mut resolution = resolved.models[&target].clone();
+        if let ModelResolution::Rates(rates) = &mut resolution {
+            rates.reference_model.get_or_insert(CatalogModel {
+                provider_id: target.0,
+                model_id: target.1,
+            });
+        }
+        resolved.models.insert(recorded.clone(), resolution);
     }
     Ok(resolved)
 }

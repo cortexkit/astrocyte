@@ -1358,6 +1358,14 @@ still recognised. Tests:
 `an_opencode_2_call_stored_under_a_paid_account_name_is_read_again_and_forked`,
 `only_a_call_stored_under_a_paid_account_name_accepts_the_vendor`.
 
+A subscription's sign-in can have a provider name of its own, too: Pi and Oh My Pi
+call ChatGPT `openai-codex`, Goose calls it `chatgpt_codex`, and Kimi, Grok and
+Antigravity have such names as well. The recorded name stays, because it says how
+the app was signed in. Only list prices and quota pools look the call up under the
+vendor's name, from the table in `astrocyte-core/src/sign_in_names.rs`. Tests:
+`a_call_under_a_sign_in_name_gets_the_vendors_price`,
+`a_call_under_a_sign_in_name_is_in_the_vendors_pool`.
+
 ### The speed of Codex and Claude Code calls
 
 A person can run Codex and Claude Code in Fast mode, which costs more. Both apps

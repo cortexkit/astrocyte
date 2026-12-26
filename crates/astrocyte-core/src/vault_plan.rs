@@ -462,13 +462,21 @@ fn reconcile_key(
         return Ok(());
     }
     let price = ledger_price(plan, prices, now);
+    // A person can state a start before that of the running plan, for example
+    // after another account signed in under the same id, whose plan is older. The
+    // running plan can't end before it started, so the change then counts from
+    // when we first saw it. Otherwise the old fee would go on for good.
+    let starts_ms = match &open {
+        Some(open) if plan.effective_from_ms <= open.effective_from => plan.observed_at_ms,
+        _ => plan.effective_from_ms,
+    };
     if open.is_some() {
         changes.push(LedgerChange::Close(
             ledger,
             CloseSubscriptionRequest {
                 provider: provider.to_string(),
                 account_ref: key.to_string(),
-                effective_to: plan.effective_from_ms,
+                effective_to: starts_ms,
             },
         ));
     }
@@ -486,11 +494,7 @@ fn reconcile_key(
         );
         return Ok(());
     };
-    let from = if has_history {
-        plan.effective_from_ms
-    } else {
-        first_call
-    };
+    let from = if has_history { starts_ms } else { first_call };
     changes.push(LedgerChange::Set(
         ledger,
         price.set_request(provider, key, plan.plan_key.clone().unwrap(), from),

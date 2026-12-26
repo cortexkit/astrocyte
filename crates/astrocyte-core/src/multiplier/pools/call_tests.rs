@@ -299,6 +299,21 @@ impl CatalogConnection for Catalog {
 }
 
 #[test]
+fn a_call_under_a_sign_in_name_is_in_the_vendors_pool() {
+    let card = serde_json::json!({"rate.input": [crate::test_support::priced_era(0, None, 1)]});
+    let catalog = crate::test_support::TimelineCatalog::client(&[("google/antigravity-m", card)]);
+    let names = [("antigravity", "m"), ("antigravity", "other")]
+        .map(|(provider, model)| (provider.to_owned(), model.to_owned()));
+    let (identities, _) = resolve_pool_models(&catalog, &names.into(), START).unwrap();
+    let listed = ["google/antigravity-m".to_owned()];
+    let pool = PoolCoverage::Subset(&listed);
+    let mut by_name = BTreeSet::new();
+    assert!(identities.covers_call(&pool, "antigravity", Some("m"), &mut by_name));
+    assert!(!identities.covers_call(&pool, "antigravity", Some("other"), &mut by_name));
+    assert_eq!(by_name.into_iter().collect::<Vec<_>>(), ["antigravity/m"]);
+}
+
+#[test]
 fn subset_matches_exact_then_suffix_then_alias_but_never_quota_proxy() {
     let conn = fixture();
     pair(&conn, "primary", WEEK, ALL);

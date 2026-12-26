@@ -74,8 +74,9 @@ under the reserved module's `list` grants on the `llm-provider`, `web-search`,
 Plan tiers come only from `llm-provider` records, and it never fetches secrets. It
 lists at startup, after every notice and daily as a backstop.
 `unknown_method` on the watch switches to polling on full ticks only. Network
-work runs outside startup and recording transactions, and a notice's new plan
-applies on the next full tick. The key is exactly `<provider_ids[0]>/<plan_tier>`
+work runs outside startup and recording transactions. A notice's new listing
+applies between ticks, before further calls are recorded, because how a call is
+paid is decided once. The key is exactly `<provider_ids[0]>/<plan_tier>`
 when exactly one provider and a tier are present. Otherwise it is unknown.
 Effective time uses `plan_tier_since_ms` when it is a non-negative integer no
 later than the row's `plan_tier_observed_at_ms` (when that timestamp is present).
@@ -288,12 +289,15 @@ Ledger plans retain any representable sourced currency and monthly or annual
 period, including a zero price; the multiplier's USD/month pricing restrictions
 remain unchanged. Decimal scales are normalized only when the amount is exact.
 Tier changes bound vault-owned intervals and open successors at the change
-time. A hand-recorded plan is never closed or changed. Missing prices create
+time. If the vault states a start at or before that of the open interval, the
+change counts from the listing that first showed it, because an interval can't end
+before it began. Test:
+`vault_plan_with_an_older_start_replaces_the_running_one_from_when_it_was_seen`.
+A hand-recorded plan is never closed or changed. Missing prices create
 no new ledger plan and remain visible, with raw provider/tier and account IDs,
 in `spend.subscription.report`; a later price is picked up by the hourly retry.
-If one plan cannot be changed, such as a backdated tier whose change time
-precedes the open plan, its ledger interval stays unchanged and other plans
-still reconcile. The report lists the refusal as `reconciliation_refusals`
+If one plan cannot be changed, its ledger interval stays unchanged and other
+plans still reconcile. The report lists the refusal as `reconciliation_refusals`
 with `provider`, `identity`, `ledger` (`account` or `credential`) and `code`.
 That report also shows hand/vault differences, disagreements between vault
 records, ChatGPT credential/account mismatches and vault-read status. Existing

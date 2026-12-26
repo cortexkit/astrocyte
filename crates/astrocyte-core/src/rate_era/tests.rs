@@ -574,3 +574,4 @@ fn a_discovery_page_inserts_each_model_once_and_tells_whether_it_was_full() {
 }
 
 mod mode_names;
+mod sign_in_names;

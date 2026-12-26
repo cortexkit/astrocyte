@@ -68,6 +68,25 @@ impl PoolModelIdentities {
         );
     }
 
+    /// A sign-in's name stands for the vendor's model, so its calls are in the
+    /// same pools.
+    pub(in crate::multiplier) fn record_sign_in(
+        &mut self,
+        (provider, model): (&str, &str),
+        target: (&str, &str),
+    ) {
+        let found = self.models.get(target.0).and_then(|of| of.get(target.1));
+        if let Some(catalog_id) = found.map(|identity| identity.catalog_id.clone()) {
+            self.models.entry(provider.into()).or_default().insert(
+                model.into(),
+                PoolModelIdentity {
+                    catalog_id,
+                    via_fallback: true,
+                },
+            );
+        }
+    }
+
     pub(super) fn covers_call(
         &self,
         coverage: &PoolCoverage<'_>,

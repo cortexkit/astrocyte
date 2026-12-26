@@ -193,7 +193,10 @@ fn rate_era_refresher_rereads_alias_and_twin_timelines_on_catalog_advance() {
         matches!(&third,multiplier::ModelResolution::Rates(rates) if rates.reference_model.as_ref().unwrap().model_id=="target-b")
     );
     let requests = peer.requests.lock().unwrap();
-    assert!(requests.contains(&("openai-codex".into(), "m".into())));
+    // A sign-in's name follows the vendor's model without a question of its own.
+    assert!(requests
+        .iter()
+        .all(|(provider, _)| provider != "openai-codex"));
     assert!(requests.contains(&("openai".into(), "target-a".into())));
     assert!(requests.contains(&("openai".into(), "target-b".into())));
 }

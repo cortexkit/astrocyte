@@ -31,7 +31,8 @@ Internal records live in the ignored `.cortexkit/` folder, which tracks only
 - `subscription.rs`: effective-dated ledger plans and coverage.
 - `vault_plan.rs` keeps immutable tier history and reconciles
   vault-owned ledger plans.
-- `valuation.rs`: one call's API list value; `rate_era.rs`: dated rates.
+- `valuation.rs`: one call's API list value; `rate_era.rs`: dated rates;
+  `sign_in_names.rs`: vendors of sign-ins.
 - `multiplier.rs`: multiplier observations and reports. `multiplier/pools.rs`
   plans quota coverage; `multiplier/clean.rs` finds clean
   account-hours; `multiplier/calibration.rs` holds the stability checks.

@@ -137,6 +137,17 @@ pub fn fetch(
     provider: &str,
     model: &str,
 ) -> Result<FetchedModel, MultiplierError> {
+    if let Some((provider_id, model_id)) = crate::sign_in_names::catalog_model(provider, model) {
+        return Ok(FetchedModel {
+            provider: provider.into(),
+            model: model.into(),
+            reference: Some(CatalogModel {
+                provider_id,
+                model_id,
+            }),
+            segments: BTreeMap::new(),
+        });
+    }
     let current = catalog.get_current(provider, model);
     let mut reference = match &current {
         Ok(CatalogLookup::Resolved(snapshot)) => snapshot.alias_target.clone(),
