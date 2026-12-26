@@ -15,6 +15,7 @@ use serde_json::json;
 use crate::canon::{canonical_hash, jcs_serialize, CanonError};
 use crate::charge_basis::{decide_event, record_decision_in_tx, DecisionInputs};
 use crate::fact::{event_id, ChargeBasis};
+use crate::plan_credit::PlanCredit;
 use crate::project_root;
 
 mod budget_stamp;
@@ -157,6 +158,12 @@ pub struct EventRecordRequest {
     /// surface unchanged.
     #[serde(skip)]
     pub resolved_credential: Option<String>,
+    /// Credit evidence for this physical attempt, attached only by a store
+    /// reader for an eligible provider sign-in. `None` is the only encoding of
+    /// both credit flags absent. Skipped by serde, so a pushed
+    /// `spend.event.ingest` payload naming it is refused as an unknown field.
+    #[serde(skip)]
+    pub plan_credit: Option<PlanCredit>,
     #[serde(default)]
     pub charge_basis: ChargeBasis,
     /// BROCA's charge-basis provenance, carried verbatim from its usage
@@ -1713,6 +1720,7 @@ mod tests {
             account_ref: Some("account-a".into()),
             auth_selection: None,
             resolved_credential: None,
+            plan_credit: None,
             budget_request_id: None,
             owner: None,
             charge_basis: ChargeBasis::MeteredApi,

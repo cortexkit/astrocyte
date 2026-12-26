@@ -853,6 +853,7 @@ fn record_row(
             account_ref: record.account_ref.clone(),
             auth_selection: Some(record.auth_selection.clone()),
             resolved_credential: None,
+            plan_credit: None,
             budget_request_id: record.admission_id.clone(),
             owner: None,
             charge_basis: basis(record.charge_basis.as_deref()),

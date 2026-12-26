@@ -1315,6 +1315,7 @@ pub(crate) fn map_message(record: PiUsageRecord) -> Result<EventRecordRequest, S
         account_ref: None,
         auth_selection: None,
         resolved_credential: None,
+        plan_credit: None,
         budget_request_id: None,
         owner: None,
         charge_basis_mapping_version: None,
@@ -1447,6 +1448,8 @@ fn call_digest(request: &EventRecordRequest) -> CallDigest {
         runner: _,
         budget_request_id: _,
         owner: _,
+        // Pi transcripts carry no credit evidence, so copies never differ in it.
+        plan_credit: _,
         producer,
         producer_lineage,
         producer_ref,

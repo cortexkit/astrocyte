@@ -215,6 +215,7 @@ pub(crate) fn map_attempt(wire: WireModelAttempt) -> Result<Attempt, String> {
                 charge_basis: wire.charge_basis,
                 charge_basis_mapping_version: wire.charge_basis_mapping_version,
                 charge_basis_overrides: wire.charge_basis_overrides.clone(),
+                plan_credit: None,
                 measurements,
                 step_detail: astrocyte_core::ingest::StepDetail {
                     message_id: wire.reply_mid.clone(),

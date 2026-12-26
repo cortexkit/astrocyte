@@ -74,6 +74,7 @@ pub(super) fn map_message(message: OpenCodeMessage) -> Result<EventRecordRequest
         account_ref: None,
         auth_selection: None,
         resolved_credential: None,
+        plan_credit: None,
         budget_request_id: None,
         owner: None,
         charge_basis_mapping_version: None,
