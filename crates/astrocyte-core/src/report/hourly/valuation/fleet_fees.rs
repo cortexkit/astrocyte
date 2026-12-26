@@ -423,6 +423,42 @@ impl Components {
     }
 }
 
+/// The reported records, in their order, with every vault plan ended where a
+/// computer first saw other terms for the same sign-in and person. A computer
+/// that was off during a short change keeps one unbroken record, which would
+/// otherwise join the plans before and after the change into one. Records that
+/// start at the same moment are left to `vault_takeovers`.
+fn cut_at_changes(reported: &[Reported<'_>], shadowed: &BTreeSet<usize>) -> Vec<PlanRecord> {
+    let mut groups = BTreeMap::<(SignIn<'_>, Option<&str>), Vec<usize>>::new();
+    for (i, entry) in reported.iter().enumerate() {
+        if entry.plan.record.is_vault() && !shadowed.contains(&i) {
+            groups
+                .entry((entry.sign_in(), entry.seat))
+                .or_default()
+                .push(i);
+        }
+    }
+    let mut records: Vec<PlanRecord> = reported
+        .iter()
+        .map(|entry| entry.plan.record.clone())
+        .collect();
+    for mut group in groups.into_values() {
+        group.sort_by_key(|&i| reported[i].order());
+        for (position, &i) in group.iter().enumerate() {
+            let record = &reported[i].plan.record;
+            let change = group[position + 1..]
+                .iter()
+                .map(|&j| &reported[j].plan.record)
+                .take_while(|later| record.end().is_none_or(|end| later.start() < end))
+                .find(|later| later.start() > record.start() && terms(later) != terms(record));
+            if let Some(later) = change {
+                records[i].until_ms = Some(later.start());
+            }
+        }
+    }
+    records
+}
+
 struct ResolvedPlan {
     origin: usize,
     record: PlanRecord,
@@ -460,8 +496,9 @@ impl<'a> Resolution<'a> {
                 .or_default()
                 .push(i);
         }
+        let records = cut_at_changes(reported, &result.shadowed);
         for group in groups.into_values() {
-            result.coalesce(group);
+            result.coalesce(group, &records);
         }
         for (vault, hand) in redirects {
             result.reported_to_plan[vault] =
@@ -470,7 +507,9 @@ impl<'a> Resolution<'a> {
         result
     }
 
-    fn coalesce(&mut self, mut group: Vec<usize>) {
+    /// Joins the computers' copies of one plan. `records` are the reported records
+    /// as `cut_at_changes` left them.
+    fn coalesce(&mut self, mut group: Vec<usize>, records: &[PlanRecord]) {
         let reported = self.reported;
         group.sort_by_key(|&i| reported[i].order());
         let mut copies = Components::new(group.len());
@@ -478,19 +517,19 @@ impl<'a> Resolution<'a> {
             // Fees use whole UTC days, so equal terms that overlap on a
             // charged day are copies even when the request starts or ends mid-day.
             for (i, &left) in group.iter().enumerate() {
-                let a = &reported[left];
-                let from = span.0.max(a.plan.record.start());
-                let end = span.1.min(a.plan.record.end().unwrap_or(span.1));
+                let a = &records[left];
+                let from = span.0.max(a.start());
+                let end = span.1.min(a.end().unwrap_or(span.1));
                 if from >= end {
                     continue;
                 }
                 for (j, &right) in group.iter().enumerate().skip(i + 1) {
-                    let b = &reported[right];
-                    if b.plan.record.start() >= end {
+                    let b = &records[right];
+                    if b.start() >= end {
                         break;
                     }
-                    if a.computer != b.computer
-                        && overlap(&a.plan.record, &b.plan.record, span).is_some()
+                    if reported[left].computer != reported[right].computer
+                        && overlap(a, b, span).is_some()
                     {
                         copies.join(i, j);
                     }
@@ -499,7 +538,7 @@ impl<'a> Resolution<'a> {
         }
         for (i, &origin) in group.iter().enumerate() {
             let member = &reported[origin].member;
-            let record = &reported[origin].plan.record;
+            let record = &records[origin];
             let canonical = copies.root(i);
             if canonical == i {
                 let index = self.plans.len();
@@ -906,6 +945,74 @@ mod tests {
         );
         let gap = FleetFees::new(&parts, (DAY_MS, 2 * DAY_MS), 3 * DAY_MS).unwrap();
         assert_eq!(totals(&gap).deduced_unspread_nanos, Some(0));
+    }
+
+    /// B was off while the plan cost more, so its record runs through the change
+    /// that A saw. The plan before the change and the one after it stay two.
+    #[test]
+    fn fleet_fees_a_return_to_an_earlier_price_keeps_its_fee() {
+        let back = record(true, 2 * DAY_MS, None, 31, "USD");
+        let last_day = weights(&[(&back, 2 * DAY_MS, 1)]);
+        let a = [
+            record(true, 0, Some(DAY_MS), 31, "USD"),
+            record(true, DAY_MS, Some(2 * DAY_MS), 62, "USD"),
+            back,
+        ];
+        let b = [record(true, 0, None, 31, "USD")];
+        let none = DayWeights::default();
+        for (day_weights, unspread) in [(&none, 4), (&last_day, 3)] {
+            let fleet = FleetFees::new(
+                &[part("a", &a, day_weights), part("b", &b, &none)],
+                (0, 3 * DAY_MS),
+                3 * DAY_MS,
+            )
+            .unwrap();
+            assert_eq!(
+                totals(&fleet),
+                FeeTotals {
+                    deduced_unspread_nanos: Some(unspread),
+                    deduced_non_usd_plans: 0,
+                    deduced_conflict_plans: 0
+                }
+            );
+            assert_eq!(
+                fee(&fleet, "a", day_weights),
+                Fraction::new(4 - i128::from(unspread), 1).unwrap()
+            );
+        }
+    }
+
+    /// Two computers see one change of price some hours apart. The change counts
+    /// from the moment the first of them saw it.
+    #[test]
+    fn fleet_fees_one_change_seen_at_two_times_is_one_change() {
+        let none = DayWeights::default();
+        // Half a day at the old price, then a day and a half at the new one.
+        for (old, new, expected) in [(62, 124, 1 + 2 + 4), (124, 62, 2 + 1 + 2)] {
+            let seen_at = |at| {
+                [
+                    record(true, 0, Some(at), old, "USD"),
+                    record(true, at, None, new, "USD"),
+                ]
+            };
+            let (early, late) = (seen_at(HALF), seen_at(HALF + HALF / 2));
+            for (a, b) in [(&early, &late), (&late, &early)] {
+                let fleet = FleetFees::new(
+                    &[part("a", a, &none), part("b", b, &none)],
+                    (0, 2 * DAY_MS),
+                    2 * DAY_MS,
+                )
+                .unwrap();
+                assert_eq!(
+                    totals(&fleet),
+                    FeeTotals {
+                        deduced_unspread_nanos: Some(expected),
+                        deduced_non_usd_plans: 0,
+                        deduced_conflict_plans: 0
+                    }
+                );
+            }
+        }
     }
 
     #[test]
