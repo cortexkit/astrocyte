@@ -378,7 +378,17 @@ fn budget_fleet_stop_needs_both_recent_operations_and_never_cards_unsynced() {
 #[test]
 fn budget_fleet_without_machine_id_keeps_local_totals_and_is_never_synced() {
     let (state, _) = fixture();
+    let (_listening, problems) = crate::test_support::listen_to_problems();
+    state.identify_budget_computer(Some(MachineId::parse(OWN).unwrap()));
+    assert!(problems.lock().unwrap().is_empty());
+    // Every new connection names it again; the log says it once.
     state.identify_budget_computer(None);
+    state.identify_budget_computer(None);
+    let logged = std::mem::take(&mut *problems.lock().unwrap());
+    assert!(
+        matches!(&logged[..], [line] if line.contains("did not provide a machine ID")),
+        "{logged:?}"
+    );
     limits(&state, json!({"overall":{"day_usd":10}}));
     let scopes = vec![json!({"scope":"overall", "day":amounts(9, 0, 0)})];
     assert!(!receive(&state, &record(PEER, NOW, scopes), NOW).unwrap());

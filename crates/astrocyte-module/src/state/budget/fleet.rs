@@ -137,7 +137,8 @@ impl FleetTotals {
     fn identify(&mut self, own: Option<MachineId>, now: i64, settings: &SpendLimits) -> bool {
         if own.is_none() && !self.reported_missing_id {
             self.reported_missing_id = true;
-            tracing::info!(
+            // A limit for all computers then counts this one alone.
+            tracing::warn!(
                 "Daemon did not provide a machine ID; spend limits use local totals only"
             );
         }

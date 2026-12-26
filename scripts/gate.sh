@@ -40,10 +40,11 @@ scripts/fmt-check.sh
 step "doctor log manifest"
 doctor_manifest_tool=target/astrocyte-tools/bin/cortexkit-log-manifest
 if [ ! -x "$doctor_manifest_tool" ]; then
-  echo 'Install the generator: CARGO_HOME="$PWD/target/scratch/doctor-cargo" cargo install --locked --version "=0.3.1" --root target/astrocyte-tools cortexkit-log-manifest' >&2
+  echo 'Install the generator: CARGO_HOME="$PWD/target/scratch/doctor-cargo" cargo install --locked --version "=0.3.5" --root target/astrocyte-tools cortexkit-log-manifest' >&2
   exit 1
 fi
-"$doctor_manifest_tool" --crate crates/astrocyte-module --check
+"$doctor_manifest_tool" --crate crates/astrocyte-module --crate crates/astrocyte-core \
+  --crate crates/astrocyte-readers --out crates/astrocyte-module/doctor-manifest.json --check
 step "tests of these checks and of the train scripts"
 "$gate_python" scripts/test_ci_checks.py
 bash scripts/test-cortexkit-layout.sh
