@@ -1057,3 +1057,80 @@ fn stopped_fast_lane_exits_without_draining_the_next_source() {
         .unwrap();
     thread.join().unwrap();
 }
+
+/// Two reports hold both pooled readers. The refresher still builds summaries,
+/// and still reads what a session file gains between two full ticks.
+#[test]
+fn two_open_reports_do_not_hold_up_the_refresher() {
+    use crate::ops::{dispatch, OP_LEDGER_COVERAGE};
+    use crate::test_support::{wait_until, Background, HANG_GUARD};
+    use std::sync::mpsc;
+
+    let mut corpus = Corpus::new();
+    let state = Arc::new(crate::state::leased_test_state(&corpus.directory));
+    let reports: Vec<_> = (0..2)
+        .map(|_| {
+            let (held, is_held) = mpsc::channel();
+            let (release, released) = mpsc::channel::<()>();
+            state.pause_next_read_for_test(move |_| {
+                held.send(()).unwrap();
+                // Dropping the sender releases the report, too.
+                let _ = released.recv();
+            });
+            let report_state = Arc::clone(&state);
+            let thread = std::thread::spawn(move || {
+                dispatch(&report_state, OP_LEDGER_COVERAGE, json!({})).map(|_| ())
+            });
+            is_held
+                .recv_timeout(HANG_GUARD)
+                .expect("the report never started its read");
+            Background::new("a held coverage report", thread, move || drop(release))
+        })
+        .collect();
+
+    corpus.append_pi(1);
+    let (loop_state, producers, files) = (
+        Arc::clone(&state),
+        std::mem::take(&mut corpus.producers),
+        std::mem::take(&mut corpus.files),
+    );
+    let (loop_stop, stop) = (Arc::clone(&corpus.stop), Arc::clone(&corpus.stop));
+    let refresher = std::thread::spawn(move || {
+        run_loop_full(
+            loop_state,
+            producers,
+            files,
+            None,
+            None,
+            MultiplierStage::new(None),
+            60,
+            loop_stop,
+        );
+    });
+    let refresher = Background::new("the refresher loop", refresher, move || {
+        stop.store(true, Ordering::Relaxed);
+    });
+    // Declared after the loop, so a failed wait releases the reports first and
+    // the loop can end.
+    let held = reports;
+    // On the writer's connection, which no report holds.
+    let count = |sql: &str| -> i64 {
+        state
+            .with_conn(|conn| {
+                conn.query_row(sql, [], |row| row.get(0))
+                    .map_err(|error| error.to_string())
+            })
+            .unwrap()
+    };
+    let calls = "SELECT count(*) FROM usage_event";
+    wait_until("a summary beside two open reports", || {
+        count("SELECT count(*) FROM summary_hour WHERE built_revision=revision") > 0
+    });
+    assert_eq!(count(calls), 1);
+    corpus.append_pi(2);
+    wait_until("a tail read beside two open reports", || count(calls) == 2);
+    for report in held {
+        report.stop_and_join().expect("the held report completes");
+    }
+    refresher.stop_and_join();
+}

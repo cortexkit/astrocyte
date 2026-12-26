@@ -878,6 +878,7 @@ fn run_loop_full_with_clock(
     elapsed: impl Fn() -> Duration,
     pause: impl Fn(Duration),
 ) {
+    let _reads = crate::state::RefresherReads::begin();
     let interval = Duration::from_secs(poll_secs.max(1));
     let mut reconciler = QueueReconciler::new(QUEUE_RECONCILE_CHUNK, QUEUE_RECONCILE_TICK_BUDGET);
     let mut quota_retention = astrocyte_core::quota_retention::QuotaRetention::default();

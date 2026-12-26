@@ -1,5 +1,6 @@
 use std::{
-    sync::{Arc, Condvar, Mutex},
+    cell::Cell,
+    sync::{Arc, Condvar, Mutex, MutexGuard, TryLockError},
     time::Duration,
 };
 
@@ -28,6 +29,46 @@ pub(super) fn stop_when(conn: &mut Connection, caller_gone: &CallerGone) -> rusq
 
 pub(super) fn never_stop(conn: &mut Connection) -> rusqlite::Result<()> {
     conn.progress_handler(0, None::<fn() -> bool>)
+}
+
+thread_local! {
+    static ON_REFRESHER: Cell<bool> = const { Cell::new(false) };
+}
+
+/// While it lives, this thread's reads use the refresher's own connection.
+///
+/// Two long reports can hold both pooled readers for seconds. A refresher that
+/// waited for one of them would record no call, no quota and no summary
+/// meanwhile. The mark is on the thread and not a parameter, because the
+/// refresher shares most of its reads with served operations.
+pub(crate) struct RefresherReads(());
+
+impl RefresherReads {
+    pub(crate) fn begin() -> Self {
+        ON_REFRESHER.with(|on| on.set(true));
+        Self(())
+    }
+}
+
+impl Drop for RefresherReads {
+    fn drop(&mut self) {
+        ON_REFRESHER.with(|on| on.set(false));
+    }
+}
+
+/// The refresher's reader, if this thread is the refresher's. `None` also for a
+/// read inside another one: a connection holds one snapshot at a time, so the
+/// inner read takes a pooled reader.
+pub(super) fn for_refresher(reader: &Mutex<Connection>) -> Option<MutexGuard<'_, Connection>> {
+    if !ON_REFRESHER.with(Cell::get) {
+        return None;
+    }
+    match reader.try_lock() {
+        Ok(reader) => Some(reader),
+        // A panicking read has already dropped its transaction.
+        Err(TryLockError::Poisoned(poison)) => Some(poison.into_inner()),
+        Err(TryLockError::WouldBlock) => None,
+    }
 }
 
 pub(super) struct ReadPool {

@@ -165,12 +165,12 @@ Only local apps and the person's phones and desktops via Callosum may read them.
 ## Serving and write ordering
 
 The `subc-client-rs` serve helper owns the daemon connection and runs requests
-concurrently. `SharedState` holds one writer and two pooled read-only
-connections. `ordered_write` (refresher) and `ordered_op_write` (served writes)
-serialize each write under one lock, then refresh the in-memory freshness
-copy that health reads; network and file I/O happen before the lock.
-`with_read_op` gives each served read its own snapshot, so a long report
-blocks nothing.
+concurrently. `SharedState` holds one writer, two pooled readers for served
+reads, and one each for limits and the refresher. `ordered_write` (refresher)
+and `ordered_op_write` (served writes) serialize writes under one lock, then
+refresh the freshness copy that health reads; network and file I/O happen before
+the lock. Each `with_read_op` has its own snapshot, and a long report delays only
+served reads.
 
 Direct ledger writes need the person's confirmation through the daemon and are
 refused wherever it cannot confirm the person.

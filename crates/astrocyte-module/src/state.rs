@@ -21,19 +21,22 @@ mod charge_basis;
 pub use budget::BudgetLedger;
 mod read_pool;
 use read_pool::ReadPool;
+pub(crate) use read_pool::RefresherReads;
 
 #[cfg(any(test, feature = "test-support"))]
 use astrocyte_core::store::MIGRATIONS;
 
 enum StateStore {
     /// The production store: one leased writer, two pooled read-only report
-    /// connections, and one read-only budget connection to the same WAL file.
+    /// connections, and two more read-only connections to the same WAL file, for
+    /// the budget and for the refresher.
     /// The store is boxed because it is much larger than the test-only
     /// variant; the state is built once per process, so the indirection is free.
     Leased {
         store: Box<SqliteStore>,
         readers: ReadPool,
         budget_reader: Mutex<Connection>,
+        refresher_reader: Mutex<Connection>,
     },
     /// A single in-memory connection. An in-memory database cannot be opened
     /// by a second connection, so reads and writes share this one; tests that
@@ -420,14 +423,16 @@ impl SharedState {
             .unwrap_or_else(|| Err("the store did not run the hydration".to_string()))
             .map_err(|error| format!("hydrate state: {error}"))?;
         let readers = ReadPool::new([open_reader(&store)?, open_reader(&store)?]);
-        // Reports can hold both pooled readers. Keep the budget cadence
-        // independent of how long those reports run.
+        // Reports can hold both pooled readers. Keep the budget cadence and
+        // the refresher independent of how long those reports run.
         let budget_reader = Mutex::new(open_reader(&store)?);
+        let refresher_reader = Mutex::new(open_reader(&store)?);
         let state = Self::from_parts(
             StateStore::Leased {
                 store: Box::new(store),
                 readers,
                 budget_reader,
+                refresher_reader,
             },
             config,
             generation,
@@ -546,12 +551,21 @@ impl SharedState {
         operation: impl FnOnce(&Connection) -> Result<T, E>,
     ) -> Result<T, StoreFailure<E>> {
         match &self.0.store {
-            StateStore::Leased { readers, .. } => readers
-                .with(caller_gone, |conn| {
-                    self.run_read_transaction(conn, operation)
-                })
-                .map_err(sqlite_read_failure)?
-                .unwrap_or_else(|| Err(StoreFailure::Store("the caller is gone".into()))),
+            StateStore::Leased {
+                readers,
+                refresher_reader,
+                ..
+            } => {
+                if let Some(reader) = read_pool::for_refresher(refresher_reader) {
+                    return self.run_read_transaction(&reader, operation);
+                }
+                readers
+                    .with(caller_gone, |conn| {
+                        self.run_read_transaction(conn, operation)
+                    })
+                    .map_err(sqlite_read_failure)?
+                    .unwrap_or_else(|| Err(StoreFailure::Store("the caller is gone".into())))
+            }
             #[cfg(any(test, feature = "test-support"))]
             StateStore::Direct(connection) => {
                 let mut guard = connection
