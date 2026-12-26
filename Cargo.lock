@@ -632,9 +632,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-role-media"
-version = "0.3.5"
+version = "0.3.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "475a56b404f90f60e180417093ebac74802a5d19de97ccab909e058806a3327b"
+checksum = "792dda9928b40ca76747988ffa70f2558b417e377fedd9b04ab3fa502b2b51d9"
 dependencies = [
  "base64 0.22.1",
  "cortexkit-role-budget",
