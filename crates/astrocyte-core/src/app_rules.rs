@@ -21,7 +21,6 @@ pub struct PayerRules {
     pub main: PayerMain,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ChatReference {
     Thalamus(&'static str),
@@ -49,7 +48,6 @@ pub(crate) enum StepPolicy {
     WholeAttempts,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct AppRules {
     pub producer: &'static str,
@@ -83,6 +81,18 @@ macro_rules! cache {
     };
 }
 
+macro_rules! payer {
+    (none) => {
+        None
+    };
+    (($name:literal, $main:ident)) => {
+        Some(PayerRules {
+            name: $name,
+            main: PayerMain::$main,
+        })
+    };
+}
+
 macro_rules! step_policy {
     (ExcludeSideCalls [$($glob:literal),+]) => { StepPolicy::ExcludeSideCalls(&[$($glob),+]) };
     ($rule:ident []) => { StepPolicy::$rule };
@@ -101,16 +111,12 @@ macro_rules! unmanaged_names {
         unmanaged_names!([$($out,)* $producer, $alias,]; $($rest)*);
     };
     ([$first:literal, $($rest:literal,)*];) => {
-        #[allow(dead_code)]
         pub(crate) const UNMANAGED_PRODUCERS: [&str; 1 $(+ { let _ = $rest; 1 })*] =
-            [$first, $($rest),*];
+            unmanaged_producers();
 
-        #[cfg_attr(not(test), allow(unused_macros))]
-        macro_rules! unmanaged_producers_sql {
+        macro_rules! app_unmanaged_producers_sql {
             () => { concat!("'", $first, "'" $(, ",'", $rest, "'")*) };
         }
-        #[allow(unused_imports)]
-        pub(crate) use unmanaged_producers_sql;
     };
 }
 
@@ -119,8 +125,12 @@ macro_rules! cache_name_literal {
         $name
     };
 }
-#[allow(unused_imports)]
-pub(crate) use cache_name_literal;
+
+macro_rules! payer_name_literal {
+    (($name:literal, $main:ident)) => {
+        $name
+    };
+}
 
 macro_rules! define_apps {
     ($d:tt; $(
@@ -130,7 +140,7 @@ macro_rules! define_apps {
             lineage: $lineage:ident,
             unmanaged: $unmanaged:tt,
             chat: $chat:expr,
-            payer: $payer:expr,
+            payer: $payer:tt,
             cache: $cache:tt,
             steps: $steps:ident [$($glob:literal),*],
         }
@@ -149,7 +159,7 @@ macro_rules! define_apps {
                         lineage: Lineage::$lineage,
                         unmanaged: $unmanaged,
                         chat: $chat,
-                        payer: $payer,
+                        payer: payer!($payer),
                         cache: cache!($cache),
                         steps: step_policy!($steps [$($glob),*]),
                     }),+
@@ -162,7 +172,8 @@ macro_rules! define_apps {
         macro_rules! app_sql {
             $(
                 (producer $app) => { $producer };
-                (cache_name $app) => { $crate::app_rules::cache_name_literal!($cache) };
+                (cache_name $app) => { cache_name_literal!($cache) };
+                (payer_name $app) => { payer_name_literal!($payer) };
                 (side_arms $app, $d event:literal) => {
                     concat!("" $(,
                         " OR +", $d event, ".producer='", $producer,
@@ -171,8 +182,6 @@ macro_rules! define_apps {
                 };
             )+
         }
-        #[allow(unused_imports)]
-        pub(crate) use app_sql;
     };
 }
 
@@ -184,7 +193,7 @@ define_apps! {
         lineage: None,
         unmanaged: true,
         chat: Some(ChatReference::Thalamus("claude-code")),
-        payer: Some(PayerRules { name: "claude-code", main: PayerMain::Transcript }),
+        payer: ("claude-code", Transcript),
         cache: (LiveAndHistory, "claude-code"),
         steps: ExcludeSideCalls ["*:advisor:*", "*:compaction:*"],
     }
@@ -194,7 +203,7 @@ define_apps! {
         lineage: Session,
         unmanaged: true,
         chat: None,
-        payer: None,
+        payer: none,
         cache: (LiveAndHistory, "codex"),
         steps: All [],
     }
@@ -204,7 +213,7 @@ define_apps! {
         lineage: None,
         unmanaged: true,
         chat: Some(ChatReference::Thalamus("opencode2")),
-        payer: Some(PayerRules { name: "opencode", main: PayerMain::Transcript }),
+        payer: ("opencode", Transcript),
         cache: (LiveAndHistory, "opencode"),
         steps: ExcludeSideCalls ["compaction:*"],
     }
@@ -214,7 +223,7 @@ define_apps! {
         lineage: None,
         unmanaged: true,
         chat: Some(ChatReference::Thalamus("pi")),
-        payer: Some(PayerRules { name: "pi", main: PayerMain::Transcript }),
+        payer: ("pi", Transcript),
         cache: (LiveAndHistory, "pi"),
         steps: ExcludeSideCalls ["pi:operation:*"],
     }
@@ -224,7 +233,7 @@ define_apps! {
         lineage: Session,
         unmanaged: true,
         chat: None,
-        payer: None,
+        payer: none,
         cache: (LiveAndHistory, "gemini"),
         steps: All [],
     }
@@ -234,7 +243,7 @@ define_apps! {
         lineage: Session,
         unmanaged: true,
         chat: None,
-        payer: None,
+        payer: none,
         cache: none,
         steps: None [],
     }
@@ -244,7 +253,7 @@ define_apps! {
         lineage: Session,
         unmanaged: true,
         chat: None,
-        payer: None,
+        payer: none,
         cache: (LiveAndHistory, "omp"),
         steps: ExcludeSideCalls ["omp:operation:*"],
     }
@@ -254,7 +263,7 @@ define_apps! {
         lineage: Session,
         unmanaged: true,
         chat: None,
-        payer: None,
+        payer: none,
         cache: (LiveAndHistory, "kimi"),
         steps: ExcludeSideCalls ["kimi:operation:*"],
     }
@@ -264,7 +273,7 @@ define_apps! {
         lineage: PayerSession,
         unmanaged: false,
         chat: Some(ChatReference::Thalamus("antigravity")),
-        payer: Some(PayerRules { name: "antigravity", main: PayerMain::Rowless }),
+        payer: ("antigravity", Rowless),
         cache: (LiveAndHistory, "antigravity"),
         steps: PayerMain [],
     }
@@ -274,11 +283,13 @@ define_apps! {
         lineage: Mapper,
         unmanaged: false,
         chat: Some(ChatReference::ModelRunner("broca")),
-        payer: None,
+        payer: none,
         cache: (HistoryOnly, "broca"),
         steps: WholeAttempts [],
     }
 }
+#[cfg(test)]
+pub(crate) use app_unmanaged_producers_sql as unmanaged_producers_sql;
 
 impl App {
     pub fn from_payer_name(name: &str) -> Option<Self> {
@@ -288,9 +299,17 @@ impl App {
             .find(|app| app.rules().payer.is_some_and(|payer| payer.name == name))
     }
 
+    pub(crate) fn from_cache_harness(harness: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|app| {
+            app.rules()
+                .cache
+                .is_some_and(|cache| cache.served_as == harness)
+        })
+    }
+
     /// Resolve a recorded producer, not a settings key, payer name or saved alias.
     /// The payer kind must come from the record at the event's exact reference.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn from_recorded_call(
         producer: &str,
         harness: Option<&str>,
@@ -307,48 +326,75 @@ impl App {
     }
 }
 
+const fn unmanaged_producers<const N: usize>() -> [&'static str; N] {
+    let mut names = [""; N];
+    let mut count = 0;
+    let mut index = 0;
+    while index < App::ALL.len() {
+        let rules = App::ALL[index].rules();
+        if rules.unmanaged {
+            names[count] = rules.producer;
+            count += 1;
+            if let Some(alias) = rules.saved_alias {
+                names[count] = alias;
+                count += 1;
+            }
+        }
+        index += 1;
+    }
+    assert!(count == N);
+    names
+}
+
+const fn live_cache_name(app: App) -> &'static str {
+    match app.rules().cache {
+        Some(CacheRules {
+            served_as,
+            scope: CacheScope::LiveAndHistory,
+        }) => served_as,
+        _ => panic!("a live cache harness must serve a live feed"),
+    }
+}
+
 // The payer harness is live, but its name is not a producer. Keep it out of
 // the producer IN list: payer steps need the harness and the joined payer row.
 macro_rules! live_cache_order {
     ($payer:ident; $first:ident $(, $rest:ident)*) => {
-        #[allow(dead_code)]
         pub(crate) const LIVE_CACHE_HARNESSES: [&str; 2 $(+ { let _ = App::$rest; 1 })*] = [
-            app_sql!(cache_name $payer), app_sql!(cache_name $first), $(app_sql!(cache_name $rest)),*
+            live_cache_name(App::$payer), live_cache_name(App::$first), $(live_cache_name(App::$rest)),*
         ];
 
-        #[cfg_attr(not(test), allow(unused_macros))]
-        macro_rules! live_cache_producers_sql {
+        macro_rules! app_live_cache_producers_sql {
             () => {
-                concat!("('", $crate::app_rules::app_sql!(producer $first), "'"
-                    $(, ",'", $crate::app_rules::app_sql!(producer $rest), "'")*, ")")
+                concat!("('", app_sql!(producer $first), "'"
+                    $(, ",'", app_sql!(producer $rest), "'")*, ")")
             };
         }
-        #[allow(unused_imports)]
-        pub(crate) use live_cache_producers_sql;
     };
 }
 
 live_cache_order!(Antigravity; ClaudeCode, Codex, Gemini, Kimi, OhMyPi, OpenCode, Pi);
+#[cfg(test)]
+pub(crate) use app_live_cache_producers_sql as live_cache_producers_sql;
 
-#[allow(dead_code)]
-pub(crate) const HISTORY_ONLY_CACHE_HARNESSES: [&str; 1] = [app_sql!(cache_name ModelRunner)];
-
-#[cfg_attr(not(test), allow(unused_macros))]
-macro_rules! side_call_sql {
-    ($event:literal) => {
-        concat!(
-            "(0",
-            $crate::app_rules::app_sql!(side_arms OpenCode, $event),
-            $crate::app_rules::app_sql!(side_arms Pi, $event),
-            $crate::app_rules::app_sql!(side_arms OhMyPi, $event),
-            $crate::app_rules::app_sql!(side_arms Kimi, $event),
-            $crate::app_rules::app_sql!(side_arms ClaudeCode, $event),
-            ")"
-        )
-    };
-}
-#[allow(unused_imports)]
-pub(crate) use side_call_sql;
+pub(crate) const HISTORY_ONLY_CACHE_HARNESSES: [&str; 1] = {
+    let mut names = [""; 1];
+    let mut count = 0;
+    let mut index = 0;
+    while index < App::ALL.len() {
+        if let Some(CacheRules {
+            served_as,
+            scope: CacheScope::HistoryOnly,
+        }) = App::ALL[index].rules().cache
+        {
+            names[count] = served_as;
+            count += 1;
+        }
+        index += 1;
+    }
+    assert!(count == names.len());
+    names
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum IngestSetting {
@@ -564,6 +610,7 @@ pub const APP_SOURCES: [&str; 8] = setting_keys(true);
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::side_calls::side_call_sql;
 
     #[test]
     fn app_rules_pin_producer_lineage_and_unmanaged_names() {
@@ -740,6 +787,16 @@ mod tests {
                 "{app:?}"
             );
             assert_eq!(rules.steps, steps, "{app:?}");
+            if let Some((name, scope)) = cache {
+                assert_eq!(
+                    LIVE_CACHE_HARNESSES.contains(&name),
+                    scope == LiveAndHistory
+                );
+                assert_eq!(
+                    HISTORY_ONLY_CACHE_HARNESSES.contains(&name),
+                    scope == HistoryOnly
+                );
+            }
         }
         assert_eq!(
             LIVE_CACHE_HARNESSES,

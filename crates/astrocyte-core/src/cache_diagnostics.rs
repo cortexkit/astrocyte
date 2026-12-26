@@ -13,9 +13,9 @@
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
 
+use crate::app_rules::{App, StepPolicy};
 use crate::pricing::{effective_output, EffectiveOutput};
 use crate::side_calls::side_call_sql;
-use crate::step_tier::MODEL_RUNNER;
 use crate::usage_origin::{self, Origin};
 
 /// The harnesses whose live steps the ledger's rows are: the feed, the steps
@@ -25,47 +25,31 @@ use crate::usage_origin::{self, Origin};
 /// [`SIDE_CALLS_SQL`]).
 /// Goose isn't one of them: the event of a chat from before its usage ledger is
 /// the total of many steps.
-pub const CACHE_HARNESSES: [&str; 8] = [
-    ANTIGRAVITY,
-    "claude-code",
-    "codex",
-    "gemini",
-    "kimi",
-    "omp",
-    "opencode",
-    "pi",
-];
+pub const CACHE_HARNESSES: [&str; 8] = crate::app_rules::LIVE_CACHE_HARNESSES;
 
 /// The harnesses `usage.cache.steps` serves from the ledger in addition to
 /// [`CACHE_HARNESSES`]. Model Runner's live rows come from its own events and
 /// hold more than its recorded attempts (the finish reason and the context
 /// window), so a recorded attempt must never replace a live row. Listing it
 /// with the others would do that.
-pub const HISTORY_ONLY_HARNESSES: [&str; 1] = [MODEL_RUNNER];
+pub const HISTORY_ONLY_HARNESSES: [&str; 1] = crate::app_rules::HISTORY_ONLY_CACHE_HARNESSES;
 
 /// Antigravity keeps no transcript to read. Its steps are the calls
 /// third-party harnesses report as sent and paid for, which are recorded with
 /// that module as the producer (see `payer_step_sql!`).
-const ANTIGRAVITY: &str = "antigravity";
-const OPENCODE: &str = "opencode";
-const CLAUDE_CODE: &str = crate::claude_part::PRODUCER;
-const KIMI: &str = "kimi";
-const OMP: &str = "omp";
-const PI: &str = "pi";
-const PAYER_PRODUCER: &str = "thalamus-harness";
+const ANTIGRAVITY: &str = app_sql!(cache_name Antigravity);
+const MODEL_RUNNER: &str = app_sql!(cache_name ModelRunner);
+const PAYER_PRODUCER: &str = app_sql!(producer Antigravity);
 
 /// The producer whose events are the steps of `harness`.
 pub(crate) fn step_producer(harness: &str) -> &str {
-    if harness == ANTIGRAVITY {
-        PAYER_PRODUCER
-    } else {
-        harness
-    }
+    App::from_cache_harness(harness).map_or(harness, |app| app.rules().producer)
 }
 
 /// The harness a step of `producer` is served under. The statements that read
 /// every harness select the producer and leave the name to this: a `CASE` would
-/// run for each of their rows.
+/// run for each of their rows. Their predicates already require the Antigravity
+/// harness and joined main payer record before returning a payer event.
 fn served_harness(producer: String) -> String {
     if producer == PAYER_PRODUCER {
         ANTIGRAVITY.to_string()
@@ -74,10 +58,9 @@ fn served_harness(producer: String) -> String {
     }
 }
 
-/// The members of [`CACHE_HARNESSES`] that are producers, as an SQL list.
 macro_rules! harnesses_sql {
     () => {
-        "('claude-code','codex','gemini','kimi','omp','opencode','pi')"
+        app_live_cache_producers_sql!()
     };
 }
 
@@ -100,9 +83,13 @@ macro_rules! payer_step_sql {
         concat!(
             "(+",
             $event,
-            ".producer='thalamus-harness' AND +",
+            ".producer='",
+            app_sql!(producer Antigravity),
+            "' AND +",
             $event,
-            ".harness='antigravity' AND EXISTS (SELECT 1 FROM thalamus_payer_record p",
+            ".harness='",
+            app_sql!(payer_name Antigravity),
+            "' AND EXISTS (SELECT 1 FROM thalamus_payer_record p",
             " WHERE p.attempt_id=",
             $event,
             ".producer_ref AND p.request_kind='main'))"
@@ -163,11 +150,15 @@ macro_rules! step_of_sql {
         concat!("e.producer=?2 AND NOT ", side_call_sql!("e"))
     };
     (payer) => {
-        concat!("?2='antigravity' AND ", payer_step_sql!("e"))
+        concat!("?2='", app_sql!(cache_name Antigravity), "' AND ", payer_step_sql!("e"))
     };
     (attempt) => {
         concat!(
-            "?2='broca' AND +e.producer='broca' AND ",
+            "?2='",
+            app_sql!(cache_name ModelRunner),
+            "' AND +e.producer='",
+            app_sql!(producer ModelRunner),
+            "' AND ",
             whole_attempt_sql!("e.event_key")
         )
     };
@@ -269,7 +260,7 @@ pub enum CacheModel {
 
 impl CacheModel {
     pub fn of(producer: &str) -> Self {
-        if producer == "codex" {
+        if producer == app_sql!(producer Codex) {
             Self::Implicit
         } else {
             Self::Explicit
@@ -678,7 +669,11 @@ macro_rules! baseline_sql {
             step_columns!(attempt),
             " WHERE e.event_key=(SELECT r.event_key FROM cache_read_session c",
             " CROSS JOIN cache_read_step r ON r.session_id=c.session_id",
-            " WHERE c.producer='broca' AND c.session=?1 AND ?2='broca'",
+            " WHERE c.producer='",
+            app_sql!(producer ModelRunner),
+            "' AND c.session=?1 AND ?2='",
+            app_sql!(cache_name ModelRunner),
+            "'",
             " AND r.occurred_at_ms<=?3 AND (r.occurred_at_ms,r.cursor)<(?3,?4) AND ",
             whole_attempt_sql!("r.event_key"),
             $($filter)*,
@@ -692,7 +687,11 @@ macro_rules! baseline_sql {
             " WHERE e.event_key=(SELECT r.event_key FROM cache_read_session c",
             " CROSS JOIN cache_read_step r ON r.session_id=c.session_id",
             " CROSS JOIN usage_event v ON v.event_key=r.event_key",
-            " WHERE c.producer='thalamus-harness' AND c.session=?1 AND ?2='antigravity'",
+            " WHERE c.producer='",
+            app_sql!(producer Antigravity),
+            "' AND c.session=?1 AND ?2='",
+            app_sql!(cache_name Antigravity),
+            "'",
             " AND r.occurred_at_ms<=?3 AND (r.occurred_at_ms,r.cursor)<(?3,?4) AND ",
             payer_step_sql!("v"),
             $($filter)*,
@@ -786,15 +785,21 @@ macro_rules! reads_cache_sql {
     };
     (attempt where $range:literal) => {
         concat!(
-            "SELECT ?2='broca' AND (EXISTS (SELECT 1 FROM cache_read_session c",
+            "SELECT ?2='",
+            app_sql!(cache_name ModelRunner),
+            "' AND (EXISTS (SELECT 1 FROM cache_read_session c",
             " CROSS JOIN cache_step_sequence s ON s.cursor=c.first_positive_cursor",
-            " WHERE c.producer='broca' AND c.session=?1",
+            " WHERE c.producer='",
+            app_sql!(producer ModelRunner),
+            "' AND c.session=?1",
             $range,
             " AND ",
             whole_attempt_sql!("s.event_key"),
             ") OR (SELECT 1 FROM cache_read_session c",
             " CROSS JOIN cache_read_step s ON s.session_id=c.session_id",
-            " WHERE c.producer='broca' AND c.session=?1",
+            " WHERE c.producer='",
+            app_sql!(producer ModelRunner),
+            "' AND c.session=?1",
             $range,
             " AND ",
             whole_attempt_sql!("s.event_key"),
@@ -810,7 +815,9 @@ macro_rules! reads_cache_sql {
             "SELECT EXISTS (SELECT 1 FROM cache_read_session c",
             " CROSS JOIN cache_read_step r ON r.session_id=c.session_id",
             " CROSS JOIN usage_event e ON e.event_key=r.event_key",
-            " WHERE c.producer='thalamus-harness' AND c.session=?1",
+            " WHERE c.producer='",
+            app_sql!(producer Antigravity),
+            "' AND c.session=?1",
             $range,
             " AND ",
             step_of_sql!(payer),
@@ -972,56 +979,53 @@ const CORTEXKIT_SIDE_CALLS_SQL: SessionSql = file_session_sql!(side_calls, corte
 const UNMANAGED_PRODUCER_SQL: SessionSql = file_session_sql!(producer, unmanaged);
 const UNMANAGED_SIDE_CALLS_SQL: SessionSql = file_session_sql!(side_calls, unmanaged);
 
-fn origin_session_sql(harness: &str, origin: Origin) -> Option<&'static SessionSql> {
-    #[cfg(test)]
-    if tests::LEDGER_WALK.with(std::cell::Cell::get) {
-        return match (harness, origin) {
-            (ANTIGRAVITY | MODEL_RUNNER, Origin::CortexKit) => Some(session_sql(harness)),
-            (ANTIGRAVITY | MODEL_RUNNER, Origin::Unmanaged) => None,
-            (CLAUDE_CODE | OPENCODE | KIMI | OMP | PI, Origin::CortexKit) => {
-                Some(&tests::CORTEXKIT_SIDE_CALLS_WALK_SQL)
-            }
-            (CLAUDE_CODE | OPENCODE | KIMI | OMP | PI, Origin::Unmanaged) => {
-                Some(&tests::UNMANAGED_SIDE_CALLS_WALK_SQL)
-            }
-            (_, Origin::CortexKit) => Some(&tests::CORTEXKIT_PRODUCER_WALK_SQL),
-            (_, Origin::Unmanaged) => Some(&tests::UNMANAGED_PRODUCER_WALK_SQL),
-        };
-    }
-    match (harness, origin) {
-        (ANTIGRAVITY | MODEL_RUNNER, Origin::CortexKit) => Some(session_sql(harness)),
-        (ANTIGRAVITY | MODEL_RUNNER, Origin::Unmanaged) => None,
-        (CLAUDE_CODE | OPENCODE | KIMI | OMP | PI, Origin::CortexKit) => {
-            Some(&CORTEXKIT_SIDE_CALLS_SQL)
+// Tests can compare each cache-read projection query to a scan of the same
+// session's ledger events.
+macro_rules! select_session_sql {
+    ($projected:ident, $walk:ident) => {{
+        #[cfg(test)]
+        if tests::LEDGER_WALK.with(std::cell::Cell::get) {
+            return Some(&tests::$walk);
         }
-        (CLAUDE_CODE | OPENCODE | KIMI | OMP | PI, Origin::Unmanaged) => {
-            Some(&UNMANAGED_SIDE_CALLS_SQL)
+        Some(&$projected)
+    }};
+}
+
+fn session_sql_for(harness: &str, origin: Option<Origin>) -> Option<&'static SessionSql> {
+    // Low-level session reads keep their generic producer query for names that
+    // the public list and history reject as unknown harnesses.
+    let policy = App::from_cache_harness(harness).map_or(StepPolicy::None, |app| app.rules().steps);
+    match (policy, origin) {
+        (StepPolicy::PayerMain | StepPolicy::WholeAttempts, Some(Origin::Unmanaged)) => None,
+        (StepPolicy::PayerMain, _) => select_session_sql!(PAYER_SQL, PAYER_WALK_SQL),
+        (StepPolicy::WholeAttempts, _) => select_session_sql!(ATTEMPT_SQL, ATTEMPT_WALK_SQL),
+        (StepPolicy::ExcludeSideCalls(_), None) => {
+            select_session_sql!(SIDE_CALLS_SQL, SIDE_CALLS_WALK_SQL)
         }
-        (_, Origin::CortexKit) => Some(&CORTEXKIT_PRODUCER_SQL),
-        (_, Origin::Unmanaged) => Some(&UNMANAGED_PRODUCER_SQL),
+        (StepPolicy::ExcludeSideCalls(_), Some(Origin::CortexKit)) => {
+            select_session_sql!(CORTEXKIT_SIDE_CALLS_SQL, CORTEXKIT_SIDE_CALLS_WALK_SQL)
+        }
+        (StepPolicy::ExcludeSideCalls(_), Some(Origin::Unmanaged)) => {
+            select_session_sql!(UNMANAGED_SIDE_CALLS_SQL, UNMANAGED_SIDE_CALLS_WALK_SQL)
+        }
+        (StepPolicy::All | StepPolicy::None, None) => {
+            select_session_sql!(PRODUCER_SQL, PRODUCER_WALK_SQL)
+        }
+        (StepPolicy::All | StepPolicy::None, Some(Origin::CortexKit)) => {
+            select_session_sql!(CORTEXKIT_PRODUCER_SQL, CORTEXKIT_PRODUCER_WALK_SQL)
+        }
+        (StepPolicy::All | StepPolicy::None, Some(Origin::Unmanaged)) => {
+            select_session_sql!(UNMANAGED_PRODUCER_SQL, UNMANAGED_PRODUCER_WALK_SQL)
+        }
     }
 }
 
-/// The session statements of `harness`. Under test the cache-read projection
-/// reads can be switched back to the ledger walks they replaced
-/// (`tests::LEDGER_WALK`), so the differential tests can show both give the
-/// same answers.
+fn origin_session_sql(harness: &str, origin: Origin) -> Option<&'static SessionSql> {
+    session_sql_for(harness, Some(origin))
+}
+
 fn session_sql(harness: &str) -> &'static SessionSql {
-    #[cfg(test)]
-    if tests::LEDGER_WALK.with(std::cell::Cell::get) {
-        return match harness {
-            CLAUDE_CODE | OPENCODE | KIMI | OMP | PI => &tests::SIDE_CALLS_WALK_SQL,
-            ANTIGRAVITY => &tests::PAYER_WALK_SQL,
-            MODEL_RUNNER => &tests::ATTEMPT_WALK_SQL,
-            _ => &tests::PRODUCER_WALK_SQL,
-        };
-    }
-    match harness {
-        CLAUDE_CODE | OPENCODE | KIMI | OMP | PI => &SIDE_CALLS_SQL,
-        ANTIGRAVITY => &PAYER_SQL,
-        MODEL_RUNNER => &ATTEMPT_SQL,
-        _ => &PRODUCER_SQL,
-    }
+    session_sql_for(harness, None).expect("every harness has unfiltered session SQL")
 }
 
 /// `?1` since, `?2` one producer or NULL, `?3` limit. The unary `+` keeps
@@ -1053,7 +1057,9 @@ const ACTIVE_PAYER_SESSIONS_SQL: &str = concat!(
     " WHERE e.session=q.session AND e.occurred_at_ms>=?1 AND ",
     payer_step_sql!("e"),
     " ORDER BY e.occurred_at_ms DESC LIMIT 1) AS at",
-    " FROM thalamus_payer_session q WHERE q.harness='antigravity')",
+    " FROM thalamus_payer_session q WHERE q.harness='",
+    app_sql!(payer_name Antigravity),
+    "')",
     " WHERE at IS NOT NULL ORDER BY at DESC, session LIMIT ?2"
 );
 /// `any_step_sql!` keeps the scan on the shared cursor range rather than a
@@ -1151,7 +1157,7 @@ fn attempt_row(row: &Row<'_>) -> rusqlite::Result<StepRow> {
     let units = |count: Option<u64>| count.and_then(|count| i64::try_from(count).ok());
     if let (Some(source), Some(output)) = (source, units(step.output)) {
         step.output = match effective_output(
-            MODEL_RUNNER,
+            app_sql!(producer ModelRunner),
             step.provider.as_deref(),
             Some(step.occurred_at_ms),
             &source,
@@ -1913,9 +1919,13 @@ const DATED_STEP_BY_KEY_SQL: &str = concat!(
 const UNFED_PAYER_SESSIONS_SQL: &str = concat!(
     "SELECT DISTINCT q.session FROM thalamus_payer_session q",
     " CROSS JOIN usage_event e ON e.session=q.session AND e.occurred_at_ms>=?1",
-    " WHERE q.harness='antigravity' AND ",
+    " WHERE q.harness='",
+    app_sql!(payer_name Antigravity),
+    "' AND ",
     payer_step_sql!("e"),
-    " AND NOT EXISTS (SELECT 1 FROM step_feed f WHERE f.harness='antigravity'",
+    " AND NOT EXISTS (SELECT 1 FROM step_feed f WHERE f.harness='",
+    app_sql!(cache_name Antigravity),
+    "'",
     " AND f.step_ref=e.producer_ref AND f.source='file')"
 );
 
@@ -2315,6 +2325,12 @@ mod tests {
     };
     use crate::store::{initialize_connection, MIGRATIONS};
     use crate::test_support::conn;
+
+    const OPENCODE: &str = "opencode";
+    const CLAUDE_CODE: &str = crate::claude_part::PRODUCER;
+    const KIMI: &str = "kimi";
+    const OMP: &str = "omp";
+    const PI: &str = "pi";
 
     thread_local! {
         /// Whether this thread's cache-read projection reads run the ledger

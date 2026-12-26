@@ -10,23 +10,11 @@ use serde::{Deserialize, Serialize};
 
 /// Producers of harness sessions started outside a CortexKit runner. These are
 /// the same nine names used for Runs' ungrouped `unmanaged` owner buckets.
-pub const UNMANAGED_PRODUCERS: [&str; 9] = [
-    "claude-code",
-    "codex",
-    "opencode",
-    "opencode-v2",
-    "pi",
-    "gemini",
-    "goose",
-    "omp",
-    "kimi",
-];
+pub const UNMANAGED_PRODUCERS: [&str; 9] = crate::app_rules::UNMANAGED_PRODUCERS;
 
 /// SQL string literals of `UNMANAGED_PRODUCERS` for `IN (...)` predicates over a
-/// producer name column. Kept beside the Rust list and checked against it by a
-/// unit test so SQL predicates and the in-memory classifier share one list.
-pub const UNMANAGED_PRODUCERS_SQL: &str =
-    "'claude-code','codex','opencode','opencode-v2','pi','gemini','goose','omp','kimi'";
+/// producer name column, generated from the app declaration.
+pub const UNMANAGED_PRODUCERS_SQL: &str = app_unmanaged_producers_sql!();
 
 /// Which population a call belongs to.
 #[derive(

@@ -5,35 +5,17 @@
 //! of the chat: it sends another prompt, so between two replies it would look as
 //! if the chat had lost its cache. The producer reference tells the two apart.
 
-/// Whether the `usage_event` row `$event` is a call beside the chat, as an SQL
-/// condition.
-///
-/// The first arm holds the list: a producer, and the `GLOB` pattern of such a
-/// call's reference. A producer can have several lines. One that is listed also
-/// needs the session statements that leave these calls out (see `session_sql` in
-/// `cache_diagnostics.rs`).
-///
-/// The producer test comes first, so an event of another producer costs only that
-/// comparison. Each `+` keeps SQLite from choosing a producer index for it.
+/// Each arm checks its producer first. Unary `+` keeps SQLite from using the
+/// producer index to decide whether a row is a side call.
 macro_rules! side_call_sql {
     ($event:literal) => {
-        $crate::side_calls::side_call_sql!(
-            $event,
-            "opencode" => "compaction:*",
-            "pi" => "pi:operation:*",
-            "omp" => "omp:operation:*",
-            "kimi" => "kimi:operation:*",
-            "claude-code" => "*:advisor:*",
-            "claude-code" => "*:compaction:*",
-        )
-    };
-    ($event:literal, $($producer:literal => $pattern:literal,)+) => {
         concat!(
             "(0",
-            $(
-                " OR +", $event, ".producer='", $producer,
-                "' AND +", $event, ".producer_ref GLOB '", $pattern, "'",
-            )+
+            app_sql!(side_arms OpenCode, $event),
+            app_sql!(side_arms Pi, $event),
+            app_sql!(side_arms OhMyPi, $event),
+            app_sql!(side_arms Kimi, $event),
+            app_sql!(side_arms ClaudeCode, $event),
             ")"
         )
     };
@@ -42,6 +24,57 @@ pub(crate) use side_call_sql;
 
 #[cfg(test)]
 mod tests {
+    use crate::app_rules::{App, StepPolicy};
+
+    #[test]
+    fn side_call_sql_matches_the_declared_policy_for_every_app() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        let mut glob = conn.prepare("SELECT ?1 GLOB ?2").unwrap();
+        let mut matches_glob = |reference: &str, pattern: &str| {
+            glob.query_row([reference, pattern], |row| row.get::<_, bool>(0))
+                .unwrap()
+        };
+        let patterns = |app: App| match app.rules().steps {
+            StepPolicy::ExcludeSideCalls(patterns) => patterns,
+            StepPolicy::All
+            | StepPolicy::None
+            | StepPolicy::PayerMain
+            | StepPolicy::WholeAttempts => &[],
+        };
+        let mut references = vec!["ordinary-reference".to_owned()];
+        for pattern in App::ALL.iter().copied().flat_map(patterns) {
+            let witness = pattern.replace('*', "example");
+            assert!(matches_glob(&witness, pattern), "no witness for {pattern}");
+            references.push(witness);
+        }
+
+        let mut sql = conn
+            .prepare(concat!(
+                "SELECT ",
+                side_call_sql!("e"),
+                " FROM (SELECT ?1 AS producer,?2 AS producer_ref) e"
+            ))
+            .unwrap();
+        for &app in App::ALL {
+            let rules = app.rules();
+            for producer in [Some(rules.producer), rules.saved_alias]
+                .into_iter()
+                .flatten()
+            {
+                for reference in &references {
+                    let expected = producer == rules.producer
+                        && patterns(app)
+                            .iter()
+                            .any(|pattern| matches_glob(reference, pattern));
+                    let found: bool = sql
+                        .query_row([producer, reference], |row| row.get(0))
+                        .unwrap();
+                    assert_eq!(found, expected, "{producer} {reference}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn only_the_producers_own_side_calls_match() {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
