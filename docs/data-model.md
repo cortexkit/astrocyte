@@ -1,7 +1,7 @@
 # Data model
 
 astrocyte keeps one SQLite ledger at `<data home>/cortexkit/astrocyte/store.db`.
-The schema is the `MIGRATIONS` chain in `crates/astrocyte-core/src/store.rs`, now at version 111.
+The schema is the `MIGRATIONS` chain in `crates/astrocyte-core/src/store.rs`, now at version 112.
 A schema change appends a migration; an applied
 migration is never edited. A binary refuses to serve a store whose schema is
 ahead of its own chain (test: `store_ahead_of_binary_refuses_startup_by_name`).
@@ -95,7 +95,7 @@ of one.
 | `thalamus_payer_first_seen` | Each row preserves when a transcript call first waited for its payer when its reported time was absent or in the future. | insert once per event |
 | `thalamus_payer_coverage` | Each row identifies one payer coverage exception, so replay cannot count it twice. | insert once per kind and identity |
 | `set_aside_record` | Each row records an unreadable producer record by source and locator, including its reason and observation times. | upsert |
-| `opencode_position` | How far each OpenCode store was read, one row per source, store and layout: the last row read, anchors that show whether it is still the same store, the calls that aren't final yet, and what the [second look](harness-readers.md#reading-an-opencode-store-once) covers next (migration 111). | upsert as a whole, with the calls that a page records; deleted when a declared store is no longer declared |
+| `opencode_position` | How far each OpenCode store was read, one row per source, store and layout: the last row read, anchors that show whether it is still the same store, the calls that aren't final yet, and what the [second look](harness-readers.md#reading-an-opencode-store-once) covers next (migration 112). | upsert as a whole, with the calls that a page records; deleted when a declared store is no longer declared |
 | `read_watermark` | Each row records a reader source's read watermark, the time before which everything in its declared stores is recorded. | upsert by each complete pass; delete at a start, and when the clock was set back behind it |
 | `capacity_runtime` | The row records whether the capacity axis is disabled, configured but unavailable, or active. Quota events that bring no new reading move its times at most once in 30 seconds. | upsert |
 | `capacity_window` | Each row records a provider account's latest QTA quota window. | upsert |
@@ -485,7 +485,7 @@ Tests: `rewrite_recorded_replacement_keeps_evidence_and_cause`,
 `rewrite_previous_step_is_scoped_to_runner_even_with_shared_host_session`,
 `rewrite_late_step_recomputes_its_successor`.
 
-`opencode_position` (schema 111) holds the place of the reader in each OpenCode
+`opencode_position` (schema 112) holds the place of the reader in each OpenCode
 store. The user's own store has the source key `opencode` or `opencode-v2` and an
 empty `store_path`. The private data folders of the sessions that thalamus-harness
 runs (see the [contract](thalamus-opencode-sessions-contract.md)) share the key
@@ -1743,16 +1743,21 @@ to a subscription's sign-in, such as `openai-codex`. "No price" was stored for t
 as the catalog's current answer, and the vendor's prices stand for them now. Test:
 `migration_110_asks_again_for_the_prices_of_sign_in_names`.
 
-## Schema 111: read each OpenCode store once
+## Schema 111: remember settled files and Goose sessions
 
-Migration 111 adds the table `opencode_position` and fills it from what
+Migration 111 adds `harness_file` and `goose_position`. The first read fills
+them. No recorded call changes.
+
+## Schema 112: read each OpenCode store once
+
+Migration 112 adds the table `opencode_position` and fills it from what
 was saved before. OpenCode 2 had a mark, up to which every row was read, and the row of
 its oldest open call. It goes on from the mark, or from just before that call if it is
 lower, with the marked row as its only anchor. OpenCode 1 had only a time, which names
 no row, so its stores are read once more. So are OpenCode 2 stores without a mark. The
 calls in them are recorded already and come back unchanged.
 
-It then drops the tables `opencode_store_picture` and `declared_store_cursor`, and from
+It then drops `declared_store_cursor`, and from
 `source_runtime` the columns `open_row_floor`, `open_row_floor_id`, `sweep_mark_rowid`,
 `sweep_mark_id` and `file_identity`. It changes no recorded call, quantity or charge.
-Test: `migration_111_keeps_the_place_in_each_opencode_2_store`.
+Test: `migration_112_keeps_the_place_in_each_opencode_2_store`.

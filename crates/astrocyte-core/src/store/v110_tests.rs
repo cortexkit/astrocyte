@@ -33,7 +33,6 @@ fn budget_saved_hours_migration_110_starts_empty_and_follows_links_and_stamps() 
             for table in [
                 "budget_hour_saved",
                 "budget_hour_saved_for",
-                "opencode_store_picture",
                 "media_entry_held",
                 "fleet_unreadable_record",
             ] {

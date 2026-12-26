@@ -1,7 +1,7 @@
 
-/// Where step 111 goes on reading each store that step 110 left.
+/// Where step 112 resumes reading each store that step 111 left.
 #[test]
-fn migration_111_keeps_the_place_in_each_opencode_2_store() {
+fn migration_112_keeps_the_place_in_each_opencode_2_store() {
     // The mark, the oldest open row, and the position that follows from them.
     let stores = [
         ("mark and floor", Some(90), Some(40), Some(39)),
@@ -12,8 +12,8 @@ fn migration_111_keeps_the_place_in_each_opencode_2_store() {
     ];
     for (name, mark, floor, position) in stores {
         let (_directory, store) = migration_store();
-        let (before, _) = migration_parts(111);
-        assert_eq!(store.migrate("astrocyte", before).unwrap().recorded, 110);
+        let (before, _) = migration_parts(112);
+        assert_eq!(store.migrate("astrocyte", before).unwrap().recorded, 111);
         store
             .with_conn(|conn| {
                 conn.execute(
@@ -34,16 +34,11 @@ fn migration_111_keeps_the_place_in_each_opencode_2_store() {
                         iif(?2 IS NULL,NULL,'mark')),
                        ('opencode-thalamus','/heads/one','opencode-1','front',700,800,NULL,NULL,NULL,NULL)",
                     rusqlite::params![floor, mark],
-                )?;
-                conn.execute(
-                    "INSERT INTO opencode_store_picture(source_key,lineage,consumed_ordinal,
-                       file_identity,size_bytes,modified_ns) VALUES('opencode','front',700,'1:2',5,6)",
-                    [],
                 )
             })
             .unwrap();
         let outcome = store.migrate("astrocyte", &MIGRATIONS[..=before.len()]).unwrap();
-        assert_eq!((outcome.applied, outcome.recorded), (1, 111));
+        assert_eq!((outcome.applied, outcome.recorded), (1, 112));
         store
             .with_conn(|conn| {
                 let rows: Vec<String> = conn

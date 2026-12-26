@@ -436,26 +436,6 @@ CREATE TRIGGER budget_hour_saved_stamp AFTER INSERT ON budget_event_stamp BEGIN
         FROM usage_event WHERE event_key=NEW.event_id);
 END;
 
--- What the files of an OpenCode store looked like when the last complete pass
--- over it began, with the cursor that pass stored. A start that finds the same
--- files doesn't read the store. Without a row it does, so the row may go with
--- the source's own.
-CREATE TABLE opencode_store_picture (
-    source_key TEXT PRIMARY KEY REFERENCES source_runtime(source_key) ON DELETE CASCADE,
-    lineage TEXT NOT NULL,
-    consumed_ordinal INTEGER NOT NULL,
-    front_row_id TEXT,
-    file_identity TEXT NOT NULL,
-    size_bytes INTEGER NOT NULL CHECK(size_bytes>=0),
-    modified_ns INTEGER NOT NULL,
-    -- All three are null if there was no write-ahead log, or an empty one.
-    wal_identity TEXT,
-    wal_size_bytes INTEGER,
-    wal_modified_ns INTEGER,
-    CHECK((wal_identity IS NULL)=(wal_size_bytes IS NULL)
-        AND (wal_identity IS NULL)=(wal_modified_ns IS NULL))
-) STRICT, WITHOUT ROWID;
-
 -- Version 0.1.0 was the last to use this table, for the first version of the
 -- Runs reads. Its indexes go with it.
 DROP TABLE summary_run_cell;
@@ -598,7 +578,7 @@ CREATE TABLE goose_position (
 ) STRICT, WITHOUT ROWID;
 "#;
 
-pub(in crate::store) const V111: &str = r#"
+pub(in crate::store) const V112: &str = r#"
 -- How far each OpenCode store was read, one row per store and layout. The user's
 -- own store has an empty store_path. A row whose rowid is at or below read_rowid was
 -- read; the anchors are some of those rows, as [[rowid,message id],...], oldest
@@ -638,7 +618,6 @@ SELECT source_key,store_path,'opencode-2',
 FROM declared_store_cursor
 WHERE layout='opencode-2' AND sweep_mark_rowid IS NOT NULL AND sweep_mark_id IS NOT NULL;
 
-DROP TABLE opencode_store_picture;
 DROP TABLE declared_store_cursor;
 ALTER TABLE source_runtime DROP COLUMN open_row_floor;
 ALTER TABLE source_runtime DROP COLUMN open_row_floor_id;
