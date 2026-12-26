@@ -21,10 +21,6 @@ path = "src/lib.rs"
 test-support = ["dep:tempfile", "rusqlite/backup"]
 
 [[bin]]
-name = "corpus_drive"
-path = "src/bin/corpus_drive.rs"
-
-[[bin]]
 name = "spend_drive"
 path = "src/bin/spend_drive.rs"
 

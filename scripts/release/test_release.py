@@ -163,7 +163,7 @@ class ReleaseChecks(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "missing.*windows-arm64.zip"):
             release.check_assets(self.directory)
 
-        self.write_archive("windows-arm64", "ck-astrocyte.exe", "THIRD-PARTY-NOTICES.md", "corpus_drive.exe")
+        self.write_archive("windows-arm64", "ck-astrocyte.exe", "THIRD-PARTY-NOTICES.md", "spend_drive.exe")
         with self.assertRaisesRegex(ValueError, "only the nonempty root files"):
             release.check_assets(self.directory)
 

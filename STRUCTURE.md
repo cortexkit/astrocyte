@@ -54,9 +54,8 @@ Internal records live in the ignored `.cortexkit/` folder, which tracks only
 
 ## `crates/astrocyte-module/src`
 
-A library shared by three binaries: `main.rs` (`ck-astrocyte`) and two tools,
-`bin/spend_drive.rs` (calls one operation over a connection file) and
-`bin/corpus_drive.rs` (drives real exported facts through ingest).
+A library shared by two binaries: `main.rs` (`ck-astrocyte`) and the tool
+`bin/spend_drive.rs` (calls one operation over a connection file).
 
 - `main.rs`: startup, `--version`, `--check-config`, `--manifest`, `doctor`,
   serving and route-level refusals.

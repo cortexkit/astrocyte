@@ -21,7 +21,7 @@ runs as a module of the CortexKit service, whose daemon is called subc.
 | Crate | Role |
 |---|---|
 | `astrocyte-core` | Event identity, ingest, pricing, subscriptions, statements, reconciliation, reports and the SQLite schema. No subc dependency. |
-| `astrocyte-module` | The `ck-astrocyte` binary: served operations, configuration, the refresher loop, peer clients and producer mappings; the `spend_drive` and `corpus_drive` tools. |
+| `astrocyte-module` | The `ck-astrocyte` binary: served operations, configuration, the refresher loop, peer clients and producer mappings; the `spend_drive` tool. |
 | `astrocyte-readers` | Parsers for coding-harness session stores and provider-name normalization. |
 
 See the [architecture overview](ARCHITECTURE.md) and the [code map](STRUCTURE.md).
@@ -66,11 +66,10 @@ cargo build --locked -p astrocyte-module
 cargo test --workspace --locked
 ```
 
-The build produces `target/debug/ck-astrocyte`, `target/debug/spend_drive` and
-`target/debug/corpus_drive`. `ck-astrocyte` is supervised by subc, not a
-standalone daemon; `ck-astrocyte --version` and `ck-astrocyte --check-config
-<path>` run without it. The [module surface](docs/module-surface.md) lists the
-operations it serves.
+The build produces `target/debug/ck-astrocyte` and `target/debug/spend_drive`.
+`ck-astrocyte` is supervised by subc, not a standalone daemon;
+`ck-astrocyte --version` and `ck-astrocyte --check-config <path>` run without
+it. The [module surface](docs/module-surface.md) lists the operations it serves.
 
 The full gate that CI runs is in [CONTRIBUTING.md](CONTRIBUTING.md). The
 Windows clippy pass needs the `x86_64-pc-windows-gnu` target
