@@ -153,6 +153,35 @@ fn paid_extras_scoped_ledger_counts_only_current_heads_before_adjustment() {
 }
 
 #[test]
+fn paid_extras_estimate_each_charge_but_count_the_call_only_once() {
+    for (provider, expected) in [(Some(true), 30), (None, 42)] {
+        for order in [[true, false], [false, true]] {
+            let mut call = PaidExtraCall::new(
+                crate::fact::ChargeBasis::MeteredApi,
+                PlanCredit::new(true, provider),
+            )
+            .unwrap();
+            for estimated in order {
+                let (amount, entry) = if estimated {
+                    (30, ESTIMATED_PRICE)
+                } else {
+                    (12, CONFIRMED_PRICE)
+                };
+                call.observe_priced_head(amount, Some(entry.as_bytes()))
+                    .unwrap();
+            }
+            let contribution = call.finish(true);
+            assert!(contribution.flags.price_is_estimated);
+            assert_eq!(contribution.flags.payer_is_estimated, provider.is_none());
+            assert_eq!(contribution.sum.nanos, 42);
+            assert_eq!(contribution.sum.estimated_nanos, expected);
+            assert_eq!(contribution.sum.estimated_calls, 1);
+            assert_eq!(contribution.sum.unpriced_calls, 0);
+        }
+    }
+}
+
+#[test]
 fn paid_extras_scoped_ledger_defers_bad_marks_and_price_evidence() {
     let conn = crate::test_support::conn();
     let good = event(&conn, "good", 1, None);
