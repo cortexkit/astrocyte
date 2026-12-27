@@ -2458,9 +2458,19 @@ closed hold.
 A grant's estimate stays reserved until a matched call that happened at or
 after the grant has its price; a call whose price is still missing keeps its
 grant and all later ones. So an estimate that was too high goes with its step and
-doesn't add up over a long run. The reservation is never more than all granted
-estimates minus current matched priced spend, and never below zero. Test:
-`a_priced_call_ends_the_reservation_of_the_steps_up_to_it`.
+doesn't add up over a long run. The Tracker first subtracts matched prices
+from earlier estimates, with a minimum of zero, then adds the full billed
+estimate for the new step. An earlier overrun cannot pay for that step.
+For example, if the first step cost $4 instead of $1, the next $1 step
+reserves $1. If its input costs $0.25 and its output has no price yet,
+$0.75 stays reserved. The $3 overrun is not deducted again.
+A late bill cannot reduce the reservation below the sum of steps granted
+after the call. A live call can instead have one final bill dated at the
+start that covers all its minutes. Tests:
+`a_priced_call_ends_the_reservation_of_the_steps_up_to_it`,
+`budget_next_step_checks_and_keeps_its_full_estimate_after_an_overrun`,
+`budget_next_step_partial_price_reduces_only_its_own_reservation`,
+`budget_next_step_survives_a_late_earlier_bill_but_not_its_own`.
 
 For `est_covers: "run"`, the hold instead reserves the greater of the billed
 placement estimate minus matched priced spend since placement, and the sum of
@@ -2887,8 +2897,9 @@ reads their stores and files directly; see [harness readers](harness-readers.md)
 
 - Standalone adjustments do not count toward limits. Status differs from
   `spend.report` by the net adjustments when comparing the same priced spend.
-- A hold pools its increments. An earlier step that exceeds its estimate
-  shrinks the reservation for later steps until they are priced.
+- A limit checks estimates, not the provider's final bill. A late bill
+  without a reliable call time can settle a later step's reservation. Two
+  calls with the same timestamp may be indistinguishable.
 - A hold's full reservation counts toward every sign-in named by any of its
   increments, even when the money will be charged to only one sign-in.
 - Thalamus-paid calls under a routing hold count both as priced spend and as

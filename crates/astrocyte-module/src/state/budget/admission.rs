@@ -602,6 +602,20 @@ impl Published {
     ) -> Result<Verdict, String> {
         let (billed, allowance) = self.billed_estimate(&request, now);
         let covers_run = request.covers_run();
+        let mut terms = terms;
+        if let Some(hold) = hold_id
+            .as_deref()
+            .filter(|_| billed > 0)
+            .and_then(|id| self.ledger.holds.by_hold_id(id))
+        {
+            let matched = self
+                .matched
+                .get(hold.request_id())
+                .copied()
+                .unwrap_or_default();
+            let saved = terms.get_or_insert_with(|| media::terms_for_grant(&request));
+            hold.protect_step(saved, matched, now);
+        }
         let request_id = request.request_id;
         let increment = Increment {
             request_id: request_id.clone(),
