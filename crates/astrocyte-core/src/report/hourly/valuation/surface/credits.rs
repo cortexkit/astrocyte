@@ -70,9 +70,13 @@ impl Credits {
         cells: &Cells,
         pending: bool,
     ) -> Result<(), ReportError> {
+        if parsed.origin == Origin::Unmanaged {
+            return Ok(());
+        }
         let (from, to) = range;
         let metered = |key: &Key| {
-            key.1.as_deref() == Some("USD")
+            key_origin(key) == Origin::CortexKit
+                && key.1.as_deref() == Some("USD")
                 && key.0[Grouping::ChargeBasis as usize].as_deref() == Some("metered_api")
         };
         if billing.one_local_day(from, to)? {
@@ -111,7 +115,7 @@ impl Credits {
             }
         }
         let member = PlanMember::non_pool(if pending { "pending" } else { "api" });
-        base_calls(conn, range, billing, |call| {
+        base_calls(conn, range, billing, parsed.origin, |call| {
             if selects(parsed, &call.key, &member) {
                 self.observe(
                     bucket(parsed, from, &call.key, &member)?,
@@ -149,19 +153,31 @@ pub(super) fn base_calls(
     conn: &Connection,
     (from, to): (i64, i64),
     billing: &Billing,
+    origin: Origin,
     mut observe: impl FnMut(Call<'_>) -> Result<(), ReportError>,
 ) -> Result<(), ReportError> {
+    if origin == Origin::Unmanaged {
+        return Ok(());
+    }
     let keys = billing.interval_keys(from, to)?;
     if keys.is_empty() {
         return Ok(());
     }
     let ids = serde_json::to_string(&keys)
         .map_err(|_| ReportError::Integrity("invalid allowance key"))?;
+    let managed = crate::usage_origin::event_sql(Origin::CortexKit);
+    let filter = format!(
+        "charge_basis='metered_api' AND occurred_at_ms>=?1 AND occurred_at_ms<?2
+              AND COALESCE(resolved_credential,auth_selection) IN (SELECT value FROM json_each(?3))
+              AND {managed}"
+    );
     let ledger = load_scoped_ledger_bound(
-        conn, &DIMENSIONS,
-        Some("charge_basis='metered_api' AND occurred_at_ms>=?1 AND occurred_at_ms<?2
-              AND COALESCE(resolved_credential,auth_selection) IN (SELECT value FROM json_each(?3))"),
-        &[from.into(), to.into(), ids.into()], false, None,
+        conn,
+        &DIMENSIONS,
+        Some(&filter),
+        &[from.into(), to.into(), ids.into()],
+        false,
+        None,
     )?;
     for event in &ledger.events {
         if event.priced_nanos == 0 || event.currency.map(|id| ledger.values.name(id)) != Some("USD")

@@ -678,7 +678,10 @@ fn allowance_fleet_day_usage_round_trips_and_reallocates_monday_on_each_computer
         let mut old: Value =
             serde_json::from_slice(&peer.fleet_totals_record(now, None).unwrap().unwrap()).unwrap();
         assert!(old.get("allowance_usage").is_some());
-        old.as_object_mut().unwrap().remove("allowance_usage");
+        assert_eq!(old["managed_usage"], true);
+        let members = old.as_object_mut().unwrap();
+        members.remove("allowance_usage");
+        members.remove("managed_usage");
         give(&local, PEER, &serde_json::to_vec(&old).unwrap());
         let request = json!({"credentials": [KEY]});
         let local_left = read(&local, OP_ALLOWANCE_LEFT, request.clone(), now);
@@ -686,8 +689,10 @@ fn allowance_fleet_day_usage_round_trips_and_reallocates_monday_on_each_computer
         assert_eq!(local_left["keys"][0]["computers_missing"], json!([PEER]));
 
         let peer_bytes = peer.fleet_totals_record_with_allowances(now);
+        let record: Value = serde_json::from_slice(&peer_bytes).unwrap();
+        assert_eq!(record["managed_usage"], true);
         assert_eq!(
-            serde_json::from_slice::<Value>(&peer_bytes).unwrap()["allowance_usage"][KEY]["days"],
+            record["allowance_usage"][KEY]["days"],
             json!([[peer_day, "8"]])
         );
         give(&local, PEER, &peer_bytes);
@@ -765,6 +770,62 @@ fn allowance_usage_from_a_sleeping_or_clock_ahead_computer_keeps_counting_this_m
         assert_eq!(verdict["decision"], "refuse");
         assert_eq!(verdict["limit"]["spent_nanos"], 4 * NANOS);
     }
+}
+
+#[test]
+fn allowance_unmarked_peer_totals_still_enforce_limits_after_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let now = date(14);
+    let later = now + 301_000;
+    let local_state = || {
+        let state = crate::state::leased_test_state(&dir);
+        state.identify_budget_computer_at(Some(OWN.parse().unwrap()), now);
+        state.0.desired.write().unwrap().config.spend_limits = serde_json::from_value(json!({
+            "time_zone": "UTC", "overall": {"month_usd": 4}, "at_limit":"refuse"
+        }))
+        .unwrap();
+        state.replace_vault_answers(BTreeMap::from([(
+            KEY.into(),
+            answer("10", "request", "tavily", date(12)),
+        )]));
+        state
+    };
+    let local = local_state();
+    seed_call(&local, KEY, date(12), 6, 6 * NANOS);
+    let (_, peer) = computers_sharing_an_allowance(now);
+    let mut record: Value =
+        serde_json::from_slice(&peer.fleet_totals_record_with_allowances(now)).unwrap();
+    assert_eq!(
+        record.as_object_mut().unwrap().remove("managed_usage"),
+        Some(json!(true))
+    );
+    assert!(local
+        .receive_fleet_totals(
+            &PEER.parse().unwrap(),
+            &serde_json::to_vec(&record).unwrap(),
+            now
+        )
+        .unwrap());
+
+    let check = |state: &SharedState| {
+        state.reconcile_budget_at(later, zone("UTC"));
+        let left = read(
+            state,
+            OP_ALLOWANCE_LEFT,
+            json!({"credentials":[KEY]}),
+            later,
+        );
+        assert_eq!(left["keys"][0]["used"], "14");
+        assert_eq!(left["keys"][0]["left"], "0");
+        assert_eq!(left["keys"][0]["computers_missing"], json!([PEER]));
+        let verdict = read(state, OP_VERDICT, cost("still-over"), later);
+        assert_eq!(verdict["decision"], "refuse");
+        assert_eq!(verdict["limit"]["spent_nanos"], 4 * NANOS);
+    };
+    check(&local);
+    local.save_fleet_totals(later).unwrap();
+    drop(local);
+    check(&local_state());
 }
 
 #[test]

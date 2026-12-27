@@ -385,19 +385,36 @@ impl Window {
         }
     }
 
-    fn explore(self, conn: &Connection, filters: &Value) -> SpendReport {
+    fn request(self, filters: &Value) -> crate::report::ReportRequest {
         let Self {
             from,
             to,
             grain,
             timezone,
         } = self;
-        let request =
-            serde_json::from_value(json!({"grouping":[],"grain":grain,"timezone":timezone,
+        serde_json::from_value(json!({"grouping":[],"grain":grain,"timezone":timezone,
             "from_ms":from,"to_ms":to,"where":filters}))
-            .unwrap();
+        .unwrap()
+    }
+
+    fn explore(self, conn: &Connection, filters: &Value) -> SpendReport {
+        let request = self.request(filters);
         let tx = conn.unchecked_transaction().unwrap();
         spend_report(&tx, &request, NOW).unwrap()
+    }
+
+    fn exact_usd(self, conn: &Connection, filters: &Value) -> fees::Fraction {
+        use crate::report::{allowances, analytics};
+        let request = self.request(filters);
+        let tx = conn.unchecked_transaction().unwrap();
+        let plan = allowances::Plan::load(&tx, &request, chrono_tz::UTC, None).unwrap();
+        let billing = plan.billing(plan.local_usage(&tx).unwrap(), []).unwrap();
+        let read = if analytics::attribution_request(&request).unwrap() {
+            surface::attribution_report::read(&tx, &request, NOW, &billing)
+        } else {
+            surface::read(&tx, &request, NOW, &billing)
+        };
+        read.unwrap().unrounded_usd(NOW).unwrap()
     }
 }
 
@@ -477,22 +494,21 @@ impl Sum {
         sum
     }
 
-    fn subtract(&mut self, other: &Self) {
-        self.calls -= other.calls;
+    fn merge(&mut self, other: &Self) {
+        self.calls += other.calls;
         for (role, tokens) in &other.tokens {
-            *self.tokens.get_mut(role).unwrap() -= tokens;
+            *self.tokens.entry(role.clone()).or_default() += tokens;
         }
         for (currency, cost) in &other.cost {
-            *self.cost.get_mut(currency).unwrap() -= cost;
+            *self.cost.entry(currency.clone()).or_default() += cost;
         }
-        self.deduced -= other.deduced;
-        self.list -= other.list;
+        self.list += other.list;
+        self.deduced += other.deduced;
         self.parts += other.parts;
     }
 
     fn reconciles(&self, expected: &Self, context: &str) {
         assert_eq!(self.calls, expected.calls, "calls: {context}");
-        // A role or currency can disappear when its only group is subtracted.
         let tokens = |t: &Self| {
             t.tokens
                 .iter()
@@ -533,34 +549,74 @@ fn nanos(value: &Value) -> i64 {
     }
 }
 
+fn with_origin_filter(mut filters: Value, origin: &str) -> Value {
+    filters
+        .as_object_mut()
+        .unwrap()
+        .insert("origin".into(), json!([origin]));
+    filters
+}
+
+/// Unspread-fee contract is exact under both filtered and unfiltered requests:
+/// Runs publishes `unspread_fees` only with no `where` filters, and Explore
+/// publishes `deduced_unspread_nanos` unless a non-plan filter is present
+/// (`origin` alone never narrows it). Each side's exact value or omission is
+/// pinned per case rather than skipped when filtered.
+fn check_unspread(
+    runs_where: &Value,
+    explore_where: &Value,
+    shown: &Value,
+    hidden: &Value,
+    explore_a: &SpendReport,
+    explore_b: &SpendReport,
+) {
+    let usd_unspread = |report: &SpendReport| {
+        report
+            .totals
+            .iter()
+            .find(|total| total.currency.as_deref() == Some("USD"))
+            .and_then(|total| total.valuation.deduced_unspread_nanos)
+    };
+    assert_eq!(
+        shown["totals"]["unspread_fees"],
+        hidden["totals"]["unspread_fees"]
+    );
+    let runs_filtered = runs_where.as_object().is_some_and(|o| !o.is_empty());
+    let explore_filtered = explore_where.as_object().is_some_and(|o| {
+        o.keys()
+            .any(|k| !matches!(k.as_str(), "origin" | "plan" | "plan_account"))
+    });
+    if runs_filtered {
+        assert_eq!(shown["totals"]["unspread_fees"], Value::Null);
+        assert_eq!(nanos(&shown["totals"]["unspread_fees"]), 0);
+    }
+    let unspread_a = usd_unspread(explore_a);
+    if explore_filtered {
+        assert_eq!(unspread_a, None);
+        assert_eq!(usd_unspread(explore_b), None);
+    }
+    if !runs_filtered && !explore_filtered {
+        assert_eq!(
+            nanos(&shown["totals"]["unspread_fees"]),
+            unspread_a.unwrap_or_default()
+        );
+    } else {
+        assert_eq!(
+            shown["totals"]["unspread_fees"].is_null(),
+            nanos(&shown["totals"]["unspread_fees"]) == 0
+        );
+    }
+    assert_eq!(
+        usd_unspread(explore_b).unwrap_or_default(),
+        0,
+        "Explore allocates unspread fees only on the managed side"
+    );
+}
+
 fn reconcile(conn: &Connection, window: Window, runs_where: Value, explore_where: Value) {
     let Window { from, to, .. } = window;
     let context = format!("[{from},{to}) where {runs_where}");
     let shown = runs(conn, from, to, &runs_where, true);
-    let explore = window.explore(conn, &explore_where);
-    let usd = explore
-        .totals
-        .iter()
-        .find(|total| total.currency.as_deref() == Some("USD"));
-    assert_eq!(
-        nanos(&shown["totals"]["deduced"]),
-        usd.and_then(|total| total.valuation.row.deduced.as_ref())
-            .map_or(0, |value| value.nanos),
-        "deduced total: {context}"
-    );
-    assert_eq!(
-        nanos(&shown["totals"]["unspread_fees"]),
-        usd.and_then(|total| total.valuation.deduced_unspread_nanos)
-            .unwrap_or_default(),
-        "unspread fees: {context}"
-    );
-    let mut expected = Sum::from_explore(explore);
-    Sum::from_runs(&shown).reconciles(&expected, &context);
-    let mut unmanaged = Sum::default();
-    for figures in array(&shown["totals"]["unmanaged"]) {
-        unmanaged.figures(figures);
-    }
-    expected.subtract(&unmanaged);
     let hidden = runs(conn, from, to, &runs_where, false);
     assert!(hidden["totals"].get("unmanaged").is_none());
     assert_eq!(shown["rows"], hidden["rows"]);
@@ -568,11 +624,74 @@ fn reconcile(conn: &Connection, window: Window, runs_where: Value, explore_where
         shown["totals"]["earlier_calls"],
         hidden["totals"]["earlier_calls"]
     );
-    assert_eq!(
-        shown["totals"]["unspread_fees"],
-        hidden["totals"]["unspread_fees"]
+
+    let managed_explore = window.explore(
+        conn,
+        &with_origin_filter(explore_where.clone(), "cortexkit"),
     );
-    Sum::from_runs(&hidden).reconciles(&expected, &format!("{context} (unmanaged hidden)"));
+    let unmanaged_explore = window.explore(
+        conn,
+        &with_origin_filter(explore_where.clone(), "unmanaged"),
+    );
+    check_unspread(
+        &runs_where,
+        &explore_where,
+        &shown,
+        &hidden,
+        &managed_explore,
+        &unmanaged_explore,
+    );
+    let usd_deduced = |report: &SpendReport| {
+        report
+            .totals
+            .iter()
+            .find(|total| total.currency.as_deref() == Some("USD"))
+            .and_then(|total| total.valuation.row.deduced.as_ref())
+            .map_or(0, |value| value.nanos)
+    };
+    let managed_usd_deduced = usd_deduced(&managed_explore);
+
+    // Hidden Runs matches managed Explore.
+    assert_eq!(
+        nanos(&hidden["totals"]["deduced"]),
+        managed_usd_deduced,
+        "managed deduced total: {context}"
+    );
+    let exact = |origin| window.exact_usd(conn, &with_origin_filter(explore_where.clone(), origin));
+    let managed = exact("cortexkit");
+    let unmanaged = exact("unmanaged");
+    assert_eq!(managed.round().unwrap(), managed_usd_deduced);
+    assert_eq!(unmanaged.round().unwrap(), usd_deduced(&unmanaged_explore));
+    assert_eq!(
+        nanos(&shown["totals"]["deduced"]),
+        managed.checked_add(&unmanaged).unwrap().round().unwrap(),
+        "inclusive deduced total: {context}"
+    );
+    let managed_explore_sum = Sum::from_explore(managed_explore);
+    Sum::from_runs(&hidden).reconciles(
+        &managed_explore_sum,
+        &format!("{context} (hidden Runs vs managed Explore)"),
+    );
+
+    // Runs' unmanaged groups match unmanaged Explore.
+    let mut unmanaged_groups = Sum::default();
+    for figures in array(&shown["totals"]["unmanaged"]) {
+        unmanaged_groups.figures(figures);
+    }
+    let unmanaged_explore_sum = Sum::from_explore(unmanaged_explore);
+    unmanaged_groups.reconciles(
+        &unmanaged_explore_sum,
+        &format!("{context} (unmanaged groups vs unmanaged Explore)"),
+    );
+
+    // Inclusive Runs matches both Explore origins together; rounded parts
+    // reconcile within the shared tolerance rather than exact rounded sums.
+    let mut both = managed_explore_sum;
+    both.merge(&unmanaged_explore_sum);
+    Sum::from_runs(&shown).reconciles(
+        &both,
+        &format!("{context} (inclusive Runs vs both origins)"),
+    );
 }
 
 fn run_fact(run: &str, project: &str, job: &str) -> Value {
@@ -713,6 +832,8 @@ fn runs_v2_reconcile_generated_stores() {
             );
         }
         assert_eq!(totals["covered_by_plan_calls"], 16);
+        let hidden_totals = runs(&conn, 0, 3 * DAY_MS, &json!({}), false);
+        assert_eq!(hidden_totals["totals"]["covered_by_plan_calls"], 8);
         assert!(nanos(&totals["unspread_fees"]) > 0);
 
         for (i, names) in [agents, projects, workspaces, workloads]
@@ -747,6 +868,23 @@ fn runs_v2_reconcile_generated_stores() {
                 },
                 json!({"project_id":[projects[0]]}),
                 json!({"project_id":[projects[0]]}),
+            );
+        }
+        // Non-attribution fractional-zone windows reconcile the same three ways.
+        for (timezone, local_midnight) in [
+            ("Asia/Kolkata", DAY_MS - 11 * HOUR_MS / 2),
+            ("Australia/Eucla", DAY_MS - 35 * HOUR_MS / 4),
+        ] {
+            reconcile(
+                &conn,
+                Window {
+                    from: local_midnight,
+                    to: local_midnight + DAY_MS,
+                    grain: "day",
+                    timezone,
+                },
+                json!({}),
+                json!({}),
             );
         }
         for _ in 0..8 {
@@ -969,15 +1107,45 @@ fn runs_v2_reconcile_hidden_unmanaged_totals_and_exact_classification() {
             (calls, tokens, cost, list, cost)
         );
     }
-    let report = Sum::from_explore(Window::utc_hours(0, HOUR_MS).explore(&conn, &json!({})));
+    let window = Window::utc_hours(0, HOUR_MS);
+    let default_managed = window.explore(&conn, &json!({}));
+    assert_eq!(default_managed.first_recorded_ms, Some(2));
+    let explicit_managed = window.explore(&conn, &json!({"origin":["cortexkit"]}));
+    let unmanaged_only = window.explore(&conn, &json!({"origin":["unmanaged"]}));
+    assert_eq!(unmanaged_only.first_recorded_ms, Some(1));
+    let managed = Sum::from_explore(default_managed);
+    let explicit = Sum::from_explore(explicit_managed);
+    let unmanaged_sum = Sum::from_explore(unmanaged_only);
     assert_eq!(
         (
-            report.calls,
-            report.cost["USD"],
-            report.list,
-            report.deduced
+            managed.calls,
+            managed.tokens["input"],
+            managed.cost["USD"],
+            managed.list,
+            managed.deduced
         ),
-        (16, 151, 136_000, 151)
+        (6, 24, 88, 48_000, 88)
+    );
+    assert_eq!(
+        (
+            explicit.calls,
+            explicit.tokens["input"],
+            explicit.cost["USD"],
+            explicit.list,
+            explicit.deduced
+        ),
+        (6, 24, 88, 48_000, 88),
+        "explicit cortexkit origin equals the managed default"
+    );
+    assert_eq!(
+        (
+            unmanaged_sum.calls,
+            unmanaged_sum.tokens["input"],
+            unmanaged_sum.cost["USD"],
+            unmanaged_sum.list,
+            unmanaged_sum.deduced
+        ),
+        (10, 44, 63, 88_000, 63)
     );
 }
 
@@ -1265,10 +1433,14 @@ fn runs_v2_open_period_replies_equal_built_replies() {
                     to_ms: Some(end),
                     limit: None,
                     after: None,
+                    view: None,
                 };
                 let detail =
                     read::detail(&tx, &detail, computer, status, now, chrono_tz::UTC).unwrap();
-                assert_eq!(detail.items.len(), 2);
+                let read::DetailReply::Page { items, .. } = &detail else {
+                    panic!("detail without a view must return a page");
+                };
+                assert_eq!(items.len(), 2);
                 responses.extend([
                     serde_json::to_vec(&list).unwrap(),
                     serde_json::to_vec(&rows).unwrap(),
@@ -1342,6 +1514,101 @@ fn runs_v2_overflow_delete_uses_indexed_foreign_key_checks() {
             "deleting a single overflow row must not scan {table}: {plan:?}"
         );
     }
+}
+
+#[test]
+fn runs_v2_reconcile_filtered_non_attribution_unspread_and_checks() {
+    let mut conn = conn();
+    rate(&conn, "A", 1_000_000_000);
+    plan(&conn, PlanLedger::Account, "provider", "pool", 0, None);
+    lifecycle(&mut conn, "run", 1, 2);
+    for (name, producer, runner, run, cost) in [
+        ("r1", "broca", Some("broca"), Some("run"), 17),
+        ("r2", "broca", Some("broca"), Some("run"), 23),
+        ("out", "pi", None, None, 7),
+    ] {
+        Usage {
+            name,
+            at: 5,
+            producer,
+            runner,
+            run,
+            flow: None,
+            units: 4,
+            cost: Some(cost),
+            plan: false,
+        }
+        .record(&mut conn);
+    }
+    project(&mut conn);
+    summaries(&mut conn);
+    drain(&mut conn);
+
+    // Matching non-attribution runner filters keep Runs and Explore on the same calls.
+    reconcile(
+        &conn,
+        Window::utc_hours(0, DAY_MS),
+        json!({"runner":[{"runner":"broca"}]}),
+        json!({"runner":["broca"]}),
+    );
+    // Unfiltered pair too.
+    reconcile(&conn, Window::utc_hours(0, DAY_MS), json!({}), json!({}));
+
+    // Directly pin check_unspread for all four filter combinations (exact contract per side).
+    let shown_filtered = runs(
+        &conn,
+        0,
+        DAY_MS,
+        &json!({"runner":[{"runner":"broca"}]}),
+        true,
+    );
+    let hidden_filtered = runs(
+        &conn,
+        0,
+        DAY_MS,
+        &json!({"runner":[{"runner":"broca"}]}),
+        false,
+    );
+    let shown_open = runs(&conn, 0, DAY_MS, &json!({}), true);
+    let hidden_open = runs(&conn, 0, DAY_MS, &json!({}), false);
+    let win = Window::utc_hours(0, DAY_MS);
+    let m_open = win.explore(&conn, &json!({"origin":["cortexkit"]}));
+    let u_open = win.explore(&conn, &json!({"origin":["unmanaged"]}));
+    let m_run_filter = win.explore(&conn, &json!({"runner":["broca"],"origin":["cortexkit"]}));
+    let u_run_filter = win.explore(&conn, &json!({"runner":["broca"],"origin":["unmanaged"]}));
+
+    check_unspread(
+        &json!({}),
+        &json!({}),
+        &shown_open,
+        &hidden_open,
+        &m_open,
+        &u_open,
+    );
+    check_unspread(
+        &json!({"runner":[{"runner":"broca"}]}),
+        &json!({"runner":["broca"]}),
+        &shown_filtered,
+        &hidden_filtered,
+        &m_run_filter,
+        &u_run_filter,
+    );
+    check_unspread(
+        &json!({"runner":[{"runner":"broca"}]}),
+        &json!({}),
+        &shown_filtered,
+        &hidden_filtered,
+        &m_open,
+        &u_open,
+    );
+    check_unspread(
+        &json!({}),
+        &json!({"runner":["broca"]}),
+        &shown_open,
+        &hidden_open,
+        &m_run_filter,
+        &u_run_filter,
+    );
 }
 
 #[path = "publish_tests.rs"]

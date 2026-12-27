@@ -43,7 +43,7 @@ fn runs_list_v2_fee_share_uses_the_unfiltered_day_denominator() {
     plan(&conn, PlanLedger::Account, "provider", "pool", 0, None);
     for (name, producer, run, at, units) in [
         ("in-range", "broca", Some("run"), HOUR_MS / 2, 2),
-        ("out-of-range", "opencode", None, HOUR_MS * 2, 6),
+        ("out-of-range", "fixture", None, HOUR_MS * 2, 6),
     ] {
         let request = serde_json::from_value(
             json!({"producer":producer,"producer_ref":name,"run_ref":run,
@@ -365,6 +365,12 @@ fn report_surface_plan_grouping_filters_and_unfiltered_fee_weights() {
         );
         recorded_price(&conn, key, 0);
     }
+    let outside = serde_json::from_value(json!({
+        "producer":"opencode", "producer_ref":"outside", "provider":"provider", "model":"A",
+        "account_ref":"account", "occurred_at_ms":3, "charge_basis":"subscription_included",
+        "measurements":[{"role":"input","unit":"token","kind":"billed","source":"fixture","quantity_units":600,"quantity_exponent":0}]
+    })).unwrap();
+    ingest::record_event(&mut conn, &outside, 1).unwrap();
     ready(&mut conn);
     let mut req = request(&["plan", "plan_account", "model"], 0, DAY_MS);
     req.filters.insert("model".into(), vec![Some("A".into())]);
@@ -379,12 +385,19 @@ fn report_surface_plan_grouping_filters_and_unfiltered_fee_weights() {
     assert_eq!(row["deduced"]["nanos"], 161_290_323);
     assert!(row["deduced"].get("by_rule_share").is_none());
     assert!(value["totals"][0].get("deduced_unspread_nanos").is_none());
-    req.filters.clear();
+    req.filters.retain(|name, _| name == "origin");
     req.filters
         .insert("plan".into(), vec![Some("provider".into())]);
     let all = report(&conn, &req);
     assert_eq!(all["totals"][0]["deduced"]["nanos"], 645_161_290);
     assert_eq!(all["totals"][0]["deduced_unspread_nanos"], 0);
+    let model_a = all["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["model"] == "A")
+        .unwrap();
+    assert_eq!(model_a["deduced"]["nanos"], 161_290_323);
     // A record with no own calls stays unspread, not assigned to another call.
     plan(&conn, PlanLedger::Account, "provider", "unused", 0, None);
     ready(&mut conn);
@@ -522,7 +535,7 @@ fn a_call_the_catalog_cannot_be_asked_about_does_not_hold_its_hour_back() {
         ("empty-model", Some("provider"), ""),
     ] {
         let request = serde_json::from_value(json!({
-            "producer":"claude-code","producer_ref":name,"provider":provider,"model":model,
+            "producer":"fixture","producer_ref":name,"provider":provider,"model":model,
             "occurred_at_ms":2,"charge_basis":"unknown","measurements":[
                 {"role":"input","unit":"token","kind":"billed","source":"fixture","quantity_units":1,"quantity_exponent":0},
                 {"role":"input_audio","unit":"second","kind":"billed","source":"fixture","quantity_units":2,"quantity_exponent":0}
@@ -783,6 +796,7 @@ fn report_surface_currency_totals_expose_fees_once_and_do_not_add_empty_usd() {
         "producer":"opencode", "producer_ref":"eur", "provider":"provider", "model":"A", "occurred_at_ms":1, "charge_basis":"metered_api",
         "measurements":[{"role":"input","unit":"token","kind":"billed","source":"fixture","quantity_units":100,"quantity_exponent":0}]
     })).unwrap();
+    req.runner = Some("thalamus".into());
     let result = ingest::record_event(&mut conn, &req, 1).unwrap();
     conn.execute(
         "UPDATE usage_event SET currency='EUR' WHERE event_id=?1",

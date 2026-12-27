@@ -23,6 +23,20 @@ const NOTICE_INTERVAL: Duration = Duration::from_secs(5);
 pub(crate) struct EmptyRequest {}
 
 #[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum StatusView {
+    Budgets,
+    SignIns,
+    Period,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ScreenRequest {
+    view: StatusView,
+}
+
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct AllowanceRequest {
     credentials: Vec<String>,
@@ -30,9 +44,35 @@ pub(crate) struct AllowanceRequest {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct EventsRequest {
+struct ForwardEventsRequest {
     after: Option<String>,
     limit: Option<u32>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NewestEventsRequest {
+    #[serde(rename = "newest", deserialize_with = "true_only")]
+    _newest: (),
+    limit: Option<u32>,
+}
+
+fn true_only<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<(), D::Error> {
+    if bool::deserialize(deserializer)? {
+        Ok(())
+    } else {
+        Err(serde::de::Error::custom("newest must be true"))
+    }
+}
+
+pub(crate) struct EventsRequest {
+    page: EventPage,
+    limit: Option<u32>,
+}
+
+enum EventPage {
+    Forward(Option<String>),
+    Newest,
 }
 
 #[derive(Serialize)]
@@ -51,8 +91,12 @@ struct EventRow {
     project_id: Option<String>,
 }
 
-pub(crate) fn decode_status(params: Value) -> Result<EmptyRequest, Refusal> {
-    typed(params, "limits status")
+pub(crate) fn decode_status(params: Value) -> Result<Option<StatusView>, Refusal> {
+    if params.get("view").is_some() {
+        typed::<ScreenRequest>(params, "limits status").map(|request| Some(request.view))
+    } else {
+        typed::<EmptyRequest>(params, "limits status").map(|_| None)
+    }
 }
 
 pub(crate) fn decode_allowance_left(params: Value) -> Result<AllowanceRequest, Refusal> {
@@ -69,14 +113,30 @@ pub(crate) fn decode_allowance_left(params: Value) -> Result<AllowanceRequest, R
 }
 
 pub(crate) fn decode_events(params: Value) -> Result<EventsRequest, Refusal> {
-    typed(params, "limits events")
+    if params.get("newest").is_some() {
+        // The newest request has no `after` member, even if its value is null.
+        let request: NewestEventsRequest = typed(params, "limits events")?;
+        Ok(EventsRequest {
+            page: EventPage::Newest,
+            limit: request.limit,
+        })
+    } else {
+        let request: ForwardEventsRequest = typed(params, "limits events")?;
+        Ok(EventsRequest {
+            page: EventPage::Forward(request.after),
+            limit: request.limit,
+        })
+    }
 }
 
 pub(crate) fn status(state: &SharedState, params: Value, clock: impl FnOnce() -> i64) -> OpResult {
-    decode_status(params)?;
-    state
-        .read_budget_status(clock())
-        .map_err(|error| ("internal".into(), error))
+    let view = decode_status(params)?;
+    let now = clock();
+    match view {
+        None => state.read_budget_status(now),
+        Some(view) => state.read_budget_screen(now, view),
+    }
+    .map_err(|error| ("internal".into(), error))
 }
 
 pub(crate) fn allowance_left(
@@ -106,18 +166,24 @@ pub(crate) fn events(state: &SharedState, params: Value) -> OpResult {
     state.with_read_op(|conn| {
         let internal = |error: rusqlite::Error| ("internal".into(), error.to_string());
         let through = store::newest_event_cursor(conn).map_err(internal)?;
-        let after = match request.after.as_deref() {
-            None => 0,
-            Some(text) => decode_cursor(text)
-                .filter(|&cursor| cursor <= through)
-                .ok_or_else(|| {
-                    (
-                        "invalid_request".into(),
-                        format!("after {text:?} is not a cursor astrocyte issued"),
-                    )
-                })?,
+        let rows = match request.page {
+            EventPage::Newest => store::page_newest_events(conn, i64::from(limit)),
+            EventPage::Forward(after) => {
+                let after = match after.as_deref() {
+                    None => 0,
+                    Some(text) => decode_cursor(text)
+                        .filter(|&cursor| cursor <= through)
+                        .ok_or_else(|| {
+                            (
+                                "invalid_request".into(),
+                                format!("after {text:?} is not a cursor astrocyte issued"),
+                            )
+                        })?,
+                };
+                store::page_events(conn, after, i64::from(limit))
+            }
         };
-        let rows = store::page_events(conn, after, i64::from(limit))
+        let rows = rows
             .map_err(internal)?
             .into_iter()
             .map(event_row)

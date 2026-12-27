@@ -453,6 +453,125 @@ fn thalamus_payer_credit_applies_to_a_stopped_call_with_a_local_provider_alias()
 }
 
 #[test]
+fn thalamus_payer_credit_survives_upgrade_and_replay_without_doubling_the_bill() {
+    use crate::ops::{
+        budget_verdict_for_module_with_clock, dispatch_with_clock, OP_LIMITS_STATUS, OP_REPORT,
+    };
+    use astrocyte_core::store::{storage_descriptor_at_store, MIGRATIONS};
+
+    let ledger = tempfile::tempdir().unwrap();
+    let path = ledger.path().join("ledger.db");
+    let previous =
+        cortexkit_store::open_sqlite(&storage_descriptor_at_store(path.to_str().unwrap())).unwrap();
+    let end = MIGRATIONS.partition_point(|m| m.version <= 109);
+    assert_eq!(
+        previous
+            .migrate("astrocyte", &MIGRATIONS[..end])
+            .unwrap()
+            .recorded,
+        109
+    );
+    drop(previous);
+
+    let mut replay = Replay::new();
+    replay.state = crate::state::leased_test_state(&ledger);
+    replay
+        .state
+        .install_catalog(Some(CatalogClient::connect(Arc::new(Rates)).unwrap()))
+        .unwrap();
+    crate::charge_basis_cache::read_credit_timeline(
+        &replay.state,
+        1,
+        json!([{
+            "provider_id":"anthropic", "auth_method":"oauth", "basis":"list_price",
+            "established_at_ms":1, "source":{"ref":"fixture","quote":"Synthetic rule."}
+        }]),
+    )
+    .unwrap();
+    let mut row = sample("opencode2.json")["payer_row"].clone();
+    row["provider"] = json!("anthropic");
+    row["model"] = json!("claude-haiku-5-5");
+    row["auth_selection"] = json!("oauth:anthropic:fixture");
+    row["charge_basis"] = json!("subscription_included");
+    row["admission_id"] = json!(ADMISSION);
+    replay.declare_payer("opencode", text(&row, "session"));
+    replay.payer(&row);
+    replay
+        .db
+        .execute_batch(
+            "ALTER TABLE payer_record ADD COLUMN paid_credits INTEGER;
+        UPDATE payer_record SET paid_credits=1;",
+        )
+        .unwrap();
+    let host = replay.host(&row, json!({"input":0,"output":0}), Some("error"));
+    place_hold(&replay.state);
+    replay.drain(&replay.payer, AT);
+    replay.drain(host.as_ref(), AT);
+    assert_eq!(replay.price(AT), 1);
+
+    // Seven input tokens at 1,000 nanos and three output tokens at 2,000.
+    // Only routing identifies the payer, so the entire amount is an estimate.
+    let expected = json!({"calls":1,"estimated_calls":1,"unpriced_calls":0,
+                          "nanos":13_000,"estimated_nanos":13_000});
+    for restart in [false, true] {
+        if restart {
+            drop(replay.state);
+            replay.state = crate::state::leased_test_state(&ledger);
+            crate::hydrate_startup(&replay.state);
+            let mut config = replay.state.desired_config();
+            config.spend_limits = serde_json::from_value(json!({"overall":{"day_usd":1}})).unwrap();
+            replay.state.publish_desired(config, 1);
+            replay
+                .db
+                .execute(
+                    "UPDATE payer_meta SET value='replayed' WHERE key='incarnation'",
+                    [],
+                )
+                .unwrap();
+            replay.payer = ThalamusPayerSource::from_data_home(replay.home.clone());
+            replay.drain(&replay.payer, AT + 1);
+            replay.drain(
+                &OpenCodeThalamusSource::from_data_home(replay.home.clone()),
+                AT + 1,
+            );
+        }
+        let state = &replay.state;
+        state.reconcile_budget_in_utc_for_test(AT + 2);
+        assert_charge(&replay, Some(13_000), 2);
+        assert_status(state, AT + 2, 13_000, 0);
+        let status = dispatch_with_clock(state, OP_LIMITS_STATUS, json!({}), || AT + 2).unwrap();
+        assert_eq!(status["overall"]["day"]["paid_extras"], expected);
+        let report = dispatch_with_clock(
+            state,
+            OP_REPORT,
+            json!({
+                "from_ms":0,"to_ms":86_400_000,"timezone":"UTC","grain":"range","grouping":["model"]
+            }),
+            || AT + 2,
+        )
+        .unwrap();
+        assert_eq!(report["rows"].as_array().unwrap().len(), 1);
+        assert_eq!(report["rows"][0]["paid_extras"], expected);
+        assert_eq!(report["rows"][0]["total_nanos"], 13_000);
+        let next = budget_verdict_for_module_with_clock(
+            state,
+            &json!({
+                "request_id":"next", "kind":"model", "est_cost_nanos":999_987_001,
+                "credential_id":"oauth:anthropic:fixture", "card":"never"
+            }),
+            "thalamus-harness",
+            || AT + 3,
+        )
+        .unwrap();
+        assert_eq!(next["decision"], "refuse");
+        assert_eq!(next["limit"]["spent_nanos"], 13_000);
+        assert!(replay
+            .column("SELECT reason FROM set_aside_record")
+            .is_empty());
+    }
+}
+
+#[test]
 fn thalamus_stopped_opencode2_sample_with_tier_keeps_both_mode_and_estimated_counts() {
     let replay = Replay::new();
     // Derive a Fast stopped row from the pinned OpenCode 2 sample by adding

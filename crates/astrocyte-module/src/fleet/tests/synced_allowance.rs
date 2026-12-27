@@ -18,18 +18,21 @@ enum Peer {
 /// Report January's calls as of `now`. This computer used $0.006 on the 15th of a
 /// key's $0.01 allowance. `synced` is the other computer's month start and usage
 /// on the 14th in its last totals record.
-fn january_report(peer: Peer, synced: (i64, &str, &str), now: i64) -> Value {
+fn january_report(peer: Peer, synced: (i64, &str, &str), marked: bool, now: i64) -> Value {
     let local = state(LOCAL);
     seed(&local, true);
     local.reconcile_budget_in_utc_for_test(now);
     let (month_start_ms, unit, usage) = synced;
     let written_at_ms = month_start_ms + 14 * DAY_MS;
-    let record = json!({
+    let mut record = json!({
         "v":1, "computer":OWNER, "written_at_ms":written_at_ms, "time_zone":"UTC",
         "day_start_ms":written_at_ms, "month_start_ms":month_start_ms,
         "limits_fingerprint":"a".repeat(64), "scopes":[{"scope":"overall"}],
         "allowance_usage":{(KEY):{"unit":unit, "days":[[14, usage]]}}
     });
+    if marked {
+        record["managed_usage"] = json!(true);
+    }
     assert!(local
         .receive_fleet_totals(
             &OWNER.parse().unwrap(),
@@ -86,7 +89,7 @@ fn remote_entry(report: &Value) -> &Value {
 #[test]
 fn allowance_fleet_report_counts_the_synced_usage_of_a_computer_that_does_not_answer() {
     for (peer, reason) in [(Peer::Offline, "offline"), (Peer::Failing, "error")] {
-        let report = january_report(peer, (JANUARY, "usd", "8000000"), NOW);
+        let report = january_report(peer, (JANUARY, "usd", "8000000"), true, NOW);
         assert_eq!(report["rows"][0]["metered_nanos"], 4_000_000);
         assert_eq!(report["rows"][0]["list_value"]["nanos"], 6_000_000);
         let entry = remote_entry(&report);
@@ -98,7 +101,7 @@ fn allowance_fleet_report_counts_the_synced_usage_of_a_computer_that_does_not_an
 
 #[test]
 fn allowance_fleet_report_replaces_synced_usage_with_a_live_answer() {
-    let report = january_report(Peer::Live, (JANUARY, "usd", "8000000"), NOW);
+    let report = january_report(Peer::Live, (JANUARY, "usd", "8000000"), true, NOW);
     // Each computer used $0.006, so $0.002 is past the $0.01 allowance.
     assert_eq!(report["rows"][0]["metered_nanos"], 2_000_000);
     assert_eq!(report["rows"][0]["list_value"]["nanos"], 12_000_000);
@@ -113,10 +116,19 @@ fn allowance_fleet_report_ignores_synced_usage_for_other_months_and_units() {
         ((JANUARY, "usd", "8000000"), in_february),
         ((JANUARY, "request", "8"), NOW),
     ] {
-        let report = january_report(Peer::Offline, synced, now);
+        let report = january_report(Peer::Offline, synced, true, now);
         assert_eq!(report["rows"][0]["metered_nanos"], 0);
         assert_eq!(remote_entry(&report)["included"], false);
     }
+}
+
+#[test]
+fn allowance_fleet_report_never_counts_unmarked_synced_usage() {
+    let report = january_report(Peer::Offline, (JANUARY, "usd", "8000000"), false, NOW);
+    assert_eq!(report["rows"][0]["metered_nanos"], 0);
+    assert_eq!(report["totals"][0]["allowance_credit"]["nanos"], 6_000_000);
+    assert_eq!(remote_entry(&report)["reason"], "offline");
+    assert!(remote_entry(&report).get("totals").is_none());
 }
 
 /// A report first asks every computer what it used of the allowances, and then

@@ -745,8 +745,9 @@ impl SharedState {
         }
     }
 
-    /// This month's allowance usage as last synced by each computer outside
-    /// `answered`, for a fleet report. `keys` pairs each credential with its unit.
+    /// This month's managed allowance usage as last synced by each computer
+    /// outside `answered`, for report and Runs reads. Live limits also count
+    /// older unsplit records elsewhere to keep enforcing the last known totals.
     pub(crate) fn synced_allowance_usage(
         &self,
         answered: &BTreeSet<String>,
@@ -760,7 +761,9 @@ impl SharedState {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .fleet
             .counted_remotes()
-            .filter(|(computer, _)| !answered.contains(computer.as_str()))
+            .filter(|(computer, record)| {
+                record.managed_usage && !answered.contains(computer.as_str())
+            })
             .map(|(_, record)| {
                 keys.iter()
                     .filter_map(|&(id, unit)| {
@@ -886,6 +889,7 @@ impl SharedState {
         let build = || {
             let mut record = Record::build(computer, name, now, zone, &settings, &local, media)?;
             record.allowance_usage = usage;
+            record.managed_usage = !record.allowance_usage.is_empty();
             record.replaces = replaces;
             let left_out = record.add_unlimited_scopes(&local)?;
             record.add_paid_extras(&paid_extras, local.periods)?;

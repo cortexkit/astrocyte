@@ -6,6 +6,9 @@ use std::sync::atomic::AtomicUsize;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 
+#[path = "quota_events_tests/key_proof.rs"]
+mod key_proof;
+
 fn runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -244,6 +247,7 @@ fn a_known_reading_moves_the_stored_times_at_most_every_thirty_seconds() {
             provider: "codex".into(),
             api_provider: None,
             credential_ref: Some("credential".into()),
+            same_key: None,
             pool_key: "slot:primary".into(),
             slot_kind: "primary".into(),
             external_id: None,

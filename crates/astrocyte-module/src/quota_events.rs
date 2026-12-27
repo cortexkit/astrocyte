@@ -494,8 +494,16 @@ fn reading(
     {
         return Err("quota body does not match notice");
     }
-    let entry: ProviderUsage =
-        serde_json::from_str(fetched.body.get()).map_err(|_| "quota reading invalid")?;
+    let entry: ProviderUsage = serde_json::from_str(fetched.body.get())
+        .or_else(|error| {
+            let mut value = serde_json::from_str(fetched.body.get())?;
+            if crate::capacity_map::remove_undecodable_key_metadata(&mut value) {
+                serde_json::from_value(value)
+            } else {
+                Err(error)
+            }
+        })
+        .map_err(|_| "quota reading invalid")?;
     let mut snapshot = crate::capacity_map::map_known_usage(&[entry], None, people)
         .map_err(|_| "quota reading mapping failed")?;
     if snapshot.split_accounts().next().is_some() {

@@ -58,6 +58,7 @@ pub fn runs_part(
                     &candidate.identity,
                     Some(range.bounds()),
                     &mut billed,
+                    None,
                 )
             })?;
             rows.push(measure("row_metadata", || {

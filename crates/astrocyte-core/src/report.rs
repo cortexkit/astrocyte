@@ -18,6 +18,7 @@ mod analytics;
 mod credit;
 pub mod fleet;
 pub(crate) mod hourly;
+pub mod overview;
 use analytics::{ParsedReport, Quantities};
 pub use analytics::{ReportTokens, UnitQuantity, UsageQuantities};
 pub use hourly::{valuation, SummaryMaintenance, SummaryOutcome};
@@ -31,6 +32,7 @@ use crate::media;
 use crate::paid_extras::{PaidExtraError, PaidExtras, PaidExtrasSum};
 use crate::store::{read_sql_integer, sql_integer};
 use crate::subscription::{recurring_cost_nanos, PlanLedger, SubscriptionPeriod};
+use crate::usage_origin::{self, Origin};
 
 const INGEST_FRESHNESS_REASON: &str = "producer_relationship_state_unavailable";
 
@@ -87,6 +89,13 @@ pub struct ReportRequest {
     pub to_ms: Option<i64>,
     #[serde(default, rename = "where")]
     pub filters: BTreeMap<String, Vec<Option<String>>>,
+}
+
+impl ReportRequest {
+    /// The selected population, including the default for a public request.
+    pub fn origin(&self) -> Result<Origin, ReportError> {
+        analytics::origin_filter(&self.filters)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -1315,12 +1324,122 @@ pub fn spend_report(
     spend_report_in_zone(conn, request, now_ms, chrono_tz::UTC)
 }
 
-const FIRST_RECORDED_SQL: &str = "SELECT occurred_at_ms FROM usage_event
-     WHERE occurred_at_ms IS NOT NULL ORDER BY occurred_at_ms LIMIT 1";
+/// Dated summary hours at or after the ledger's first event hour come from the
+/// `summary_hour` primary key in ascending `(kind, hour_number)` order. An hour
+/// is a candidate when it is dirty, unbuilt or of another format (its stored
+/// cells cannot prove which origins it holds), or when a stored cell's producer
+/// and runner dictionary ids select this origin. Hours before the first ledger
+/// event and clean hours with no cell of this origin never run a table seek.
+fn first_recorded_candidates_sql(origin: Origin, producer_ids: &[i64]) -> String {
+    // summary_cell.producer is CHECK(producer > 0), so 0 is a safe no-match id
+    // when summary_value has no unmanaged producer names stored yet.
+    let ids = if producer_ids.is_empty() {
+        "0".to_string()
+    } else {
+        producer_ids
+            .iter()
+            .map(i64::to_string)
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    // Unary `+` on c.producer keeps SQLite from expanding `IN (nine ids)` into
+    // nine index probes per hour: each hour probes (kind, hour_number) once on
+    // the covering UNIQUE index and checks runner and producer on the row.
+    let cell_origin = match origin {
+        Origin::Unmanaged => format!("(c.runner=0 AND +c.producer IN ({ids}))"),
+        Origin::CortexKit => format!("(c.runner<>0 OR +c.producer NOT IN ({ids}))"),
+    };
+    format!(
+        "SELECT s.hour_number FROM summary_hour s
+         WHERE s.kind=0 AND s.hour_number>=?2 AND (
+             s.built_revision IS NOT s.revision
+             OR s.format_version IS NOT ?1
+             OR EXISTS (SELECT 1 FROM summary_dirty_hour d WHERE d.kind=0 AND d.hour_number=s.hour_number)
+             OR EXISTS (SELECT 1 FROM summary_cell c WHERE c.kind=0 AND c.hour_number=s.hour_number AND {cell_origin})
+         )
+         ORDER BY s.hour_number"
+    )
+}
 
-fn first_recorded_ms(conn: &Connection) -> rusqlite::Result<Option<i64>> {
-    conn.query_row(FIRST_RECORDED_SQL, [], |row| row.get(0))
-        .optional()
+/// First matching event inside one candidate hour. Both bounds are clipped to
+/// `[i64::MIN, i64::MAX]` so the time index seeks a bounded range even at the
+/// first and last representable hours, never falling back to division arithmetic.
+fn first_recorded_seek_sql(origin: Origin) -> String {
+    format!(
+        "SELECT occurred_at_ms FROM usage_event INDEXED BY usage_event_summary_time
+         WHERE occurred_at_ms>=?1 AND occurred_at_ms<=?2 AND {}
+         ORDER BY occurred_at_ms LIMIT 1",
+        usage_origin::event_sql(origin)
+    )
+}
+
+/// One seek in the covering time index, without reading or sorting ledger rows.
+fn first_dated_ms_sql() -> &'static str {
+    "SELECT occurred_at_ms FROM usage_event INDEXED BY usage_event_summary_time
+     WHERE occurred_at_ms IS NOT NULL ORDER BY occurred_at_ms LIMIT 1"
+}
+
+/// Earliest dated event of `origin`, independent of the report's range and
+/// filters. The first non-null instant bounds the hour walk to hours that can
+/// hold an event; `div_euclid` floors negative instants without overflow at
+/// `i64::MIN`. Walking `summary_hour` in key order from that hour visits
+/// candidate hours in ascending time order, and every dated event has a
+/// `summary_hour` row from the insert trigger, so the first candidate hour with
+/// a matching event holds the exact first instant of this origin.
+pub fn first_recorded_ms(conn: &Connection, origin: Origin) -> Result<Option<i64>, ReportError> {
+    let has_summary = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='summary_hour')",
+        [],
+        |row| row.get::<_, bool>(0),
+    )?;
+    if !has_summary {
+        let sql = format!(
+            "SELECT occurred_at_ms FROM usage_event WHERE occurred_at_ms IS NOT NULL AND {} ORDER BY occurred_at_ms LIMIT 1",
+            usage_origin::event_sql(origin)
+        );
+        return Ok(conn.query_row(&sql, [], |row| row.get(0)).optional()?);
+    }
+    const HOUR_MS: i64 = 3_600_000;
+    let first_ms: Option<i64> = conn
+        .prepare_cached(first_dated_ms_sql())?
+        .query_row([], |row| row.get(0))
+        .optional()?;
+    let Some(first_ms) = first_ms else {
+        return Ok(None);
+    };
+    let min_hour = first_ms.div_euclid(HOUR_MS);
+    let mut producer_stmt = conn.prepare(&format!(
+        "SELECT value_id FROM summary_value WHERE value IN ({})",
+        usage_origin::UNMANAGED_PRODUCERS_SQL
+    ))?;
+    let producer_ids: Vec<i64> = producer_stmt
+        .query_map([], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    drop(producer_stmt);
+    let mut seek = conn.prepare_cached(&first_recorded_seek_sql(origin))?;
+    let mut candidates =
+        conn.prepare_cached(&first_recorded_candidates_sql(origin, &producer_ids))?;
+    let mut rows = candidates.query(params![hourly::FORMAT, min_hour])?;
+    while let Some(row) = rows.next()? {
+        let number: i64 = row.get(0)?;
+        let start = i128::from(number) * i128::from(HOUR_MS);
+        let end = start + i128::from(HOUR_MS) - 1;
+        let lower = start.max(i128::from(i64::MIN));
+        let upper = end.min(i128::from(i64::MAX));
+        if lower > upper {
+            // The hour lies entirely outside representable i64 milliseconds.
+            continue;
+        }
+        let lower = i64::try_from(lower).map_err(|_| ReportError::Arithmetic)?;
+        let upper = i64::try_from(upper).map_err(|_| ReportError::Arithmetic)?;
+        if let Some(ms) = seek
+            .query_row(params![lower, upper], |row| row.get::<_, i64>(0))
+            .optional()?
+        {
+            return Ok(Some(ms));
+        }
+    }
+    Ok(None)
 }
 
 pub fn spend_report_in_zone(
@@ -1329,8 +1448,7 @@ pub fn spend_report_in_zone(
     now_ms: i64,
     zone: Tz,
 ) -> Result<SpendReport, ReportError> {
-    let plan = allowances::Plan::load(conn, request, zone, None)?;
-    let billing = plan.billing(plan.local_usage(conn)?, [])?;
+    let billing = local_billing(conn, request, zone)?;
     // Range changes only how finished day rows are presented, not which
     // calendar buckets are selected or how each bucket is valued.
     let fold_range = request.grain == "range";
@@ -1350,6 +1468,31 @@ pub fn spend_report_in_zone(
         );
     }
     valuation::surface::report(conn, request, now_ms, fold_range, &billing)
+}
+
+/// Read one to five compatible attribution breakdowns in the caller's snapshot.
+/// `zone` is the allowance calendar, as in [`spend_report_in_zone`].
+pub fn spend_attribution_reports_in_zone(
+    conn: &Connection,
+    requests: &[ReportRequest],
+    now_ms: i64,
+    zone: Tz,
+) -> Result<Vec<SpendReport>, ReportError> {
+    let batch = valuation::surface::attribution_report::Batch::new(requests)?;
+    let billing = local_billing(conn, batch.first(), zone)?;
+    batch.reports(conn, now_ms, &billing)
+}
+
+fn local_billing(
+    conn: &Connection,
+    request: &ReportRequest,
+    zone: Tz,
+) -> Result<allowances::Billing, ReportError> {
+    if analytics::origin_filter(&request.filters)? == Origin::Unmanaged {
+        return Ok(allowances::Billing::in_zone(zone));
+    }
+    let plan = allowances::Plan::load(conn, request, zone, None)?;
+    plan.billing(plan.local_usage(conn)?, [])
 }
 
 fn recorded_spend_report(
@@ -1383,26 +1526,19 @@ fn spend_report_base(
         true,
         paid_extras.then_some(&mut credits),
     )?;
-    spend_report_from_ledger(
-        conn,
-        &ledger,
-        &credits,
-        &parsed.grouping,
-        parsed.grain,
-        parsed.timezone,
-        now_ms,
-    )
+    spend_report_from_ledger(conn, &ledger, &credits, &parsed, now_ms)
 }
 
 fn spend_report_from_ledger(
     conn: &Connection,
     ledger: &Ledger,
     credits: &credit::LedgerCredits,
-    grouping: &[Grouping],
-    grain: Grain,
-    timezone: Tz,
+    parsed: &ParsedReport,
     now_ms: i64,
 ) -> Result<SpendReport, ReportError> {
+    let grouping = &parsed.grouping;
+    let grain = parsed.grain;
+    let timezone = parsed.timezone;
     let mut buckets: FastMap<CompactBucketKey, SpendAccumulator> = FastMap::default();
     let mut undated = 0_u64;
     // Bucket bounds depend only on the event's local date, and neighbouring
@@ -1572,7 +1708,7 @@ fn spend_report_from_ledger(
         attribution_coverage: None,
         totals: headline.into_values().collect(),
         rows,
-        first_recorded_ms: first_recorded_ms(conn)?,
+        first_recorded_ms: first_recorded_ms(conn, parsed.origin)?,
         undated: UndatedCoverage {
             events_undated: undated,
             events_report_total: to_u64(ledger.events.len())?,
@@ -2058,39 +2194,44 @@ impl SubscriptionTotals {
             rows,
             credential_rows,
         } = self;
-        coverage.events_total = coverage
-            .events_total
-            .checked_add(1)
-            .ok_or(ReportError::Arithmetic)?;
-        if event.measurements.is_empty() {
-            coverage.zero_measurement_events = coverage
-                .zero_measurement_events
+        let managed = event.origin == Origin::CortexKit;
+        if managed {
+            coverage.events_total = coverage
+                .events_total
                 .checked_add(1)
                 .ok_or(ReportError::Arithmetic)?;
+            if event.measurements.is_empty() {
+                coverage.zero_measurement_events = coverage
+                    .zero_measurement_events
+                    .checked_add(1)
+                    .ok_or(ReportError::Arithmetic)?;
+            }
         }
         let Some(occurred_at_ms) = event.occurred_at_ms else {
-            coverage.events_undated = coverage
-                .events_undated
-                .checked_add(1)
-                .ok_or(ReportError::Arithmetic)?;
+            if managed {
+                coverage.events_undated = coverage
+                    .events_undated
+                    .checked_add(1)
+                    .ok_or(ReportError::Arithmetic)?;
+            }
             return Ok(());
         };
-        if event
-            .account_ref
-            .as_deref()
-            .is_none_or(|account| account.is_empty())
-        {
+        if managed && event.account_ref.as_deref().is_none_or(str::is_empty) {
             add_count(&mut coverage.events_without_account, 1)?;
         }
         if !event.is_fully_priced() {
-            coverage.events_unpriced = coverage
-                .events_unpriced
-                .checked_add(1)
-                .ok_or(ReportError::Arithmetic)?;
+            if managed {
+                coverage.events_unpriced = coverage
+                    .events_unpriced
+                    .checked_add(1)
+                    .ok_or(ReportError::Arithmetic)?;
+            }
             return Ok(());
         }
         let Some(provider) = event.provider.as_deref() else {
-            add_count(&mut coverage.events_unpriced, 1)?;
+            if managed {
+                add_count(&mut coverage.events_unpriced, 1)?;
+            }
             return Ok(());
         };
         let Some(found) = plans.find(
@@ -2099,18 +2240,26 @@ impl SubscriptionTotals {
             event.paying_credential.as_deref(),
             occurred_at_ms,
         ) else {
-            add_count(&mut coverage.events_unpriced, 1)?;
+            if managed {
+                add_count(&mut coverage.events_unpriced, 1)?;
+            }
             return Ok(());
         };
         let bucket_rows = if found.credential_row {
-            add_count(&mut coverage.events_covered_by_credential, 1)?;
+            if managed {
+                add_count(&mut coverage.events_covered_by_credential, 1)?;
+            }
             credential_rows
         } else {
             rows
         };
         let key = subscription_bucket(&found, occurred_at_ms)?;
+        // An outside covered call still marks its plan period as having a row and
+        // fee, but every count, quantity and coverage member counts only CortexKit.
         let accumulator = bucket_rows.entry(key).or_default();
-        // The ordered loader yields each event once, and each event enters one bucket.
+        if !managed {
+            return Ok(());
+        }
         add_count(&mut accumulator.covered_events, 1)?;
         for measurement in event.measurements {
             if measurement.head_outcome.as_deref() != Some("covered") {
@@ -2229,6 +2378,7 @@ struct SubscriptionEvent {
     occurred_at_ms: Option<i64>,
     provider: Option<String>,
     account_ref: Option<String>,
+    origin: Origin,
     /// `resolved_credential`, else `auth_selection`.
     paying_credential: Option<String>,
     measurements: Vec<SubscriptionMeasurement>,
@@ -2284,7 +2434,7 @@ fn subscription_events_sql(filter: Option<&str>) -> String {
     format!(
         "SELECT e.rowid,e.occurred_at_ms,e.provider,e.account_ref,
                 m.role,m.unit,{quantity},m.quantity_exponent,head.outcome,m.kind,
-                COALESCE(e.resolved_credential,e.auth_selection)
+                COALESCE(e.resolved_credential,e.auth_selection),e.producer,e.runner
          FROM usage_event e
          LEFT JOIN measurement m ON m.event_key=e.event_key
          LEFT JOIN priced_charge head
@@ -2325,6 +2475,10 @@ impl SubscriptionTotals {
                     occurred_at_ms,
                     provider: row.get(2)?,
                     account_ref: row.get(3)?,
+                    origin: usage_origin::classify(
+                        required_text_column(row, 11)?,
+                        text_column(row, 12)?,
+                    ),
                     paying_credential: row.get(10)?,
                     measurements: Vec::new(),
                 });
@@ -2537,7 +2691,14 @@ fn work_class_report_base(
     conn: &Connection,
     _request: &WorkClassReportRequest,
 ) -> Result<WorkClassReport, ReportError> {
-    let ledger = load_ledger(conn, &[Grouping::Producer, Grouping::WorkClass])?;
+    let ledger = load_scoped_ledger_bound(
+        conn,
+        &[Grouping::Producer, Grouping::WorkClass],
+        Some(&usage_origin::event_sql(Origin::CortexKit)),
+        &[],
+        false,
+        None,
+    )?;
     let mut grouped: FastMap<(u32, Option<u32>, Option<u32>), WorkClassAccumulator> =
         FastMap::default();
     let mut coverage: FastMap<u32, LabelCounts> = FastMap::default();
@@ -3215,14 +3376,60 @@ mod tests {
     #[test]
     fn spend_report_first_recorded_ms_seeks_past_undated_calls() {
         let conn = conn();
+        let seek_sql = first_recorded_seek_sql(Origin::CortexKit);
         let plan: Vec<String> = conn
-            .prepare(&format!("EXPLAIN QUERY PLAN {FIRST_RECORDED_SQL}"))
+            .prepare(&format!("EXPLAIN QUERY PLAN {seek_sql}"))
+            .unwrap()
+            .query_map([i64::MIN, i64::MAX], |row| row.get(3))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            plan.len(),
+            1,
+            "single bounded index seek expected: {plan:?}"
+        );
+        assert!(
+            plan[0].contains("usage_event_summary_time")
+                && plan[0].contains("(occurred_at_ms>? AND occurred_at_ms<?)"),
+            "seek must use the bounded time index: {plan:?}"
+        );
+        let min_plan: Vec<String> = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {}", first_dated_ms_sql()))
             .unwrap()
             .query_map([], |row| row.get(3))
             .unwrap()
             .collect::<Result<_, _>>()
             .unwrap();
-        assert_eq!(plan, ["SEARCH usage_event USING COVERING INDEX usage_event_summary_time (occurred_at_ms>?)"]);
+        assert_eq!(
+            min_plan,
+            ["SEARCH usage_event USING COVERING INDEX usage_event_summary_time (occurred_at_ms>?)"],
+            "first dated instant must read only the covering time index: {min_plan:?}"
+        );
+        let candidates_sql = first_recorded_candidates_sql(Origin::CortexKit, &[]);
+        let candidates_plan: Vec<String> = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {candidates_sql}"))
+            .unwrap()
+            .query_map([hourly::FORMAT, 0], |row| row.get(3))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(
+            candidates_plan
+                .iter()
+                .any(|line| line.contains("SEARCH s USING PRIMARY KEY (kind=? AND hour_number>?)"))
+                && candidates_plan
+                    .iter()
+                    .any(|line| line.contains("SEARCH c USING COVERING INDEX")
+                        && line.contains("(kind=? AND hour_number=?)")),
+            "candidate walk must seek from the first event hour and probe cells per hour: {candidates_plan:?}"
+        );
+        assert!(
+            !candidates_plan
+                .iter()
+                .any(|line| line.contains("TEMP B-TREE")),
+            "candidate walk must not sort in a temp b-tree: {candidates_plan:?}"
+        );
         conn.execute_batch("INSERT INTO usage_event(event_id,producer,producer_ref,charge_basis,occurred_at_ms,recorded_at_ms)
             VALUES ('undated','fixture','undated','unknown',NULL,0);").unwrap();
         let request = ReportRequest {
@@ -5430,9 +5637,9 @@ mod tests {
         conn.execute(
             "INSERT INTO usage_event (
                 event_id,producer,producer_lineage,producer_ref,work_class,occurred_at_ms,
-                recorded_at_ms,provider,model,account_ref,project_root,charge_basis
+                recorded_at_ms,provider,model,account_ref,project_root,charge_basis,runner
              ) VALUES (?1,?2,'lineage',?1,?3,100,1,'provider','model','account','/raw/project',
-                       'metered_api')",
+                       'metered_api','thalamus')",
             params![id, producer, work_class],
         )
         .unwrap();

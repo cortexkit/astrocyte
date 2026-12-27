@@ -1,0 +1,156 @@
+[
+  {
+    "reply": {
+      "result": {
+        "as_of_ms": 4000000000000,
+        "newest_ms": 3999999999998,
+        "newest_valid_until_ms": 4000086400001,
+        "sessions": [
+          {
+            "latest": {
+              "harness": "pi",
+              "model": "model",
+              "occurred_at_ms": 3999999999998,
+              "order": 4,
+              "provider": "anthropic"
+            },
+            "oldest_ms": 3999999999997,
+            "session": "current",
+            "steps": [
+              {
+                "cache_read": 0,
+                "harness": "pi",
+                "occurred_at_ms": 3999999999997,
+                "order": 2,
+                "prompt": 10,
+                "source": "file",
+                "step_ref": "first",
+                "verdict": "cold_start"
+              },
+              {
+                "cache_read": 80,
+                "harness": "pi",
+                "occurred_at_ms": 3999999999998,
+                "order": 4,
+                "prompt": 90,
+                "source": "file",
+                "step_ref": "second",
+                "verdict": "stable"
+              }
+            ],
+            "valid_until_ms": 4000086400001
+          },
+          {
+            "session": "quiet",
+            "steps": []
+          }
+        ],
+        "through": "c4"
+      }
+    },
+    "request": {
+      "method": "usage.steps.summary",
+      "params": {
+        "sessions": [
+          "current",
+          "quiet"
+        ]
+      }
+    }
+  },
+  {
+    "reply": {
+      "result": {
+        "next": null,
+        "rows": [
+          {
+            "cache_read": 120,
+            "cursor": "c5",
+            "harness": "pi",
+            "input": 10,
+            "model": "model",
+            "occurred_at_ms": 3999999999999,
+            "output": 3,
+            "prompt": 130,
+            "prompt_dropped": false,
+            "provider": "anthropic",
+            "retention": 1.3333333333333333,
+            "session": "current",
+            "source": "file",
+            "step_ref": "third",
+            "verdict": "stable"
+          }
+        ],
+        "through": "c5"
+      }
+    },
+    "request": {
+      "method": "usage.steps.read",
+      "params": {
+        "after": "c4"
+      }
+    }
+  },
+  {
+    "reply": {
+      "result": {
+        "as_of_ms": 4000000000000,
+        "newest_ms": 3999999999999,
+        "newest_valid_until_ms": 4000086400001,
+        "sessions": [
+          {
+            "latest": {
+              "harness": "pi",
+              "model": "model",
+              "occurred_at_ms": 3999999999999,
+              "order": 5,
+              "provider": "anthropic"
+            },
+            "oldest_ms": 3999999999999,
+            "session": "current",
+            "steps": [
+              {
+                "cache_read": 120,
+                "harness": "pi",
+                "occurred_at_ms": 3999999999999,
+                "order": 5,
+                "prompt": 130,
+                "source": "file",
+                "step_ref": "third",
+                "verdict": "stable"
+              }
+            ],
+            "valid_until_ms": 4000086400001
+          }
+        ],
+        "through": "c5"
+      }
+    },
+    "request": {
+      "method": "usage.steps.summary",
+      "params": {
+        "limit": 1,
+        "sessions": [
+          "current"
+        ]
+      }
+    }
+  },
+  {
+    "reply": {
+      "result": {
+        "as_of_ms": 4000000000000,
+        "newest_ms": 3999999999999,
+        "newest_valid_until_ms": 4000086400001,
+        "sessions": [],
+        "through": "c5"
+      }
+    },
+    "request": {
+      "method": "usage.steps.summary",
+      "params": {
+        "sessions": []
+      }
+    }
+  }
+]

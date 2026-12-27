@@ -66,10 +66,15 @@ fn runs_paid_extras_preserve_wide_limbs_and_update_reused_group_only() {
         let sql = format!("SELECT {RECORDED},{VALUED} FROM valuation_run_day c");
         let mut stmt = conn.prepare(&sql).unwrap();
         let mut rows = stmt.query([]).unwrap();
-        let (actual, _) = read_cell(conn, rows.next().unwrap().unwrap(), 0).unwrap();
+        let row = rows.next().unwrap().unwrap();
+        let (actual, _) = read_cell(conn, row, 0, true).unwrap();
         assert_eq!(actual.recorded.cost, cell_money());
         assert_eq!(actual.weights, weights);
         assert_eq!(actual.recorded.paid_extras.as_deref().copied(), expected);
+        let (outside, _) = read_cell(conn, row, 0, false).unwrap();
+        assert!(outside.weights.is_empty());
+        assert_eq!(outside.recorded.cost, cell_money());
+        assert_eq!(outside.recorded.paid_extras.as_deref().copied(), expected);
         let mut summed = Figures::default();
         aggregate_credit(conn, &group(conn).to_string(), &mut summed).unwrap();
         assert_eq!(summed.paid_extras.as_deref().copied(), expected);

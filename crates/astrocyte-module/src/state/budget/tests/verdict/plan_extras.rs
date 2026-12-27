@@ -213,6 +213,26 @@ fn assert_plan_inputs(state: &SharedState, kind: SignInKind) {
         .unwrap();
 }
 
+fn assert_split(status: &Value, first: &str, second: &str) {
+    for period in ["day", "month"] {
+        // The first sign-in used credit according to routing. The second
+        // sign-in has a direct confirmation. Both paid the same amount.
+        for (row, calls, estimated) in [
+            (&status["overall"], 2, 1),
+            (&status["sign_in"][first], 1, 1),
+            (&status["sign_in"][second], 1, 0),
+        ] {
+            assert_eq!(
+                row[period]["paid_extras"],
+                json!({
+                    "calls":calls, "estimated_calls":estimated, "unpriced_calls":0,
+                    "nanos":calls * CHARGE, "estimated_nanos":estimated * CHARGE
+                })
+            );
+        }
+    }
+}
+
 fn assert_plan_allocation(state: &SharedState, kind: SignInKind) {
     use astrocyte_core::rate_era::{fetched, publish};
     use astrocyte_core::report::{valuation::ValuationMaintenance, SummaryMaintenance};
@@ -277,10 +297,18 @@ fn assert_plan_allocation(state: &SharedState, kind: SignInKind) {
     );
     // Both $31 monthly plans allocate $1 for this full day in January.
     assert_eq!(covered["deduced"]["nanos"], 2_000_000_000_i64, "{covered}");
+    assert!(covered.get("paid_extras").is_none());
     let paid = row("metered_api");
     assert_eq!(paid["plan"], "api", "{paid}");
     assert_eq!(paid["total_nanos"], 6_000_000_000_i64, "{paid}");
     assert_eq!(paid["deduced"]["nanos"], 6_000_000_000_i64, "{paid}");
+    assert_eq!(
+        paid["paid_extras"],
+        json!({
+            "calls":2, "estimated_calls":1, "unpriced_calls":0,
+            "nanos":2 * CHARGE, "estimated_nanos":CHARGE
+        })
+    );
 }
 
 fn counted_extras(kind: SignInKind, cap_before_paid: bool) {
@@ -371,6 +399,7 @@ fn counted_extras(kind: SignInKind, cap_before_paid: bool) {
     assert_spend(&status["sign_in"][&second], 0, 0);
     hold(&admit(&state, 5, &second, ESTIMATE));
     let status = record(5, "fixture-second", false, Some(true), CHARGE);
+    assert_split(&status, &first, &second);
     assert_spend(&status["overall"], 6_000_000_000, 0);
     assert_spend(&status["sign_in"][&first], CHARGE, 0);
     assert_spend(&status["sign_in"][&second], CHARGE, 0);
@@ -402,6 +431,7 @@ fn counted_extras(kind: SignInKind, cap_before_paid: bool) {
         assert_plan_inputs(&state, kind);
     }
     let status = budget_status(&state, NOW + 55);
+    assert_split(&status, &first, &second);
     assert_spend(&status["overall"], 6_000_000_000, 0);
     assert_spend(&status["sign_in"][&first], CHARGE, 0);
     assert_spend(&status["sign_in"][&second], CHARGE, 0);

@@ -15,8 +15,8 @@ use serde::{de::DeserializeOwned, Serialize};
 
 mod mirror;
 pub use mirror::{
-    append_event, load_cards, load_events, newest_event_cursor, page_events, save_card, BudgetCard,
-    CardContext, CardFilingRequest, CardWaitWording, LimitEvent, LimitKey,
+    append_event, load_cards, load_events, newest_event_cursor, page_events, page_newest_events,
+    save_card, BudgetCard, CardContext, CardFilingRequest, CardWaitWording, LimitEvent, LimitKey,
 };
 
 fn encode<T: Serialize>(value: Option<&T>) -> rusqlite::Result<Option<String>> {
@@ -359,9 +359,15 @@ pub fn count_unresolved_unmatched(
     periods: BudgetPeriods,
 ) -> rusqlite::Result<i64> {
     let unresolved = unresolved_sql();
+    let managed = crate::usage_origin::columns_sql(
+        crate::usage_origin::Origin::CortexKit,
+        "e.producer",
+        "e.runner",
+    );
     conn.prepare_cached(&format!(
         "SELECT COUNT(*) FROM usage_event e INDEXED BY usage_event_budget_occurred
          WHERE e.charge_basis='metered_api' AND e.occurred_at_ms>=?1 AND e.occurred_at_ms<?2
+           AND {managed}
            AND NOT EXISTS (SELECT 1 FROM budget_event_link l WHERE l.event_id=e.event_key)
            AND EXISTS (
                SELECT 1 FROM measurement m LEFT JOIN priced_charge c ON {CURRENT_HEAD}
@@ -403,6 +409,11 @@ fn read_matched_window(
     run: Option<(&str, i64)>,
 ) -> Result<MatchedByRequest, String> {
     let unresolved = unresolved_sql();
+    let managed = crate::usage_origin::columns_sql(
+        crate::usage_origin::Origin::CortexKit,
+        "e.producer",
+        "e.runner",
+    );
     let window = if run.is_some() {
         "AND l.request_id=?1 AND COALESCE(e.occurred_at_ms,e.recorded_at_ms)>=?2"
     } else {
@@ -419,7 +430,7 @@ fn read_matched_window(
              CROSS JOIN usage_event e ON e.event_key=l.event_id
              CROSS JOIN measurement m ON m.event_key=e.event_key
              LEFT JOIN priced_charge c ON {CURRENT_HEAD}
-              WHERE e.charge_basis='metered_api' AND {PRICEABLE_MEASUREMENT} {window}",
+              WHERE e.charge_basis='metered_api' AND {PRICEABLE_MEASUREMENT} AND {managed} {window}",
         )).map_err(|error| error.to_string())?;
     let (id, placed_at_ms) = run.unwrap_or_default();
     let args: [&dyn rusqlite::ToSql; 2] = [&id, &placed_at_ms];

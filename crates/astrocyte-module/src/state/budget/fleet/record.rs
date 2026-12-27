@@ -48,6 +48,8 @@ pub(super) struct Record {
     pub(super) media: Vec<MediaSpend>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) allowance_usage: BTreeMap<String, AllowanceUsage>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) managed_usage: bool,
     #[serde(
         default,
         deserialize_with = "decode_replacements",
@@ -434,6 +436,7 @@ impl Record {
             scopes,
             media,
             allowance_usage: BTreeMap::new(),
+            managed_usage: false,
             replaces: Vec::new(),
         };
         record
@@ -487,6 +490,7 @@ impl Record {
             && self.scopes == other.scopes
             && self.media == other.media
             && self.allowance_usage == other.allowance_usage
+            && self.managed_usage == other.managed_usage
             && self.replaces == other.replaces
     }
 
@@ -722,4 +726,33 @@ fn budget_fleet_paid_extras_change_publication_without_changing_spend() {
         new.scopes[&Scope::Overall].day,
         old.scopes[&Scope::Overall].day
     );
+}
+
+#[cfg(test)]
+#[test]
+fn budget_fleet_managed_usage_changes_publication_and_counts_toward_the_wire_limit() {
+    let bytes = include_bytes!("../../../../test-vectors/budget-fleet-v1.1/totals-record.json");
+    let mut unmarked = Record::decode(bytes).unwrap();
+    unmarked.allowance_usage.insert(
+        "fixture".into(),
+        AllowanceUsage {
+            unit: "request".into(),
+            days: vec![(1, "8".into())],
+        },
+    );
+    let mut marked = Record::decode(&unmarked.encode().unwrap()).unwrap();
+    marked.managed_usage = true;
+
+    // The publisher must not suppress a new record when only the marker changes.
+    assert!(!unmarked.same_totals(&marked));
+    let decoded = Record::decode(&marked.encode().unwrap()).unwrap();
+    assert_eq!(decoded, marked);
+    assert!(decoded.same_totals(&marked));
+
+    unmarked.name = Some("x".into());
+    let padding = SIZE_LIMIT - unmarked.encode().unwrap().len();
+    unmarked.name = Some("x".repeat(padding));
+    assert_eq!(unmarked.encode().unwrap().len(), SIZE_LIMIT - 1);
+    marked.name = unmarked.name;
+    assert_eq!(marked.encode(), Err(EncodeError::Oversize));
 }

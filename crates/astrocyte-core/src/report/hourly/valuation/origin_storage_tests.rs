@@ -7,6 +7,7 @@ use crate::usage_origin::{self, Origin};
 use serde_json::{json, Value};
 
 const NOW: i64 = 3 * fees::DAY_MS;
+const KOLKATA_MIDNIGHT: i64 = fees::DAY_MS - 11 * HOUR_MS / 2;
 
 #[test]
 fn a_broken_origin_marker_is_not_a_cortexkit_call() {
@@ -362,10 +363,44 @@ fn report_requests() -> Vec<ReportRequest> {
         json!({"grouping":["alfonso"],"grain":"day","timezone":"UTC","from_ms":0,"to_ms":3 * fees::DAY_MS,"where":{"alfonso":["flow-owner"]}}),
         json!({"grouping":["workload"],"grain":"day","timezone":"UTC","from_ms":0,"to_ms":3 * fees::DAY_MS,"where":{"model":["A"]}}),
         json!({"grouping":["model"],"grain":"day","timezone":"UTC","from_ms":0,"to_ms":3 * fees::DAY_MS}),
+        json!({"grouping":["alfonso","workload","model"],"grain":"day","timezone":"UTC","from_ms":0,"to_ms":3 * fees::DAY_MS,"where":{"alfonso":["no-such-owner"]}}),
+        json!({"grouping":["alfonso"],"grain":"day","timezone":"Asia/Kolkata","from_ms":KOLKATA_MIDNIGHT,"to_ms":KOLKATA_MIDNIGHT + fees::DAY_MS}),
     ]
     .into_iter()
     .map(|value| serde_json::from_value(value).unwrap())
     .collect()
+}
+
+fn select_origin(mut request: ReportRequest, origin: Origin) -> ReportRequest {
+    request
+        .filters
+        .insert("origin".into(), vec![Some(origin.as_str().into())]);
+    request
+}
+
+fn report_calls(report: &SpendReport) -> u64 {
+    report.totals.iter().map(|total| total.events_total).sum()
+}
+
+fn assert_cached_origin_report(conn: &Connection, request: &ReportRequest, valuation_table: &str) {
+    let (_, statements, _) =
+        super::perf_tests::captured(conn, || spend_report(conn, request, NOW).unwrap());
+    assert!(statements
+        .iter()
+        .any(|sql| sql.contains(&format!("FROM {valuation_table} WHERE"))));
+    let first_seek = first_recorded_seek_sql(analytics::origin_filter(&request.filters).unwrap());
+    // The first-occurrence metadata still needs its index lookup and single
+    // bounded seek. The ordinary reader issues ledger queries even for the
+    // empty set of live hours; their constant false predicate visits no rows.
+    assert!(
+        statements
+            .iter()
+            .filter(|sql| sql.contains("usage_event"))
+            .all(|sql| sql == first_dated_ms_sql()
+                || *sql == first_seek
+                || sql.contains("FROM usage_event WHERE (0) AND")),
+        "expected only stored valuation cells and first occurrence: {statements:?}"
+    );
 }
 
 fn runs_json(conn: &Connection, include: Option<bool>) -> Value {
@@ -553,24 +588,24 @@ fn migration_114_bypasses_mixed_113_cells_and_rebuilds_marked_split_cells() {
     );
     origin_call(
         &mut conn,
-        "h2-out",
+        "before-kolkata-midnight",
         "codex",
         None,
         None,
         None,
-        Some(2 * h + 1),
+        Some(KOLKATA_MIDNIGHT - 1),
         "metered_api",
         7,
         77,
     );
     origin_call(
         &mut conn,
-        "h2-in",
+        "after-kolkata-midnight",
         "pi",
         Some("thalamus"),
         None,
         None,
-        Some(2 * h + 2),
+        Some(KOLKATA_MIDNIGHT),
         "metered_api",
         8,
         88,
@@ -602,14 +637,126 @@ fn migration_114_bypasses_mixed_113_cells_and_rebuilds_marked_split_cells() {
 
     drain_all(&mut conn);
     let requests = report_requests();
-    let build_at_113_reports: Vec<Value> = requests
+    let origin_cases: Vec<_> = [Origin::CortexKit, Origin::Unmanaged]
+        .into_iter()
+        .flat_map(|origin| {
+            requests
+                .iter()
+                .cloned()
+                .zip(match origin {
+                    Origin::CortexKit => [6, 6, 6, 1, 6, 6, 0, 1],
+                    Origin::Unmanaged => [4, 4, 4, 1, 4, 4, 0, 0],
+                })
+                .map(move |(request, calls)| (select_origin(request, origin), calls))
+        })
+        .collect();
+    let expected_reports: Vec<_> = origin_cases
         .iter()
-        .map(|request| serde_json::to_value(spend_report(&conn, request, NOW).unwrap()).unwrap())
+        .map(|(request, calls)| {
+            let report = spend_report(&conn, request, NOW).unwrap();
+            assert_eq!(report_calls(&report), *calls, "where {:?}", request.filters);
+            assert_eq!(report.rate_staleness.measurements_total, calls * 2);
+            if let Some(coverage) = &report.attribution_coverage {
+                if request.from_ms == Some(KOLKATA_MIDNIGHT) {
+                    assert_eq!(coverage.attributed_calls, 0);
+                    assert_eq!(coverage.unattributed_calls, *calls);
+                    for row in &report.rows {
+                        assert_eq!(row.bucket_start_ms, KOLKATA_MIDNIGHT);
+                        assert_eq!(row.usage.tokens.counts.input, Some(8));
+                        assert_eq!(row.total_nanos, 88);
+                    }
+                } else {
+                    let population = if request.filters["origin"][0].as_deref() == Some("cortexkit")
+                    {
+                        6
+                    } else {
+                        4
+                    };
+                    assert_eq!(coverage.attributed_calls, 1);
+                    assert_eq!(coverage.unattributed_calls, population - 1);
+                }
+                assert!(!report
+                    .rows
+                    .iter()
+                    .any(|row| row.grouping.contains_key("origin")));
+            }
+            serde_json::to_value(report).unwrap()
+        })
         .collect();
 
     rewrite_hour_as_113(&conn, 1);
-    rewrite_hour_as_113(&conn, 2);
+    let seam_hour = KOLKATA_MIDNIGHT / h;
+    rewrite_hour_as_113(&conn, seam_hour);
     rewrite_hour_as_113(&conn, 3);
+
+    // Simulate an older ordinary valuation cell that still names a real plan
+    // for the unmanaged call. The attribution migration leaves it current.
+    let plan_record = serde_json::to_string(&PlanRecordId {
+        ledger: crate::subscription::PlanLedger::Account,
+        provider: "provider".into(),
+        identity: "pool".into(),
+        effective_from_ms: 0,
+    })
+    .unwrap();
+    assert_eq!(
+        conn.execute(
+            &format!(
+                "UPDATE valuation_cell SET plan='provider',plan_account='pool',plan_record=?1
+         WHERE hour_number=1 AND plan='none' AND json_extract(summary_key,'$[0][{}]')='pi'",
+                Grouping::Producer as usize,
+            ),
+            [&plan_record]
+        )
+        .unwrap(),
+        1
+    );
+    let assert_plan_evidence = |conn: &Connection, label: &str| {
+        let mut req: ReportRequest = serde_json::from_value(json!({
+            "grouping":["plan","plan_account","account","charge_basis"], "grain":"hour", "timezone":"UTC",
+            "from_ms":h, "to_ms":2*h, "where":{"origin":["unmanaged"],"account":["pool"]}
+        })).unwrap();
+        let report = spend_report(conn, &req, NOW).unwrap();
+        assert_eq!(report.rows.len(), 1);
+        let row = &report.rows[0];
+        assert_eq!(row.grouping["plan"].as_deref(), Some(label));
+        assert_eq!(row.grouping["plan_account"], None);
+        assert_eq!(row.grouping["account"].as_deref(), Some("pool"));
+        assert_eq!(
+            row.grouping["charge_basis"].as_deref(),
+            Some("subscription_included")
+        );
+        assert_eq!(row.valuation.deduced.as_ref().unwrap().pending_days, 0);
+        assert_eq!(row.valuation.deduced.as_ref().unwrap().nanos, 0);
+        for (filter, value) in [("plan", "provider"), ("plan_account", "pool")] {
+            req.filters.insert(filter.into(), vec![Some(value.into())]);
+            let filtered = spend_report(conn, &req, NOW).unwrap();
+            assert!(filtered.rows.is_empty());
+            assert_eq!(filtered.undated.events_report_total, 0);
+            assert_eq!(filtered.rate_staleness.measurements_total, 0);
+            req.filters.remove(filter);
+        }
+    };
+    let assert_fees = |conn: &Connection| {
+        // Day 0's one managed pool call earns its whole day. Days 1 and 2 have
+        // no pool calls, so their two days of fees remain unspread.
+        let managed = spend_report(conn, &requests[0], NOW).unwrap();
+        let total = managed
+            .totals
+            .iter()
+            .find(|total| total.currency.as_deref() == Some("USD"))
+            .unwrap();
+        let runs = runs_json(conn, Some(false));
+        assert_eq!(
+            runs["totals"]["deduced"]["nanos"].as_i64().unwrap() - total.total_nanos,
+            645_161_290
+        );
+        assert_eq!(runs["totals"]["unspread_fees"]["nanos"], 1_290_322_581);
+        assert_eq!(total.valuation.deduced_unspread_nanos, Some(1_290_322_581));
+        assert_eq!(
+            runs["totals"]["deduced"]["nanos"],
+            total.valuation.row.deduced.as_ref().unwrap().nanos
+        );
+    };
 
     // Both default-attributed origins now share one unsplit NULL-attribution row at 113.
     let mixed_events: i64 = conn
@@ -631,19 +778,17 @@ fn migration_114_bypasses_mixed_113_cells_and_rebuilds_marked_split_cells() {
         .unwrap();
     assert_eq!(mixed_valued_events, 4);
 
-    for (request, expected) in requests.iter().zip(&build_at_113_reports) {
-        let got = serde_json::to_value(spend_report(&conn, request, NOW).unwrap()).unwrap();
-        assert_eq!(
-            &got, expected,
-            "unsplit 113 cells changed attribution answers"
-        );
-    }
-    // Hour 1's unsplit cells are clean and current at 113, so cached reads serve them.
+    // The old payload can satisfy the whole-hour check even though it has lost
+    // the split. Migration must invalidate it rather than rely on that check.
     let (unsplit_report, unsplit_sql, _) =
         super::perf_tests::captured(&conn, || spend_report(&conn, &requests[0], NOW).unwrap());
+    assert_eq!(report_calls(&unsplit_report), 10);
     assert_eq!(
-        serde_json::to_value(unsplit_report).unwrap(),
-        build_at_113_reports[0]
+        unsplit_report
+            .attribution_coverage
+            .unwrap()
+            .attributed_calls,
+        2
     );
     assert!(unsplit_sql
         .iter()
@@ -661,6 +806,37 @@ fn migration_114_bypasses_mixed_113_cells_and_rebuilds_marked_split_cells() {
         .as_array()
         .is_some_and(|rows| !rows.is_empty()));
     assert_ne!(runs_true["totals"], runs_false["totals"]);
+
+    let member_id: i64 = conn
+        .query_row(
+            "SELECT weight_member FROM valuation_run_cell WHERE weight_member IS NOT NULL LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    for (table, time, owner) in [
+        ("valuation_run_cell", "hour_number=1", "unmanaged"),
+        (
+            "valuation_run_hour_global",
+            "hour_number=1",
+            "sum-unmanaged",
+        ),
+        ("valuation_run_day", "day=0", "sum-unmanaged"),
+    ] {
+        let changed = conn.execute(&format!(
+            "UPDATE {table} SET weight_member=?1,weight_hi=list_hi,weight_lo=list_lo
+             WHERE {time} AND owner_id=(SELECT local_id FROM execution_local_id WHERE kind=?2 AND name='pi')"
+        ), params![member_id, owner]).unwrap();
+        assert!(
+            changed > 0,
+            "legacy {table} cell needs a recorded outside weight"
+        );
+    }
+    assert_eq!(
+        runs_json(&conn, Some(true)),
+        runs_true,
+        "legacy unmanaged rollups carry no fee weight"
+    );
 
     let summaries_before = table_snapshot(&conn, "summary_hour");
     let valuations_before = table_snapshot(&conn, "valuation_hour");
@@ -695,6 +871,28 @@ fn migration_114_bypasses_mixed_113_cells_and_rebuilds_marked_split_cells() {
 
     apply_114(&conn);
 
+    assert_plan_evidence(&conn, "none");
+    assert_fees(&conn);
+
+    let dirty = conn.unchecked_transaction().unwrap();
+    dirty
+        .execute(
+            "UPDATE summary_hour SET revision=revision+1 WHERE kind=0 AND hour_number=1",
+            [],
+        )
+        .unwrap();
+    assert_plan_evidence(&dirty, "none");
+    dirty.rollback().unwrap();
+    let pending = conn.unchecked_transaction().unwrap();
+    pending
+        .execute(
+            "UPDATE valuation_hour SET state='not_yet_valued' WHERE kind=0 AND hour_number=1",
+            [],
+        )
+        .unwrap();
+    assert_plan_evidence(&pending, "pending");
+    pending.rollback().unwrap();
+
     assert_eq!(table_snapshot(&conn, "summary_hour"), summaries_before);
     assert_eq!(table_snapshot(&conn, "valuation_hour"), valuations_before);
     assert_eq!(table_snapshot(&conn, "summary_atom_hour"), atoms_before);
@@ -715,7 +913,7 @@ fn migration_114_bypasses_mixed_113_cells_and_rebuilds_marked_split_cells() {
         .unwrap()
         .map(Result::unwrap)
         .collect();
-    assert_eq!(queued_runs, BTreeSet::from([1, 2]));
+    assert_eq!(queued_runs, BTreeSet::from([1, seam_hour]));
 
     {
         let mut valuer = Valuer::new(&conn, NOW).unwrap();
@@ -742,7 +940,7 @@ fn migration_114_bypasses_mixed_113_cells_and_rebuilds_marked_split_cells() {
         [],
     )
     .unwrap();
-    for (request, expected) in requests.iter().zip(&build_at_113_reports) {
+    for ((request, _), expected) in origin_cases.iter().zip(&expected_reports) {
         let got = serde_json::to_value(spend_report(&conn, request, NOW).unwrap()).unwrap();
         assert_eq!(
             &got, expected,
@@ -784,6 +982,8 @@ fn migration_114_bypasses_mixed_113_cells_and_rebuilds_marked_split_cells() {
 
     // Drain immediately with this build: marked split cells must be published.
     drain_all(&mut conn);
+    assert_plan_evidence(&conn, "none");
+    assert_fees(&conn);
     assert_eq!(table_snapshot(&conn, "summary_hour"), summaries_before);
     assert_eq!(table_snapshot(&conn, "valuation_hour"), valuations_before);
     assert_eq!(table_snapshot(&conn, "summary_atom_hour"), atoms_before);
@@ -867,28 +1067,22 @@ fn migration_114_bypasses_mixed_113_cells_and_rebuilds_marked_split_cells() {
         "Runs cells never carry the attribution origin marker"
     );
 
-    for (request, expected) in requests.iter().zip(&build_at_113_reports) {
+    for ((request, _), expected) in origin_cases.iter().zip(&expected_reports) {
         let got = serde_json::to_value(spend_report(&conn, request, NOW).unwrap()).unwrap();
         assert_eq!(
             &got, expected,
             "rebuilt split cells changed attribution answers"
         );
     }
-    let (rebuilt_report, rebuilt_sql, _) =
-        super::perf_tests::captured(&conn, || spend_report(&conn, &requests[0], NOW).unwrap());
-    assert_eq!(
-        serde_json::to_value(rebuilt_report).unwrap(),
-        build_at_113_reports[0]
-    );
-    assert!(rebuilt_sql
-        .iter()
-        .any(|s| s.contains("FROM attribution_valuation_cell WHERE")));
-    assert!(
-        !rebuilt_sql
-            .iter()
-            .any(|s| s.contains("session,run_ref,flow_ref")),
-        "rebuilt attribution hour is served from stored cells without ledger reads: {rebuilt_sql:?}"
-    );
+    for origin in [Origin::CortexKit, Origin::Unmanaged] {
+        for (index, table) in [(0, "attribution_valuation_cell"), (5, "valuation_cell")] {
+            assert_cached_origin_report(
+                &conn,
+                &select_origin(requests[index].clone(), origin),
+                table,
+            );
+        }
+    }
     assert_eq!(runs_json(&conn, None), runs_default);
     assert_eq!(runs_json(&conn, Some(false)), runs_false);
     assert_eq!(runs_json(&conn, Some(true)), runs_true);
@@ -906,7 +1100,7 @@ fn migration_114_bypasses_mixed_113_cells_and_rebuilds_marked_split_cells() {
 }
 
 #[test]
-fn drain_immediately_after_114_splits_clean_dirty_and_undated_cells_with_combined_answers() {
+fn drain_immediately_after_114_splits_clean_dirty_and_undated_cells_and_answers() {
     let mut conn = Connection::open_in_memory().unwrap();
     schema_before_114(&conn);
     super::rate(&conn, "A", 1_000_000_000);
@@ -1017,72 +1211,48 @@ fn drain_immediately_after_114_splits_clean_dirty_and_undated_cells_with_combine
     // Drain immediately after the migration, with no report read in between.
     drain_all(&mut conn);
 
-    let mut expected_all = (0_u64, 0_u64);
-    let mut expected_dated = (0_u64, 0_u64);
-    let mut expected_undated = (0_u64, 0_u64);
-    {
-        let mut stmt = conn
-            .prepare("SELECT producer,runner,occurred_at_ms IS NOT NULL FROM usage_event")
-            .unwrap();
-        let mut rows = stmt.query([]).unwrap();
-        while let Some(row) = rows.next().unwrap() {
-            let producer: String = row.get(0).unwrap();
-            let runner: Option<String> = row.get(1).unwrap();
-            let dated: bool = row.get(2).unwrap();
-            let outside = usage_origin::classify(&producer, runner.as_deref()) == Origin::Unmanaged;
-            for target in [
-                &mut expected_all,
-                if dated {
-                    &mut expected_dated
-                } else {
-                    &mut expected_undated
-                },
-            ] {
-                if outside {
-                    target.1 += 1;
-                } else {
-                    target.0 += 1;
-                }
-            }
-        }
-    }
-
     assert_eq!(
         origin_report_counts(&conn, "attribution_cell", 0, None, "payload"),
-        expected_dated,
+        (2, 3),
         "every dated attribution_cell is already split by origin"
     );
     assert_eq!(
         origin_report_counts(&conn, "attribution_cell", 1, None, "payload"),
-        expected_undated,
+        (1, 1),
         "undated attribution_cell is already split by origin"
     );
     assert_eq!(
         origin_report_counts(&conn, "attribution_valuation_cell", 0, None, "recorded"),
-        expected_dated,
+        (2, 3),
         "every dated attribution_valuation_cell is already split by origin"
     );
 
-    // In this slice attribution answers still combine both origins and match live reads.
-    let cached_req: ReportRequest = serde_json::from_value(
+    let request: ReportRequest = serde_json::from_value(
         json!({"grouping":["alfonso"],"grain":"day","timezone":"UTC","from_ms":0,"to_ms":fees::DAY_MS * 3}),
     )
     .unwrap();
-    let cached = spend_report(&conn, &cached_req, NOW).unwrap();
-    let total_dated: u64 = cached.totals.iter().map(|total| total.events_total).sum();
-    assert_eq!(total_dated, expected_dated.0 + expected_dated.1);
-    let coverage = cached.attribution_coverage.as_ref().unwrap();
-    assert_eq!(
-        coverage.attributed_calls + coverage.unattributed_calls,
-        total_dated
-    );
+    let cases = [
+        (select_origin(request.clone(), Origin::CortexKit), 2, 1),
+        (select_origin(request, Origin::Unmanaged), 3, 0),
+    ];
+    let cached = cases.each_ref().map(|(request, calls, attributed)| {
+        let report = spend_report(&conn, request, NOW).unwrap();
+        assert_eq!(report_calls(&report), *calls);
+        let coverage = report.attribution_coverage.as_ref().unwrap();
+        assert_eq!(coverage.attributed_calls, *attributed);
+        assert_eq!(coverage.unattributed_calls, calls - attributed);
+        serde_json::to_value(report).unwrap()
+    });
 
     conn.execute("UPDATE attribution_hour SET revision=revision+1", [])
         .unwrap();
-    let live = spend_report(&conn, &cached_req, NOW).unwrap();
-    assert_eq!(
-        serde_json::to_value(&cached).unwrap(),
-        serde_json::to_value(&live).unwrap(),
-        "stored marked cells and live reduction give identical combined answers"
-    );
+    for ((request, _, _), expected) in cases.iter().zip(cached) {
+        let live = spend_report(&conn, request, NOW).unwrap();
+        assert_eq!(
+            expected,
+            serde_json::to_value(live).unwrap(),
+            "stored marked cells and live reduction agree for {:?}",
+            request.filters,
+        );
+    }
 }

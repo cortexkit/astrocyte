@@ -10,6 +10,7 @@ use astrocyte_core::report::ReportError;
 mod analytics_vectors;
 pub(crate) mod computers_member;
 pub(crate) mod decode;
+mod first_recorded;
 #[doc(hidden)]
 pub mod share_read;
 pub use share_read::dispatch_share_read;
@@ -54,6 +55,7 @@ pub fn is_spend_limits_read(name: &str) -> bool {
 }
 
 pub const OP_REPORT: &str = "spend.report";
+pub const OP_FIRST_RECORDED: &str = "spend.first_recorded";
 pub const OP_SHARE_READ: &str = "spend.share.read";
 pub const OP_EVENT_INGEST: &str = "spend.event.ingest";
 pub const OP_CORRECTION_INGEST: &str = "spend.correction.ingest";
@@ -86,6 +88,9 @@ pub const OP_QUOTA_HISTORY: &str = "spend.quota.history";
 /// serving handler checks that before either reaches its code.
 pub const OP_STEPS_SUBSCRIBE: &str = "usage.steps.subscribe";
 pub const OP_STEPS_READ: &str = "usage.steps.read";
+pub const OP_STEPS_SUMMARY: &str = "usage.steps.summary";
+pub const OP_STEPS_HOSTS: &str = "usage.steps.hosts";
+pub const OP_STEPS_CONTEXT: &str = "usage.steps.context";
 /// How fast all agents produce tokens (`speed`), served to the same principals
 /// as the step feed.
 pub const OP_SPEED_READ: &str = "usage.speed.read";
@@ -142,7 +147,7 @@ const fn same_str(left: &str, right: &str) -> bool {
 
 /// The closed public surface consumed by dispatch, the manifest, and the schema
 /// artifact. Exact name-set parity prevents a same-sized but incorrect surface.
-pub const PUBLIC_OPERATION_NAMES: [&str; 37] = [
+pub const PUBLIC_OPERATION_NAMES: [&str; 41] = [
     OP_VERDICT,
     OP_BUDGET_RELEASE,
     OP_BUDGET_WITHDRAW,
@@ -152,6 +157,7 @@ pub const PUBLIC_OPERATION_NAMES: [&str; 37] = [
     OP_LIMITS_EVENTS,
     OP_LIMITS_SUBSCRIBE,
     OP_REPORT,
+    OP_FIRST_RECORDED,
     OP_SHARE_READ,
     OP_EVENT_INGEST,
     OP_CORRECTION_INGEST,
@@ -178,6 +184,9 @@ pub const PUBLIC_OPERATION_NAMES: [&str; 37] = [
     OP_QUOTA_HISTORY,
     OP_STEPS_SUBSCRIBE,
     OP_STEPS_READ,
+    OP_STEPS_SUMMARY,
+    OP_STEPS_HOSTS,
+    OP_STEPS_CONTEXT,
     OP_SPEED_READ,
     OP_WATERMARK_GET,
 ];
@@ -232,9 +241,9 @@ pub fn operation_schemas() -> Value {
 /// object is closed. Checks a handler makes after decoding (an empty reason,
 /// a reversed time range, an unknown grouping name) are not repeated here,
 /// because a request that fails them is refused by the operation, not by the
-/// decoder. The correction schema is the one exception: it was published
-/// first, with a length bound on `correction_id` and a lower bound on
-/// `occurred_at_ms`, and it is kept as published. The test
+/// decoder. The correction schema keeps its published length bound on
+/// `correction_id` and lower bound on `occurred_at_ms`. The detail host
+/// schema specifies a nonempty session as part of decoding. The test
 /// `every_operation_schema_agrees_with_its_decoder` keeps schema and decoder
 /// from drifting apart.
 fn operation_params_schema(name: &str) -> Value {
@@ -250,6 +259,10 @@ fn operation_params_schema(name: &str) -> Value {
     let step_origin = json!({"enum": ["cortexkit", "unmanaged"]});
     match name {
         OP_SHARE_READ => share_read::params_schema(),
+        OP_FIRST_RECORDED => closed_object(
+            &[],
+            json!({"computers": computers_member::schema(), "origin": first_recorded::origin_schema()}),
+        ),
         OP_CORRECTION_INGEST => correction_ingest_schema(),
         OP_VERDICT => closed_object(
             &["request_id", "kind"],
@@ -285,7 +298,12 @@ fn operation_params_schema(name: &str) -> Value {
                 "computers": computers_member::schema(),
                 "from_ms": optional_i64,
                 "to_ms": optional_i64,
-                "where": {"type":"object","additionalProperties":{"type":"array","items":{"type":["string","null"]}}},
+                "where": {
+                    "type":"object",
+                    "properties":{"origin":{"type":"array","minItems":1,"maxItems":1,
+                        "items":{"enum":["cortexkit","unmanaged"]}}},
+                    "additionalProperties":{"type":"array","items":{"type":["string","null"]}}
+                },
             }),
         ),
         OP_EVENT_INGEST => closed_object(
@@ -416,7 +434,7 @@ fn operation_params_schema(name: &str) -> Value {
         ),
         OP_MULTIPLIER_REPORT => closed_object(
             &["from_ms", "to_ms"],
-            json!({"from_ms": i64_value, "to_ms": i64_value}),
+            json!({"from_ms": i64_value, "to_ms": i64_value, "view": {"enum": ["table"]}}),
         ),
         OP_MULTIPLIER_PACE => closed_object(
             &["quota_provider", "from_ms", "to_ms"],
@@ -459,18 +477,61 @@ fn operation_params_schema(name: &str) -> Value {
             &[],
             json!({"harness": optional_string, "session": optional_string}),
         ),
-        OP_STEPS_READ => closed_object(
-            &[],
-            json!({
-                "origin": step_origin,
-                "after": optional_string, "limit": optional_u32,
+        OP_STEPS_READ => {
+            let full = json!({
+                "origin": step_origin, "after": optional_string, "limit": optional_u32,
                 "harness": optional_string, "session": optional_string,
+            });
+            let mut all = full.clone();
+            all["view"] = json!({"enum":["changes"]});
+            all["until"] = optional_string.clone();
+            let mut schema = closed_object(&[], all);
+            schema["oneOf"] = json!([
+                closed_object(&[], full),
+                closed_object(
+                    &["view", "after"],
+                    json!({
+                        "view":{"enum":["changes"]}, "after":string,
+                        "limit":optional_u32,"until":optional_string
+                    })
+                )
+            ]);
+            schema
+        }
+        OP_STEPS_SUMMARY => closed_object(
+            &["sessions"],
+            json!({
+                "sessions": {"type":"array","items":string,"maxItems":astrocyte_core::step_feed::startup::MAX_SESSIONS},
+                "limit": optional_u32,
             }),
         ),
-        OP_LIMITS_EVENTS => closed_object(
-            &[],
-            json!({"after": optional_string, "limit": optional_u32}),
+        OP_STEPS_HOSTS => closed_object(
+            &["session"],
+            json!({"session":{"type":"string","minLength":1},"origin":step_origin}),
         ),
+        OP_STEPS_CONTEXT => closed_object(
+            &["harness", "session"],
+            json!({
+                "harness":{"type":"string","minLength":1},
+                "session":{"type":"string","minLength":1},
+                "origin":step_origin,
+                "limit":{"type":"integer","minimum":1,"maximum":500},
+                "before":{"type":"string","minLength":1}
+            }),
+        ),
+        OP_LIMITS_EVENTS => {
+            let forward = json!({"after": optional_string, "limit": optional_u32});
+            let newest = json!({"enum":[true]});
+            let mut schema = closed_object(
+                &[],
+                json!({"after":optional_string, "newest":newest, "limit":optional_u32}),
+            );
+            schema["oneOf"] = json!([
+                closed_object(&[], forward),
+                closed_object(&["newest"], json!({"newest":newest, "limit":optional_u32}))
+            ]);
+            schema
+        }
         OP_LIMITS_MEDIA_CHECK => closed_object(
             &["agent_id"],
             json!({"agent_id": string, "project_id": optional_string}),
@@ -499,9 +560,11 @@ fn operation_params_schema(name: &str) -> Value {
                 "quota_providers": {"type": ["array", "null"], "items": string},
             }),
         ),
-        OP_WATERMARK_GET | OP_LIMITS_STATUS | OP_LIMITS_SUBSCRIBE | OP_SPEED_READ => {
-            closed_object(&[], json!({}))
-        }
+        OP_LIMITS_STATUS => closed_object(
+            &[],
+            json!({"view":{"enum":["budgets", "sign_ins", "period"]}}),
+        ),
+        OP_WATERMARK_GET | OP_LIMITS_SUBSCRIBE | OP_SPEED_READ => closed_object(&[], json!({})),
         OP_ALLOWANCE_LEFT => closed_object(
             &["credentials"],
             json!({
@@ -564,17 +627,27 @@ fn execution_key_schema() -> Value {
     ]})
 }
 
-/// A detail range has both ends or neither, so there is one form for each.
+/// Each detail view can omit the range or supply both ends.
 fn runs_detail_params_schema(i64_value: Value, optional_string: Value) -> Value {
-    let common = json!({"v":{"enum":[2]},"key":execution_key_schema(),"computers":computers_member::schema(),
-        "limit":{"type":["integer","null"],"minimum":1,"maximum":200},"after":optional_string});
-    let mut ranged = common.clone();
-    ranged["from_ms"] = i64_value.clone();
-    ranged["to_ms"] = i64_value;
-    let mut schema = closed_object(&["v", "key"], ranged.clone());
+    let common = json!({"v":{"enum":[2]},"key":execution_key_schema(),"computers":computers_member::schema()});
+    let mut page = common.clone();
+    page["limit"] = json!({"type":["integer","null"],"minimum":1,"maximum":200});
+    page["after"] = optional_string;
+    let mut summary = common;
+    summary["view"] = json!({"enum":["summary"]});
+    let ranged = |mut properties: Value| {
+        properties["from_ms"] = i64_value.clone();
+        properties["to_ms"] = i64_value.clone();
+        properties
+    };
+    let mut all = ranged(page.clone());
+    all["view"] = summary["view"].clone();
+    let mut schema = closed_object(&["v", "key"], all);
     schema["oneOf"] = json!([
-        closed_object(&["v", "key"], common),
-        closed_object(&["v", "key", "from_ms", "to_ms"], ranged)
+        closed_object(&["v", "key"], page.clone()),
+        closed_object(&["v", "key", "from_ms", "to_ms"], ranged(page)),
+        closed_object(&["v", "key", "view"], summary.clone()),
+        closed_object(&["v", "key", "view", "from_ms", "to_ms"], ranged(summary))
     ]);
     schema
 }
@@ -700,6 +773,7 @@ pub(crate) fn dispatch_with_clock(
         OP_LIMITS_EVENTS => crate::spend_limits_feed::events(state, params),
         OP_LIMITS_SUBSCRIBE => crate::spend_limits_feed::dispatch_subscribe(params),
         OP_REPORT => op_report(state, params, clock),
+        OP_FIRST_RECORDED => first_recorded::dispatch(state, params),
         OP_SHARE_READ => Err((
             "not_permitted".into(),
             "Share reads require a computer peer".into(),
@@ -728,9 +802,11 @@ pub(crate) fn dispatch_with_clock(
         OP_QUOTA_HISTORY => op_quota_history(state, params),
         OP_STEPS_SUBSCRIBE => op_steps_subscribe(params),
         OP_RUNS_SUBSCRIBE => op_runs_subscribe(params),
-        OP_STEPS_READ => crate::step_feed::read(state, params)
-            .map(|page| json!(page))
+        OP_STEPS_READ => crate::step_feed::read_view(state, params)
             .map_err(|refusal| (refusal.code, refusal.message)),
+        OP_STEPS_SUMMARY => crate::step_feed::summary(state, params),
+        OP_STEPS_HOSTS => crate::step_feed::hosts::read(state, params),
+        OP_STEPS_CONTEXT => crate::step_feed::context(state, params),
         OP_SPEED_READ => crate::speed::read(state, params),
         // Dispatch knows no route principal, so the request is decoded and
         // then refused as if from a caller astrocyte does not read. The
@@ -1170,12 +1246,24 @@ fn op_reconcile(state: &SharedState, params: Value) -> OpResult {
 }
 
 /// Current pool heads from each quota provider's newest recorded day, and
-/// historical heads in the requested range.
+/// historical heads in the requested range. `view: "table"` projects each row
+/// to the Plans table fields; omitting `view` serves the full diagnostic.
 fn op_multiplier_report(state: &SharedState, params: Value) -> OpResult {
     let request = decode::multiplier_report(params)?;
     read_value(state, |conn| {
-        astrocyte_core::multiplier::multiplier_report(conn, &request)
-            .map_err(|error| (error.code().into(), error.message()))
+        let range = astrocyte_core::multiplier::MultiplierReportRequest {
+            from_ms: request.from_ms,
+            to_ms: request.to_ms,
+        };
+        let report = match request.view {
+            decode::MultiplierReportView::Full => {
+                astrocyte_core::multiplier::multiplier_report(conn, &range)
+            }
+            decode::MultiplierReportView::Table => {
+                astrocyte_core::multiplier::multiplier_report_table(conn, &range)
+            }
+        };
+        report.map_err(|error| (error.code().into(), error.message()))
     })
 }
 
@@ -1445,7 +1533,11 @@ pub(crate) fn map_report_error(error: ReportError) -> (String, String) {
 mod ops_budget_stamp_tests;
 
 #[cfg(test)]
+mod multiplier_table_tests;
+
+#[cfg(test)]
 mod tests {
+    mod runs_summary;
     use std::sync::{Arc, Mutex};
 
     use fusiform_protocol::{CatalogGetRequest, CatalogGetResponse};
@@ -1988,6 +2080,7 @@ mod tests {
             "spend.correction.ingest",
             "spend.event.ingest",
             "spend.event.reprice",
+            "spend.first_recorded",
             "spend.ledger.coverage",
             "spend.limits.events",
             "spend.limits.media_check",
@@ -2013,6 +2106,9 @@ mod tests {
             "spend.quota.history",
             "usage.speed.read",
             "usage.steps.read",
+            "usage.steps.summary",
+            "usage.steps.hosts",
+            "usage.steps.context",
             "usage.steps.subscribe",
             "watermark.get",
         ]
@@ -2099,6 +2195,7 @@ mod tests {
             OP_LIMITS_EVENTS => spend_limits_feed::decode_events(params).map(drop),
             OP_LIMITS_SUBSCRIBE => spend_limits_feed::decode_subscribe(params).map(drop),
             OP_REPORT => decode::report(params).map(drop),
+            OP_FIRST_RECORDED => decode::first_recorded(params).map(drop),
             OP_EVENT_INGEST => decode::event_ingest(params).map(drop),
             OP_CORRECTION_INGEST => decode::correction_ingest(params).map(drop),
             OP_CHARGEABILITY_SETTLE => decode::chargeability_settle(params).map(drop),
@@ -2124,6 +2221,9 @@ mod tests {
             OP_QUOTA_HISTORY => decode::quota_history(params).map(drop),
             OP_STEPS_SUBSCRIBE => step_feed::decode_subscribe(params).map(drop),
             OP_STEPS_READ => step_feed::decode_read(params).map(drop),
+            OP_STEPS_SUMMARY => step_feed::decode_summary(params).map(drop),
+            OP_STEPS_HOSTS => step_feed::hosts::decode(params).map(drop),
+            OP_STEPS_CONTEXT => step_feed::decode_context(params).map(drop),
             OP_SPEED_READ => speed::decode_read(params).map(drop),
             OP_WATERMARK_GET => decode::watermark(params).map(drop),
             other => panic!("{other} has no decode step"),
@@ -2172,8 +2272,42 @@ mod tests {
                 vec![json!({"request_id":"example-search"})],
                 json!({"request_id":"has spaces"}),
             ),
-            sample(OP_LIMITS_STATUS, vec![json!({})], json!({"unknown":1})),
+            sample(
+                OP_LIMITS_STATUS,
+                vec![
+                    json!({}),
+                    json!({"view":"budgets"}),
+                    json!({"view":"sign_ins"}),
+                    json!({"view":"period"}),
+                ],
+                json!({"view":null}),
+            ),
             sample(OP_SPEED_READ, vec![json!({})], json!({"window_ms":1})),
+            sample(
+                OP_STEPS_SUMMARY,
+                vec![
+                    json!({"sessions":[]}),
+                    json!({"sessions":["chat"],"limit":50}),
+                ],
+                json!({"sessions":"chat"}),
+            ),
+            sample(
+                OP_STEPS_CONTEXT,
+                vec![
+                    json!({"harness":"pi","session":"chat"}),
+                    json!({"harness":"pi","session":"chat","origin":"unmanaged","limit":500}),
+                    json!({"harness":"pi","session":"chat","before":r#"s1:{"harness":"pi","session":"chat","origin":"cortexkit","history":1}"#}),
+                ],
+                json!({"session":"chat"}),
+            ),
+            sample(
+                OP_STEPS_HOSTS,
+                vec![
+                    json!({"session":"chat"}),
+                    json!({"session":"chat","origin":"unmanaged"}),
+                ],
+                json!({"session":""}),
+            ),
             sample(
                 OP_ALLOWANCE_LEFT,
                 vec![json!({"credentials":["example-key"]})],
@@ -2194,8 +2328,10 @@ mod tests {
                     json!({}),
                     json!({"after":"c0","limit":200}),
                     json!({"after":null,"limit":null}),
+                    json!({"newest":true}),
+                    json!({"newest":true,"limit":null}),
                 ],
-                json!({"after":0}),
+                json!({"newest":true,"after":null}),
             ),
             sample(
                 OP_REPORT,
@@ -2206,6 +2342,14 @@ mod tests {
                     json!({"grouping": [], "grain": "day", "timezone": "UTC", "from_ms": null, "to_ms": null}),
                 ],
                 json!({"grouping": "provider", "grain": "day", "timezone": "UTC"}),
+            ),
+            sample(
+                OP_FIRST_RECORDED,
+                vec![
+                    json!({}),
+                    json!({"computers": "fleet", "origin": "unmanaged"}),
+                ],
+                json!({"origin": null}),
             ),
             sample(
                 OP_EVENT_INGEST,
@@ -2331,6 +2475,7 @@ mod tests {
                 vec![
                     json!({"from_ms": 0, "to_ms": 10}),
                     json!({"from_ms": i64::MIN, "to_ms": i64::MAX}),
+                    json!({"from_ms": 0, "to_ms": 10, "view": "table"}),
                 ],
                 json!({"from_ms": "0", "to_ms": 10}),
             ),
@@ -2394,6 +2539,8 @@ mod tests {
                     json!({}),
                     json!({"origin": "unmanaged"}),
                     json!({"after": "c0", "limit": 5}),
+                    json!({"view":"changes", "after":"c0"}),
+                    json!({"view":"changes", "after":"c1", "until":"c5", "limit":1}),
                     json!({"after": null, "limit": null}),
                     json!({"harness": "pi", "session": "s", "limit": 2}),
                     json!({"harness": null, "session": null}),
@@ -2433,6 +2580,7 @@ mod tests {
                     json!({"v":2,"key":{"computer":"fixture","kind":"run","id":{"runner":"thalamus","turn_id":"turn"}}}),
                     json!({"v":2,"key":{"computer":"fixture","kind":"job","id":{"job_kind":"seat","id":"attempt"}},"limit":200,"after":null}),
                     json!({"v":2,"key":{"computer":"fixture","kind":"run","id":{"runner":"broca","run_id":"run"}},"from_ms":0,"to_ms":1,"computers":"this"}),
+                    json!({"v":2,"key":{"computer":"fixture","kind":"run","id":{"runner":"broca","run_id":"run"}},"view":"summary"}),
                 ],
                 json!({"v":2,"key":{"computer":"fixture","kind":"run","id":{"runner":"broca","turn_id":"wrong"}}}),
             ),
@@ -2469,10 +2617,17 @@ mod tests {
                     "maxItems",
                     "description",
                     "oneOf",
+                    "not",
                 ]
                 .contains(&keyword.as_str()),
                 "the schema checker does not understand {keyword:?}"
             );
+        }
+        if schema
+            .get("not")
+            .is_some_and(|s| schema_accepts(s, value).is_ok())
+        {
+            return Err("matched a forbidden shape".into());
         }
         if let Some(choices) = schema.get("oneOf") {
             if choices
@@ -2715,6 +2870,36 @@ mod tests {
         }
     }
 
+    #[test]
+    fn step_changes_require_an_after_and_never_tolerate_a_session_or_origin() {
+        let schema = operation_params_schema(OP_STEPS_READ);
+        let state = test_state();
+        for value in [
+            json!({"view":"changes"}),
+            json!({"view":"changes", "after":null}),
+            json!({"view":"changes", "after":"c0", "session":null}),
+            json!({"view":"changes", "after":"c0", "harness":"pi", "session":"s"}),
+            json!({"view":"changes", "after":"c0", "origin":"unmanaged"}),
+            json!({"view":"changes", "after":"c0", "origin":"cortexkit"}),
+            json!({"view":"other", "after":"c0"}),
+            json!({"view":null, "after":"c0"}),
+            json!({"after":"c0", "until":"c2"}),
+        ] {
+            assert!(schema_accepts(&schema, &value).is_err(), "{value}");
+            assert!(
+                decode_step(OP_STEPS_READ, value.clone()).is_err(),
+                "{value}"
+            );
+            assert_eq!(
+                dispatch(&state, OP_STEPS_READ, value.clone())
+                    .unwrap_err()
+                    .0,
+                "malformed",
+                "{value}"
+            );
+        }
+    }
+
     /// The published params schema of every operation and the request type
     /// its handler decodes agree: on valid samples, on a wrong-typed member,
     /// on which members are required, and on which members exist at all. A
@@ -2812,6 +2997,37 @@ mod tests {
             assert_eq!(
                 named, listed,
                 "{name}: samples and schema name different members"
+            );
+        }
+    }
+
+    #[test]
+    fn spend_limits_reads_schema_and_decoders_refuse_bad_shapes() {
+        let cases = [
+            (OP_LIMITS_STATUS, json!({"view":"full"})),
+            (OP_LIMITS_STATUS, json!({"view":false})),
+            (OP_LIMITS_STATUS, json!({"view":"period","extra":1})),
+            (OP_LIMITS_STATUS, json!(["period"])),
+            (OP_LIMITS_SUBSCRIBE, json!({"view":"budgets"})),
+            (OP_LIMITS_EVENTS, json!({"newest":false})),
+            (OP_LIMITS_EVENTS, json!({"newest":null})),
+            (OP_LIMITS_EVENTS, json!({"newest":"true"})),
+            (OP_LIMITS_EVENTS, json!({"newest":true,"after":"c0"})),
+            (OP_LIMITS_EVENTS, json!({"newest":true,"after":null})),
+            (OP_LIMITS_EVENTS, json!({"newest":true,"extra":1})),
+            (OP_LIMITS_EVENTS, json!([null, null, true])),
+            (OP_LIMITS_EVENTS, json!({"after":0})),
+            (OP_LIMITS_EVENTS, json!({"limit":-1})),
+            (OP_LIMITS_EVENTS, json!({"limit":4_294_967_296_u64})),
+        ];
+        for (name, params) in cases {
+            assert!(
+                schema_accepts(&operation_params_schema(name), &params).is_err(),
+                "{name}: {params}"
+            );
+            assert!(
+                decode_step(name, params.clone()).is_err(),
+                "{name}: {params}"
             );
         }
     }
@@ -3180,10 +3396,16 @@ mod tests {
         let state = crate::state::leased_test_state(&directory);
         // No multiplier configuration or catalog is configured: the operation
         // reads only the recorded head, vault history, and usage on the reader.
-        dispatch(&state, OP_EVENT_INGEST, json!({"producer": "opencode", "producer_lineage": "lineage", "producer_ref": "call",
+        let outside = json!({"producer": "opencode", "producer_lineage": "lineage", "producer_ref": "call",
             "provider": "anthropic", "model": "model", "charge_basis": "subscription_included", "occurred_at_ms": 86399999, "account_ref": "acct",
-            "work_class": "head", "measurements": [{"role": "input", "unit": "token", "kind": "billed", "source": "usage", "quantity_units": 100, "quantity_exponent": 0}]})).unwrap();
+            "work_class": "head", "measurements": [{"role": "input", "unit": "token", "kind": "billed", "source": "usage", "quantity_units": 100, "quantity_exponent": 0}]});
+        dispatch(&state, OP_EVENT_INGEST, outside.clone()).unwrap();
+        let mut hosted: astrocyte_core::ingest::EventRecordRequest =
+            serde_json::from_value(outside).unwrap();
+        hosted.producer_ref = "hosted-call".into();
+        hosted.runner = Some("thalamus".into());
         state.ordered_write(|tx| {
+            astrocyte_core::ingest::record_event_in_tx(tx, &hosted, 86_400_000, astrocyte_core::ingest::DeliveryPath::Read).unwrap();
             astrocyte_core::vault_plan::append_in_tx(tx,&astrocyte_core::vault_plan::VaultPlan {
                 credential_id:"vault:acct".into(),provider:Some("anthropic".into()),account_id:Some("acct".into()),
                 person_id: None,

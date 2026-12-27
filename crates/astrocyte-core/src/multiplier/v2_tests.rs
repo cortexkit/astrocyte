@@ -18,7 +18,7 @@ fn v2_event(
     at: i64,
     quantity: Option<i64>,
 ) {
-    conn.execute("INSERT INTO usage_event(event_id,producer,producer_lineage,producer_ref,occurred_at_ms,recorded_at_ms,provider,model,charge_basis,account_ref) VALUES (?1,'pi','lineage',?1,?2,?2,'openai',?3,'subscription_included',?4)", params![id, at, model, account]).unwrap();
+    conn.execute("INSERT INTO usage_event(event_id,producer,producer_lineage,producer_ref,occurred_at_ms,recorded_at_ms,provider,model,charge_basis,account_ref,runner) VALUES (?1,'pi','lineage',?1,?2,?2,'openai',?3,'subscription_included',?4,'thalamus')", params![id, at, model, account]).unwrap();
     conn.execute("INSERT INTO measurement(event_key,role,unit,kind,source,quantity_units,quantity_exponent) VALUES ((SELECT event_key FROM usage_event WHERE event_id=?1),'input','token','billed','input',?2,?3)", params![id, quantity, quantity.map(|_| 0)]).unwrap();
 }
 
@@ -832,7 +832,7 @@ fn v2_a_day_without_clean_hours_has_no_quota_ratio() {
 fn v2_zero_measurement_events_are_unknown_not_free_usage() {
     let mut conn = conn();
     stability_fixture(&conn, [1, 1, 1]);
-    conn.execute("INSERT INTO usage_event(event_id,producer,producer_lineage,producer_ref,occurred_at_ms,recorded_at_ms,provider,model,charge_basis,account_ref) VALUES ('empty','pi','fixture','empty',?1,?1,'openai','m','subscription_included','acct')", [HOUR_MS]).unwrap();
+    conn.execute("INSERT INTO usage_event(event_id,producer,producer_lineage,producer_ref,occurred_at_ms,recorded_at_ms,provider,model,charge_basis,account_ref,runner) VALUES ('empty','pi','fixture','empty',?1,?1,'openai','m','subscription_included','acct','thalamus')", [HOUR_MS]).unwrap();
     let row = calibration_pool_row(
         &conn,
         72 * HOUR_MS,

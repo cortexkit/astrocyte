@@ -3,6 +3,9 @@ use super::*;
 use crate::attribution::Publisher;
 use crate::broca::{record_scope_in_tx, CallKind, ScopeStamp};
 
+#[path = "attribution_batch_tests.rs"]
+mod batch_tests;
+
 fn record_call(
     conn: &mut Connection,
     id: &str,
@@ -37,6 +40,11 @@ fn call(
     quantity: i64,
 ) -> i64 {
     let key = record_call(conn, id, at, session, model, basis, quantity);
+    price(conn, key, basis, quantity);
+    key
+}
+
+fn price(conn: &Connection, key: i64, basis: &str, quantity: i64) {
     conn.execute(
         "UPDATE usage_event SET pricing_generation=1,currency='USD' WHERE event_key=?1",
         [key],
@@ -53,7 +61,6 @@ fn call(
     } else {
         conn.execute("INSERT INTO priced_charge(event_key,role,unit,pricing_generation,outcome,charge_basis,basis_covered,currency,charge_nanos,rate_units,rate_exponent,floor_state,catalog_source,resolved_at_ms,catalog_entry,origin,recorded_at_ms) VALUES(?1,'input','token',1,'priced',?2,0,'USD',?3,1,9,'unknown','fusiform',100,'{}','pricing_pass',100)",params![key,basis,nanos]).unwrap();
     }
-    key
 }
 fn facts(conn: &mut Connection) {
     let page:crate::attribution::Page=serde_json::from_value(json!({"facts":[

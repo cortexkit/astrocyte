@@ -12,6 +12,44 @@ fn is_callosum(principal: Option<&Principal>) -> bool {
     matches!(principal, Some(Principal::Reserved { module_id }) if module_id == "callosum")
 }
 
+/// Callosum checks device grants before opening a relay. When the daemon
+/// supplies a device class, it must agree with Callosum's route label.
+pub(super) fn paired_device(bind: &RouteBindRequest) -> Option<FederatedPeerClass> {
+    if !is_callosum(bind.principal.as_ref()) {
+        return None;
+    }
+    let (kind, id) = bind.identity.harness.split_once(':')?;
+    let class = match kind {
+        "fed-app" => FederatedPeerClass::App,
+        "fed-phone" => FederatedPeerClass::Phone,
+        _ => return None,
+    };
+    let peer = bind
+        .scope
+        .as_ref()
+        .and_then(|s| s.attributes.federated.as_ref());
+    (!id.is_empty() && peer.is_none_or(|p| p.peer_class == class)).then_some(class)
+}
+
+pub(super) fn refuse_device_read(method: &str, route: &RouteBind) -> Option<HandlerOutcome> {
+    if !is_callosum(route.principal.as_ref()) {
+        return None;
+    }
+    let required = match method {
+        ops::OP_STEPS_SUMMARY | ops::OP_STEPS_HOSTS | ops::OP_FIRST_RECORDED
+            if route.paired_device != Some(FederatedPeerClass::App) =>
+        {
+            "a paired desktop"
+        }
+        ops::OP_STEPS_CONTEXT if route.paired_device.is_none() => "a paired phone or desktop",
+        _ => return None,
+    };
+    Some(refusal(
+        "not_permitted",
+        format!("{method} requires {required} on a relay"),
+    ))
+}
+
 pub(super) fn is_computer_peer(bind: &RouteBindRequest) -> bool {
     is_callosum(bind.principal.as_ref())
         && bind.identity.harness.starts_with("fed-computer:")
@@ -139,6 +177,7 @@ mod tests {
     };
     use tokio::{net::TcpStream, task::JoinHandle, time::timeout};
 
+    mod first_recorded;
     mod phone_samples;
     mod route_bind_samples;
 
@@ -344,6 +383,89 @@ mod tests {
             let reply = route.call(channel, method, &params).await;
             assert_refused(&reply, "invalid_request", method);
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn compact_reads_require_a_desktop_on_a_relay() {
+        use FederatedPeerClass::{App, Phone};
+        let mut route = ServingRoute::start().await;
+        let app = format!("fed-app:{PEER_FINGERPRINT}");
+        let phone = format!("fed-phone:{PEER_FINGERPRINT}");
+        for (channel, harness, class, allowed) in [
+            (5, app.as_str(), Some(App), true),
+            (6, app.as_str(), None, true),
+            (7, phone.as_str(), Some(Phone), false),
+            (8, phone.as_str(), Some(App), false),
+            (9, app.as_str(), Some(Phone), false),
+            (10, "fed-app:", None, false),
+        ] {
+            route
+                .bind(channel, reserved("callosum"), harness, class, false)
+                .await;
+            for (method, params) in [
+                (ops::OP_STEPS_SUMMARY, json!({"sessions":["chat"]})),
+                (ops::OP_STEPS_HOSTS, json!({"session":"chat"})),
+            ] {
+                let reply = route.call(channel, method, &params).await;
+                if allowed {
+                    assert_eq!(reply.header.ty, FrameType::Response);
+                } else {
+                    assert_refused(&reply, "not_permitted", method);
+                }
+            }
+        }
+        route.finish().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn context_read_checks_the_pair_and_rejects_flow_routes() {
+        use FederatedPeerClass::{App, Computer, Phone};
+        let mut route = ServingRoute::start().await;
+        let app = format!("fed-app:{PEER_FINGERPRINT}");
+        let phone = format!("fed-phone:{PEER_FINGERPRINT}");
+        let peer = format!("fed-computer:{PEER_FINGERPRINT}");
+        let relay = || reserved("callosum");
+        let refused = Some("not_permitted");
+        for (channel, principal, harness, class, flow, error) in [
+            (5, Principal::Direct, "local", None, false, None),
+            (6, relay(), &app, Some(App), false, None),
+            (7, relay(), &phone, Some(Phone), false, None),
+            (8, relay(), &phone, None, false, None),
+            (9, relay(), &phone, Some(App), false, refused),
+            (10, relay(), &app, Some(Phone), false, refused),
+            (11, relay(), "fed-phone:", None, false, refused),
+            (12, relay(), &peer, Some(Computer), false, refused),
+            (13, reserved("prefrontal"), &app, None, false, refused),
+            (
+                14,
+                relay(),
+                &app,
+                Some(App),
+                true,
+                Some("flow_scopes_unsupported"),
+            ),
+            (15, relay(), "fed-sim:simulator", None, false, refused),
+        ] {
+            route.bind(channel, principal, harness, class, flow).await;
+            let reply = route
+                .call(
+                    channel,
+                    ops::OP_STEPS_CONTEXT,
+                    &json!({"harness":"pi","session":"chat"}),
+                )
+                .await;
+            if let Some(code) = error {
+                assert_refused(&reply, code, harness);
+            } else {
+                assert_eq!(reply.header.ty, FrameType::Response);
+                let body: Value = serde_json::from_slice(&reply.body).unwrap();
+                assert_eq!(body["result"]["steps"], json!([]));
+                assert!(body["result"]["through"]
+                    .as_str()
+                    .is_some_and(|s| !s.is_empty()));
+            }
+        }
+        route.finish().await;
     }
 
     #[tokio::test(flavor = "multi_thread")]

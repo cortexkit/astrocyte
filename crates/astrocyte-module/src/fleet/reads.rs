@@ -6,14 +6,15 @@ use std::{
 
 use astrocyte_core::{
     budget_periods::BudgetPeriods,
-    execution::read::{self, DetailRequest, ListRequest},
+    execution::read::{self, DetailRequest, DetailView, ListRequest, WholePricing},
     fleet_quota::{self, QuotaPart},
     fleet_runs::{self, Computer, Reason, RunsPart, Walk},
     quota_history::{quota_part, QuotaHistoryRequest},
     report::{
         allowances::{Billing, Plan, UsagePart},
-        fleet as report, ReportError, ReportRequest,
+        first_recorded_ms, fleet as report, ReportError, ReportRequest,
     },
+    usage_origin::Origin,
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -27,7 +28,7 @@ use crate::{
     ops::{
         computers_member::ComputersRead,
         map_report_error, map_runs_error,
-        share_read::{self, SharePart},
+        share_read::{self, FirstRecordedPart, SharePart},
         OpResult,
     },
     peer_exchange::PeerAccess,
@@ -39,8 +40,42 @@ pub(crate) fn read_report(
     read: ComputersRead<ReportRequest>,
     now: i64,
 ) -> OpResult {
-    let share = share_read::encode(SharePart::Report, members(read.params, Some(now))?.into())?;
+    let origin = read.request.origin().map_err(map_report_error)?;
+    let mut params = Value::Object(members(read.params, Some(now))?);
+    params["where"]["origin"] = json!([origin]);
+    let share = share_read::encode(SharePart::Report, params)?;
     Session::discover(state)?.report(state, &read.request, share, now)
+}
+
+pub(crate) fn read_first_recorded(
+    state: &SharedState,
+    origin: Origin,
+) -> Result<(Option<i64>, Vec<Computer>)> {
+    let share = share_read::encode(SharePart::FirstRecorded, json!({"origin": origin}))?;
+    let (computers, parts) = Session::discover(state)?.all_checked(
+        share,
+        BTreeMap::new(),
+        |part: &FirstRecordedPart| {
+            if part.origin != origin {
+                return Err(Failure::Invalid(
+                    "first recorded reply has the wrong origin".into(),
+                ));
+            }
+            Ok(())
+        },
+    )?;
+    // The local snapshot starts only after the peer round has ended.
+    let local =
+        state.with_read_op(|conn| first_recorded_ms(conn, origin).map_err(map_report_error))?;
+    let date = local
+        .into_iter()
+        .chain(
+            parts
+                .into_values()
+                .filter_map(|part| part.first_recorded_ms),
+        )
+        .min();
+    Ok((date, computers))
 }
 
 pub(crate) fn read_quota(
@@ -171,7 +206,16 @@ impl Session {
     fn all_except<T: DeserializeOwned>(
         &self,
         share: Value,
+        rejected: BTreeMap<String, Failure>,
+    ) -> Result<(Vec<Computer>, BTreeMap<String, T>)> {
+        self.all_checked(share, rejected, |_| Ok(()))
+    }
+
+    fn all_checked<T: DeserializeOwned>(
+        &self,
+        share: Value,
         mut rejected: BTreeMap<String, Failure>,
+        check: impl Fn(&T) -> RemoteReply<()>,
     ) -> Result<(Vec<Computer>, BTreeMap<String, T>)> {
         let mut remotes = self.fetch(
             self.roster
@@ -183,7 +227,11 @@ impl Session {
         let entries = self
             .roster
             .entries(&self.local, |id| {
-                match remotes.remove(id).or_else(|| rejected.remove(id).map(Err)) {
+                let reply = remotes
+                    .remove(id)
+                    .map(|reply| reply.and_then(|part| check(&part).map(|()| part)))
+                    .or_else(|| rejected.remove(id).map(Err));
+                match reply {
                     Some(Ok(part)) => {
                         parts.insert(id.into(), part);
                         None
@@ -205,7 +253,10 @@ impl Session {
         mut share: Value,
         now: i64,
     ) -> OpResult {
-        let (billing, rejected) = self.billing(state, now, Some(request))?;
+        let (billing, rejected) = match request.origin().map_err(map_report_error)? {
+            Origin::CortexKit => self.billing(state, now, Some(request))?,
+            Origin::Unmanaged => (Billing::default(), BTreeMap::new()),
+        };
         if let Some(part) = billing.part() {
             share["allowance"] = json!(part);
         }
@@ -257,7 +308,11 @@ impl Session {
         let queries = plan
             .requests()
             .iter()
-            .map(|request| share_read::encode(SharePart::AllowanceUsage, json!(request)))
+            .map(|request| {
+                let mut params = json!(request);
+                params["origin"] = json!(Origin::CortexKit);
+                share_read::encode(SharePart::AllowanceUsage, params)
+            })
             .collect::<Result<Vec<_>>>()?;
         let mut rejected = BTreeMap::new();
         let mut peers = Vec::new();
@@ -286,10 +341,9 @@ impl Session {
                     }
                 }
             }
-            // A computer that doesn't answer still used its share of this month's
-            // allowance. Count what it last synced, as spend limits do, or the
-            // calls reported here would look free until it wakes. A live answer
-            // covers the same calls, so it replaces the synced usage.
+            // Count a silent computer's last synced usage only if it was split
+            // by origin. A live answer replaces its synced usage, even if the
+            // computer later fails to answer the report itself.
             let month = BudgetPeriods::at(now, zone)
                 .ok_or(ReportError::Calendar)
                 .map_err(map_report_error)?;
@@ -418,23 +472,17 @@ impl Session {
             // fee-free figures. No remote share is needed for a local owner.
             share_read::dispatch_share_read(state, share)?
         } else {
-            let result = self
-                .fetch::<Detail>([(owner.clone(), share)])?
-                .remove(owner);
-            match result {
-                Some(Ok(detail)) if detail.v == 2 && detail.row.key == request.key => {
-                    value(detail)?
+            match request.view {
+                Some(DetailView::Summary) => {
+                    self.owner_detail(owner, share, |detail: &DetailSummary| {
+                        detail.v == 2
+                            && detail.row.key == request.key
+                            && detail.whole_pricing.calls == detail.row.whole.usage.calls
+                    })?
                 }
-                Some(Err(Failure::Module(error)))
-                    if matches!(
-                        error.code.as_str(),
-                        "not_found" | "invalid_request" | "invalid_range"
-                    ) =>
-                {
-                    return Err((error.code, error.message));
-                }
-                Some(Err(failure)) => return Err(owner_unavailable(failure.reason())),
-                _ => return Err(owner_unavailable(Reason::Error)),
+                None => self.owner_detail(owner, share, |detail: &Detail| {
+                    detail.v == 2 && detail.row.key == request.key
+                })?,
             }
         };
         let computers = self
@@ -445,6 +493,27 @@ impl Session {
             response: detail,
             computers,
         })
+    }
+
+    fn owner_detail<T: DeserializeOwned + Serialize>(
+        &self,
+        owner: &str,
+        share: Value,
+        valid: impl FnOnce(&T) -> bool,
+    ) -> OpResult {
+        match self.fetch([(owner.to_owned(), share)])?.remove(owner) {
+            Some(Ok(detail)) if valid(&detail) => value(detail),
+            Some(Err(Failure::Module(error)))
+                if matches!(
+                    error.code.as_str(),
+                    "not_found" | "invalid_request" | "invalid_range"
+                ) =>
+            {
+                Err((error.code, error.message))
+            }
+            Some(Err(failure)) => Err(owner_unavailable(failure.reason())),
+            _ => Err(owner_unavailable(Reason::Error)),
+        }
     }
 }
 
@@ -478,6 +547,28 @@ struct Detail {
     items: Vec<Map<String, Value>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     next: Option<String>,
+    // Keep ignoring unknown peer fields, but refuse a summary where a page was requested.
+    #[serde(
+        rename = "whole_pricing",
+        default,
+        deserialize_with = "refuse_summary",
+        skip_serializing
+    )]
+    _whole_pricing: (),
+}
+
+fn refuse_summary<'de, D: serde::Deserializer<'de>>(_: D) -> std::result::Result<(), D::Error> {
+    Err(serde::de::Error::custom(
+        "a detail page cannot contain whole_pricing",
+    ))
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct DetailSummary {
+    v: u32,
+    row: fleet_runs::Row<Map<String, Value>>,
+    whole_pricing: WholePricing,
 }
 
 fn owner_unavailable(reason: Reason) -> Refusal {

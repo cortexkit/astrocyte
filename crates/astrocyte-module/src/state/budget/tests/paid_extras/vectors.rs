@@ -343,6 +343,60 @@ impl Replay {
 }
 
 #[test]
+fn paid_extras_compact_views_keep_the_same_bills_across_restart() {
+    let ledger: Ledger = serde_json::from_slice(LEDGER).unwrap();
+    let replay = Replay::new(&ledger, true);
+    let check = |state: &SharedState, fleet: bool| {
+        let full = read(state, OP_LIMITS_STATUS, json!({}), NOW);
+        let budgets = read(state, OP_LIMITS_STATUS, json!({"view":"budgets"}), NOW);
+        let keys = read(state, OP_LIMITS_STATUS, json!({"view":"sign_ins"}), NOW);
+        for (scope, id) in [
+            ("alfonso", AGENT),
+            ("project", PROJECT),
+            ("sign_in", SIGN_IN),
+        ] {
+            for period in ["day", "month"] {
+                let mut expected = full[scope][id][period].clone();
+                let computers = expected
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("by_computer")
+                    .unwrap();
+                assert_eq!(
+                    computers.as_object().unwrap().len(),
+                    if fleet { 2 } else { 1 }
+                );
+                assert!(expected["paid_extras"].is_object());
+                assert_eq!(budgets[scope][id][period], expected);
+                if scope == "sign_in" && period == "month" {
+                    assert_eq!(keys[scope][id][period], expected);
+                }
+            }
+        }
+        let mut query = json!({"v":2,"from_ms":TODAY,"to_ms":END,
+            "key":{"computer":OWN,"kind":"run","id":{"runner":"broca","run_id":"mixed"}}});
+        let detail = read(state, OP_RUNS_DETAIL, query.clone(), NOW);
+        query["view"] = json!("summary");
+        let summary = read(state, OP_RUNS_DETAIL, query, NOW);
+        assert!(summary.get("items").is_none());
+        assert_eq!(summary["row"], detail["row"]);
+        assert_eq!(
+            summary["row"]["range"]["paid_extras"],
+            extras(166_000_000, 102_000_000, 8, 5, 2)
+        );
+        assert_eq!(
+            summary["row"]["whole"]["paid_extras"],
+            extras(179_000_000, 102_000_000, 9, 5, 2)
+        );
+    };
+    check(&replay.local, false);
+    receive(&replay.local, &replay.peer);
+    replay.maintain();
+    check(&replay.local, true);
+    check(&replay.reopen().local, true);
+}
+
+#[test]
 fn paid_extras_v1_vectors_match_real_dispatch_and_sha256sums() {
     let ledger: Ledger = serde_json::from_slice(LEDGER).unwrap();
     let marked = Replay::new(&ledger, true);

@@ -52,7 +52,10 @@ impl Failure {
                     if error.message.starts_with("share_part_unsupported")
                         || error
                             .message
-                            .starts_with("share read params: unknown field `allowance`") =>
+                            .starts_with("share read params: unknown field `allowance`")
+                        || error
+                            .message
+                            .starts_with("share read params: unknown field `origin`") =>
                 {
                     Reason::OlderBuild
                 }

@@ -1680,9 +1680,36 @@ fn weighted_rank(values: &BTreeMap<i64, u64>, percentile: usize) -> Option<i64> 
     None
 }
 pub(super) fn workclass(conn: &Connection) -> Result<Option<WorkClassReport>, ReportError> {
-    let Some(mut frame) = frame(conn, |_, _, _| Ok(false), true, |_| true)? else {
+    let cortexkit_only = |key: &Key| {
+        let producer = key.0[Grouping::Producer as usize]
+            .as_deref()
+            .unwrap_or_default();
+        crate::usage_origin::Origin::CortexKit
+            .includes(producer, key.0[Grouping::Runner as usize].as_deref())
+    };
+    let Some(mut frame) = frame(
+        conn,
+        |hour, key, cell| {
+            if hour.kind != 0 || cell.priced == 0 || key.1.is_none() {
+                return Ok(false);
+            }
+            // Stored cost frequencies do not key by runner, so a clean hour with
+            // a currency-bearing, priced outside cell falls back to a live
+            // reduction of that hour with the origin test in SQL.
+            Ok(!cortexkit_only(key))
+        },
+        false,
+        cortexkit_only,
+    )?
+    else {
         return Ok(None);
     };
+    if frame.dirty != "0" {
+        let origin_sql = usage_origin::event_sql(crate::usage_origin::Origin::CortexKit);
+        frame
+            .live
+            .observe(conn, &format!("({}) AND {origin_sql}", frame.dirty), false)?;
+    }
     type Group = (String, Option<String>, Option<String>);
     let mut groups: BTreeMap<Group, Cell> = BTreeMap::new();
     for (_, _, key, cell) in &frame.cells {
@@ -2278,6 +2305,38 @@ pub(super) fn subscription(
         if !is_subscription(&key) {
             continue;
         }
+        let producer = key.0[Grouping::Producer as usize]
+            .as_deref()
+            .unwrap_or_default();
+        let managed = crate::usage_origin::Origin::CortexKit
+            .includes(producer, key.0[Grouping::Runner as usize].as_deref());
+        if !managed {
+            // Outside covered calls keep their period's row and fee (if any)
+            // without adding counts or quantities.
+            if hour.kind == 0 && cell.subscription_complete > 0 {
+                let at = interval(hour)?.0;
+                let plan = key.0[Grouping::Provider as usize]
+                    .as_deref()
+                    .and_then(|provider| {
+                        plans.find(
+                            provider,
+                            key.0[Grouping::Account as usize].as_deref(),
+                            key.2.as_deref(),
+                            at,
+                        )
+                    });
+                if let Some(plan) = plan {
+                    let bucket = plan_key(&plan, at)?;
+                    let bucket_rows = if plan.credential_row {
+                        &mut credential_rows
+                    } else {
+                        &mut rows
+                    };
+                    bucket_rows.entry(bucket).or_default();
+                }
+            }
+            continue;
+        }
         add_count(&mut coverage.events_total, cell.events)?;
         add_count(
             &mut coverage.zero_measurement_events,
@@ -2554,6 +2613,9 @@ mod tests {
         request
             .filters
             .insert("model".into(), vec![Some("model-0".into())]);
+        request
+            .filters
+            .insert("origin".into(), vec![Some("unmanaged".into())]);
         let expected = spend_report_base(&conn, &request, 10_000, None, true).unwrap();
         assert!(!expected.rows.is_empty());
         RAW_CELLS.set(Some((0, 0)));
@@ -2621,6 +2683,11 @@ mod tests {
                 request
                     .filters
                     .insert("harness".into(), vec![Some(harness.into())]);
+                if runner.is_none() {
+                    request
+                        .filters
+                        .insert("origin".into(), vec![Some("unmanaged".into())]);
+                }
                 let summary = spend(&conn, &request, 10_000, true)
                     .unwrap()
                     .expect("clean summaries must serve these dimensions");

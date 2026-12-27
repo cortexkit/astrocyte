@@ -12,6 +12,10 @@ pub(super) const NOW: i64 = AT + 86_400_000;
 pub(super) const KEY: &str = "apikey:anthropic:fixture-allowance";
 
 pub(super) fn seed(state: &SharedState, allowance: bool) {
+    seed_metered(state, allowance, 6_000_000, "broca");
+}
+
+pub(super) fn seed_metered(state: &SharedState, allowance: bool, nanos: i64, producer: &str) {
     state.ordered_write(|tx| {
         if allowance {
             tx.execute("INSERT INTO vault_allowance_history VALUES(?1,'2025-01','0.01','usd',?2)", (KEY, AT))
@@ -20,12 +24,12 @@ pub(super) fn seed(state: &SharedState, allowance: bool) {
         let history = serde_json::from_value(json!({
             "source":"fixture","provider_id":"anthropic","model_id":"sample-model","fact_prefix":"rate.",
             "eras":[],"served_by_key":{"rate.input":[{"from_ms":0,"until_ms":null,"state":"value",
-                "value":{"state":"priced","units":6000000,"exponent":9,"currency":"USD","unit_provenance":{"kind":"stated"}}}]}
+                "value":{"state":"priced","units":nanos,"exponent":9,"currency":"USD","unit_provenance":{"kind":"stated"}}}]}
         })).unwrap();
         let fetched = rate_era::fetched(history, "anthropic", "sample-model", None).unwrap();
         rate_era::publish(tx, &fetched, 1).unwrap();
         let mut event: ingest::EventRecordRequest = serde_json::from_value(json!({
-            "producer":"broca","producer_ref":"fixture-call","provider":"anthropic","model":"sample-model",
+            "producer":producer,"producer_ref":format!("fixture-call-{producer}"),"provider":"anthropic","model":"sample-model",
             "occurred_at_ms": AT,"charge_basis":"metered_api","auth_selection":"fixture-alias",
             "measurements":[{"role":"input","unit":"token","kind":"billed","source":"fixture","quantity_units":1000000,"quantity_exponent":0}]
         })).unwrap();
@@ -33,7 +37,7 @@ pub(super) fn seed(state: &SharedState, allowance: bool) {
         let id = ingest::record_event_in_tx(tx, &event, NOW, ingest::DeliveryPath::Read).unwrap().event_id;
         tx.execute("UPDATE usage_event SET pricing_generation=1,currency='USD' WHERE event_id=?1", [&id]).unwrap();
         tx.execute("INSERT INTO priced_charge(event_key,role,unit,pricing_generation,outcome,charge_basis,basis_covered,currency,charge_nanos,rate_units,rate_exponent,floor_state,catalog_source,resolved_at_ms,catalog_entry,origin,recorded_at_ms)
-            SELECT event_key,'input','token',1,'priced','metered_api',0,'USD',6000000,6000000,9,'none','fixture',?2,'{}','pricing_pass',?2 FROM usage_event WHERE event_id=?1", (&id, NOW)).unwrap();
+            SELECT event_key,'input','token',1,'priced','metered_api',0,'USD',?3,?3,9,'none','fixture',?2,'{}','pricing_pass',?2 FROM usage_event WHERE event_id=?1", (&id, NOW, nanos)).unwrap();
         Ok(((), true))
     }).unwrap();
 }
@@ -106,11 +110,16 @@ fn samples() -> [(&'static str, String); 2] {
         .filter(|(target, _)| target == "fed:owner:astrocyte")
         .collect();
     assert_eq!(peer_requests[0].1["params"]["part"], "allowance_usage");
+    assert_eq!(peer_requests[0].1["params"]["origin"], "cortexkit");
     assert_eq!(
         peer_requests[0].1["params"]["keys"],
         json!([{"credential":KEY,"unit":"usd"}])
     );
     assert_eq!(peer_requests[1].1["params"]["part"], "report");
+    assert_eq!(
+        peer_requests[1].1["params"]["where"]["origin"],
+        json!(["cortexkit"])
+    );
     assert_eq!(
         peer_requests[1].1["params"]["allowance"]["fractions"][KEY]
             .as_object()

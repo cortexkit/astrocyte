@@ -25,7 +25,7 @@ It works with these modules, and it goes on recording when one of them is missin
 
 It needs no setup. The first start reads the history of your AI apps, which takes minutes when there is a lot of it. New calls are recorded meanwhile.
 
-- **See what you spent:** open **Analytics** in the Alfonso desktop app. It groups spending by day, model, provider, Fonso, project and subscription. **Runs** lists single jobs with their cost.
+- **See what you spent:** open **Analytics** in the Alfonso desktop app. Reports group CortexKit spending by day, model, provider, Fonso, project and subscription. The separate Unmanaged report shows calls from apps you started outside CortexKit. **Runs** lists single jobs with their cost and can show unmanaged calls in a separate group.
 - **Set a limit:** in Analytics, open **Budgets**. You can limit all paid usage of CortexKit, each Fonso, one Fonso, a project or a sign-in, per day or per month, in US dollars. Choose whether the limit is for all computers or for this one.
 - **Decide about media:** a Fonso asks you before it makes an image, a video, speech, music or a transcription. You can give it an allowance instead, per day, per month or once.
 - **Use a provider's monthly free amount:** some keys include free usage, such as 1,000 searches a month. Set the amount on the sign-in in the Credential Vault; only what goes beyond it counts as spent.
@@ -58,8 +58,9 @@ Copies of a call in forked, resumed or moved sessions count once.
 **Known limits.**
 
 - A limit uses published prices. It can subtract a monthly free amount you set. It does not know your discounts or taxes. **Paid extras on a subscription can appear as covered by the plan.** For example, a provider can draw on purchased credit after your quota runs out without telling the Tracker which calls cost extra.
-- **Limits cover what CortexKit and its Fonsos spend.** Claude Code, Codex and other apps that you start yourself don't ask before they spend, and their session files don't say which key or subscription paid. Analytics shows these calls with their list price, but they count neither as money spent nor toward a limit.
-- If you use the same subscription outside CortexKit as well, the hours in which you did so are left out when its worth is measured. If too few hours are left, no figure is shown.
+- **Limits cover what CortexKit and its Fonsos spend.** Claude Code, Codex and other apps that you start yourself don't ask before they spend, and their session files don't say which key or subscription paid. The Unmanaged report shows list prices and any recorded corrections, without using monthly free amounts or splitting subscription fees across those calls. New limit totals exclude them. An older computer's last known limit totals can still include a correction until it updates and shares fresh totals; switching it off does not turn its spend into zero.
+- When paired computers run different versions, a computer that cannot distinguish CortexKit from unmanaged usage may be unavailable in the combined report. Its unsplit free-amount usage does not enter the report or Runs calculation.
+- When the Tracker measures a subscription's worth, calls that name no payer can make an hour unusable. If too few hours are left, no figure is shown. A corrected outside call that names a payer does not remove its hour. It adds no value to the measurement, but the provider's quota reading may still include it, so the multiplier can read low. An older peer can still include such a correction in the figures it shares, and the receiving computer cannot tell.
 - If you switch off Connected Devices, the Tracker measures subscription value from this computer alone. If you also use the plan on another computer, the figure can be too low.
 - Two computers can each let a request through in the seconds before their totals reach each other.
 - If you moved an app's folder with a variable such as `CLAUDE_CONFIG_DIR` or `CODEX_HOME`, the Spending Tracker finds it only if the CortexKit service knows the variable, too. A line in `.zshrc` or `.bashrc` doesn't reach the service.

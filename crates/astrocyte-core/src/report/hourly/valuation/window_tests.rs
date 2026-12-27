@@ -36,12 +36,18 @@ fn call(conn: &mut Connection, (provider, model): (&str, &str), at: i64, roles: 
 
 /// The list value of the days that hold `from..=to`, first from the calls and
 /// then from the built hours, which must agree.
-fn list_value(conn: &mut Connection, from: i64, to: i64) -> super::super::surface::ListValue {
+fn list_value_for(
+    conn: &mut Connection,
+    from: i64,
+    to: i64,
+    origin: &str,
+) -> super::super::surface::ListValue {
     let request = ReportRequest {
         from_ms: Some(from - from.rem_euclid(fees::DAY_MS)),
         to_ms: Some(to - to.rem_euclid(fees::DAY_MS) + fees::DAY_MS),
         grain: "range".into(),
         timezone: "UTC".into(),
+        filters: BTreeMap::from([("origin".into(), vec![Some(origin.into())])]),
         ..ReportRequest::default()
     };
     let read = |conn: &Connection| {
@@ -60,6 +66,10 @@ fn list_value(conn: &mut Connection, from: i64, to: i64) -> super::super::surfac
         (built.nanos, &built.unvalued)
     );
     built
+}
+
+fn list_value(conn: &mut Connection, from: i64, to: i64) -> super::super::surface::ListValue {
+    list_value_for(conn, from, to, "unmanaged")
 }
 
 fn value_at(history: HistoryResponse, at: i64) -> i64 {
@@ -152,7 +162,11 @@ fn media_tokens_follow_the_price_window_too() {
         publish_windows(&conn, history);
         let tokens = [("output_image", "2")];
         record_media_token_usage(&mut conn, at, json!({"quality":"high"}), &tokens);
-        assert_eq!(list_value(&mut conn, at, at).nanos, expected, "{minute}");
+        assert_eq!(
+            list_value_for(&mut conn, at, at, "cortexkit").nanos,
+            expected,
+            "{minute}"
+        );
     }
 }
 

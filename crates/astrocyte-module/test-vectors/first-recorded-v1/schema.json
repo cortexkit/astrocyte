@@ -1,0 +1,21 @@
+{
+  "spend.first_recorded": {
+    "type":"object",
+    "additionalProperties":false,
+    "required":[],
+    "properties":{
+      "computers":{"enum":["this","fleet"]},
+      "origin":{"enum":["cortexkit","unmanaged"]}
+    }
+  },
+  "spend.share.read": {
+    "type":"object",
+    "additionalProperties":false,
+    "required":["origin","v","part"],
+    "properties":{
+      "origin":{"enum":["cortexkit","unmanaged"]},
+      "v":{"enum":[1]},
+      "part":{"enum":["first_recorded"]}
+    }
+  }
+}

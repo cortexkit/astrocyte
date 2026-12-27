@@ -145,13 +145,18 @@ impl Billed {
         mut bindings: Vec<Value>,
     ) -> Result<BTreeMap<i64, FreeCall>, ReportError> {
         bindings.push(json_text(&self.billing.keys())?.into());
+        let managed = crate::usage_origin::columns_sql(
+            crate::usage_origin::Origin::CortexKit,
+            "e.producer",
+            "e.runner",
+        );
         let mut stmt = conn.prepare_cached(&format!(
             "SELECT e.event_key,e.occurred_at_ms,COALESCE(e.resolved_credential,e.auth_selection),
                     e.provider,e.model,
                     (SELECT SUM(c.charge_nanos) FROM priced_charge c
                       WHERE c.event_key=e.event_key AND c.outcome='priced' AND NOT EXISTS (
                           SELECT 1 FROM priced_charge next WHERE next.supersedes=c.charge_key))
-             FROM {source} AND e.charge_basis='metered_api' AND e.currency='USD'
+             FROM {source} AND e.charge_basis='metered_api' AND e.currency='USD' AND {managed}
                AND COALESCE(e.resolved_credential,e.auth_selection) IN (SELECT value FROM json_each(?))"
         ))?;
         let mut rows = stmt.query(rusqlite::params_from_iter(bindings))?;

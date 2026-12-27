@@ -55,8 +55,8 @@ fn seed_antigravity_accounts(state: &SharedState) {
                 let event = format!("{account}:{model}");
                 let key: i64 = tx.query_row(
                     "INSERT INTO usage_event(event_id,producer,producer_ref,occurred_at_ms,recorded_at_ms,provider,model,
-                                             charge_basis,account_ref,resolved_credential,auth_selection)
-                     VALUES (?1,'opencode',?1,?2,?2,'google',?3,'subscription_included',?4,?5,'another-selection')
+                                             charge_basis,account_ref,resolved_credential,auth_selection,runner)
+                     VALUES (?1,'opencode',?1,?2,?2,'google',?3,'subscription_included',?4,?5,'another-selection','thalamus')
                      RETURNING event_key",
                     params![event, DAY_START - DAY_MS, model, account, credential],
                     |row| row.get(0),

@@ -89,9 +89,9 @@ fn seed_plan_calls(state: &SharedState) {
                 tx.execute(
                     "INSERT INTO usage_event
                          (event_id,producer,producer_lineage,producer_ref,occurred_at_ms,
-                          recorded_at_ms,provider,model,charge_basis,account_ref)
+                          recorded_at_ms,provider,model,charge_basis,account_ref,runner)
                      VALUES (?1,'opencode','lineage',?1,?2,?2,'openai','m',
-                             'subscription_included','acct')",
+                             'subscription_included','acct','thalamus')",
                     params![id, at],
                 )
                 .map_err(|error| error.to_string())?;
@@ -635,7 +635,7 @@ fn v2_served_plan_rows_keep_independent_eligible_heads_on_recompute() {
         for (prefix, account) in [("a", "acct"), ("b", "acct2")] {
           for index in 0..40 {
             let id = format!("{prefix}-{index}");
-            tx.execute("INSERT INTO usage_event(event_id,producer,producer_lineage,producer_ref,occurred_at_ms,recorded_at_ms,provider,model,charge_basis,account_ref) VALUES (?1,'opencode','lineage',?1,?2,?2,'openai','m','subscription_included',?3)", params![id, DAY_START - (index % 7 + 1) * DAY_MS + ((index / 7) % 4 * 6 + 3) * 3_600_000, account]).map_err(|error| error.to_string())?;
+            tx.execute("INSERT INTO usage_event(event_id,producer,producer_lineage,producer_ref,occurred_at_ms,recorded_at_ms,provider,model,charge_basis,account_ref,runner) VALUES (?1,'opencode','lineage',?1,?2,?2,'openai','m','subscription_included',?3,'thalamus')", params![id, DAY_START - (index % 7 + 1) * DAY_MS + ((index / 7) % 4 * 6 + 3) * 3_600_000, account]).map_err(|error| error.to_string())?;
             tx.execute("INSERT INTO measurement(event_key,role,unit,kind,source,quantity_units,quantity_exponent) VALUES ((SELECT event_key FROM usage_event WHERE event_id=?1),'input','token','billed','usage.input',1000,0)", [id]).map_err(|error| error.to_string())?;
           }
         }
@@ -683,8 +683,8 @@ fn v2_credential_daily_stage_records_and_serves_the_plan_once() {
         tx.execute("WITH RECURSIVE minutes(n) AS (VALUES (0) UNION ALL SELECT n+5 FROM minutes WHERE n<10080)
                     INSERT INTO credential_window_sample(provider,credential_ref,pool_key,fetched_at_instant,used_percent,window_minutes,resets_at,model_scope,api_provider)
                     SELECT 'credential-pool','apikey:one','primary',(?1 + n*60000)*1000000,n/240.0,10080,'2024-10-10T00:00:00Z','all','openai' FROM minutes", [DAY_START - 7 * DAY_MS]).map_err(|error| error.to_string())?;
-        tx.execute("INSERT INTO usage_event (event_id,producer,producer_lineage,producer_ref,occurred_at_ms,recorded_at_ms,provider,model,charge_basis,resolved_credential)
-                    VALUES ('e1','opencode','lineage','e1',?1,?1,'openai','m','subscription_included','apikey:one')", [DAY_START - 2 * DAY_MS]).map_err(|error| error.to_string())?;
+        tx.execute("INSERT INTO usage_event (event_id,producer,producer_lineage,producer_ref,occurred_at_ms,recorded_at_ms,provider,model,charge_basis,resolved_credential,runner)
+                    VALUES ('e1','opencode','lineage','e1',?1,?1,'openai','m','subscription_included','apikey:one','thalamus')", [DAY_START - 2 * DAY_MS]).map_err(|error| error.to_string())?;
         tx.execute("INSERT INTO measurement (event_key,role,unit,kind,source,quantity_units,quantity_exponent)
                     VALUES ((SELECT event_key FROM usage_event WHERE event_id='e1'),'input','token','billed','usage.input',1000,0)", []).map_err(|error| error.to_string())?;
         Ok(((), true))

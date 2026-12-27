@@ -76,6 +76,7 @@ impl PlanRecordId {
 
 /// One snapshot of the small subscription ledgers, shared by a build chunk or
 /// report. Identity lookup and interval membership never perform per-call SQL.
+#[derive(Default)]
 pub struct PlanBook {
     pub(crate) records: Vec<PlanRecord>,
     by_identity: BTreeMap<(PlanLedger, String, String), Vec<usize>>,
@@ -83,6 +84,16 @@ pub struct PlanBook {
 }
 
 impl PlanBook {
+    pub(super) fn for_origin(
+        conn: &Connection,
+        origin: crate::usage_origin::Origin,
+    ) -> Result<Self, ReportError> {
+        match origin {
+            crate::usage_origin::Origin::CortexKit => Self::load(conn),
+            crate::usage_origin::Origin::Unmanaged => Ok(Self::default()),
+        }
+    }
+
     pub fn load(conn: &Connection) -> Result<Self, ReportError> {
         let mut book = Self {
             records: Vec::new(),

@@ -134,7 +134,7 @@ fn allowance_usage_reads_exact_metered_quantities_by_local_day_for_both_credenti
 fn allowance_usage_finds_each_calls_hold_link_by_key() {
     let conn = crate::test_support::conn();
     let plan: Vec<String> = conn
-        .prepare(&format!("EXPLAIN QUERY PLAN {}", usage::USAGE_SQL))
+        .prepare(&format!("EXPLAIN QUERY PLAN {}", usage::usage_sql()))
         .unwrap()
         .query_map(rusqlite::params![0, 1, "{}"], |row| row.get(3))
         .unwrap()

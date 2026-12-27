@@ -44,11 +44,11 @@ against fusiform. It serves spend and usage diagnostics over subc.
 
 ## Durable state
 
-The leased SQLite store uses WAL, FULL synchronization and foreign keys, with a
-5000 ms busy timeout. `store.rs` owns `MIGRATIONS`, now at version 117; an older
-binary refuses a newer store. Immutable-table triggers reject rewrites even
-through `INSERT OR REPLACE`. Internal row IDs are not exposed. The
-[data model](docs/data-model.md#tables) describes the tables.
+The leased SQLite store uses WAL, FULL synchronization, foreign keys and a
+5000 ms busy timeout. `store.rs` owns `MIGRATIONS` (version 120). Older binaries
+refuse newer stores. Immutable-table triggers reject rewrites, including
+`INSERT OR REPLACE`. The [data model](docs/data-model.md#tables) lists the tables.
+Internal row IDs are private.
 
 ## Where usage comes from
 
@@ -154,12 +154,12 @@ See [subscription multiplier](docs/subscription-multiplier.md).
 
 ## Cache diagnostics and the step feed
 
-Cache diagnostics report session summaries, step verdicts and dropped prompts.
-`usage.cache.sessions` reads the store; `usage.cache.steps` answers from memory
-(`recent_steps.rs`) when it covers the window, and pages through any chat, also
-Model Runner's. The live step feed keeps a day of steps in `step_feed`, merging
-them with runner events; a recorded row wins. Subscribers get
-the latest feed cursor and fetch rows. `speed.rs` sums an hour in memory.
+`usage.cache.sessions` reads the store. `usage.cache.steps` pages through any
+chat, including Model Runner's, using `recent_steps.rs` for recent windows.
+`step_feed` keeps a day of steps. A recorded step replaces the runner's
+live report of that step.
+`usage.steps.summary` returns charts and their expiry times. Subscribers
+follow changes by cursor. `speed.rs` sums an hour in memory.
 Only local apps and the person's phones and desktops via Callosum may read them.
 
 ## Serving and write ordering
@@ -172,8 +172,7 @@ refresh the freshness copy that health reads; network and file I/O happen before
 the lock. Each `with_read_op` has its own snapshot, and a long report delays only
 served reads.
 
-Direct ledger writes need the person's confirmation through the daemon and are
-refused wherever it cannot confirm the person.
+Direct ledger writes require the user to confirm through the daemon.
 A flow's route may call only the manifest's `flow_operations`, where run
 reads keep their principal checks; all other operations are refused
 `flow_scopes_unsupported` before dispatch. Declaring scope-federated/v1
@@ -201,7 +200,8 @@ Reads:
 - multiplier: `spend.multiplier.report`, `spend.multiplier.pace`;
 - usage: `usage.cache.sessions`, `usage.cache.steps`, `usage.runs.list`,
   `usage.runs.rows`, `usage.runs.detail`, `usage.runs.subscribe`,
-  `usage.steps.read`, `usage.steps.subscribe`, `usage.speed.read`;
+  `usage.steps.read`, `usage.steps.summary`, `usage.steps.hosts`, `usage.steps.context`,
+  `usage.steps.subscribe`, `usage.speed.read`;
 - `watermark.get`, THALAMUS's read watermark.
 
 Writes: `budget.verdict`, `budget.release`, `budget.withdraw`,

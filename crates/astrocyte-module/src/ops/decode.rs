@@ -14,7 +14,7 @@ use astrocyte_core::{
     ingest::{
         AdjustmentRecordRequest, BasisCorrectRequest, EventRecordRequest, EventSettleRequest,
     },
-    multiplier::{MultiplierPaceRequest, MultiplierRecomputeRequest, MultiplierReportRequest},
+    multiplier::{MultiplierPaceRequest, MultiplierRecomputeRequest},
     pricing::RepriceRequest,
     quota_history::QuotaHistoryRequest,
     reconcile::ReconcileRequest,
@@ -24,6 +24,7 @@ use astrocyte_core::{
     },
     statement_import::StatementImportRequest,
     subscription::{CloseSubscriptionRequest, SetSubscriptionRequest},
+    usage_origin::Origin,
 };
 use cortexkit_role_budget::{
     decode_verdict_ask, ReleaseRequest, VerdictAsk, WithdrawRequest, MALFORMED,
@@ -90,6 +91,25 @@ pub(super) fn report(params: Value) -> Result<ComputersRead<ReportRequest>, Refu
     computers_member::decode(params, "malformed", "report params")
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct FirstRecordedRequest {
+    #[serde(default)]
+    pub(super) origin: Origin,
+}
+
+pub(super) fn first_recorded(
+    params: Value,
+) -> Result<ComputersRead<FirstRecordedRequest>, Refusal> {
+    if !params.is_object() {
+        return Err((
+            "malformed".into(),
+            "first recorded params: expected an object".into(),
+        ));
+    }
+    computers_member::decode(params, "malformed", "first recorded params")
+}
+
 pub(super) fn event_ingest(params: Value) -> Result<EventRecordRequest, Refusal> {
     typed(params, "event")
 }
@@ -150,7 +170,40 @@ pub(super) fn basis_correct(params: Value) -> Result<BasisCorrectRequest, Refusa
     typed(params, "basis correction")
 }
 
-pub(super) fn multiplier_report(params: Value) -> Result<MultiplierReportRequest, Refusal> {
+/// `spend.multiplier.report` params: `from_ms` and `to_ms` plus an optional
+/// `view`. Omitting `view` serves the full diagnostic; when present `view` must
+/// be `"table"`. An explicit `null` is refused rather than read as omitted.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct MultiplierReportParams {
+    pub from_ms: i64,
+    pub to_ms: i64,
+    #[serde(default, deserialize_with = "deserialize_multiplier_report_view")]
+    pub view: MultiplierReportView,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum MultiplierReportView {
+    #[default]
+    Full,
+    Table,
+}
+
+fn deserialize_multiplier_report_view<'de, D>(
+    deserializer: D,
+) -> Result<MultiplierReportView, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    match String::deserialize(deserializer)?.as_str() {
+        "table" => Ok(MultiplierReportView::Table),
+        other => Err(serde::de::Error::custom(format!(
+            "unknown multiplier report view {other:?}; only \"table\" is served"
+        ))),
+    }
+}
+
+pub(super) fn multiplier_report(params: Value) -> Result<MultiplierReportParams, Refusal> {
     typed(params, "multiplier report")
 }
 

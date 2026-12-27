@@ -1,7 +1,7 @@
 # Data model
 
 astrocyte keeps one SQLite ledger at `<data home>/cortexkit/astrocyte/store.db`.
-The schema is the `MIGRATIONS` chain in `crates/astrocyte-core/src/store.rs`, now at version 117.
+The schema is the `MIGRATIONS` chain in `crates/astrocyte-core/src/store.rs`, now at version 120.
 A schema change appends a migration; an applied
 migration is never edited. A binary refuses to serve a store whose schema is
 ahead of its own chain (test: `store_ahead_of_binary_refuses_startup_by_name`).
@@ -61,7 +61,7 @@ of one.
 | `step_detail_late` | Each row queues detail for a previously recorded event using an increasing ID that is not reused when the queue empties. | insert; delete completed entries in the transaction that appends to the feed and advances `step_feed_state.late_detail_high_water` |
 | `step_message` | Each row records the host's own message id for a newly recorded event, for joining live feed rows within their harness and session. Old events are not backfilled. | insert only, once per event |
 | `cache_step_sequence` | Each row maps a ledger event to a durable cache cursor. | insert |
-| `step_span` | Earliest and latest dated event for one app, session and origin. These bounds narrow history reads without deciding which events match. | a new event can extend either end |
+| `step_span` | Earliest and latest candidate event time for one producer, session and origin. These bounds narrow history reads without deciding which events match. | a new event can extend either end |
 | `cache_read_session` | Each row names a producer's session with a dated cache-read step and records the cursor of its first positive read. | derived; a measurement trigger inserts it and lowers the cursor |
 | `cache_read_step` | Each row locates one dated step of a session that carries a plain cache-read measurement, zero reads included. | derived; a measurement trigger inserts it |
 | `step_feed` | Each row is one emission of a served cache step for `usage.steps.read`; the newest row for a harness and step wins. | insert; rows older than 24 hours are deleted, once a minute |
@@ -109,7 +109,7 @@ of one.
 | `window_sample` | Each row preserves a capacity-window observation and its breakdown for a provider, account and pool. | insert; delete only under the quota retention rule |
 | `multiplier_observation` | Each row records a daily subscription multiplier observation or an operator recompute that supersedes an earlier observation. | insert only |
 | `multiplier_provider_day` | Records that a quota provider's complete set of multiplier observations for a UTC day was written, even if the set was empty. | insert only |
-| `credential_window_sample` | Source-instant quota history for readings without an account, identified by provider, vault credential and pool. | insert; delete only under the quota retention rule |
+| `credential_window_sample` | Source-instant quota history for readings without an account, identified by provider, local `credential_ref` and pool. Nullable `same_key` is evidence for combining quota windows across computers, not a local series key (migration 120). | insert; delete only under the quota retention rule |
 | `person_window_sample` | Source-instant quota history of one person in an account that several people share, identified by provider, account, person and pool (migration 107). An account's readings are here only while its quota source reports several people for it; see [shared accounts](#shared-accounts). | insert; delete only under the quota retention rule |
 | `quota_reset_period` | Rebuildable quota history index: for each provider, account or credential, person and pool, stores each reset as a UTC epoch millisecond and the earliest reading that reported it. | insert or lower earliest instant |
 | `quota_retention_cursor` | Each row records the exclusive end of the latest UTC hour thinned for one quota stream. Here and in `quota_reset_period`, `person_id` is empty for a whole account or a credential. | upsert with a completed stream-hour |
@@ -315,7 +315,11 @@ A correction to any of these tables is a new row, never an edit. Tests:
 `schema_v46_adds_a_null_resolved_credential_and_guards_it`.
 
 `usage_event.runner` (schema 50) is nullable `TEXT`: `broca`, `thalamus` or
-`colliculus` identifies the runner that ran the call; null means unmanaged.
+`colliculus` identifies the runner that ran the call; null means no runner was
+recorded. A call is unmanaged only if its runner is null and its producer is
+`claude-code`, `codex`, `opencode`, `opencode-v2`, `pi`, `gemini`, `goose`, `omp`
+or `kimi`. This is the same split used by Runs and `spend.report`. A null runner
+on a service push or a `broca` call does not make it unmanaged.
 The recording reader sets the label, including `thalamus` for a local harness
 session declared by Thalamus. Push ingest leaves it null. The value is
 write-once, including null: later declarations or redeliveries never change
@@ -848,6 +852,12 @@ stored key is a named slot or a length-prefixed extra-window key; the report's
 `outside_hours` (migration 110) is the number of login-hours that aren't clean only
 because of [calls that name nobody](subscription-multiplier.md#calls-that-name-nobody).
 Every new row has it, 0 included. Null means that nobody looked for such calls.
+Unmanaged calls that meet that rule still exclude their hours, but no unmanaged
+call contributes quota value or plan charges. A corrected unmanaged call that
+names an account or sign-in does not exclude its hour; the quota reading can
+still include it, making the multiplier read low. Old peers can include named
+unmanaged corrections in their `multiplier_hours` slices. The receiving computer
+cannot tell those amounts apart from CortexKit usage.
 
 An observation's unique row ID is `observation_id`; `supersedes` points to its
 predecessor. A chain's head is the row no other row supersedes. Migration 68
@@ -1188,6 +1198,9 @@ because every new call of a month can change the fractions of that month. A
 trigger on `vault_allowance_history` advances the watermark in `runs_figure_state`,
 since a changed allowance records no call. Test:
 `allowance_or_zone_change_replaces_cached_totals`.
+Only CortexKit calls use allowances or earn a share of plan fees. An unmanaged
+call's recorded charges are still available in the unmanaged report, and Runs
+shows those charges in its unmanaged group when requested.
 
 A cell or rollup with a single fee plan member stores the dictionary ID and
 exact numerator inline. The dictionary entry retains the full plan member, so
@@ -1713,6 +1726,11 @@ copied to a new computer, the new one replaces the old one from that time on. If
 the old computer publishes again later, its spend counts again, also after a
 restart without the hub. Test:
 `budget_fleet_computer_that_returned_after_a_move_counts_after_a_restart`.
+New records mark CortexKit `allowance_usage` with `managed_usage: true`. Report
+and Runs fallbacks use only marked records. Live limits keep counting the last
+known totals even if the record is unmarked and may include a named unmanaged
+correction. This applies to records in memory and restored from disk. Missing
+totals are not zero, and an upgrade does not clear a peer's saved totals.
 
 `ledger_computer` records the local ledger's computer IDs in order, keyed by
 `since_ms`. When the ledger moves, its new computer uses this history to tell
@@ -1807,7 +1825,8 @@ still identify each call on a repeat read. Test:
 An app can run both on its own and through CortexKit in the same hour.
 The Tracker stores separate attribution totals for the two sets of calls,
 even when neither has a known owner. Migration 114 queues hours that contain
-unmanaged calls or have no clean summary yet. Until the new totals are ready,
+unmanaged calls or have no clean summary yet. This includes the undated bucket
+and queues affected Runs hours for valuation. Until the new totals are ready,
 reports use the recorded calls for those hours. The ledger does not change. Test:
 `migration_114_advances_only_qualifying_attribution_revisions_and_queues_runs`.
 
@@ -1992,3 +2011,27 @@ absence does not prove there were no extras. The object never makes a scope
 appear, so Overall may count a call that no other row shows. The period's own
 `estimated_nanos` is still a reservation fallback for unresolved usage, not the
 billed estimate inside `paid_extras`.
+
+## Schema 118: date the live chart by its newest step
+
+Migration 118 indexes the time of each step in `step_feed`. A late correction
+to an older step does not move the chart's one-day window backwards.
+
+## Schema 119: history ranges for Antigravity and Model Runner
+
+Migration 119 adds ranges to `step_span` for Antigravity events and Model Runner
+events with an attempt ID. Both use the CortexKit origin. Triggers extend those
+ranges when an Antigravity event or an attempt detail arrives; existing app
+ranges are unchanged. `usage.steps.hosts` still checks for a main Antigravity
+payer record or a whole Model Runner attempt before listing either host.
+Test: `step_hosts_upgrade_118_to_119_matches_a_new_store`.
+
+## Schema 120: proof for matching quota keys across computers
+
+Migration 120 adds nullable `same_key` to `credential_window_sample`, without
+backfilling history or adding an index. Poll and event readings can carry an
+opaque value of 32 lowercase hex digits, compared exactly as received. A missing
+or invalid value leaves it null and does not discard the reading. Replacement
+keys do not change earlier samples. Local history still uses `credential_ref`;
+the proof is used only when every accepted sample in the widened interval has
+the same valid value. No display label is stored.

@@ -65,8 +65,8 @@ fn fleet_multiplier_day_split_writes_the_same_observations_as_the_week_read() {
     add_stable_usage(&remote);
     remote.ordered_write(|tx| {
         for (id, account, at) in [("post-cut", "acct", cut + 1), ("other-login", "aaa", DAY_START - DAY_MS)] {
-            tx.execute("INSERT INTO usage_event(event_id,producer,producer_ref,occurred_at_ms,recorded_at_ms,provider,model,charge_basis,account_ref)
-                        VALUES (?1,'opencode',?1,?2,?2,'openai','m','subscription_included',?3)", params![id, at, account]).unwrap();
+            tx.execute("INSERT INTO usage_event(event_id,producer,producer_ref,occurred_at_ms,recorded_at_ms,provider,model,charge_basis,account_ref,runner)
+                        VALUES (?1,'opencode',?1,?2,?2,'openai','m','subscription_included',?3,'thalamus')", params![id, at, account]).unwrap();
             tx.execute("INSERT INTO measurement(event_key,role,unit,kind,source,quantity_units,quantity_exponent)
                         SELECT event_key,'input','token','billed','usage.input',1000,0 FROM usage_event WHERE event_id=?1", [id]).unwrap();
         }
@@ -277,6 +277,15 @@ fn fleet_multiplier_devices_off_measures_now_and_repairs_a_waiting_day_once() {
         let state = direct_state();
         attest(&state);
         seed_usage(&state);
+        // The same login and model also ran outside CortexKit. Measuring
+        // locally must not add those tokens to the managed call's value.
+        state.ordered_write(|tx| {
+            tx.execute("INSERT INTO usage_event(event_id,producer,producer_ref,occurred_at_ms,recorded_at_ms,provider,model,charge_basis,account_ref)
+                        VALUES ('outside','opencode','outside',?1,?1,'openai','m','subscription_included','acct')", [DAY_START - 2 * DAY_MS]).unwrap();
+            tx.execute("INSERT INTO measurement(event_key,role,unit,kind,source,quantity_units,quantity_exponent)
+                        SELECT event_key,'input','token','billed','usage.input',3000,0 FROM usage_event WHERE event_id='outside'", []).unwrap();
+            Ok(((), true))
+        }).unwrap();
         let fusiform = FakeFusiform::new(false);
         install_catalog(&state, &fusiform);
         let now = if had_backlog { DEADLINE + 1 } else { NOW };

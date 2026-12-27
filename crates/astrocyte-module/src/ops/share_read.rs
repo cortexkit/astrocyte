@@ -1,6 +1,9 @@
 //! The wire format and local readers for a computer peer's spending share.
 
-use super::{closed_object, map_report_error, map_runs_error, operation_params_schema, OpResult};
+use super::{
+    closed_object, first_recorded, map_report_error, map_runs_error, operation_params_schema,
+    OpResult,
+};
 use crate::state::{now_ms, SharedState};
 use astrocyte_core::{
     execution::read::{self, DetailRequest, ListRequest},
@@ -11,8 +14,9 @@ use astrocyte_core::{
         allowances::{AllowancePart, Billing, UsageRequest},
         fleet, ReportRequest,
     },
+    usage_origin::Origin,
 };
-use serde::{de::DeserializeOwned, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
 const VERSION: u64 = 1;
@@ -25,16 +29,18 @@ pub enum SharePart {
     RunsDetail,
     MultiplierHours,
     AllowanceUsage,
+    FirstRecorded,
 }
 
 impl SharePart {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::Report,
         Self::Quota,
         Self::RunsList,
         Self::RunsDetail,
         Self::MultiplierHours,
         Self::AllowanceUsage,
+        Self::FirstRecorded,
     ];
 
     const fn tag(self) -> &'static str {
@@ -45,6 +51,7 @@ impl SharePart {
             Self::RunsDetail => "runs_detail",
             Self::MultiplierHours => "multiplier_hours",
             Self::AllowanceUsage => "allowance_usage",
+            Self::FirstRecorded => "first_recorded",
         }
     }
 }
@@ -63,6 +70,21 @@ enum Request {
     RunsDetail(DetailRequest, i64, Billing),
     MultiplierHours(MultiplierHoursRequest),
     AllowanceUsage(UsageRequest),
+    FirstRecorded(FirstRecordedRequest),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FirstRecordedRequest {
+    origin: Origin,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct FirstRecordedPart {
+    pub(crate) origin: Origin,
+    // Null means there is no dated call; a missing field is not an answer.
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub(crate) first_recorded_ms: Option<i64>,
 }
 
 type Refusal = (String, String);
@@ -95,12 +117,13 @@ fn decode_member<T: DeserializeOwned>(
 }
 
 /// The free part of each key's days, as the asking computer worked it out.
-fn billing(members: &mut Map<String, Value>) -> Result<Billing, Refusal> {
-    Ok(decode_member::<AllowancePart>(members, "allowance")?
-        .map(Billing::from_part)
-        .transpose()
-        .map_err(malformed)?
-        .unwrap_or_default())
+fn billing(part: Option<Value>) -> Result<Billing, Refusal> {
+    let Some(part) = part else {
+        return Ok(Billing::default());
+    };
+    let part: AllowancePart =
+        serde_json::from_value(part).map_err(|error| malformed(format!("allowance: {error}")))?;
+    Billing::from_part(part).map_err(malformed)
 }
 
 fn valuation_clock(members: &mut Map<String, Value>) -> Result<i64, Refusal> {
@@ -125,22 +148,48 @@ fn decode(params: Value) -> Result<Request, Refusal> {
         .find(|part| part.tag() == tag)
         .ok_or_else(|| unsupported("unknown part"))?;
 
+    // Refuse an older share before interpreting any of its population-dependent fields.
+    match part {
+        SharePart::Report
+            if members
+                .get("where")
+                .and_then(|filters| filters.get("origin"))
+                .is_none() =>
+        {
+            return Err(unsupported("report requires where.origin"));
+        }
+        SharePart::AllowanceUsage if !members.contains_key("origin") => {
+            return Err(unsupported("allowance_usage requires origin"));
+        }
+        _ => {}
+    }
+
     // The local decoders already close every object and keep null entries in
     // filters for unknown dimension values. Only top-level members are stricter
     // here: optional members on the share wire must be omitted, not null.
-    if let Some((name, _)) = members.iter().find(|(_, value)| value.is_null()) {
+    if let Some((name, _)) = members.iter().find(|(name, value)| {
+        value.is_null() && !(part == SharePart::Report && name.as_str() == "allowance")
+    }) {
         return Err(malformed(format!("{name} must not be null")));
     }
     match part {
         SharePart::Report => {
             let now = valuation_clock(&mut members)?;
-            let billing = billing(&mut members)?;
-            Ok(Request::Report(decode_members(members)?, now, billing))
+            let allowance = members.remove("allowance");
+            let request: ReportRequest = decode_members(members)?;
+            let origin = request.origin().map_err(map_report_error)?;
+            if origin == Origin::Unmanaged && allowance.is_some() {
+                return Err(malformed("allowance is not allowed with unmanaged origin"));
+            }
+            if allowance == Some(Value::Null) {
+                return Err(malformed("allowance must not be null"));
+            }
+            Ok(Request::Report(request, now, billing(allowance)?))
         }
         SharePart::Quota => Ok(Request::Quota(decode_members(members)?)),
         SharePart::RunsList => {
             let now_ms = valuation_clock(&mut members)?;
-            let billing = billing(&mut members)?;
+            let billing = billing(members.remove("allowance"))?;
             let position = decode_member(&mut members, "position")?;
             let first_revision = decode_member(&mut members, "first_revision")?;
             let figures_only = match decode_member(&mut members, "figures_only")? {
@@ -163,7 +212,7 @@ fn decode(params: Value) -> Result<Request, Refusal> {
         }
         SharePart::RunsDetail => {
             let now = valuation_clock(&mut members)?;
-            let billing = billing(&mut members)?;
+            let billing = billing(members.remove("allowance"))?;
             members.insert("v".into(), json!(2));
             let request: DetailRequest = decode_members(members)?;
             if request.from_ms.is_some() != request.to_ms.is_some() {
@@ -193,10 +242,16 @@ fn decode(params: Value) -> Result<Request, Refusal> {
             Ok(Request::MultiplierHours(request))
         }
         SharePart::AllowanceUsage => {
+            if members.remove("origin").as_ref().and_then(Value::as_str)
+                != Some(Origin::CortexKit.as_str())
+            {
+                return Err(malformed("allowance_usage origin must be cortexkit"));
+            }
             let request: UsageRequest = decode_members(members)?;
             request.validate().map_err(malformed)?;
             Ok(Request::AllowanceUsage(request))
         }
+        SharePart::FirstRecorded => Ok(Request::FirstRecorded(decode_members(members)?)),
     }
 }
 
@@ -227,6 +282,10 @@ pub fn dispatch_share_read(state: &SharedState, params: Value) -> OpResult {
             })?;
             value(part)
         }
+        Request::FirstRecorded(request) => value(FirstRecordedPart {
+            origin: request.origin,
+            first_recorded_ms: first_recorded::local(state, request.origin)?,
+        }),
         Request::AllowanceUsage(request) => {
             let part =
                 state.with_read_op(|conn| request.read_part(conn).map_err(map_report_error))?;
@@ -341,6 +400,16 @@ pub(super) fn params_schema() -> Value {
     );
     let mut report = operation_params_schema(super::OP_REPORT);
     report["properties"]["allowance"] = allowance.clone();
+    report["required"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!("where"));
+    report["properties"]["where"]["required"] = json!(["origin"]);
+    report["not"] = json!({
+        "required":["where","allowance"],
+        "properties":{"where":{"required":["origin"],
+            "properties":{"origin":{"enum":[["unmanaged"]]}}}}
+    });
     let quota = operation_params_schema(super::OP_QUOTA_HISTORY);
     let runs = operation_params_schema(super::OP_RUNS_LIST);
     let mut detail = operation_params_schema(super::OP_RUNS_DETAIL);
@@ -363,6 +432,8 @@ pub(super) fn params_schema() -> Value {
         list,
         part_schema(&detail["oneOf"][0], SharePart::RunsDetail, &integer),
         part_schema(&detail["oneOf"][1], SharePart::RunsDetail, &integer),
+        part_schema(&detail["oneOf"][2], SharePart::RunsDetail, &integer),
+        part_schema(&detail["oneOf"][3], SharePart::RunsDetail, &integer),
         part_schema(&closed_object(&["provider","interval_start_ms","interval_end_ms","snapshot_at_ms"], json!({
             "provider": string,
             "interval_start_ms": integer,
@@ -370,10 +441,14 @@ pub(super) fn params_schema() -> Value {
             "snapshot_at_ms": integer,
             "cuts_ms": {"type":"array","items": integer}
         })), SharePart::MultiplierHours, &integer),
-        part_schema(&closed_object(&["keys","time_zone","from_ms","to_ms"], json!({
+        part_schema(&closed_object(&["keys","time_zone","from_ms","to_ms","origin"], json!({
             "time_zone":string, "from_ms":integer, "to_ms":integer,
+            "origin":{"enum":["cortexkit"]},
             "keys":{"type":"array","minItems":1,"maxItems":64,"items":closed_object(&["credential","unit"], json!({"credential":string,"unit":string}))}
         })), SharePart::AllowanceUsage, &integer),
+        part_schema(&closed_object(&["origin"], json!({
+            "origin": first_recorded::origin_schema()
+        })), SharePart::FirstRecorded, &integer),
     ]})
 }
 
@@ -411,6 +486,8 @@ mod tests {
     };
     use serde::Deserialize;
     use sha2::{Digest, Sha256};
+
+    mod origin;
 
     const COMPUTER: &str = "00000000000000000000000000000001";
     const OTHER: &str = "00000000000000000000000000000002";
@@ -472,19 +549,34 @@ mod tests {
     }
 
     fn original_share_schema() -> Value {
-        // Keep the published vectors pinned to their five-part contract. New
-        // allowance parts and members are covered by the current handler and
-        // schema tests.
+        // Compare the published vectors to the original five-part schema.
+        // Separate tests cover origin, allowances, new parts and the summary
+        // view of usage.runs.detail, which returns no individual calls.
         // The pattern on run keys only states what their decoder always refused.
         let mut schema = published_schema();
         without_patterns(&mut schema);
         let parts = schema["oneOf"].as_array_mut().unwrap();
-        parts.retain(|part| part["properties"]["part"]["enum"][0] != "allowance_usage");
+        parts.retain(|part| {
+            let tag = &part["properties"]["part"]["enum"][0];
+            tag != "allowance_usage"
+                && tag != "first_recorded"
+                && part["properties"].get("view").is_none()
+        });
         for part in parts {
             part["properties"]
                 .as_object_mut()
                 .unwrap()
                 .remove("allowance");
+            if part["properties"]["part"]["enum"][0] == "report" {
+                part.as_object_mut().unwrap().remove("not");
+                part["required"]
+                    .as_array_mut()
+                    .unwrap()
+                    .retain(|name| name != "where");
+                let filters = part["properties"]["where"].as_object_mut().unwrap();
+                filters.remove("required");
+                filters.remove("properties");
+            }
         }
         schema
     }
@@ -506,18 +598,15 @@ mod tests {
         let schema = published_schema();
         let state = fixture();
         for case in cases {
+            let legacy_report = matches!(case.name.as_str(), "report" | "report-null-bound");
+            let valid = case.valid && !legacy_report;
             assert_eq!(
                 ops::tests::schema_accepts(&schema, &case.params).is_ok(),
-                case.valid,
+                valid,
                 "{}",
                 case.name
             );
-            assert_eq!(
-                decode(case.params.clone()).is_ok(),
-                case.valid,
-                "{}",
-                case.name
-            );
+            assert_eq!(decode(case.params.clone()).is_ok(), valid, "{}", case.name);
             if case.params["v"] == VERSION {
                 if let Some(part) = SharePart::ALL
                     .into_iter()
@@ -527,14 +616,14 @@ mod tests {
                     members.remove("part");
                     members.remove("v");
                     let encoded = encode(part, Value::Object(members));
-                    if case.valid {
+                    if valid {
                         assert_eq!(encoded.unwrap(), case.params, "{}", case.name);
                     } else {
                         assert_eq!(encoded.unwrap_err().0, "malformed", "{}", case.name);
                     }
                 }
             }
-            if case.valid {
+            if valid {
                 let mut unrelated = case.params;
                 unrelated["computers"] = json!("this");
                 assert!(
@@ -551,24 +640,27 @@ mod tests {
             } else {
                 let (code, message) = dispatch_share_read(&state, case.params).unwrap_err();
                 assert_eq!(code, "malformed", "{}", case.name);
-                assert_eq!(
-                    message.starts_with("share_part_unsupported"),
-                    case.unsupported,
-                    "{}",
-                    case.name
-                );
+                if legacy_report {
+                    assert_eq!(
+                        message,
+                        "share_part_unsupported: report requires where.origin"
+                    );
+                } else {
+                    assert_eq!(
+                        message.starts_with("share_part_unsupported"),
+                        case.unsupported,
+                        "{}",
+                        case.name
+                    );
+                }
             }
         }
     }
 
     #[test]
-    fn spend_report_date_is_optional_on_the_pinned_share_read_request() {
-        let request = serde_json::from_str::<Vec<Case>>(CASES)
-            .unwrap()
-            .into_iter()
-            .find(|case| case.name == "report")
-            .unwrap()
-            .params;
+    fn spend_report_date_is_optional_on_an_explicit_origin_share_read_request() {
+        let request = json!({"v":1,"part":"report","now_ms":400,"grouping":["model"],
+            "grain":"day","timezone":"UTC","where":{"model":[null,"sample"],"origin":["cortexkit"]}});
         let state = fixture();
         let old = dispatch_share_read(&state, request.clone()).unwrap();
         assert!(old.get("first_recorded_ms").is_none());
@@ -590,7 +682,7 @@ mod tests {
         let schema = published_schema();
         let state = fixture();
         let valid = json!({"v":1,"part":"allowance_usage","keys":[{"credential":"fixture","unit":"usd"}],
-            "time_zone":"UTC","from_ms":0,"to_ms":31*24*HOUR});
+            "time_zone":"UTC","from_ms":0,"to_ms":31*24*HOUR,"origin":"cortexkit"});
         assert!(ops::tests::schema_accepts(&schema, &valid).is_ok());
         assert_eq!(
             dispatch_share_read(&state, valid.clone()).unwrap(),
@@ -619,7 +711,7 @@ mod tests {
         }
         for (mut request, known) in [
             (
-                json!({"v":1,"part":"report","now_ms":1,"grouping":[],"grain":"day","timezone":"UTC"}),
+                json!({"v":1,"part":"report","now_ms":1,"grouping":[],"grain":"day","timezone":"UTC","where":{"origin":["cortexkit"]}}),
                 true,
             ),
             (
@@ -714,7 +806,7 @@ mod tests {
         let report = dispatch_share_read(
             &state,
             json!({"v":1,"part":"report","now_ms":400,
-            "grouping":["model"],"grain":"day","timezone":"UTC"}),
+            "grouping":["model"],"grain":"day","timezone":"UTC","where":{"origin":["cortexkit"]}}),
         )
         .unwrap();
         assert_eq!(report["rows"][0]["model"], "sample-model");

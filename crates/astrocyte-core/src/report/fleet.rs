@@ -527,10 +527,7 @@ impl ReportPart {
         report: SpendReport,
         rows: Vec<ShareRow>,
         totals: Vec<ShareTotal>,
-        fee_span: Option<FeeSpan>,
-        records: impl Iterator<Item = FleetPlanRecord>,
-        day: DayWeights,
-        data_through_ms: Option<i64>,
+        fees: PartFees,
     ) -> Self {
         Self {
             totals,
@@ -550,10 +547,36 @@ impl ReportPart {
                     .collect(),
             },
             disclosures: report.into(),
-            fee_span,
+            fee_span: fees.span,
+            records: fees.records,
+            weights: fees.weights,
+            not_current: fees.not_current,
+            data_through_ms: fees.data_through_ms,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(in crate::report) struct PartFees {
+    span: Option<FeeSpan>,
+    records: Vec<Record>,
+    weights: Vec<Weight>,
+    not_current: Vec<NotCurrent>,
+    data_through_ms: Option<i64>,
+}
+
+impl PartFees {
+    pub(in crate::report) fn new(
+        fee_span: Option<FeeSpan>,
+        records: impl Iterator<Item = FleetPlanRecord>,
+        day: &DayWeights,
+        data_through_ms: Option<i64>,
+    ) -> Self {
+        Self {
+            span: fee_span,
             records: records.map(Record::from).collect(),
             weights: Weight::wire(&day.weights),
-            not_current: day.not_current.into_iter().map(NotCurrent).collect(),
+            not_current: day.not_current.iter().cloned().map(NotCurrent).collect(),
             data_through_ms,
         }
     }
@@ -591,6 +614,17 @@ pub fn read_billed_part(
         surface::read(conn, request, now_ms, billing)?
     };
     read.into_part(conn, request)
+}
+
+/// Read compatible attribution breakdowns in the caller's snapshot, keeping
+/// exact fee inputs for the fleet merger. A range report still has day rows.
+pub fn read_billed_attribution_parts(
+    conn: &Connection,
+    requests: &[ReportRequest],
+    now_ms: i64,
+    billing: &allowances::Billing,
+) -> Result<Vec<ReportPart>, ReportError> {
+    surface::attribution_report::Batch::new(requests)?.parts(conn, now_ms, billing)
 }
 
 #[derive(Debug, Serialize)]
@@ -1144,10 +1178,12 @@ mod tests {
             report,
             vec![],
             vec![],
-            span.map(|(start_ms, end_ms)| FeeSpan { start_ms, end_ms }),
-            std::iter::empty(),
-            DayWeights::default(),
-            None,
+            PartFees::new(
+                span.map(|(start_ms, end_ms)| FeeSpan { start_ms, end_ms }),
+                std::iter::empty(),
+                &DayWeights::default(),
+                None,
+            ),
         )
     }
 
@@ -1641,12 +1677,13 @@ mod tests {
         }
     }
 
-    fn record_call(conn: &mut Connection, id: &str, at: Option<i64>) {
-        let event = serde_json::from_value(json!({
+    fn record_call(conn: &mut Connection, id: &str, at: Option<i64>, runner: Option<&str>) {
+        let mut event: ingest::EventRecordRequest = serde_json::from_value(json!({
             "producer":"opencode", "producer_ref":id, "provider":"vendor", "model":"A",
             "account_ref":"login", "occurred_at_ms":at, "charge_basis":"subscription_included",
             "measurements":[{"role":"input","unit":"token","kind":"billed","source":"fixture","quantity_units":1,"quantity_exponent":0}]
         })).unwrap();
+        event.runner = runner.map(str::to_owned);
         ingest::record_event(conn, &event, 1).unwrap();
     }
 
@@ -1684,12 +1721,14 @@ mod tests {
         let mut b = conn();
         for computer in [&mut a, &mut b] {
             crate::rate_era::publish(computer, &view, 1).unwrap();
-            record_call(computer, "call", Some(1));
+            record_call(computer, "call", Some(1), None);
             // No summary hour is built for this call, so the read values it from
             // the loaded rates rather than from a published summary.
         }
         for grouping in [&["provider"][..], &["alfonso"][..]] {
-            let req = request("day", grouping);
+            let mut req = request("day", grouping);
+            req.filters
+                .insert("origin".into(), vec![Some("unmanaged".into())]);
             let a = read(&a, &req, DAY_MS);
             let b = read(&b, &req, DAY_MS);
             assert_eq!(a.rows[0].figures.list_value.numerator, 400_000);
@@ -1746,7 +1785,7 @@ mod tests {
         )
         .unwrap();
         tx.commit().unwrap();
-        record_call(&mut conn, "excluded", Some(DAY_MS + 1));
+        record_call(&mut conn, "excluded", Some(DAY_MS + 1), Some("thalamus"));
         summaries(&mut conn);
         let mut req = request("day", &["provider"]);
         req.filters
@@ -1787,16 +1826,18 @@ mod tests {
         let mut a = conn();
         let mut b = conn();
         let edge = DAY_MS - 330 * 60_000;
-        record_call(&mut a, "past-side", Some(edge - 1));
-        record_call(&mut a, "undated", None);
-        record_call(&mut a, "future-side", Some(edge + 1));
-        record_call(&mut b, "far-future", Some(2 * DAY_MS));
+        record_call(&mut a, "past-side", Some(edge - 1), None);
+        record_call(&mut a, "undated", None, None);
+        record_call(&mut a, "future-side", Some(edge + 1), None);
+        record_call(&mut b, "far-future", Some(2 * DAY_MS), None);
         summaries(&mut a);
         summaries(&mut b);
         let now = 12 * HOUR;
         for grouping in [&["provider"][..], &["alfonso", "provider"][..]] {
             let mut req = request("day", grouping);
             req.timezone = "Asia/Kolkata".into();
+            req.filters
+                .insert("origin".into(), vec![Some("unmanaged".into())]);
             let a = read(&a, &req, now);
             let b = read(&b, &req, now);
             assert_eq!(
@@ -1828,8 +1869,8 @@ mod tests {
     fn report_fleet_one_matches_local_plan_pending_and_attributed_reports() {
         let mut conn = conn();
         conn.execute("INSERT INTO account_subscription(account_ref,provider,plan_name,recurring_cost_minor,currency,amount_exponent,period,effective_from_ms) VALUES('login','vendor','plan',20,'USD',0,'month',0)", []).unwrap();
-        record_call(&mut conn, "selected", Some(1));
-        record_call(&mut conn, "outside", Some(2 * DAY_MS));
+        record_call(&mut conn, "selected", Some(1), Some("thalamus"));
+        record_call(&mut conn, "outside", Some(2 * DAY_MS), None);
         summaries(&mut conn);
         let now = 3 * DAY_MS;
         for grouping in [&["plan", "plan_account"][..], &["alfonso"][..]] {

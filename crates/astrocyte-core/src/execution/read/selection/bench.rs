@@ -161,7 +161,7 @@ fn seed_valuation(tx: &rusqlite::Transaction<'_>) {
         "WITH models(m) AS (VALUES('model-a'),('model-b'),('model-c')),
         cells AS (
             SELECT r.execution_id,r.sort_start_ms/?1 AS hour,
-                   json_array('broca','fixture-provider',m,r.name,p.account,'USD','subscription_included') AS key,
+                   json_array(json_array('fixture-provider',m,p.account,NULL,'subscription_included',NULL,r.name,'broca','broca',NULL),'USD',NULL) AS key,
                    p.account,p.record
             FROM fixture_run r CROSS JOIN models
             LEFT JOIN fixture_plan p ON (r.execution_id-1)%?2=p.n AND r.execution_id%10<>0

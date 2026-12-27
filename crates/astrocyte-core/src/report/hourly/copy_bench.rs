@@ -647,7 +647,16 @@ fn matrix(path: &Path, half_dirty: bool) {
     let initial_load = load();
     // The unchanged base reducer may reuse this one immutable source snapshot.
     // Every optimized answer still executes its real summary/dirty read path.
-    let oracle = load_ledger(&tx, &DIMENSIONS).unwrap();
+    let mut credits = credit::LedgerCredits::default();
+    let oracle = load_scoped_ledger_bound(
+        &tx,
+        &DIMENSIONS,
+        Some(&usage_origin::event_sql(Origin::CortexKit)),
+        &[],
+        true,
+        Some(&mut credits),
+    )
+    .unwrap();
     let offset = std::env::var("ASTROCYTE_SUMMARY_CASE_FROM")
         .ok()
         .map(|value| value.parse::<usize>().unwrap())
@@ -670,10 +679,8 @@ fn matrix(path: &Path, half_dirty: bool) {
         let expected = spend_report_from_ledger(
             &tx,
             &oracle,
-            &credit::LedgerCredits::default(),
-            &parse_grouping(&request.grouping).unwrap(),
-            Grain::parse(&request.grain).unwrap(),
-            request.timezone.parse().unwrap(),
+            &credits,
+            &ParsedReport::new(&request).unwrap(),
             NOW,
         )
         .unwrap();

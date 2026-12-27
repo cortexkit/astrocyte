@@ -26,11 +26,26 @@ use crate::step_tier;
 use crate::step_turn::{self, Recorded};
 use crate::usage_origin::Origin;
 
+pub mod changes;
+pub mod context;
+pub mod hosts;
+pub mod startup;
+
 /// How long the feed keeps a row after it was committed, and how old a step
 /// may be when it is committed and still enter the feed.
 pub const FEED_WINDOW_MS: i64 = 24 * 60 * 60 * 1000;
 pub const READ_DEFAULT_LIMIT: u32 = 200;
 pub const READ_MAX_LIMIT: u32 = 1_000;
+
+/// A runner may announce a step under its own name before the host is known.
+/// Summaries and updates must consider the same names when a chat changes hosts.
+fn live_hosts() -> impl Iterator<Item = &'static str> {
+    cortexkit_usage_steps::FEED_HOSTS.iter().copied().chain([
+        step_tier::MODEL_RUNNER,
+        "thalamus",
+        cache::PAYER_PRODUCER,
+    ])
+}
 /// Expired rows deleted at once, so that a large backlog of deletions never
 /// stalls the writer; the next prune deletes the rest.
 const PRUNE_BATCH: i64 = 1_000;
@@ -1100,17 +1115,8 @@ fn expired_through(conn: &Connection, window_start: i64) -> rusqlite::Result<i64
         .query_row([window_start], |row| row.get(0))
 }
 
-/// One `usage.steps.read` page, read in one snapshot. Superseded rows (an
-/// identity with a newer row) are left out, even when the newer row is hidden
-/// by the origin filter. Rows that expired before `now_ms` are not served.
-pub fn read(
-    conn: &Connection,
-    now_ms: i64,
-    request: FeedReadRequest,
-) -> Result<FeedPage, FeedError> {
-    let filter = FeedFilter::from_pair(request.harness, request.session)
-        .map_err(|message| refused("invalid_request", message.into()))?;
-    let limit = request.limit.unwrap_or(READ_DEFAULT_LIMIT);
+fn read_limit(limit: Option<u32>) -> Result<u32, FeedError> {
+    let limit = limit.unwrap_or(READ_DEFAULT_LIMIT);
     if limit == 0 {
         return Err(refused(
             "invalid_request",
@@ -1123,29 +1129,58 @@ pub fn read(
             format!("limit {limit} is above the maximum of {READ_MAX_LIMIT}"),
         ));
     }
+    Ok(limit)
+}
+
+fn request_cursor(field: &str, text: &str) -> Result<i64, FeedError> {
+    decode_cursor(text).ok_or_else(|| {
+        refused(
+            "invalid_request",
+            format!("{field} {text:?} is not a cursor astrocyte issued"),
+        )
+    })
+}
+
+fn check_cursor(
+    field: &str,
+    cursor: i64,
+    expired_through: i64,
+    through: i64,
+) -> Result<(), FeedError> {
+    // A cursor past the newest one comes from a ledger that a restored backup or an
+    // undone update has replaced.
+    if !(expired_through..=through).contains(&cursor) {
+        return Err(FeedError::Refused(FeedRefusal {
+            code: "cursor_expired",
+            message: format!(
+                "{field} is older than the rows the feed still holds, or newer than its \
+                 newest one; reload history with usage.cache.steps and read from through"
+            ),
+            detail: Some(serde_json::json!({ "through": encode_cursor(through) })),
+        }));
+    }
+    Ok(())
+}
+
+/// One `usage.steps.read` page, read in one snapshot. Superseded rows (an
+/// identity with a newer row) are left out, even when the newer row is hidden
+/// by the origin filter. Rows that expired before `now_ms` are not served.
+pub fn read(
+    conn: &Connection,
+    now_ms: i64,
+    request: FeedReadRequest,
+) -> Result<FeedPage, FeedError> {
+    let filter = FeedFilter::from_pair(request.harness, request.session)
+        .map_err(|message| refused("invalid_request", message.into()))?;
+    let limit = read_limit(request.limit)?;
     let through = through(conn)?;
     let window_start = now_ms.saturating_sub(FEED_WINDOW_MS);
     let expired_through = expired_through(conn, window_start)?;
     let after = match request.after.as_deref() {
         None => expired_through,
-        Some(text) => decode_cursor(text).ok_or_else(|| {
-            refused(
-                "invalid_request",
-                format!("after {text:?} is not a cursor astrocyte issued"),
-            )
-        })?,
+        Some(text) => request_cursor("after", text)?,
     };
-    // A cursor past the newest one comes from a ledger that a restored backup or an
-    // undone update has replaced.
-    if !(expired_through..=through).contains(&after) {
-        return Err(FeedError::Refused(FeedRefusal {
-            code: "cursor_expired",
-            message: "after is older than the rows the feed still holds, or newer than its \
-                      newest one; reload history with usage.cache.steps and read from through"
-                .into(),
-            detail: Some(serde_json::json!({ "through": encode_cursor(through) })),
-        }));
-    }
+    check_cursor("after", after, expired_through, through)?;
     let fetch = i64::from(limit) + 1;
     let evidence_start = now_ms.saturating_sub(evidence::EVIDENCE_WINDOW_MS);
     let unmanaged = request.origin == Origin::Unmanaged;

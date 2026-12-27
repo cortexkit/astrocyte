@@ -18,6 +18,8 @@ mod plans;
 pub use plans::{PlanBook, PlanRecord};
 pub mod surface;
 
+use crate::usage_origin::{classify, Origin};
+
 /// The immutable primary key of a record in either subscription ledger.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct PlanRecordId {
@@ -42,6 +44,23 @@ impl PlanMember {
             record: None,
         }
     }
+
+    fn unmanaged(basis: &str) -> Self {
+        Self::non_pool(if basis == "metered_api" {
+            "api"
+        } else {
+            "none"
+        })
+    }
+}
+
+fn key_origin(key: &Key) -> Origin {
+    classify(
+        key.0[Grouping::Producer as usize]
+            .as_deref()
+            .unwrap_or_default(),
+        key.0[Grouping::Runner as usize].as_deref(),
+    )
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -338,16 +357,21 @@ fn reduce_both(
                 .map(|(role, _, _)| role.clone())
                 .collect(),
         };
-        let member = plan_member(
-            book,
-            &tokens.provider,
-            key.0[Grouping::ChargeBasis as usize]
-                .as_deref()
-                .unwrap_or_default(),
-            key.0[Grouping::Account as usize].as_deref(),
-            payer.as_deref(),
-            event.occurred_at_ms,
-        );
+        let basis = key.0[Grouping::ChargeBasis as usize]
+            .as_deref()
+            .unwrap_or_default();
+        let member = if key_origin(&key) == Origin::Unmanaged {
+            PlanMember::unmanaged(basis)
+        } else {
+            plan_member(
+                book,
+                &tokens.provider,
+                basis,
+                key.0[Grouping::Account as usize].as_deref(),
+                payer.as_deref(),
+                event.occurred_at_ms,
+            )
+        };
         if explore {
             let data = members.entry((member.clone(), tuple.clone())).or_default();
             data.observe_event(&ledger, event, &key, &credits)?;

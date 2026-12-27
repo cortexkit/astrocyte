@@ -14,12 +14,12 @@ use astrocyte_core::{
 use rusqlite::params;
 use serde_json::{json, Value};
 
-const PEER: &str = "00000000000000000000000000000002";
+pub(super) const PEER: &str = "00000000000000000000000000000002";
 const OLDER: &str = "00000000000000000000000000000003";
 const KEY: &str = "apikey:anthropic:sample-allowance";
-const FIRST_DAY: i64 = 1_736_812_800_000; // 14 January 2025, 00:00 UTC
-const SECOND_DAY: i64 = FIRST_DAY + 86_400_000;
-const END: i64 = SECOND_DAY + 86_400_000;
+pub(super) const FIRST_DAY: i64 = 1_736_812_800_000; // 14 January 2025, 00:00 UTC
+pub(super) const SECOND_DAY: i64 = FIRST_DAY + 86_400_000;
+pub(super) const END: i64 = SECOND_DAY + 86_400_000;
 const NOON: i64 = 43_200_000;
 /// What a Spending Tracker from before the member existed answers to it.
 const OLDER_REFUSAL: &str =
@@ -94,7 +94,7 @@ fn run(state: &SharedState, name: &str, first: i64, second: i64) {
 
 /// The key has $0.01 a month for free. This computer used $0.004 of it on the first
 /// day and the other one $0.003. The second day uses up the rest.
-fn computers() -> (SharedState, SharedState) {
+pub(super) fn computers() -> (SharedState, SharedState) {
     let local = fixture();
     let peer = test_state();
     peer.identify_budget_computer(Some(PEER.parse().unwrap()));
@@ -119,7 +119,7 @@ fn computers() -> (SharedState, SharedState) {
 }
 
 /// `older` knows allowances in the spend report but not in Runs.
-fn fleet(peer: &SharedState, with_older: bool) -> Daemon {
+pub(super) fn fleet(peer: &SharedState, with_older: bool) -> Daemon {
     let peer = peer.clone();
     let older = test_state();
     older.identify_budget_computer(Some(OLDER.parse().unwrap()));
@@ -257,6 +257,7 @@ fn runs_leave_out_a_computer_that_does_not_give_its_allowance_usage() {
                 return roster(vec![computer(PEER, "peer", json!("Peer"), true, true)]);
             }
             if request["params"]["part"] == "allowance_usage" {
+                assert_eq!(request["params"]["origin"], "cortexkit");
                 return Reply::Refusal("internal", "store is busy");
             }
             tokio::task::spawn_blocking(move || {

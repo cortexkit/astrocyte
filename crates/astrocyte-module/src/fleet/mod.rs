@@ -8,4 +8,4 @@ pub(crate) mod roster;
 pub(crate) mod tests;
 
 pub(crate) use client::FleetClient;
-pub(crate) use reads::{list_runs, read_quota, read_report, run_detail};
+pub(crate) use reads::{list_runs, read_first_recorded, read_quota, read_report, run_detail};

@@ -1,0 +1,46 @@
+{
+  "reply": {
+    "result": {
+      "as_of_ms": 4000000000000,
+      "newest_ms": 3999999999990,
+      "newest_valid_until_ms": 4000086400001,
+      "sessions": [
+        {
+          "latest": {
+            "harness": "pi",
+            "model": "model_a",
+            "occurred_at_ms": 3999999999990,
+            "order": 1,
+            "provider": "provider_a"
+          },
+          "oldest_ms": 3999999999990,
+          "session": "example",
+          "steps": [
+            {
+              "estimated": [
+                "input"
+              ],
+              "harness": "pi",
+              "occurred_at_ms": 3999999999990,
+              "order": 1,
+              "prompt": 64,
+              "source": "runner",
+              "step_ref": "stopped",
+              "verdict": "unknown"
+            }
+          ],
+          "valid_until_ms": 4000086400001
+        }
+      ],
+      "through": "c1"
+    }
+  },
+  "request": {
+    "method": "usage.steps.summary",
+    "params": {
+      "sessions": [
+        "example"
+      ]
+    }
+  }
+}

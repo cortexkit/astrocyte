@@ -46,6 +46,31 @@ fn event(
     basis: &str,
     quantity: i64,
 ) -> i64 {
+    event_with_runner(
+        conn,
+        id,
+        at,
+        model,
+        account,
+        credential,
+        basis,
+        quantity,
+        Some("thalamus"),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn event_with_runner(
+    conn: &mut Connection,
+    id: &str,
+    at: i64,
+    model: &str,
+    account: Option<&str>,
+    credential: Option<&str>,
+    basis: &str,
+    quantity: i64,
+    runner: Option<&str>,
+) -> i64 {
     let mut request: ingest::EventRecordRequest = serde_json::from_value(json!({
         "producer":"opencode","producer_ref":id,"provider":"provider","model":model,
         "account_ref":account,"auth_selection":"selected",
@@ -53,6 +78,7 @@ fn event(
         "measurements":[{"role":"input","unit":"token","kind":"billed","source":"fixture","quantity_units":quantity,"quantity_exponent":0},
             {"role":"output","unit":"token","kind":"billed","source":"fixture","quantity_units":quantity/2,"quantity_exponent":0}]
     })).unwrap();
+    request.runner = runner.map(str::to_owned);
     request.resolved_credential = credential.map(str::to_string);
     let result = ingest::record_event(conn, &request, 1).unwrap();
     conn.query_row(
@@ -308,9 +334,16 @@ fn spend_report_values_media_tokens_with_exact_quality_selector() {
         );
     }
     rate(&conn, "ordinary", 1_000_000_000);
-    event(
-        &mut conn, "ordinary", HOUR_MS, "ordinary", None, None, "unknown", 100,
-    );
+    let mut ordinary: ingest::EventRecordRequest = serde_json::from_value(json!({
+        "producer":"opencode","producer_ref":"ordinary","provider":"provider","model":"ordinary",
+        "occurred_at_ms":HOUR_MS,"charge_basis":"unknown","measurements":[
+            {"role":"input","unit":"token","kind":"billed","source":"fixture","quantity_units":100,"quantity_exponent":0},
+            {"role":"output","unit":"token","kind":"billed","source":"fixture","quantity_units":50,"quantity_exponent":0}
+        ]
+    }))
+    .unwrap();
+    ordinary.runner = Some("thalamus".into());
+    ingest::record_event(&mut conn, &ordinary, 1).unwrap();
     summaries(&mut conn);
     assert_eq!(drain(&mut conn), [1]);
     conn.execute(
@@ -437,7 +470,8 @@ fn a_stored_call_with_a_mode_name_gets_its_list_value_without_an_event_change() 
     summaries(&mut conn);
     assert_eq!(drain(&mut conn), [0]);
     let list = |conn: &Connection| {
-        spend_report(conn, &media_cache_write_report_request(), 2 * fees::DAY_MS)
+        let request = media_cache_write_report_request();
+        spend_report(conn, &request, 2 * fees::DAY_MS)
             .unwrap()
             .rows
             .remove(0)
@@ -1024,7 +1058,7 @@ fn attribution_changes_do_not_block_in_flight_main_publication() {
 #[test]
 fn attribution_only_backlog_writes_no_main_summary_or_valuation_rows() {
     let mut conn = conn();
-    event(&mut conn, "one", 1, "A", None, None, "metered_api", 4);
+    event_with_runner(&mut conn, "one", 1, "A", None, None, "metered_api", 4, None);
     rate(&conn, "A", 3);
     summaries(&mut conn);
     drain(&mut conn);
@@ -1902,6 +1936,9 @@ mod surface_tests;
 
 #[path = "perf_tests.rs"]
 mod perf_tests;
+
+#[path = "origin_report_tests.rs"]
+mod origin_report_tests;
 
 #[path = "runs_reconcile_tests.rs"]
 mod runs_reconcile_tests;

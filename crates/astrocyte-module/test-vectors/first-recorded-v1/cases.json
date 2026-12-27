@@ -1,0 +1,48 @@
+{
+  "public_undated_only": {
+    "request": {"method":"spend.first_recorded","params":{}},
+    "reply": {"result":{}}
+  },
+  "public_negative": {
+    "request": {"method":"spend.first_recorded","params":{}},
+    "reply": {"result":{"first_recorded_ms":-3}}
+  },
+  "public_zero": {
+    "request": {"method":"spend.first_recorded","params":{"computers":"this","origin":"unmanaged"}},
+    "reply": {"result":{"first_recorded_ms":0}}
+  },
+  "peer_null": {
+    "request": {"method":"spend.share.read","params":{"v":1,"part":"first_recorded","origin":"cortexkit"}},
+    "reply": {"result":{"origin":"cortexkit","first_recorded_ms":null}}
+  },
+  "peer_zero": {
+    "request": {"method":"spend.share.read","params":{"v":1,"part":"first_recorded","origin":"unmanaged"}},
+    "reply": {"result":{"origin":"unmanaged","first_recorded_ms":0}}
+  },
+  "fleet_negative": {
+    "request": {"method":"spend.first_recorded","params":{"computers":"fleet"}},
+    "reply": {"result":{"first_recorded_ms":-7,"computers":[
+      {"computer":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","name":null,"included":true},
+      {"computer":"00000000000000000000000000000001","name":null,"included":true},
+      {"computer":"00000000000000000000000000000002","name":null,"included":false,"reason":"older_build"},
+      {"computer":"00000000000000000000000000000003","name":null,"included":false,"reason":"error"},
+      {"computer":"00000000000000000000000000000004","name":null,"included":false,"reason":"error"},
+      {"computer":"00000000000000000000000000000005","name":null,"included":false,"reason":"error"},
+      {"computer":"00000000000000000000000000000006","name":null,"included":false,"reason":"error"},
+      {"computer":"00000000000000000000000000000007","name":null,"included":false,"reason":"offline"}
+    ]}}
+  },
+  "fleet_zero": {
+    "request": {"method":"spend.first_recorded","params":{"computers":"fleet","origin":"unmanaged"}},
+    "reply": {"result":{"first_recorded_ms":0,"computers":[
+      {"computer":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","name":null,"included":true},
+      {"computer":"00000000000000000000000000000001","name":null,"included":true},
+      {"computer":"00000000000000000000000000000002","name":null,"included":false,"reason":"older_build"},
+      {"computer":"00000000000000000000000000000003","name":null,"included":false,"reason":"error"},
+      {"computer":"00000000000000000000000000000004","name":null,"included":false,"reason":"error"},
+      {"computer":"00000000000000000000000000000005","name":null,"included":false,"reason":"error"},
+      {"computer":"00000000000000000000000000000006","name":null,"included":false,"reason":"error"},
+      {"computer":"00000000000000000000000000000007","name":null,"included":false,"reason":"offline"}
+    ]}}
+  }
+}

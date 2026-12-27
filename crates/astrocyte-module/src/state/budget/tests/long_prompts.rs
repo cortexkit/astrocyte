@@ -50,7 +50,7 @@ fn budget_month_follows_a_reprice_of_an_old_refused_long_prompt() {
         &state,
         OP_EVENT_INGEST,
         json!({
-            "producer":"opencode", "producer_ref":"long-prompt", "provider":"openai",
+            "producer":"thalamus-harness", "producer_ref":"long-prompt", "provider":"openai",
             "model":"gpt-6.3-astra", "occurred_at_ms":NOW, "charge_basis":"metered_api",
             "measurements":[{"role":"input","unit":"token","kind":"billed","source":"fixture",
                 "quantity_units":300_000,"quantity_exponent":0}]

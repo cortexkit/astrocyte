@@ -16,10 +16,28 @@
 //!     to spend attributed to an account. No sentinel account is minted.
 
 use astrocyte_core::capacity::{
-    validate_preserved_reading, AccountPeople, CapacityObservation, CapacitySnapshot,
-    CapacityWindow, PersonWindow, WindowModelScope,
+    valid_same_key, validate_preserved_reading, AccountPeople, CapacityObservation,
+    CapacitySnapshot, CapacityWindow, PersonWindow, WindowModelScope,
 };
 use cortexkit_provider_usage::{model_scope, window_kind, ProviderUsage, RateWindow};
+
+/// A malformed optional key ID or display label must not cost a quota reading.
+pub(crate) fn remove_undecodable_key_metadata(entry: &mut serde_json::Value) -> bool {
+    let Some(entry) = entry.as_object_mut() else {
+        return false;
+    };
+    let mut removed = false;
+    for field in ["sameKey", "label"] {
+        if entry
+            .get(field)
+            .is_some_and(|value| !value.is_string() && !value.is_null())
+        {
+            entry.remove(field);
+            removed = true;
+        }
+    }
+    removed
+}
 
 /// Maps a response for a caller that knows nothing of earlier ones.
 #[cfg(test)]
@@ -229,6 +247,10 @@ pub fn map_known_usage(
         if credential_ref.is_some_and(str::is_empty) {
             return Err("capacity entry has empty credential identity".into());
         }
+        let same_key = entry
+            .same_key
+            .as_deref()
+            .filter(|value| credential_ref.is_some() && valid_same_key(value));
         if split && person.is_empty() {
             // Nothing says which of the account's people this reading is of.
             degraded_entries = degraded_entries
@@ -343,6 +365,7 @@ pub fn map_known_usage(
                     provider: entry.provider.clone(),
                     api_provider: entry.api_provider.clone(),
                     credential_ref: credential_ref.map(str::to_owned),
+                    same_key: same_key.map(str::to_owned),
                     pool_key,
                     slot_kind: slot_kind.to_string(),
                     external_id,

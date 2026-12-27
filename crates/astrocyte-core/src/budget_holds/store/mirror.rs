@@ -262,24 +262,44 @@ pub fn page_events(
                 resets_at_ms,decision,card_id,request_id,spender_module,agent_id,project_id
          FROM spend_limit_event WHERE cursor>?1 ORDER BY cursor LIMIT ?2",
     )?;
-    let rows = statement.query_map(params![after, limit], |row| {
-        Ok((
-            row.get(0)?,
-            LimitEvent {
-                at_ms: row.get(1)?,
-                limit: LimitKey::read(row, 2)?,
-                spent_nanos: row.get(7)?,
-                resets_at_ms: row.get(8)?,
-                decision: row.get(9)?,
-                card_id: row.get(10)?,
-                request_id: row.get(11)?,
-                spender_module: row.get(12)?,
-                agent_id: row.get(13)?,
-                project_id: row.get(14)?,
-            },
-        ))
-    })?;
+    let rows = statement.query_map(params![after, limit], read_event)?;
     rows.collect()
+}
+
+const NEWEST_EVENTS_SQL: &str =
+    "SELECT cursor,at_ms,scope,scope_id,period_kind,period_start_ms,limit_nanos,spent_nanos,
+            resets_at_ms,decision,card_id,request_id,spender_module,agent_id,project_id
+     FROM spend_limit_event ORDER BY cursor DESC LIMIT ?1";
+
+/// Return the newest `limit` retained events, in ascending cursor order.
+pub fn page_newest_events(
+    conn: &Connection,
+    limit: i64,
+) -> rusqlite::Result<Vec<(i64, LimitEvent)>> {
+    let mut statement = conn.prepare_cached(NEWEST_EVENTS_SQL)?;
+    let mut rows = statement
+        .query_map([limit], read_event)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    rows.reverse();
+    Ok(rows)
+}
+
+fn read_event(row: &rusqlite::Row<'_>) -> rusqlite::Result<(i64, LimitEvent)> {
+    Ok((
+        row.get(0)?,
+        LimitEvent {
+            at_ms: row.get(1)?,
+            limit: LimitKey::read(row, 2)?,
+            spent_nanos: row.get(7)?,
+            resets_at_ms: row.get(8)?,
+            decision: row.get(9)?,
+            card_id: row.get(10)?,
+            request_id: row.get(11)?,
+            spender_module: row.get(12)?,
+            agent_id: row.get(13)?,
+            project_id: row.get(14)?,
+        },
+    ))
 }
 
 pub fn newest_event_cursor(conn: &Connection) -> rusqlite::Result<i64> {
@@ -289,4 +309,26 @@ pub fn newest_event_cursor(conn: &Connection) -> rusqlite::Result<i64> {
         [],
         |row| row.get(0),
     )
+}
+
+#[cfg(test)]
+#[test]
+fn spend_limits_reads_newest_events_walk_the_cursor_btree_backwards() {
+    let conn = crate::test_support::conn();
+    // The cursor is the rowid. SQLite calls this a scan in EXPLAIN QUERY PLAN,
+    // but the bytecode should start at the last rowid and stop at the limit.
+    let mut statement = conn
+        .prepare(&format!("EXPLAIN {NEWEST_EVENTS_SQL}"))
+        .unwrap();
+    let opcodes = statement
+        .query_map([2], |row| row.get::<_, String>(1))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    for wanted in ["Last", "Prev", "DecrJumpZero"] {
+        assert!(opcodes.iter().any(|op| op == wanted), "{opcodes:?}");
+    }
+    for unwanted in ["SorterOpen", "OpenEphemeral"] {
+        assert!(!opcodes.iter().any(|op| op == unwanted), "{opcodes:?}");
+    }
 }

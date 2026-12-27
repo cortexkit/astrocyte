@@ -246,26 +246,30 @@ pub(crate) fn read_cell(
     conn: &Connection,
     row: &Row<'_>,
     at: usize,
+    managed: bool,
 ) -> Result<(Cell, u32), ReportError> {
     let value = at + 14;
-    let mut weights = if let Some(id) = row.get::<_, Option<i64>>(value + 12)? {
-        read_zero_weights(conn, id)?
-    } else {
-        Vec::new()
-    };
-    if let Some(id) = row.get::<_, Option<i64>>(value + 13)? {
-        weights.push((
-            read_weight_member(conn, id)?,
-            join(row.get(value + 14)?, row.get(value + 15)?),
-        ));
-    }
-    if let Some(id) = row.get::<_, Option<i64>>(at + 13)? {
-        let mut stmt = conn.prepare_cached(&format!(
-            "SELECT {WEIGHT_COLUMNS} FROM runs_extra_weight w {WEIGHT_VALUES} WHERE w.extra=?1"
-        ))?;
-        let mut rows = stmt.query([id])?;
-        while let Some(row) = rows.next()? {
-            weights.push(read_weight(row)?);
+    let mut weights = Vec::new();
+    // Older cells may store weights for unmanaged owners. Their recorded
+    // charges and coverage still count, but they never participate in a pool.
+    if managed {
+        if let Some(id) = row.get::<_, Option<i64>>(value + 12)? {
+            weights = read_zero_weights(conn, id)?;
+        }
+        if let Some(id) = row.get::<_, Option<i64>>(value + 13)? {
+            weights.push((
+                read_weight_member(conn, id)?,
+                join(row.get(value + 14)?, row.get(value + 15)?),
+            ));
+        }
+        if let Some(id) = row.get::<_, Option<i64>>(at + 13)? {
+            let mut stmt = conn.prepare_cached(&format!(
+                "SELECT {WEIGHT_COLUMNS} FROM runs_extra_weight w {WEIGHT_VALUES} WHERE w.extra=?1"
+            ))?;
+            let mut rows = stmt.query([id])?;
+            while let Some(row) = rows.next()? {
+                weights.push(read_weight(row)?);
+            }
         }
     }
     let recorded = read_recorded(conn, row, at)?;

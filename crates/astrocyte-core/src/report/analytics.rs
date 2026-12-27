@@ -8,11 +8,20 @@ pub(super) fn is_attribution_dimension(name: &str) -> bool {
 }
 
 pub(super) fn attribution_request(request: &ReportRequest) -> Result<bool, ReportError> {
+    // `where.origin` selects a population without grouping by it: it neither
+    // combines nor limits attribution dimensions. In `grouping` it stays an
+    // unknown dimension and is refused below or by `parse_grouping`.
     let names: BTreeSet<_> = request
         .grouping
         .iter()
-        .chain(request.filters.keys())
         .map(String::as_str)
+        .chain(
+            request
+                .filters
+                .keys()
+                .map(String::as_str)
+                .filter(|name| *name != "origin"),
+        )
         .collect();
     if names.contains("task") {
         return Err(ReportError::Refused(ReportRefusal::DimensionUnavailable(
@@ -80,6 +89,23 @@ pub(super) struct ParsedReport {
     pub grouping: Vec<Grouping>,
     pub range: Option<(i64, i64)>,
     pub filters: Vec<(Grouping, Vec<Option<String>>)>,
+    pub origin: crate::usage_origin::Origin,
+}
+
+/// Parses `where.origin`: absent means CortexKit, and the sole allowed form is a
+/// one-element list holding `"cortexkit"` or `"unmanaged"`.
+pub(super) fn origin_filter(
+    filters: &BTreeMap<String, Vec<Option<String>>>,
+) -> Result<crate::usage_origin::Origin, ReportError> {
+    let invalid = || ReportError::Refused(ReportRefusal::InvalidFilter("origin".into()));
+    match filters.get("origin") {
+        None => Ok(crate::usage_origin::Origin::default()),
+        Some(values) if values.len() == 1 => values[0]
+            .as_deref()
+            .and_then(crate::usage_origin::Origin::parse)
+            .ok_or_else(invalid),
+        _ => Err(invalid()),
+    }
 }
 
 pub(super) fn dimension(name: &str) -> Result<Grouping, ReportError> {
@@ -104,9 +130,11 @@ impl ParsedReport {
             ReportError::Refused(ReportRefusal::UnknownTimezone(request.timezone.clone()))
         })?;
         let grouping = parse_grouping(&request.grouping)?;
+        let origin = origin_filter(&request.filters)?;
         let filters = request
             .filters
             .iter()
+            .filter(|(name, _)| name.as_str() != "origin")
             .map(|(name, values)| {
                 let dimension = dimension(name)?;
                 if values.is_empty() {
@@ -177,11 +205,20 @@ impl ParsedReport {
             grouping,
             range,
             filters,
+            origin,
         })
     }
 
+    pub fn matches_origin(&self, producer: Option<&str>, runner: Option<&str>) -> bool {
+        self.origin.includes(producer.unwrap_or_default(), runner)
+    }
+
     pub fn selects(&self, dimensions: &[Option<String>; GROUPING_DIMENSIONS]) -> bool {
-        self.filters
+        self.matches_origin(
+            dimensions[Grouping::Producer as usize].as_deref(),
+            dimensions[Grouping::Runner as usize].as_deref(),
+        ) && self
+            .filters
             .iter()
             .all(|(dimension, allowed)| allowed.contains(&dimensions[*dimension as usize]))
     }
@@ -192,6 +229,7 @@ impl ParsedReport {
         if let Some(internal) = internal {
             parts.push(format!("({internal})"));
         }
+        parts.push(crate::usage_origin::event_sql(self.origin));
         if let Some((from, to)) = self.range {
             parts.push("occurred_at_ms>=? AND occurred_at_ms<?".into());
             parameters.extend([SqlValue::Integer(from), SqlValue::Integer(to)]);
@@ -216,14 +254,7 @@ impl ParsedReport {
             }
             parts.push(format!("({})", alternatives.join(" OR ")));
         }
-        (
-            if parts.is_empty() {
-                "1".into()
-            } else {
-                parts.join(" AND ")
-            },
-            parameters,
-        )
+        (parts.join(" AND "), parameters)
     }
 }
 

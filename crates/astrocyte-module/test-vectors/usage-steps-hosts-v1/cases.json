@@ -1,0 +1,143 @@
+[
+  {
+    "reply": {
+      "result": {
+        "history": [
+          "opencode",
+          "pi"
+        ],
+        "live": [
+          "pi"
+        ],
+        "through": "c2"
+      }
+    },
+    "request": {
+      "method": "usage.steps.hosts",
+      "params": {
+        "session": "synthetic-chat"
+      }
+    }
+  },
+  {
+    "reply": {
+      "result": {
+        "history": [
+          "codex"
+        ],
+        "live": [
+          "codex"
+        ],
+        "through": "c2"
+      }
+    },
+    "request": {
+      "method": "usage.steps.hosts",
+      "params": {
+        "origin": "unmanaged",
+        "session": "synthetic-chat"
+      }
+    }
+  },
+  {
+    "reply": {
+      "result": {
+        "history": [],
+        "live": [],
+        "through": "c2"
+      }
+    },
+    "request": {
+      "method": "usage.steps.hosts",
+      "params": {
+        "origin": "unmanaged",
+        "session": "quiet"
+      }
+    }
+  },
+  {
+    "reply": {
+      "error": {
+        "code": "malformed",
+        "message": "steps hosts params: missing field `session`"
+      }
+    },
+    "request": {
+      "method": "usage.steps.hosts",
+      "params": {}
+    }
+  },
+  {
+    "reply": {
+      "error": {
+        "code": "invalid_request",
+        "message": "session must not be empty"
+      }
+    },
+    "request": {
+      "method": "usage.steps.hosts",
+      "params": {
+        "session": ""
+      }
+    }
+  },
+  {
+    "reply": {
+      "error": {
+        "code": "malformed",
+        "message": "steps hosts params: invalid type: number, expected a string"
+      }
+    },
+    "request": {
+      "method": "usage.steps.hosts",
+      "params": {
+        "session": 17
+      }
+    }
+  },
+  {
+    "reply": {
+      "error": {
+        "code": "malformed",
+        "message": "steps hosts params: invalid type: null, expected string or map"
+      }
+    },
+    "request": {
+      "method": "usage.steps.hosts",
+      "params": {
+        "origin": null,
+        "session": "synthetic-chat"
+      }
+    }
+  },
+  {
+    "reply": {
+      "error": {
+        "code": "malformed",
+        "message": "steps hosts params: unknown variant `all`, expected `cortexkit` or `unmanaged`"
+      }
+    },
+    "request": {
+      "method": "usage.steps.hosts",
+      "params": {
+        "origin": "all",
+        "session": "synthetic-chat"
+      }
+    }
+  },
+  {
+    "reply": {
+      "error": {
+        "code": "malformed",
+        "message": "steps hosts params: unknown field `harness`, expected `session` or `origin`"
+      }
+    },
+    "request": {
+      "method": "usage.steps.hosts",
+      "params": {
+        "harness": "pi",
+        "session": "synthetic-chat"
+      }
+    }
+  }
+]

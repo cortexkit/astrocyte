@@ -14,6 +14,7 @@ use astrocyte_core::{
         IngestError,
     },
     media::MediaEvidence,
+    usage_origin::{classify, Origin},
 };
 use rusqlite::Transaction;
 
@@ -149,6 +150,11 @@ impl SharedState {
         media: Option<&MediaEvidence>,
         method: Option<SignInMethod<'_>>,
     ) -> Result<EventRecordOutcome, IngestError> {
+        // Keep the producer's evidence, but do not infer a payer or basis for an
+        // unmanaged call from the vault or the catalog.
+        if classify(&event.producer, event.runner.as_deref()) == Origin::Unmanaged {
+            return record_event_with_facts_in_tx(tx, event, at, delivery, media, None);
+        }
         let credential = paying_credential(event);
         let answer = credential.and_then(|id| self.vault_answer(id));
         let judgement = self.judge(credential, answer, event.provider.as_deref(), method);
@@ -392,5 +398,65 @@ mod tests {
             )
         });
         assert_eq!(decisions, expected);
+    }
+
+    #[test]
+    fn charge_basis_unmanaged_reads_never_take_a_warm_catalog_or_vault_basis() {
+        let state = test_state();
+        state.refresh_charge_basis(&Facts, 1).unwrap();
+        state.replace_vault_charge_bases(
+            [(
+                "apikey:anthropic:fixture".into(),
+                VaultBasis {
+                    basis: ChargeBasis::MeteredApi,
+                    source: Some(VaultBasisSource::Override),
+                },
+            )]
+            .into(),
+        );
+        state.ordered_write(|tx| {
+            for (id, runner, selection) in [
+                ("file-reader", None, None),
+                ("outside-listed", None, Some("oauth:anthropic:login")),
+                ("outside-vault", None, Some("apikey:anthropic:fixture")),
+                ("managed-listed", Some("thalamus"), Some("oauth:anthropic:login")),
+                ("managed-vault", Some("thalamus"), Some("apikey:anthropic:fixture")),
+            ] {
+                let mut event: astrocyte_core::ingest::EventRecordRequest = serde_json::from_value(json!({
+                    "producer":"pi", "producer_ref":id, "provider":"anthropic",
+                    "auth_selection":selection, "occurred_at_ms":1000, "charge_basis":"unknown",
+                })).unwrap();
+                event.runner = runner.map(str::to_owned);
+                state.record_credential_event_in_tx(tx, &event, 1000, DeliveryPath::Read)
+                    .map_err(|error| format!("{error:?}"))?;
+            }
+            Ok(((), true))
+        }).unwrap();
+        state
+            .with_conn(|conn| {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT e.charge_basis, d.sign_in_method FROM usage_event e
+                 LEFT JOIN charge_basis_decision d USING(event_key) ORDER BY e.event_key",
+                    )
+                    .unwrap();
+                let stored: Vec<(String, Option<String>)> = stmt
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .unwrap()
+                    .collect::<rusqlite::Result<_>>()
+                    .unwrap();
+                assert_eq!(
+                    stored,
+                    [
+                        ("unknown".into(), None),
+                        ("unknown".into(), None),
+                        ("unknown".into(), None),
+                        ("subscription_included".into(), Some("oauth".into())),
+                        ("metered_api".into(), Some("apikey".into())),
+                    ]
+                );
+                Ok(())
+            })
+            .unwrap();
     }
 }

@@ -16,6 +16,8 @@ use super::unknown_payer::{MonthPayers, UnknownPayer};
 use super::{admission::wire_amount, now_ms, BudgetLedger, BudgetPeriods, Published, SharedState};
 use crate::config::{AtLimit, PeriodLimits, SpendLimits, WhenUnreachable};
 
+mod screen;
+
 #[derive(Clone, Copy)]
 pub(crate) struct BudgetNotice {
     pub status_revision: u64,
@@ -41,19 +43,21 @@ fn revision_clock(now: i64) -> u64 {
 
 #[derive(PartialEq, Eq, Serialize)]
 pub(super) struct StatusBody {
-    time_zone: &'static str,
-    at_limit: AtLimit,
-    when_unreachable: WhenUnreachable,
-    synced_at_ms: Option<i64>,
-    computers: Vec<ComputerStatus>,
-    overall: StatusRow,
-    alfonso_default: EffectiveLimits,
+    #[serde(flatten)]
+    common: CommonStatus,
+    #[serde(flatten)]
+    budgets: BudgetDetails,
     alfonso: BTreeMap<String, StatusRow>,
     project: BTreeMap<String, StatusRow>,
     sign_in: BTreeMap<String, StatusRow>,
-    // Always present, even with no rules, so the phone can tell a Tracker
-    // with no media rules apart from one without media support.
-    media: Vec<Value>,
+}
+
+#[derive(PartialEq, Eq, Serialize)]
+struct CommonStatus {
+    time_zone: &'static str,
+    synced_at_ms: Option<i64>,
+    computers: Vec<ComputerStatus>,
+    overall: StatusRow,
     unresolved_unmatched_metered_calls: i64,
     /// Left out at zero, so replies without such requests are unchanged.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -63,6 +67,16 @@ pub(super) struct StatusBody {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     unknown_payer: Vec<UnknownPayer>,
     mirror_lag_ms: i64,
+}
+
+#[derive(PartialEq, Eq, Serialize)]
+struct BudgetDetails {
+    at_limit: AtLimit,
+    when_unreachable: WhenUnreachable,
+    alfonso_default: EffectiveLimits,
+    // Always present, even with no rules, so the phone can tell a Tracker
+    // with no media rules apart from one without media support.
+    media: Vec<Value>,
 }
 
 #[derive(Default, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -99,10 +113,16 @@ struct StatusRow {
 #[derive(PartialEq, Eq, Serialize)]
 struct PeriodStatus {
     #[serde(flatten)]
+    amounts: PeriodAmounts,
+    by_computer: BTreeMap<MachineId, ComputerSpend>,
+}
+
+#[derive(PartialEq, Eq, Serialize)]
+struct PeriodAmounts {
+    #[serde(flatten)]
     totals: Spend,
     #[serde(skip_serializing_if = "Option::is_none")]
     paid_extras: Option<PaidExtras>,
-    by_computer: BTreeMap<MachineId, ComputerSpend>,
     #[serde(skip_serializing_if = "Option::is_none")]
     limit_nanos: Option<u64>,
     resets_at_ms: i64,
@@ -217,12 +237,13 @@ impl SharedState {
         let mut ordinary = Vec::new();
         let mut add = |scope: &str, id: Option<&str>, row: StatusRow| {
             for (period, row) in [("day", row.day), ("month", row.month)] {
-                if let Some(cap) = row.limit_nanos {
+                if let Some(cap) = row.amounts.limit_nanos {
                     // A past refusal keeps `reached` true even after the
                     // reservation that caused it has ended. Only current
                     // amounts reduce the balance available for another job.
-                    let remaining =
-                        cap.saturating_sub(wire_amount(row.totals.counted()).unwrap_or(MAX_NANOS));
+                    let remaining = cap.saturating_sub(
+                        wire_amount(row.amounts.totals.counted()).unwrap_or(MAX_NANOS),
+                    );
                     let mut value = json!(row);
                     value["period"] = json!(period);
                     value["scope"] = json!(scope);
@@ -257,17 +278,7 @@ impl SharedState {
 
     pub(crate) fn read_budget_status(&self, now: i64) -> Result<Value, String> {
         let (status_revision, body) = self.refresh_budget_status(now)?;
-        #[derive(Serialize)]
-        struct Reply<'a> {
-            status_revision: u64,
-            #[serde(flatten)]
-            status: &'a StatusBody,
-        }
-        serde_json::to_value(Reply {
-            status_revision,
-            status: &body,
-        })
-        .map_err(|error| error.to_string())
+        status_reply(status_revision, body.as_ref())
     }
 
     pub(crate) fn open_budget_watch(&self) -> Result<watch::Receiver<BudgetNotice>, String> {
@@ -330,6 +341,20 @@ impl SharedState {
     }
 }
 
+fn status_reply(status_revision: u64, status: impl Serialize) -> Result<Value, String> {
+    #[derive(Serialize)]
+    struct Reply<T> {
+        status_revision: u64,
+        #[serde(flatten)]
+        status: T,
+    }
+    serde_json::to_value(Reply {
+        status_revision,
+        status,
+    })
+    .map_err(|error| error.to_string())
+}
+
 impl Published {
     fn status(
         &mut self,
@@ -376,40 +401,44 @@ impl Published {
         };
         let alfonso_default = EffectiveLimits::from(&settings.alfonso_default);
         let mut status = StatusBody {
-            time_zone,
-            at_limit: settings.at_limit,
-            when_unreachable: settings.when_unreachable,
-            synced_at_ms: self.fleet.synced_at_ms(),
-            computers: self
-                .fleet
-                .computers(settings, time_zone, periods, now)
-                .collect(),
-            overall: row(&Scope::Overall, Some(&settings.overall), None),
-            alfonso_default,
+            common: CommonStatus {
+                time_zone,
+                synced_at_ms: self.fleet.synced_at_ms(),
+                computers: self
+                    .fleet
+                    .computers(settings, time_zone, periods, now)
+                    .collect(),
+                overall: row(&Scope::Overall, Some(&settings.overall), None),
+                unresolved_unmatched_metered_calls: self.unresolved_unmatched_metered_calls,
+                unknown_cost_requests: NonZeroUsize::new(self.ledger.holds.unknown_cost_requests(
+                    &self.matched,
+                    periods.month,
+                    now,
+                )),
+                // A count from before a new month or another time zone says nothing
+                // about the month shown here.
+                unknown_payer: unknown_payers
+                    .filter(|counted| counted.month == periods.month)
+                    .map(|counted| counted.payers)
+                    .unwrap_or_default(),
+                mirror_lag_ms: self.ledger.mirror_lag_ms(now),
+            },
+            budgets: BudgetDetails {
+                at_limit: settings.at_limit,
+                when_unreachable: settings.when_unreachable,
+                alfonso_default,
+                media: settings
+                    .media
+                    .iter()
+                    .map(|rule| {
+                        self.media_row(rule, periods, now)
+                            .map(|row| row.as_status())
+                    })
+                    .collect::<Result<Vec<_>, _>>()?,
+            },
             alfonso: BTreeMap::new(),
             project: BTreeMap::new(),
             sign_in: BTreeMap::new(),
-            media: settings
-                .media
-                .iter()
-                .map(|rule| {
-                    self.media_row(rule, periods, now)
-                        .map(|row| row.as_status())
-                })
-                .collect::<Result<Vec<_>, _>>()?,
-            unresolved_unmatched_metered_calls: self.unresolved_unmatched_metered_calls,
-            unknown_cost_requests: NonZeroUsize::new(self.ledger.holds.unknown_cost_requests(
-                &self.matched,
-                periods.month,
-                now,
-            )),
-            // A count from before a new month or another time zone says nothing
-            // about the month shown here.
-            unknown_payer: unknown_payers
-                .filter(|counted| counted.month == periods.month)
-                .map(|counted| counted.payers)
-                .unwrap_or_default(),
-            mirror_lag_ms: self.ledger.mirror_lag_ms(now),
         };
         for key in scopes {
             match &key {
@@ -547,13 +576,15 @@ impl RowSpend<'_> {
                 self.ledger.limit_reached(&limit, periods)
             });
             PeriodStatus {
-                totals,
-                paid_extras,
+                amounts: PeriodAmounts {
+                    totals,
+                    paid_extras,
+                    limit_nanos,
+                    resets_at_ms,
+                    reached,
+                    source,
+                },
                 by_computer,
-                limit_nanos,
-                resets_at_ms,
-                reached,
-                source,
             }
         };
         StatusRow {

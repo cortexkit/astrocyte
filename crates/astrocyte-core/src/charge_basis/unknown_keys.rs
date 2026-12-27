@@ -11,19 +11,35 @@ use rusqlite::{params, Connection};
 
 use super::vault_sign_in_method;
 use crate::budget_periods::PeriodBounds;
+use crate::usage_origin::UNMANAGED_PRODUCERS_SQL;
 
 const HOUR_MS: i64 = 3_600_000;
 
 /// Every column named here is in the summaries' unique index, so this reads no
 /// table rows.
-const KEY_USES_SQL: &str = "
+fn key_uses_sql() -> String {
+    let managed = managed_cells();
+    format!(
+        "
     SELECT used.auth_selection,used.provider,k.value,p.value FROM (
         SELECT DISTINCT auth_selection,provider FROM summary_cell
         WHERE kind=0 AND hour_number>=?1 AND hour_number<?2
           AND charge_basis=(SELECT value_id FROM summary_value WHERE value='unknown')
+          AND {managed}
     ) used
     CROSS JOIN summary_value k ON k.value_id=used.auth_selection
-    CROSS JOIN summary_value p ON p.value_id=used.provider";
+    CROSS JOIN summary_value p ON p.value_id=used.provider"
+    )
+}
+
+fn managed_cells() -> String {
+    // The dictionary reserves 0 for NULL. Resolve the small producer set
+    // once while keeping the summary index's covering scan.
+    format!(
+        "(runner<>0 OR producer NOT IN (SELECT value_id FROM summary_value
+              WHERE value IN ({UNMANAGED_PRODUCERS_SQL})))"
+    )
+}
 
 /// An API key or gateway login, and the provider that calls through it named.
 /// The Model Catalog's rules judge a call by its own provider, which can differ
@@ -43,7 +59,7 @@ pub struct KeyUse {
 /// name is unknown.
 pub fn unknown_key_uses(conn: &Connection, month: PeriodBounds) -> rusqlite::Result<Vec<KeyUse>> {
     let (from, to) = whole_hours(month);
-    let mut statement = conn.prepare(KEY_USES_SQL)?;
+    let mut statement = conn.prepare(&key_uses_sql())?;
     let mut rows = statement.query(params![from, to])?;
     let mut uses = Vec::new();
     while let Some(row) = rows.next()? {
@@ -86,10 +102,12 @@ fn count_sql(uses: &[KeyUse]) -> String {
         .iter()
         .map(|key| format!("({},{})", key.value_ids.0, key.value_ids.1))
         .collect();
+    let managed = managed_cells();
     format!(
         "SELECT auth_selection,provider,SUM(json_extract(payload,'$.events')) FROM summary_cell
          WHERE kind=0 AND hour_number>=?1 AND hour_number<?2
            AND charge_basis=(SELECT value_id FROM summary_value WHERE value='unknown')
+           AND {managed}
            AND (auth_selection,provider) IN (VALUES {})
          GROUP BY auth_selection,provider",
         pairs.join(",")
@@ -132,7 +150,7 @@ mod tests {
             value_ids,
         });
         for (sql, access) in [
-            (KEY_USES_SQL, "USING COVERING INDEX"),
+            (key_uses_sql().as_str(), "USING COVERING INDEX"),
             (&count_sql(&uses), "USING INDEX"),
         ] {
             let steps = plan(&conn, sql);
@@ -169,5 +187,41 @@ mod tests {
         assert_eq!(hours("Europe/Madrid"), (0, 0));
         // India is five and a half hours ahead, so both ends are at half past.
         assert_eq!(hours("Asia/Kolkata"), (HOUR_MS / 2, HOUR_MS / 2));
+    }
+
+    #[test]
+    fn unknown_payer_prompt_and_counts_ignore_unmanaged_calls() {
+        use crate::report::hourly::SummaryMaintenance;
+        let mut conn = crate::test_support::conn();
+        let at = HOUR_MS + 1;
+        for (reference, runner, credential) in [
+            ("managed", Some("thalamus"), "apikey:nano-gpt"),
+            ("unmanaged", None, "apikey:nano-gpt"),
+            ("outside-only", None, "apikey:openai"),
+        ] {
+            let mut request: crate::ingest::EventRecordRequest = serde_json::from_value(serde_json::json!({
+                "producer":"pi", "producer_ref":reference, "occurred_at_ms":at,
+                "provider":"openai", "auth_selection":credential, "charge_basis":"unknown",
+                "measurements":[{"role":"input","unit":"token","kind":"billed","source":"fixture","quantity_units":1,"quantity_exponent":0}]
+            })).unwrap();
+            request.runner = runner.map(str::to_owned);
+            crate::ingest::record_event(&mut conn, &request, at).unwrap();
+        }
+        let mut maintenance = SummaryMaintenance::default();
+        for _ in 0..8 {
+            let now = crate::test_support::AFTER_EVERY_HOUR_MS;
+            if maintenance.read_chunk(&conn, now).unwrap() {
+                let tx = conn.transaction().unwrap();
+                maintenance.publish(&tx, now).unwrap();
+                tx.commit().unwrap();
+            }
+        }
+        let month = crate::budget_periods::BudgetPeriods::at(at, chrono_tz::UTC)
+            .unwrap()
+            .month;
+        let uses = unknown_key_uses(&conn, month).unwrap();
+        assert_eq!(uses.len(), 1);
+        assert_eq!(uses[0].credential, "apikey:nano-gpt");
+        assert_eq!(count_unknown_calls(&conn, month, &uses).unwrap(), [1]);
     }
 }

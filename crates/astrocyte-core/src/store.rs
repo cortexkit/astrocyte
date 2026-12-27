@@ -792,6 +792,18 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 117,
         statements: migrations::v100_v119::V117,
     },
+    Migration {
+        version: 118,
+        statements: migrations::v100_v119::V118,
+    },
+    Migration {
+        version: 119,
+        statements: migrations::v100_v119::V119,
+    },
+    Migration {
+        version: 120,
+        statements: migrations::v120_v139::V120,
+    },
 ];
 
 #[cfg(test)]
@@ -1473,6 +1485,45 @@ mod tests {
         let path = directory.path().join("store.sqlite");
         let store = open_sqlite(&storage_descriptor_at_store(&path.to_string_lossy())).unwrap();
         (directory, store)
+    }
+
+    #[test]
+    fn quota_history_migration_120_preserves_credential_samples_and_their_keys() {
+        let (_directory, store) = migration_store();
+        let (before, _) = migration_parts(120);
+        assert_eq!(store.migrate("astrocyte", before).unwrap().recorded, 119);
+        const INSERT: &str = "INSERT INTO credential_window_sample
+            (provider,credential_ref,pool_key,fetched_at_instant,used_percent)
+            VALUES ('deepseek','local-key','primary',1,42)";
+        store.with_conn(|conn| conn.execute(INSERT, [])).unwrap();
+        let outcome = store
+            .migrate("astrocyte", &MIGRATIONS[..=before.len()])
+            .unwrap();
+        assert_eq!((outcome.applied, outcome.recorded), (1, 120));
+        store
+            .with_conn(|conn| {
+                let row = conn.query_row(
+                    "SELECT credential_ref,used_percent=42,same_key FROM credential_window_sample",
+                    [],
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, bool>(1)?,
+                            row.get::<_, Option<String>>(2)?,
+                        ))
+                    },
+                )?;
+                assert_eq!(row, ("local-key".into(), true, None));
+                assert!(conn.execute(INSERT, []).is_err());
+                let error = conn
+                    .execute("UPDATE credential_window_sample SET same_key='new'", [])
+                    .unwrap_err();
+                assert!(error
+                    .to_string()
+                    .contains("credential_window_sample is append-only"));
+                Ok(())
+            })
+            .unwrap();
     }
 
     #[test]

@@ -23,7 +23,7 @@ mod refresh;
 mod selection;
 mod share;
 pub use amounts::{Figures, Totals};
-pub use detail::{detail, shared_detail, DetailReply, DetailRequest};
+pub use detail::{detail, shared_detail, DetailReply, DetailRequest, DetailView, WholePricing};
 pub use refresh::{rows, RowsReply, RowsRequest, TotalsCache};
 pub use share::runs_part;
 
@@ -655,6 +655,7 @@ fn list_inner(
                 &candidate.identity,
                 Some((range.bounds(), &figures.allocation)),
                 &mut billed,
+                None,
             )
         })?;
         rows.push(measure("row_metadata", || {

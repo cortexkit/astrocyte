@@ -12,6 +12,7 @@ mod fleet_share;
 mod list_v2;
 mod regrouping;
 mod run_figures;
+mod runs_summary;
 mod status;
 
 fn write<T>(conn: &Connection, apply: impl FnOnce(&Transaction<'_>) -> T) -> T {

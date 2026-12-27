@@ -33,8 +33,10 @@ const RUN_REVISIONS_CURRENT: &str = "r.revision=v.revision
     AND NOT EXISTS(SELECT 1 FROM valuation_run_dirty_hour q
                     WHERE (q.kind,q.hour_number)=(v.kind,v.hour_number))";
 
-// For a declared plan, the record already identifies its provider and payer.
-pub(crate) const DAY_WEIGHT_ROWS: &str = "SELECT hour_number,plan_record,list_numerator
+// The primary key is in the fee index too. Its first part is the summary key,
+// which identifies outside calls in cells built before they lost fee weights.
+// Selecting the separate summary_key column would read the full table instead.
+pub(crate) const DAY_WEIGHT_ROWS: &str = "SELECT hour_number,plan_record,list_numerator,cell_key
     FROM valuation_cell
     WHERE kind=0 AND hour_number>=?1 AND hour_number<?2
       AND plan_record IS NOT NULL AND list_numerator<>'0'";
@@ -269,6 +271,15 @@ impl<'a> Valuer<'a> {
                 .get(&row.get(0)?)
                 .is_some_and(|state| state.value_current)
             {
+                continue;
+            }
+            let (key, _): (Key, serde::de::IgnoredAny) = serde_json::from_str(
+                row.get_ref(3)?
+                    .as_str()
+                    .map_err(|_| ReportError::Integrity("invalid valuation cell key"))?,
+            )
+            .map_err(|_| ReportError::Integrity("invalid valuation cell key"))?;
+            if key_origin(&key) == Origin::Unmanaged {
                 continue;
             }
             let raw: String = row.get(1)?;

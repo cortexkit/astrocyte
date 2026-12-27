@@ -112,10 +112,9 @@ fn atom_candidates(runner: &str) -> &'static str {
     }
 }
 
-pub(crate) fn call_times(
-    conn: &Connection,
-    identity: &Identity,
-) -> Result<BTreeMap<i64, Option<i64>>, ReportError> {
+pub(crate) type CallTimes = BTreeMap<i64, Option<i64>>;
+
+pub(crate) fn call_times(conn: &Connection, identity: &Identity) -> Result<CallTimes, ReportError> {
     let (kind, id) = identity.storage_parts();
     let mut stmt = conn.prepare_cached(MEMBER_ATOMS)?;
     let mut members = stmt.query(params![kind, id])?;

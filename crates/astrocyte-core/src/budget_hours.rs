@@ -711,6 +711,7 @@ const UNDATED_CALLS: &str = "SELECT event_key,recorded_at_ms AS budget_date
 /// Columns 5 to 12 are the attribution evidence `budget_totals::attribution` reads.
 fn calls_sql(calls: &str) -> String {
     let unresolved = unresolved_sql();
+    let managed = crate::usage_origin::event_sql(crate::usage_origin::Origin::CortexKit);
     format!(
         "SELECT calls.budget_date,
                 CASE WHEN c.charge_basis='metered_api' AND c.currency='USD' THEN c.charge_nanos END,
@@ -720,7 +721,7 @@ fn calls_sql(calls: &str) -> String {
                 COALESCE(e.resolved_credential,e.auth_selection),l.request_id,
                 calls.event_key,{PRICEABLE_MEASUREMENT},m.unit,m.quantity_units,m.quantity_exponent,
                 c.outcome IS 'priced',({unresolved}),{SETTLES_STEP}
-         FROM ({calls}) calls
+         FROM ({calls} AND {managed}) calls
          CROSS JOIN usage_event e ON e.event_key=calls.event_key
          LEFT JOIN budget_event_link l ON l.event_id=calls.event_key
          LEFT JOIN budget_event_stamp s ON s.event_id=calls.event_key

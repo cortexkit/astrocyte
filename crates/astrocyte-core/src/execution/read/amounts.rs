@@ -1,5 +1,6 @@
 use super::{
     billed::{Billed, FreeCall},
+    detail::WholePricing,
     json_text,
     selection::Query,
     Count, Model, RangeRequest,
@@ -647,7 +648,7 @@ impl Range {
         while let Some(row) = rows.next()? {
             let hour = row.get(0)?;
             let kind: String = row.get(1)?;
-            let (cell, _) = runs_storage::read_cell(conn, row, 3)?;
+            let (cell, _) = runs_storage::read_cell(conn, row, 3, kind != "sum-unmanaged")?;
             let amount = if kind == "sum-execution" {
                 &mut self.executions
             } else {
@@ -726,7 +727,8 @@ impl Range {
                 }
                 let kind: String = row.get(1)?;
                 let amount = self.other_group(kind.trim_start_matches("sum-"), row.get(2)?)?;
-                let (cell, pending) = runs_storage::read_cell(conn, row, 4)?;
+                let (cell, pending) =
+                    runs_storage::read_cell(conn, row, 4, !kind.ends_with("unmanaged"))?;
                 amount.cached_day(row.get(0)?, cell, pending)?;
             }
         }
@@ -1073,7 +1075,7 @@ impl Range {
             let kind: String = row.get(1)?;
             let amount = self.other_group(&kind, row.get(2)?)?;
             let hour = row.get(0)?;
-            let (cell, _) = runs_storage::read_cell(conn, row, 4)?;
+            let (cell, _) = runs_storage::read_cell(conn, row, 4, kind != "unmanaged")?;
             amount.cached(hour, valuer.values_current(hour), &cell)?;
         }
         Ok(())
@@ -1201,6 +1203,7 @@ pub(super) struct RowAmounts<F> {
     pub whole: F,
     pub models: Vec<Model<F>>,
     pub no_calls: Option<bool>,
+    pub whole_pricing: WholePricing,
 }
 
 pub(super) fn row(
@@ -1209,8 +1212,16 @@ pub(super) fn row(
     id: &Identity,
     range: Option<((i64, i64), &Allocation)>,
     billed: &mut Billed,
+    keys: Option<&atoms::CallTimes>,
 ) -> Result<RowAmounts<Figures>, ReportError> {
-    let values = row_values(conn, valuer, id, range.map(|(bounds, _)| bounds), billed)?;
+    let values = row_values(
+        conn,
+        valuer,
+        id,
+        range.map(|(bounds, _)| bounds),
+        billed,
+        keys,
+    )?;
     let owned_allocation;
     let whole_allocation = match range {
         Some((bounds, allocation))
@@ -1241,10 +1252,41 @@ pub(super) fn share_row(
     id: &Identity,
     bounds: Option<(i64, i64)>,
     billed: &mut Billed,
+    keys: Option<&atoms::CallTimes>,
 ) -> Result<RowAmounts<fleet_runs::Figures<ExactListValue>>, ReportError> {
-    row_values(conn, valuer, id, bounds, billed)?.render(bounds.map(|_| ()), (), |amount, ()| {
-        amount.share_row_figures()
-    })
+    row_values(conn, valuer, id, bounds, billed, keys)?.render(
+        bounds.map(|_| ()),
+        (),
+        |amount, ()| amount.share_row_figures(),
+    )
+}
+
+pub(super) fn observed_measurements(
+    conn: &Connection,
+    keys: &atoms::CallTimes,
+) -> Result<u64, ReportError> {
+    if keys.is_empty() {
+        return Ok(0);
+    }
+    // Recorded figures expect observed measurements never to carry a charge.
+    // Check that assumption without reading charge records for billed measurements.
+    let (observed, charged): (u64, u64) = conn
+        .prepare_cached(
+            "SELECT count(*), count(*) FILTER (WHERE EXISTS (
+           SELECT 1 FROM priced_charge h INDEXED BY priced_charge_generation_identity
+           WHERE (h.event_key,h.role,h.unit)=(m.event_key,m.role,m.unit)))
+         FROM json_each(?1) k CROSS JOIN measurement m ON m.event_key=k.value
+         WHERE m.kind='observed'",
+        )?
+        .query_row([json_text(&keys.keys().collect::<Vec<_>>())?], |row| {
+            Ok((read_sql_integer(row, 0)?, read_sql_integer(row, 1)?))
+        })?;
+    if charged != 0 {
+        return Err(ReportError::Integrity(
+            "observed Runs measurement has a charge",
+        ));
+    }
+    Ok(observed)
 }
 
 struct RowValues {
@@ -1259,9 +1301,16 @@ fn row_values(
     id: &Identity,
     bounds: Option<(i64, i64)>,
     billed: &mut Billed,
+    keys: Option<&atoms::CallTimes>,
 ) -> Result<RowValues, ReportError> {
-    let mut keys = atoms::call_times(conn, id)?;
-    let free = billed.of_run(conn, &keys)?;
+    let owned_keys;
+    let keys = if let Some(keys) = keys {
+        keys
+    } else {
+        owned_keys = atoms::call_times(conn, id)?;
+        &owned_keys
+    };
+    let free = billed.of_run(conn, keys)?;
     let span = keys.values().flatten().copied().fold(None, |span, at| {
         Some(span.map_or((at, at), |(first, last): (i64, i64)| {
             (first.min(at), last.max(at))
@@ -1297,7 +1346,7 @@ fn row_values(
         while let Some(row) = rows.next()? {
             let hour = row.get(0)?;
             let model = (row.get(1)?, row.get(2)?);
-            let (cell, _) = runs_storage::read_cell(conn, row, 3)?;
+            let (cell, _) = runs_storage::read_cell(conn, row, 3, true)?;
             if range_ready.contains(&hour) {
                 ranged.cached(hour, valuer.values_current(hour), model.clone(), &cell)?;
             }
@@ -1313,8 +1362,10 @@ fn row_values(
             })
         })
     };
-    keys.retain(|_, at| exact_whole(*at) || exact_range(*at));
-    for filter in groups(keys.keys().copied()) {
+    let exact = keys
+        .iter()
+        .filter_map(|(&key, &at)| (exact_whole(at) || exact_range(at)).then_some(key));
+    for filter in groups(exact) {
         valuer.calls(
             &filter,
             true,
@@ -1376,6 +1427,11 @@ impl RowValues {
             whole: render(&self.whole.total, whole_context)?,
             models,
             no_calls,
+            whole_pricing: WholePricing {
+                calls: self.whole.total.recorded.calls,
+                unpriced_measurements: self.whole.total.recorded.unpriced_measurements,
+                pending_measurements: self.whole.total.recorded.pending_measurements,
+            },
         })
     }
 }

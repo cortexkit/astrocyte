@@ -6,9 +6,10 @@ const BUSY_HOURS: i64 = 10;
 
 /// A call without an account or a sign-in, and with a price for `other`.
 fn nameless(conn: &Connection, id: &str, (provider, model): (&str, Option<&str>), at: i64) {
-    call(
+    super::super::call_tests::call_from(
         conn,
         id,
+        "pi",
         (Some(provider), model),
         (None, None, None),
         (at, "unknown"),
@@ -68,6 +69,18 @@ fn a_plan_that_a_terminal_uses_too_has_too_few_clean_hours() {
     assert!(alone.routing_eligible, "{:?}", alone.eligibility_reasons);
     assert_eq!(json!(alone.clean_hours_share), json!(30.0 / 72.0));
     assert_eq!(alone.outside_hours, Some(0));
+
+    // Recorded plan coverage and a named account do not make an unmanaged call
+    // part of the managed pool, and they do not veto its quota reading.
+    super::super::call_tests::call_from(
+        &conn,
+        "named-outside",
+        "pi",
+        (Some(CATALOG_PROVIDER), Some("other")),
+        (Some(ACCOUNT.1), None, None),
+        (hours[0] + 2, "subscription_included"),
+    );
+    assert_eq!(measure(), alone);
 
     for at in &hours[..25] {
         nameless(

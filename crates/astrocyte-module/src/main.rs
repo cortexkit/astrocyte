@@ -882,6 +882,9 @@ impl ModuleHandler for AstrocyteHandler {
         {
             return refused;
         }
+        if let Some(refused) = fleet_admission::refuse_device_read(&request.method, &route) {
+            return refused;
+        }
         if let Some(refused) = refuse_budget_principal(&request.method, route.principal.as_ref())
             .or_else(|| refuse_ledger_writer(&request.method, route.principal.as_ref()))
         {
@@ -943,6 +946,9 @@ impl ModuleHandler for AstrocyteHandler {
             request.method.as_str(),
             ops::OP_STEPS_SUBSCRIBE
                 | ops::OP_STEPS_READ
+                | ops::OP_STEPS_SUMMARY
+                | ops::OP_STEPS_HOSTS
+                | ops::OP_STEPS_CONTEXT
                 | ops::OP_SPEED_READ
                 | ops::OP_RUNS_LIST
                 | ops::OP_RUNS_ROWS
@@ -1010,6 +1016,7 @@ impl ModuleHandler for AstrocyteHandler {
                 flow,
                 may_read_feed,
                 principal: request.principal.clone(),
+                paired_device: fleet_admission::paired_device(request),
                 is_computer_peer: fleet_admission::is_computer_peer(request),
                 is_from_computer: fleet_admission::is_from_computer(request),
             },
@@ -1058,6 +1065,7 @@ struct RouteBind {
     /// The caller the daemon attested at bind. `watermark.get` answers for
     /// this principal only (see `ops::watermark_get`).
     principal: Option<Principal>,
+    paired_device: Option<subc_protocol::scope::FederatedPeerClass>,
     /// Callosum relays this route from a paired computer with matching
     /// harness and scope facts, so it may read the spending-figures share.
     is_computer_peer: bool,
@@ -1608,6 +1616,12 @@ fn manifest(module_id: &str) -> ModuleManifest {
                      "title": "Cache use of a chat", "description": "Show for each request how much of the prompt came from the cache."},
                     {"surface": "management", "name": ops::OP_STEPS_READ, "audience": ["app", "phone"],
                      "title": "Recent requests", "description": "Read the latest model requests of the chats, with tokens and cache use."},
+                    {"surface": "management", "name": ops::OP_STEPS_SUMMARY, "audience": ["app"],
+                     "title": "Recent chat activity", "description": "Read recent activity and cache use for the selected chats."},
+                    {"surface": "management", "name": ops::OP_STEPS_HOSTS, "audience": ["app"],
+                     "title": "Chat history hosts", "description": "Find the hosts that have recent requests or history for one chat."},
+                    {"surface": "management", "name": ops::OP_STEPS_CONTEXT, "audience": ["app", "phone"],
+                     "title": "Chat context", "description": "Show recent and earlier requests together with their cache use."},
                     {"surface": "management", "name": ops::OP_STEPS_SUBSCRIBE, "audience": ["app", "phone"],
                      "title": "New requests", "description": "Tell when a chat has made another model request."},
                     {"surface": "management", "name": ops::OP_SPEED_READ, "audience": ["app"],
@@ -1624,6 +1638,8 @@ fn manifest(module_id: &str) -> ModuleManifest {
                      "title": "Limit updates", "description": "Tell when spending or a limit has changed."},
                     {"surface": "management", "name": ops::OP_REPORT, "audience": ["app", "phone"],
                      "title": "Spending report", "description": "Read spending totals and trends."},
+                    {"surface": "management", "name": ops::OP_FIRST_RECORDED, "audience": ["app"],
+                     "title": "First recorded request", "description": "Read when request tracking began."},
                     {"surface": "management", "name": ops::OP_QUOTA_HISTORY, "audience": ["app", "phone"],
                      "title": "Quota history", "description": "Read recorded quota usage over time."},
                     {"surface": "management", "name": ops::OP_MULTIPLIER_REPORT, "audience": ["app", "phone"],
@@ -1633,7 +1649,7 @@ fn manifest(module_id: &str) -> ModuleManifest {
                     {"surface": "management", "name": ops::OP_RUNS_ROWS, "audience": ["app", "phone"],
                      "title": "Selected runs", "description": "Refresh usage and costs for selected runs."},
                     {"surface": "management", "name": ops::OP_RUNS_DETAIL, "audience": ["app", "phone"],
-                     "title": "Run details", "description": "Read the usage and cost breakdown for a run."},
+                     "title": "Run details", "description": "Read a run's usage and costs with call pages or a whole-run pricing summary."},
                     {"surface": "management", "name": ops::OP_RUNS_SUBSCRIBE, "audience": ["app", "phone"],
                      "title": "Run updates", "description": "Watch for changes to runs and their costs."}
                 ]
@@ -1669,6 +1685,22 @@ fn manifest(module_id: &str) -> ModuleManifest {
             observability: Vec::new(),
             identity_scope: Vec::new(),
         }])
+        // A device with step access switched off must not regain it through
+        // the smaller read when the computer is upgraded.
+        .operation_requires(ops::OP_STEPS_SUMMARY, vec![ops::OP_STEPS_READ.into()])
+        .expect("the summary and the feed read are management operations")
+        .operation_requires(
+            ops::OP_STEPS_HOSTS,
+            vec![ops::OP_STEPS_READ.into(), ops::OP_CACHE_STEPS.into()],
+        )
+        .expect("the host inventory and both pair reads are management operations")
+        .operation_requires(
+            ops::OP_STEPS_CONTEXT,
+            vec![ops::OP_STEPS_READ.into(), ops::OP_CACHE_STEPS.into()],
+        )
+        .expect("the context page requires both history and live steps")
+        .operation_requires(ops::OP_FIRST_RECORDED, vec![ops::OP_REPORT.into()])
+        .expect("spend.first_recorded has a valid spend.report requirement")
         // Watches hold a request until cancellation; all other reads are unary.
         .operation_delivery(std::collections::BTreeMap::from([
             (
@@ -1700,6 +1732,10 @@ fn manifest(module_id: &str) -> ModuleManifest {
                 cortexkit_role_budget::BUDGET_UNPRICED_CAPABILITY.to_string(),
                 cortexkit_role_budget::BUDGET_UNPRICED_EXTEND_CAPABILITY.to_string(),
                 cortexkit_role_budget::BUDGET_RUN_ESTIMATE_CAPABILITY.to_string(),
+                "usage-steps-summary/v1".to_string(),
+                "usage-runs-summary/v1".to_string(),
+                "analytics-origin/v1".to_string(),
+                "budget-screen/v1".to_string(),
                 subc_protocol::scope::BIND_NO_PROJECT_CAPABILITY.to_string(),
                 subc_protocol::scope::FLOW_SCOPES_CAPABILITY.to_string(),
                 subc_protocol::scope::SCOPE_FEDERATED_CAPABILITY.to_string(),
@@ -2006,6 +2042,7 @@ mod tests {
     mod ledger_confirmation;
     #[cfg(unix)]
     mod registration_shutdown;
+    mod step_hosts;
     use crate::test_support::{self as refresher, test_state, HANG_GUARD};
 
     #[test]
@@ -2828,6 +2865,7 @@ mod tests {
             std::collections::BTreeSet::from([
                 "allowance.left",
                 "spend.charge.explain",
+                "spend.first_recorded",
                 "spend.ledger.coverage",
                 "spend.limits.events",
                 "spend.limits.media_check",
@@ -2849,6 +2887,9 @@ mod tests {
                 "spend.quota.history",
                 "usage.speed.read",
                 "usage.steps.read",
+                "usage.steps.summary",
+                "usage.steps.hosts",
+                "usage.steps.context",
                 "usage.steps.subscribe",
                 "watermark.get",
             ])
@@ -3494,6 +3535,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_flow_stamped_feed_read_is_refused_before_dispatch() {
         assert_flow_read_refused(ops::OP_STEPS_READ, Principal::Direct).await;
+        assert_flow_read_refused(ops::OP_STEPS_SUMMARY, Principal::Direct).await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -4136,6 +4178,10 @@ mod tests {
                 "budget-unpriced/v1",
                 "budget-unpriced-extend/v1",
                 "budget-run-estimate/v1",
+                "usage-steps-summary/v1",
+                "usage-runs-summary/v1",
+                "analytics-origin/v1",
+                "budget-screen/v1",
                 "bind-no-project/v1",
                 "flow-scopes/v1",
                 "scope-federated/v1"
@@ -4143,6 +4189,7 @@ mod tests {
         );
         subc_protocol::manifest::validate_manifest_capability_grammar(&wire).unwrap();
         assert!(ops::PUBLIC_OPERATION_NAMES.contains(&ops::OP_WATERMARK_GET));
+        assert!(ops::PUBLIC_OPERATION_NAMES.contains(&ops::OP_STEPS_SUMMARY));
     }
 
     #[test]
@@ -4277,6 +4324,19 @@ mod tests {
         let body: Value = serde_json::from_slice(&reply.body).unwrap();
         assert_eq!(reply.header.ty, FrameType::Response, "{body}");
         assert_eq!(body["result"]["sessions"][0]["session"], "s-1");
+        send(
+            &mut stream,
+            request_frame(7, 23, ops::OP_STEPS_SUMMARY, json!({"sessions":["s-1"]})),
+        )
+        .await;
+        let reply = frame_for(&mut stream, 7, 23).await;
+        let body: Value = serde_json::from_slice(&reply.body).unwrap();
+        assert_eq!(reply.header.ty, FrameType::Response, "{body}");
+        assert_eq!(body["result"]["through"], newest);
+        assert_eq!(
+            body["result"]["sessions"][0]["steps"][0]["step_ref"],
+            "s-1:1"
+        );
         drop(stream);
         let _ = served(serving, "serving did not end at EOF").await;
     }
@@ -4327,6 +4387,12 @@ mod tests {
                 request_frame(*channel, corr + 3, ops::OP_RUNS_DETAIL, missing_run()),
                 request_frame(*channel, corr + 4, ops::OP_RUNS_SUBSCRIBE, json!({"v":2})),
                 request_frame(*channel, corr + 6, ops::OP_SPEED_READ, json!({})),
+                request_frame(
+                    *channel,
+                    corr + 7,
+                    ops::OP_STEPS_SUMMARY,
+                    json!({"sessions":["s-1"]}),
+                ),
                 request_frame(
                     *channel,
                     corr + 5,

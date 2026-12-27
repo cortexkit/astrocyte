@@ -245,7 +245,7 @@ fn read_key(conn: &Connection, key: &Key) -> Result<Built, ReportError> {
     let mut aggregate = Aggregate::default();
     let mut hours: BTreeMap<i64, Aggregate> = BTreeMap::new();
     while let Some(row) = rows.next()? {
-        let (value, _) = runs_storage::read_cell(conn, row, 2)?;
+        let (value, _) = runs_storage::read_cell(conn, row, 2, !key.kind.ends_with("unmanaged"))?;
         let hour = row.get(0)?;
         aggregate.observe(hour, row.get(1)?, &value)?;
         if key.kind.starts_with("sum-") {
