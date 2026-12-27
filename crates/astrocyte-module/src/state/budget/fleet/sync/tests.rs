@@ -573,6 +573,74 @@ async fn budget_fleet_idle_publisher_reads_name_only_for_due_puts() {
 }
 
 #[tokio::test]
+async fn budget_devices_off_preserves_known_allowance_computers() {
+    use crate::fleet::tests::{Daemon, Reply};
+    use astrocyte_core::{
+        allowance::Setting,
+        charge_basis::{VaultAllowance, VaultAnswer, VaultBasis},
+        fact::ChargeBasis,
+    };
+
+    let state = state(FIRST);
+    state.replace_vault_answers(
+        [(
+            "apikey:example".into(),
+            VaultAnswer {
+                decision: VaultBasis {
+                    basis: ChargeBasis::MeteredApi,
+                    source: None,
+                },
+                allowance: Some(VaultAllowance {
+                    setting: Setting {
+                        amount: "1".into(),
+                        unit: "usd".into(),
+                    },
+                    first_seen_month: "2026-01".into(),
+                    provider: Some("example".into()),
+                }),
+                retired: false,
+            },
+        )]
+        .into(),
+    );
+    let known = || {
+        state
+            .0
+            .budget
+            .published
+            .read()
+            .unwrap()
+            .fleet
+            .known_computers
+            .clone()
+    };
+    state
+        .0
+        .budget
+        .published
+        .write()
+        .unwrap()
+        .fleet
+        .known_computers
+        .insert(SECOND.into());
+    for disabled in [true, false] {
+        let daemon = Daemon::start(move |target, request| async move {
+            assert_eq!(target, "callosum");
+            assert_eq!(request["op"], "route.open");
+            if disabled {
+                Reply::Unavailable(json!({"state":"disabled", "expected_back":false}))
+            } else {
+                Reply::Refusal("unknown_module", "not installed")
+            }
+        });
+        daemon.install(&state);
+        let access = state.fleet_client().access(&state).unwrap();
+        state.refresh_allowance_computers(&access).await;
+        assert_eq!(known().contains(SECOND), disabled);
+    }
+}
+
+#[tokio::test]
 async fn budget_fleet_reads_callosum_name_and_omits_it_when_unavailable() {
     use subc_protocol::{Flags, Frame, FrameType, Priority};
     use subc_transport::{auth::authenticate_server, write_frame};

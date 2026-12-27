@@ -381,8 +381,9 @@ longer appears in the report. Pre-migration chains are not superseded.
 All rows and provider-day records commit in one transaction or none does.
 For provider-days with a measurable pool, recompute reads the other computers'
 inputs before the write transaction, with one three-second deadline per computer.
-If discovery says there is no fleet (see [Fleet reads](#fleet-reads)),
-recompute measures locally. Otherwise, until two hours after the interval ended,
+If discovery says there is no fleet or Connected Devices is switched off
+(see [Fleet reads](#fleet-reads)), recompute measures locally. Otherwise,
+until two hours after the interval ended,
 it refuses requests with incomplete inputs; after that bound it measures from
 the computers that answered in full and records missing inputs
 in `source_backlog` on measurable pools only. An incomplete reply from a
@@ -441,8 +442,14 @@ optional entry fields. Discovery uses a one-second deadline and caches only
 successes, for up to 30 seconds. `unknown_module`, `not_permitted` and
 `fed_not_authorized` at discovery mean there is no fleet. Older Connected
 Devices builds return `fed_not_authorized` because they do not admit the Tracker
-to discovery. That admission was added in Callosum commit `4a65aa0a`. A timeout,
-malformed reply or other discovery failure with no valid cached roster is
+to discovery.
+
+When the daemon refuses `route.open` to Connected Devices with `target_unavailable`,
+`detail.state: "disabled"`, `detail.expected_back: false` and no `detail.reason`,
+sharing is switched off. Only subscription measurement treats this like no
+fleet. Fleet reports remain unavailable and the Tracker keeps the computers
+it knows about for shared allowances. An update, a restore, a timeout, a
+malformed reply or another discovery failure with no valid cached roster is
 transient. Peer reads run in parallel with one three-second
 deadline per computer, including route open. If a share reply is oversized, its
 computer is excluded with `reason: "error"`. If the merged fleet reply is
@@ -996,8 +1003,9 @@ dropping a successful computer.
   a local source backlog. The refresher can replace them when the inputs are
   resolved within its seven-day look-back. A day that waits only on other
   computers is tried again after a minute, doubling up to ten minutes, not on
-  every refresher pass, because each try re-reads the day's calls. No fleet (as defined under
-  [Fleet reads](#fleet-reads)) means local measurement without a computer
+  every refresher pass. A retry waits for the other computers before reading
+  local calls. With no fleet or with Connected Devices switched off (see
+  [Fleet reads](#fleet-reads)), measurement uses local calls without a computer
   backlog. A `not_shared` or `older_build` peer does not delay a measurement;
   diagnostic pools do not gain computer backlog entries.
 - `spend.multiplier.pace`: hourly usage by producer and work class, valued at
