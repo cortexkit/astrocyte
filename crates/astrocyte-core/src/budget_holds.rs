@@ -585,9 +585,9 @@ impl HoldIndex {
         Some(lapsed)
     }
 
-    /// If the request was granted again, its new hold remembers what lapsed. If not,
-    /// the expired hold comes back, because a late report still takes the agent and
-    /// the project of its call from it. Returns the placement request of a new grant.
+    /// Return the placement request whose expired amount changed. If there was
+    /// no new grant, restore the original hold so a late bill can still get its
+    /// agent and project. Nothing needs saving in that case.
     pub fn settle_lapsed(&mut self, lapsed: Lapsed) -> Option<String> {
         let Lapsed { request_id, hold } = lapsed;
         if let Some(placement) = self.by_increment.get(&request_id) {
@@ -605,8 +605,11 @@ impl HoldIndex {
                     .values()
                     .map(|grant| grant.estimated_nanos)
                     .fold(hold.lapsed_nanos, i64::saturating_add);
+                return Some(placement.clone());
             }
-            return Some(placement.clone());
+            // The grant itself is already queued. If an increment moved to a
+            // different hold, take_lapsed changed the balance of its old hold.
+            return Some(hold.request_id);
         }
         let placement = hold.request_id.clone();
         self.by_hold_id

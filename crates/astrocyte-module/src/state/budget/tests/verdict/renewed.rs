@@ -17,7 +17,7 @@ fn setup(placement: &str) -> SharedState {
 
 #[test]
 fn budget_renewed_step_keeps_the_new_reservation_in_either_save_order() {
-    // The placement sorts before the step in one case and after it in the other.
+    // The original reservation's request ID sorts before "step" or after it.
     for id in ["a", "z"] {
         for renewed in ["old", "new"] {
             let state = setup(id);
@@ -122,6 +122,35 @@ fn budget_renewed_placement_id_can_become_a_step_of_another_hold() {
                 assert!(ledger.holds.by_increment("step").is_none());
             });
         }
+    }
+}
+
+#[test]
+fn budget_renewed_expired_step_keeps_both_reservations_consistent() {
+    for id in ["a", "z"] {
+        let state = setup(id);
+        let later = NOW + 1 + HOLD_TIME;
+        assert_eq!(
+            hold(&verdict(&state, extension("step", 2, "second"), later)),
+            "second"
+        );
+        let expected = state.with_budget_ledger(|ledger, _, _| ledger.holds.clone());
+        assert!(expected
+            .by_request(id)
+            .unwrap()
+            .original_estimate("step")
+            .is_none());
+        assert!(state.flush_budget_mirror().unwrap());
+        state.reload_budget().unwrap();
+        state.with_budget_ledger(|ledger, _, _| {
+            for name in ["step", id] {
+                assert_eq!(
+                    ledger.holds.by_increment(name),
+                    expected.by_increment(name),
+                    "{name}"
+                );
+            }
+        });
     }
 }
 
