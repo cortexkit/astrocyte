@@ -150,6 +150,10 @@ impl MatchIndex {
         self.repair || self.unread
     }
 
+    pub(super) fn pass_succeeded(&self) -> bool {
+        self.pass_succeeded
+    }
+
     fn advance_generation(&mut self) {
         self.generation = self
             .generation
@@ -221,6 +225,13 @@ impl MatchIndex {
         }
     }
 
+    /// Also used immediately after the first SQLite read pins its snapshot.
+    /// The generation includes marks for hours whose owners or links changed
+    /// without advancing a stored revision.
+    pub(super) fn matches_snapshot(&self, read: MatchRead) -> bool {
+        read.settled && !self.write_unsettled && read.generation == self.generation
+    }
+
     /// An overlapping write can be either inside the snapshot or outside it.
     /// Never replace counts with that snapshot and then apply its delta again.
     pub(super) fn publish_read(
@@ -232,7 +243,7 @@ impl MatchIndex {
         if !read.refresh {
             return false;
         }
-        if read.settled && !self.write_unsettled && read.generation == self.generation {
+        if self.matches_snapshot(read) {
             if let Some(counts) = counts {
                 self.replace_counts(counts);
                 self.repair = false;

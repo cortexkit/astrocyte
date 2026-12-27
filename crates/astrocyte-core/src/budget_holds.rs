@@ -261,6 +261,15 @@ impl Hold {
         matched: MatchedSpend,
         increment_nanos: i128,
     ) -> Result<i128, String> {
+        self.reservation_with(matched, increment_nanos, |_| false)
+    }
+
+    fn reservation_with(
+        &self,
+        matched: MatchedSpend,
+        increment_nanos: i128,
+        protects: impl Fn(&Increment) -> bool,
+    ) -> Result<i128, String> {
         let settled_before = self.settled_before_ms(matched);
         if self.covers_run() {
             let placement = i128::from(self.increments[&self.request_id].estimated_nanos);
@@ -270,7 +279,8 @@ impl Hold {
                 .filter(|step| {
                     step.request_id != self.request_id
                         && (step.granted_at_ms >= settled_before
-                            || self.awaiting_step(step, matched))
+                            || self.awaiting_step(step, matched)
+                            || protects(step))
                 })
                 .try_fold(increment_nanos, |open, step| {
                     checked_add(open, i128::from(step.estimated_nanos))
@@ -285,7 +295,7 @@ impl Hold {
             let estimate = i128::from(increment.estimated_nanos);
             all = checked_add(all, estimate)?;
             let terms = self.terms(&increment.request_id);
-            let later = terms.is_some_and(|terms| matched.precedes(terms));
+            let later = terms.is_some_and(|terms| matched.precedes(terms)) || protects(increment);
             if let Some(terms) = terms {
                 overrun = overrun.max(terms.prior_overrun_nanos);
             }
@@ -535,6 +545,10 @@ impl HoldIndex {
 
     pub fn run_placements(&self) -> impl Iterator<Item = &Hold> {
         self.holds.values().filter(|hold| hold.covers_run())
+    }
+
+    pub fn placements(&self) -> impl Iterator<Item = &Hold> {
+        self.holds.values()
     }
 
     pub fn highest_incarnation(&self) -> i64 {

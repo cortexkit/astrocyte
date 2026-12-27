@@ -54,16 +54,33 @@ impl RunOffer {
         self.extra
     }
 
-    /// Check the whole projected period and the part of it due to this run.
-    /// If we were already over the limit, releases by other runs must not
-    /// turn that overage into a second allowance. Conversely, another run
-    /// spending in the meantime cannot move the ceiling up.
     pub fn covers(&self, projected: u64, run_projected: u64) -> bool {
-        let above_start = projected.saturating_sub(self.counted.max(self.limit));
-        let above_limit = projected.saturating_sub(self.limit);
-        let added_by_run = run_projected.saturating_sub(self.run_counted);
-        above_start <= self.extra && above_limit.min(added_by_run) <= self.extra
+        covers(
+            self.limit,
+            self.counted,
+            self.run_counted,
+            self.extra,
+            projected,
+            run_projected,
+        )
     }
+}
+
+/// Check the frozen ceiling for either choice, without creating any authority.
+/// Releases by other runs cannot turn initial overage into another allowance,
+/// and later spending by another run cannot move the starting total up.
+pub fn covers(
+    limit: u64,
+    counted: u64,
+    run_counted: u64,
+    extra: u64,
+    projected: u64,
+    run_projected: u64,
+) -> bool {
+    let above_start = projected.saturating_sub(counted.max(limit));
+    let above_limit = projected.saturating_sub(limit);
+    let added_by_run = run_projected.saturating_sub(run_counted);
+    above_start <= extra && above_limit.min(added_by_run) <= extra
 }
 
 #[cfg(test)]
@@ -144,5 +161,17 @@ mod tests {
         assert!(!restored.covers(7 * DOLLAR, 2 * DOLLAR + 1));
         assert!(restored.covers(6 * DOLLAR, 3 * DOLLAR));
         assert!(!restored.covers(6 * DOLLAR + 1, 3 * DOLLAR + 1));
+    }
+
+    #[test]
+    fn once_offer_checks_its_frozen_extra_without_a_run_offer() {
+        let Offer::Once { extra } = offer(5, 7, 1, 13, 1) else {
+            panic!("expected a once offer");
+        };
+        assert_eq!(extra, 6);
+        assert!(covers(5, 7, 1, extra, 13, 7));
+        assert!(!covers(5, 7, 1, extra, 14, 7));
+        assert!(!covers(5, 7, 1, extra, 12, 8));
+        assert!(covers(5, 7, 1, extra, 11, 8));
     }
 }

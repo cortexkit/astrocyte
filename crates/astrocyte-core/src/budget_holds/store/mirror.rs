@@ -79,6 +79,26 @@ impl BudgetCard {
     pub fn first_use(&self) -> Option<&super::FirstUse> {
         self.proof.as_ref()?.first_use.as_ref()
     }
+
+    /// Once and reusable questions have the same frozen money test. The answer
+    /// and first-use record, not this result, determine whether reuse is possible.
+    pub fn frozen_run_covers(&self, projected: u64, run_projected: u64) -> bool {
+        self.filing_request
+            .as_ref()
+            .and_then(|request| request.run.as_ref())
+            .zip(u64::try_from(self.limit.limit_nanos).ok())
+            .zip(u64::try_from(self.counted_nanos).ok())
+            .is_some_and(|((question, limit), counted)| {
+                crate::verdict::run_offer::covers(
+                    limit,
+                    counted,
+                    question.run_counted_nanos,
+                    question.extra_nanos,
+                    projected,
+                    run_projected,
+                )
+            })
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]

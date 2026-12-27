@@ -404,30 +404,33 @@ fn budget_saved_hour_of_fixed_calls_matches_its_format() {
     let body: String = tx
         .query_row("SELECT body FROM budget_hour_saved", [], |row| row.get(0))
         .unwrap();
-    let before_run_windows = concat!(
+    let without_first_call_time = concat!(
         r#"{"charges":[{"date":"2026-03-20","agent":"agent","project":"project","#,
         r#""sign_in":"key","payer":"key","nanos":5}],"#,
         r#""usage":[{"payer":"key","days":[["2026-03-20",5000000000]],"#,
         r#""points":[[1774008600000,5,3000000000]],"#,
         r#""linked":[["request",1774009200000,2000000000]]}],"#,
         r#""matched":[{"request":"request","billed":["key","2026-03-20"],"nanos":0,"#,
-        r#""unresolved_ms":1774009200000}],"unresolved":[["2026-03-20",1]]}"#
+        r#""unresolved_ms":1774009200000}],"linked":["request"],"unresolved":[["2026-03-20",1]]}"#
     );
-    let expected = before_run_windows.replace(
+    let expected = without_first_call_time.replace(
         r#""unresolved_ms":1774009200000"#,
         r#""unresolved_ms":1774009200000,"first_at_ms":1774009200000"#,
     );
     assert_eq!(
         (FORMAT, body.as_str()),
-        (1, expected.as_str()),
+        (2, expected.as_str()),
         "the same calls now give an hour other contents: raise FORMAT in budget_hours/saved.rs, \
          or a start counts the hours that the earlier version saved, and then update both here"
     );
 
-    // Load the older saved hour, then check the usage rows for their exact times.
+    // Load a saved hour without its first call time, then read the exact time.
     // A call made before the current hold was granted must not reduce its reserve.
-    tx.execute("UPDATE budget_hour_saved SET body=?1", [before_run_windows])
-        .unwrap();
+    tx.execute(
+        "UPDATE budget_hour_saved SET body=?1",
+        [without_first_call_time],
+    )
+    .unwrap();
     let reloaded = start(&tx, now, chrono_tz::UTC, &units);
     assert_eq!(reloaded.reads().saved, 1);
     assert_eq!(

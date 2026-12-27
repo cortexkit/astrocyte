@@ -29,6 +29,8 @@ pub struct BudgetLedger {
     pub holds: HoldIndex,
     cards: BTreeMap<String, BudgetCard>,
     active_cards: BTreeMap<String, String>,
+    pub(super) price_cards: BTreeSet<String>,
+    pub(super) noted_placements: BTreeSet<astrocyte_core::budget_holds::PlacementId>,
     new_unsent_cards: BTreeSet<String>,
     events: BTreeMap<LimitKey, LimitEvent>,
     newest_committed_cursor: i64,
@@ -122,6 +124,7 @@ impl BudgetLedger {
         if self.cards.get(&card.card_id) == Some(&card) {
             return;
         }
+        self.index_price_card(&card);
         let eligible = ordinary_replay_eligible(&card);
         if eligible && card.state == "pending" && card.sent_state == "unsent" {
             // Only a draft created in this process is known not to have reached Cingulate.
@@ -327,6 +330,7 @@ impl BudgetLedger {
                         .active_cards
                         .insert(card.request_id.clone(), card.card_id.clone());
                 }
+                ledger.index_price_card(&card);
                 ledger.cards.insert(card.card_id.clone(), card);
             }
         }
@@ -350,6 +354,7 @@ impl BudgetLedger {
             .retain(|_, id| self.cards.contains_key(id));
         self.new_unsent_cards
             .retain(|id| self.cards.contains_key(id));
+        self.price_cards.retain(|id| self.cards.contains_key(id));
         self.pending
             .cards
             .retain(|_, card| !requests.contains(&card.hold_request_id));

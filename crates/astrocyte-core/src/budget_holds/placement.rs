@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use super::{store::LimitKey, Hold};
+use super::{store::LimitKey, Hold, MatchedSpend};
 
 /// Zero identifies a placement written before incarnations were recorded.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Deserialize, Serialize)]
@@ -198,6 +198,62 @@ impl CheckSaved for RunBinding {
 }
 
 impl Hold {
+    /// Keep a later estimate until a settling step price is strictly newer than
+    /// both its grant and the call that admission already knew about.
+    /// The caller applies this difference only to a projected open reservation.
+    pub fn run_reservation_extra(
+        &self,
+        matched: MatchedSpend,
+        proposed_nanos: i128,
+        last_ordinal: u64,
+    ) -> Result<i128, String> {
+        let strict = self.reservation_with(matched, proposed_nanos, |increment| {
+            self.terms(&increment.request_id)
+                .and_then(|terms| terms.run_binding.as_ref())
+                .is_some_and(|binding| {
+                    binding.ordinal > last_ordinal
+                        && matched.newest_priced_ms.is_none_or(|priced| {
+                            priced <= increment.granted_at_ms
+                                || binding.newest_priced_ms.is_some_and(|at| priced <= at)
+                        })
+                })
+        })?;
+        strict
+            .checked_sub(self.reservation_after(matched, proposed_nanos)?)
+            .ok_or_else(super::overflow)
+    }
+
+    pub fn last_run_ordinal(&self) -> u64 {
+        self.request_terms
+            .values()
+            .filter_map(|terms| terms.run_binding.as_ref().map(|binding| binding.ordinal))
+            .max()
+            .unwrap_or_default()
+    }
+
+    /// Older holds under this request ID can rule out run attribution, but
+    /// only bindings on the represented hold establish membership.
+    pub fn binds_run(&self, run: &RunIdentity) -> bool {
+        self.request_terms.values().any(|terms| {
+            terms
+                .run_binding
+                .as_ref()
+                .is_some_and(|binding| &binding.run == run)
+        })
+    }
+
+    pub fn has_run_binding(&self) -> bool {
+        self.request_terms
+            .values()
+            .any(|terms| terms.run_binding.as_ref().is_some())
+    }
+
+    pub fn placed_by_routing(&self) -> bool {
+        self.placement_terms()
+            .and_then(|terms| terms.placement.as_ref())
+            .is_some_and(|terms| terms.spender_module == "striatum")
+    }
+
     pub fn placement_id(&self) -> PlacementId {
         PlacementId {
             request_id: self.request_id.clone(),

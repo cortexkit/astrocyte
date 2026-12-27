@@ -39,6 +39,76 @@ fn save(conn: &Connection, index: &HoldIndex) {
 }
 
 #[test]
+fn budget_run_reservation_adds_only_the_part_missing_from_the_ordinary_reserve() {
+    let run = run("run");
+    for (whole_run, bill, unresolved, ordinary, extra) in [
+        // The partial price leaves 2 of the 6 estimated for the step reserved.
+        (false, 14, Some(NOW + 1), 2, 4),
+        // A whole-run reserve can already cover part or all of the step.
+        (true, 8, None, 2, 4),
+        (true, 4, None, 6, 0),
+    ] {
+        let conn = crate::test_support::conn();
+        let mut index = HoldIndex::default();
+        let increment = |id: &str, estimate, at| Increment {
+            request_id: id.into(),
+            estimated_nanos: estimate,
+            credential_id: Some("a".into()),
+            granted_at_ms: at,
+        };
+        index
+            .place("hold".into(), owner(), increment("placement", 10, NOW))
+            .unwrap();
+        index.set_terms(
+            "placement",
+            RequestTerms {
+                est_cost_nanos: Some(10),
+                est_covers: whole_run.then(|| "run".into()),
+                ..RequestTerms::default()
+            },
+        );
+        index.extend("hold", increment("step", 6, NOW + 1)).unwrap();
+        let mut step = binding(&run, 3);
+        step.as_mut().unwrap().newest_priced_ms = Some(NOW + 2);
+        index.set_terms("step", terms(step));
+        save(&conn, &index);
+        let index = reload(&conn);
+        let hold = index.by_request("placement").unwrap();
+        assert_eq!(hold.last_run_ordinal(), 3);
+        let matched = MatchedSpend {
+            priced_nanos: bill,
+            earliest_unresolved_ms: unresolved,
+            newest_priced_ms: Some(NOW + 1),
+        };
+        assert_eq!(hold.reservation(matched), Ok(ordinary));
+        assert_eq!(hold.run_reservation_extra(matched, 0, 2), Ok(extra));
+        assert_eq!(hold.run_reservation_extra(matched, 0, 3), Ok(0));
+        assert_eq!(
+            hold.run_reservation_extra(
+                MatchedSpend {
+                    newest_priced_ms: Some(NOW + 2),
+                    ..matched
+                },
+                0,
+                2
+            ),
+            Ok(extra)
+        );
+        assert_eq!(
+            hold.run_reservation_extra(
+                MatchedSpend {
+                    newest_priced_ms: Some(NOW + 3),
+                    ..matched
+                },
+                0,
+                2
+            ),
+            Ok(0)
+        );
+    }
+}
+
+#[test]
 fn budget_placement_predecessor_summary_survives_replacement_and_same_incarnation_save() {
     let conn = crate::test_support::conn();
     let mut index = HoldIndex::default();

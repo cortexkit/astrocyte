@@ -37,6 +37,7 @@ use crate::budget_periods::BudgetPeriods;
 use crate::budget_totals::{self, BudgetTotals, PricedSpend, Scope};
 use crate::calendar::local_date;
 
+pub mod run_prices;
 mod saved;
 
 const HOUR_MS: i64 = 3_600_000;
@@ -179,6 +180,7 @@ struct Building {
     charges: BTreeMap<ChargeKey, i128>,
     usage: BTreeMap<Arc<str>, HourUsage>,
     matched: BTreeMap<MatchedKey, HourMatch>,
+    linked: BTreeSet<Arc<str>>,
     unresolved: BTreeMap<NaiveDate, i64>,
 }
 
@@ -186,12 +188,14 @@ struct Entry {
     revisions: Revisions,
     /// Calls before this are left out of `charges`, `usage` and `unresolved`.
     detail_from_ms: i64,
-    /// Whether the hour has a paid call with a measurement. It can have one and
+    /// Whether the hour has a paid call. It can have one and
     /// still hold nothing, when the call is older than the detail window.
     paid: bool,
     charges: Box<[(ChargeKey, i128)]>,
     usage: Box<[(Arc<str>, HourUsage)]>,
     matched: Box<[(MatchedKey, HourMatch)]>,
+    /// Link presence is independent of whether the call has a reservation amount.
+    linked: Box<[Arc<str>]>,
     /// Dated metered calls without a budget link that have an unresolved
     /// measurement, by local date. In a zone with a half-hour offset a month
     /// starts inside a UTC hour, so one number per hour would not do.
@@ -218,6 +222,7 @@ impl Entry {
                 })
                 .collect(),
             matched: built.matched.into_iter().collect(),
+            linked: built.linked.into_iter().collect(),
             unresolved: built.unresolved.into_iter().collect(),
         }
     }
@@ -229,6 +234,7 @@ impl Entry {
     fn same_facts(&self, other: &Self) -> bool {
         self.unresolved == other.unresolved
             && self.matched == other.matched
+            && self.linked == other.linked
             && self.charges == other.charges
             && self.usage == other.usage
     }
@@ -681,7 +687,7 @@ fn calls_sql(calls: &str) -> String {
                 COALESCE(e.resolved_credential,l.credential_id,NULLIF(e.auth_selection,'')),
                 e.runner,e.session,e.run_ref,e.flow_ref,b.agent_id,b.agent_run_id,b.flow_id,b.call_kind,
                 COALESCE(e.resolved_credential,e.auth_selection),l.request_id,
-                calls.event_key,{PRICEABLE_MEASUREMENT},m.unit,m.quantity_units,m.quantity_exponent,
+                calls.event_key,COALESCE(({PRICEABLE_MEASUREMENT}),0),m.unit,m.quantity_units,m.quantity_exponent,
                 c.outcome IS 'priced',({unresolved}),{SETTLES_STEP}
          FROM ({calls}) calls
          CROSS JOIN usage_event e ON e.event_key=calls.event_key
@@ -689,7 +695,7 @@ fn calls_sql(calls: &str) -> String {
          LEFT JOIN budget_event_stamp s ON s.event_id=calls.event_key
          LEFT JOIN broca_scope_stamp b ON b.event_key=calls.event_key
          LEFT JOIN media_caller v ON v.event_key=calls.event_key
-         CROSS JOIN measurement m ON m.event_key=calls.event_key
+          LEFT JOIN measurement m ON m.event_key=calls.event_key
          LEFT JOIN priced_charge c ON {CURRENT_HEAD}"
     )
 }
@@ -908,6 +914,9 @@ fn intern(names: &mut BTreeSet<Arc<str>>, text: &str) -> Arc<str> {
 impl Call {
     fn finish(self, hours: &mut BTreeMap<Hour, Building>) {
         let hour = hours.entry(self.hour).or_default();
+        if let Some(request) = self.request {
+            hour.linked.insert(request);
+        }
         // An undated call has no month, so it is in no month's count.
         if let Some(date) = self
             .date

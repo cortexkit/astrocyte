@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use astrocyte_core::allowance::{read_usage, Billing, DayFractions};
 use astrocyte_core::budget_holds::{store, MatchedByRequest, ReservationMatches};
+use astrocyte_core::budget_hours::run_prices::RunPrices;
 use astrocyte_core::budget_hours::{install_hour_marks, take_hour_marks, Hour, HourlySpend};
 use astrocyte_core::budget_periods::{previous_month_start_ms, BudgetPeriods, BudgetTimezone};
 use astrocyte_core::budget_totals::{read_billed, read_priced, BudgetTotals};
@@ -22,6 +23,7 @@ mod fleet;
 mod match_index;
 mod media;
 mod mirror;
+mod run_amount;
 mod status;
 mod unknown_payer;
 use match_index::{LinkDelta, MatchIndex};
@@ -185,6 +187,7 @@ struct Published {
     ledger: BudgetLedger,
     fleet: fleet::FleetTotals,
     matched: MatchIndex,
+    run_prices: RunPrices,
     /// Hours committed writes marked since the last pass took them.
     marked_hours: BTreeSet<Hour>,
     allowances: allowance::Snapshot,
@@ -204,6 +207,7 @@ impl Published {
             ledger: BudgetLedger::default(),
             fleet: fleet::FleetTotals::default(),
             matched: MatchIndex::default(),
+            run_prices: RunPrices::default(),
             marked_hours: BTreeSet::new(),
             allowances: allowance::Snapshot::default(),
             media_prices: media::Prices::default(),
@@ -669,8 +673,8 @@ impl SharedState {
         let zone = zone_override
             .or(configured)
             .unwrap_or_else(BudgetTimezone::system);
-        let run_placements: BTreeMap<_, _> = self.with_budget_ledger(|ledger, _, _| {
-            ledger
+        let (run_placements, price_candidates) = self.with_budget_ledger(|ledger, _, _| {
+            let run_placements: BTreeMap<_, _> = ledger
                 .holds
                 .run_placements()
                 .map(|hold| {
@@ -679,7 +683,8 @@ impl SharedState {
                         (hold.placement_id(), hold.placed_at_ms()),
                     )
                 })
-                .collect()
+                .collect();
+            (run_placements, ledger.price_candidates(now))
         });
         let placement_times = run_placements
             .iter()
@@ -708,6 +713,17 @@ impl SharedState {
                     hours.forget(hour);
                 }
                 self.with_budget_reader(|conn| {
+                    // A deferred transaction alone does not pin the snapshot.
+                    // Check that the marks still match its first read, without
+                    // SQL under the budget lock. A racing writer costs one pass.
+                    conn.query_row("SELECT count(*) FROM sqlite_schema", [], |_| Ok(()))
+                        .map_err(|error| error.to_string())?;
+                    let coherent = budget
+                        .published
+                        .read()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .matched
+                        .matches_snapshot(match_read);
                     let counts = match_read
                         .refresh
                         .then(|| match_index::read_counts(conn))
@@ -726,6 +742,17 @@ impl SharedState {
                     let charges = store::read_billed_media_charges(conn, billing.as_ref())?;
                     let run_matches =
                         hours.run_match_overrides(conn, billing.as_ref(), &placement_times)?;
+                    let run_prices = hours
+                        .run_prices(
+                            conn,
+                            periods,
+                            billing.as_ref(),
+                            coherent.then_some(&price_candidates),
+                        )
+                        .unwrap_or_else(|error| {
+                            tracing::warn!(%error, "could not read priced run placements");
+                            RunPrices::default()
+                        });
                     Ok((
                         spend,
                         allowances,
@@ -733,6 +760,8 @@ impl SharedState {
                         run_matches,
                         match_read,
                         counts,
+                        run_prices,
+                        coherent,
                     ))
                 })
             });
@@ -753,7 +782,16 @@ impl SharedState {
             return;
         }
         let result = result.and_then(
-            |(mut spend, allowances, prices, mut run_matches, read, counts)| {
+            |(
+                mut spend,
+                allowances,
+                prices,
+                mut run_matches,
+                read,
+                counts,
+                run_prices,
+                coherent,
+            )| {
                 let LedgerSpend {
                     totals, matched, ..
                 } = &mut spend;
@@ -793,14 +831,24 @@ impl SharedState {
                         now.saturating_sub(EVENT_RETENTION_MS),
                     );
                 }
-                Ok((spend, allowances, prices, read, counts))
+                Ok((
+                    spend, allowances, prices, read, counts, run_prices, coherent,
+                ))
             },
         );
         match result {
-            Ok((spend, allowances, prices, read, counts)) => {
-                if published.matched.publish_read(read, counts) {
+            Ok((spend, allowances, prices, read, counts, run_prices, coherent)) => {
+                if published.matched.publish_read(read, counts) || !coherent {
                     self.0.budget.wake();
                 }
+                if !published.matched.repair_needed() {
+                    published.ledger.freeze_pending_deductions(
+                        &run_prices,
+                        spend.totals.periods,
+                        now,
+                    );
+                }
+                published.run_prices = run_prices;
                 published.totals = Some(Arc::new(spend.totals));
                 published.matched.replace_amounts(spend.matched);
                 published.allowances = allowances;

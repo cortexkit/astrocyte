@@ -9,6 +9,7 @@ use crate::ingest::{record_event_in_tx, DeliveryPath, EventRecordRequest, Measur
 use rusqlite::{OptionalExtension, Transaction};
 
 mod restarts;
+mod run_prices;
 
 const MINUTE: i64 = 60_000;
 const DAY: i64 = 24 * HOUR_MS;
