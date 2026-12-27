@@ -162,6 +162,74 @@ fn budget_run_amount_notes_a_listed_but_uncovered_placement_and_uses_only_the_ne
     );
 }
 
+/// Another job gives back $1 after the person approves $8 on top of $7.
+/// A bill for this run can fit below $15 and still exceed the approved $8.
+#[tokio::test]
+async fn run_card_claim_once_keeps_both_bounds_when_another_job_releases_its_hold() {
+    const USD: u64 = 1_000_000_000;
+    for late_nanos in [0_i64, 1, 100_000_000] {
+        let state = test_state();
+        let limit = |day: u64| {
+            state.0.desired.write().unwrap().config.spend_limits =
+                serde_json::from_value(json!({"overall":{"day_usd":day},"at_limit":"card"}))
+                    .unwrap();
+        };
+        limit(10);
+        state.identify_budget_computer_from_hello_at(Some("00000000000000000000000000000001"), NOW);
+        state.publish_card_capabilities(Some(cards::tests::full_capabilities()));
+        let earlier = ingest(&state, "other-job", NOW - 1, "metered_api");
+        price_amount(&state, &earlier, 6_000_000_000);
+        state.reconcile_budget_at(NOW, zone("UTC"));
+        let ask = |id: &str, run: &str, amount: u64, now: i64, may_ask: bool| {
+            let mut params = json!({"request_id": id, "kind":"model", "run_id": run,
+                "credential_id":"example-key", "est_cost_nanos":amount});
+            if !may_ask {
+                params["card"] = json!("never");
+            }
+            let request = cortexkit_role_budget::decode_verdict_ask(&params).unwrap();
+            json!(state.budget_verdict(request, "broca", now).unwrap())
+        };
+        let other = ask("reserved", "other", USD, NOW, false);
+        let other_hold = other["hold_id"].as_str().unwrap();
+        assert_eq!(ask("prior", "run", 0, NOW, false)["decision"], "allow");
+        limit(5);
+        let pending = ask("next", "run", 8 * USD, NOW + 1, true);
+        let card = pending["card_id"].as_str().unwrap();
+        cards::tests::approve_once(&state, card, NOW + 2).await;
+        state.with_budget_ledger(|ledger, _, _| {
+            let saved = &ledger.cards()[card];
+            assert_eq!(saved.state, "approved");
+            assert_eq!(saved.counted_nanos, 7_000_000_000);
+            let offer = saved.filing_request.as_ref().unwrap().run.as_ref().unwrap();
+            assert!(!offer.reusable);
+            assert_eq!(offer.extra_nanos, 8 * USD);
+            assert_eq!(offer.run_counted_nanos, 0);
+        });
+        assert!(state.budget_release(other_hold, NOW + 3));
+        assert!(state.flush_budget_mirror().unwrap());
+        if late_nanos != 0 {
+            let event = ingest(&state, "late", NOW + 4, "metered_api");
+            link(&state, &event, "prior");
+            price_amount(&state, &event, late_nanos);
+        }
+        let now = NOW + 120_004;
+        state.reload_budget_with_clock(|| now).unwrap();
+        state.reconcile_budget_at(now, zone("UTC"));
+        let reply = ask("next", "run", 8 * USD, now, false);
+        assert_eq!(
+            reply["decision"],
+            if late_nanos == 0 { "allow" } else { "refuse" },
+            "{late_nanos}"
+        );
+        assert!(state.flush_budget_mirror().unwrap());
+        state.reload_budget_with_clock(|| now + 1).unwrap();
+        state.with_budget_ledger(|ledger, _, _| {
+            assert_eq!(ledger.cards()[card].state, "abandoned");
+            assert_eq!(ledger.holds.by_increment("next").is_some(), late_nanos == 0);
+        });
+    }
+}
+
 #[test]
 fn budget_run_amount_withholds_proof_for_a_write_between_marks_and_snapshot() {
     for kind in ["link", "unlink", "owner stamp"] {
