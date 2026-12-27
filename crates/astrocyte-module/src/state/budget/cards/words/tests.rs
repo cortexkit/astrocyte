@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use astrocyte_core::budget_holds::store::{CardContext, CardFilingRequest, LimitKey};
+use astrocyte_core::budget_holds::store::{CardContext, CardFilingRequest, CardFormat, LimitKey};
 use astrocyte_core::budget_holds::{RequestTerms, SavedField};
 use serde_json::json;
 
@@ -41,7 +41,7 @@ fn saved_card() -> BudgetCard {
         media_context: None,
         filing_request: Some(CardFilingRequest {
             spender_module: "example-spender".into(),
-            words_v1: false,
+            format: CardFormat::English,
             wording: None,
             balance: Some(CardBalance {
                 paid_nanos: DOLLAR,
@@ -153,7 +153,7 @@ fn assert_words(name: &str, card: &BudgetCard, params: &Value, want: Value) {
     );
 
     let mut translated = card.clone();
-    translated.filing_request.as_mut().unwrap().words_v1 = true;
+    translated.filing_request.as_mut().unwrap().format = CardFormat::Translatable;
     let mut actual = filing(&translated).unwrap();
     assert_eq!(actual.as_object_mut().unwrap().remove("words"), Some(words));
     assert_eq!(&actual, params);
@@ -172,7 +172,7 @@ fn assert_words(name: &str, card: &BudgetCard, params: &Value, want: Value) {
 
 fn remaining(scope: &str, period: &str, cap: i64, left: i64) -> Value {
     p(
-        "limit_remaining",
+        "room_left",
         json!({"scope":scope,"period":period,"limit":usd(cap),"left":usd(left)}),
     )
 }
@@ -184,14 +184,21 @@ fn used(scope: &str, period: &str, cap: i64) -> Value {
     )
 }
 
-fn balance_facts(period: &str, cap: i64, paid: i64, held: i64, pending: i64) -> Vec<Value> {
-    let (limit, paid_label) = if period == "day" {
-        ("daily_limit", "paid_today")
+fn balance_facts(
+    scope: &str,
+    period: &str,
+    cap: i64,
+    paid: i64,
+    held: i64,
+    pending: i64,
+) -> Vec<Value> {
+    let paid_label = if period == "day" {
+        "paid_today"
     } else {
-        ("monthly_limit", "paid_month")
+        "paid_month"
     };
     vec![
-        row(limit, cash("amount", cap)),
+        json!({"label":p("other_limit", json!({"scope":scope,"period":period})),"value":cash("amount",cap)}),
         row(paid_label, cash("amount", paid)),
         row("reserved", cash("amount", held)),
         row("pending_price", cash("amount", pending)),
@@ -264,18 +271,16 @@ fn words_match_all_spend_card_balance_filings() {
         } else {
             remaining(scope, period, cap, left * CENT)
         }];
-        let mut facts = balance_facts(period, cap, paid * CENT, held * CENT, pending * CENT);
-        let blocked = if let Some(estimate) = estimate {
+        let mut facts = balance_facts(scope, period, cap, paid * CENT, held * CENT, pending * CENT);
+        if let Some(estimate) = estimate {
             sentences.push(cash("request_cost", estimate));
             facts.push(row("estimated_request", cash("amount", estimate)));
-            "blocked_over"
         } else {
             sentences.push(p0("price_unknown"));
             facts.push(row("price", p0("not_known")));
-            "blocked_at"
-        };
+        }
         if let Some(increase) = increase {
-            sentences.push(cash("add_with_reservation", increase * CENT));
+            sentences.push(cash("restored_reservation", increase * CENT));
         }
         if name == "several-limits" {
             card.further_limits = vec![
@@ -295,22 +300,28 @@ fn words_match_all_spend_card_balance_filings() {
             ]);
         }
         if name == "search" {
-            sentences.extend([p0("allow_search"), p0("resume_search")]);
+            sentences.extend([p0("search_waiting"), p0("search_resume")]);
         } else {
             sentences.push(p0("ask_once"));
         }
+        let mut original = card.clone();
+        original.filing_request.as_mut().unwrap().format = CardFormat::Original;
+        assert_eq!(
+            filing(&original).unwrap(),
+            sample["filing"]["params"],
+            "{name}"
+        );
         let params = filing(&card).unwrap();
-        assert_eq!(params, sample["filing"]["params"], "{name}");
         assert_words(
             name,
             &card,
             &params,
             expected(
-                p0("spending_limit"),
+                p0("request_title"),
                 sentences,
                 facts,
                 once(),
-                Some(blocked),
+                Some("blocked_request"),
             ),
         );
     }
@@ -330,9 +341,9 @@ fn words_match_run_and_step_filings() {
             400,
             500,
             true,
-            "run_above_limit",
+            "run_over_limit",
             "day",
-            Some("blocked_step"),
+            Some("blocked_request"),
         ),
         (
             "over",
@@ -340,9 +351,9 @@ fn words_match_run_and_step_filings() {
             8,
             100,
             true,
-            "run_above_total",
+            "run_from_total",
             "day",
-            Some("blocked_step"),
+            Some("blocked_request"),
         ),
         (
             "once",
@@ -350,9 +361,9 @@ fn words_match_run_and_step_filings() {
             800,
             580,
             false,
-            "step_above_limit",
+            "step_over_limit",
             "day",
-            Some("blocked_step"),
+            Some("blocked_request"),
         ),
         (
             "step-over-total",
@@ -360,7 +371,7 @@ fn words_match_run_and_step_filings() {
             800,
             900,
             false,
-            "step_above_total",
+            "step_from_total",
             "month",
             None,
         ),
@@ -391,17 +402,30 @@ fn words_match_run_and_step_filings() {
             reusable,
         });
         let params = filing(&card).unwrap();
-        let mut question_values = json!({"extra":usd(extra * CENT), "period":period});
-        let limit = if counted > 500 {
+        let mut question_values = json!({"extra":usd(extra * CENT)});
+        let mut sentences = if counted > 500 {
             question_values["total"] = usd(counted * CENT);
-            used("overall", period, 5 * DOLLAR)
+            vec![
+                p(
+                    "limit_amount",
+                    json!({"scope":"overall", "period":period, "limit":usd(5*DOLLAR)}),
+                ),
+                p(
+                    "already_counted",
+                    json!({"period":period,"total":usd(counted*CENT)}),
+                ),
+            ]
         } else {
-            remaining("overall", period, 5 * DOLLAR, 220 * CENT)
+            vec![remaining("overall", period, 5 * DOLLAR, 220 * CENT)]
         };
-        let mut sentences = vec![limit, cash("step_cost", estimate * CENT)];
+        sentences.push(cash("step_cost", estimate * CENT));
+        let mut original = card.clone();
+        original.filing_request.as_mut().unwrap().format = CardFormat::Original;
+        let earlier = filing(&original).unwrap();
         if let Some(increase) = increase {
-            sentences.push(cash("add_with_reservation", increase));
-            assert_eq!(params["prompt"], "Your $5.00 monthly limit is used up. The next step could cost $8.00. Including the earlier reservation, this would add $9.00 to the total. Allow only this step, $9.00 above the current total of $7.00 this month?");
+            sentences.push(cash("restored_reservation", increase));
+            assert_eq!(earlier["prompt"], "Your $5.00 monthly limit is used up. The next step could cost $8.00. Including the earlier reservation, this would add $9.00 to the total. Allow only this step, $9.00 above the current total of $7.00 this month?");
+            assert_eq!(params["prompt"], "Your monthly limit is $5.00. This month's total is already $7.00, including reservations. The next step could cost $8.00. Counting the earlier reservation for this work, the total would rise by $9.00. Allow this step up to $9.00 above $7.00?");
         } else {
             let recorded = fixture(&format!(
                 "tests/vectors/consent-requester-astrocyte-run-v1/{name}-requester-get-reply.json"
@@ -415,34 +439,36 @@ fn words_match_run_and_step_filings() {
                 "no_answer",
                 "scope",
             ] {
-                assert_eq!(params[key], recorded["result"][key], "{name}: {key}");
+                assert_eq!(earlier[key], recorded["result"][key], "{name}: {key}");
             }
         }
-        sentences.push(p(question, question_values));
-        let (title, label, allow) = if reusable {
+        let title = p(question, question_values.clone());
+        sentences.push(title.clone());
+        let (label, allow) = if reusable {
             (
-                "run_title",
                 "extra_run",
                 (
                     "allow_run",
-                    p("allow_run", json!({"extra":usd(extra * CENT)})),
+                    p(
+                        if counted > 500 {
+                            "allow_from_total"
+                        } else {
+                            "allow_over_limit"
+                        },
+                        question_values,
+                    ),
                 ),
             )
         } else {
-            ("step_title", "extra_step", once())
+            ("extra_step", once())
         };
-        let mut facts = balance_facts(period, 5 * DOLLAR, DOLLAR, held, 0);
+        let mut facts = balance_facts("overall", period, 5 * DOLLAR, DOLLAR, held, 0);
         facts.extend([
             row("estimated_step", cash("amount", estimate * CENT)),
             row(label, cash("amount", extra * CENT)),
+            json!({"label":p("approval_ceiling",json!({"period":period})),"value":cash("amount", (counted.max(500)+extra)*CENT)}),
         ]);
-        let want = expected(
-            p(title, json!({"extra":usd(extra * CENT)})),
-            sentences,
-            facts,
-            allow,
-            blocked,
-        );
+        let want = expected(title, sentences, facts, allow, blocked);
         assert_words(&format!("run-{name}"), &card, &params, want);
     }
 }
@@ -490,10 +516,26 @@ fn words_keep_the_entire_media_card_in_english() {
     ] {
         let original = fixture(&format!("test-vectors/budget-media-v1.7/{name}.card.json"));
         let mut card = media_card(&original);
-        card.filing_request.as_mut().unwrap().words_v1 = true;
+        card.filing_request.as_mut().unwrap().format = CardFormat::Original;
         assert_eq!(filing(&card).unwrap(), original);
+        card.filing_request.as_mut().unwrap().format = CardFormat::Translatable;
+        let current = filing(&card).unwrap();
+        assert_eq!(current["scope"], original["scope"]);
+        assert_eq!(current["title"], "Allow spending for media?");
+        assert!(current.get("words").is_none());
         assert!(project(&card).is_none());
     }
+}
+
+#[test]
+fn words_do_not_turn_a_missing_period_into_a_monthly_limit() {
+    let original = fixture("test-vectors/budget-media-v1.7/ordinary-limit-only.card.json");
+    let mut card = media_card(&original);
+    card.media_context.as_mut().unwrap().crossed_ordinary[0]["period"] = Value::Null;
+    assert_eq!(
+        filing(&card).unwrap_err(),
+        "Saved media card has an invalid spending period."
+    );
 }
 
 #[test]
@@ -523,17 +565,17 @@ fn words_keep_exact_nanos_and_unpriced_increases() {
     let sentences = vec![
         remaining("overall", "day", 5 * DOLLAR + 1, 220 * CENT + 1),
         p0("price_unknown"),
-        cash("add_with_reservation", 3 * DOLLAR + 2),
+        cash("restored_reservation", 3 * DOLLAR + 2),
         p0("ask_once"),
     ];
-    let mut facts = balance_facts("day", 5 * DOLLAR + 1, DOLLAR, 180 * CENT, 0);
+    let mut facts = balance_facts("overall", "day", 5 * DOLLAR + 1, DOLLAR, 180 * CENT, 0);
     facts.push(row("price", p0("not_known")));
     assert_words(
         "unpriced-increase",
         &card,
         &params,
         expected(
-            p0("spending_limit"),
+            p0("request_title"),
             sentences,
             facts,
             once(),

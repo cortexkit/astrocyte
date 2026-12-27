@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use astrocyte_core::budget_holds::store::{
-    BudgetCard, CardBalance, CardContext, CardFilingRequest, CardWaitWording, LimitKey,
+    BudgetCard, CardBalance, CardContext, CardFilingRequest, CardFormat, CardWaitWording, LimitKey,
 };
 use astrocyte_core::budget_holds::{HoldOwner, MediaDetails};
 use cortexkit_role_budget::{SpendLimit, Verdict};
@@ -64,10 +64,18 @@ const CARD_LIFETIME_MS: i64 = 24 * 60 * 60 * 1_000;
 pub(super) struct Capabilities {
     presence: bool,
     no_answer: bool,
-    pub(super) words: bool,
+    words: bool,
 }
 
 impl Capabilities {
+    pub(super) fn format(self) -> CardFormat {
+        if self.words {
+            CardFormat::Translatable
+        } else {
+            CardFormat::English
+        }
+    }
+
     fn from_catalog(modules: &[subc_client_rs::CatalogEntry]) -> Option<Self> {
         let cingulate = modules
             .iter()
@@ -167,7 +175,7 @@ pub(super) fn filing_request(request: &Ask, spender: &str) -> CardFilingRequest 
     use cortexkit_role_budget::Kind;
     CardFilingRequest {
         spender_module: spender.into(),
-        words_v1: false,
+        format: CardFormat::English,
         // Only searches wait on their card and resume today. A connector
         // spender doesn't, so its card must not promise that it runs later.
         wording: match request.kind {
@@ -277,17 +285,11 @@ pub(super) fn filing(card: &BudgetCard) -> Result<Value, &'static str> {
         "sign_in" => scope["credential_id"] = json!(card.limit.scope_id),
         _ => {}
     }
-    let action = card
-        .filing_request
-        .as_ref()
-        .and_then(|request| request.wording)
-        .map(|wording| match wording {
-            CardWaitWording::SearchV1 => "this search",
-        });
-    let question = action.map_or_else(
-        || "Allow it once?".into(),
-        |action| format!("Allow once runs {action}. If the agent has stopped waiting, it runs when the agent resumes it."),
-    );
+    let question = match card.filing_request.as_ref().and_then(|request| request.wording) {
+        Some(CardWaitWording::SearchV1) if original(card) => "Allow once runs this search. If the agent has stopped waiting, it runs when the agent resumes it.",
+        Some(CardWaitWording::SearchV1) => "“Allow once” runs this search if the agent is still waiting. Otherwise, the agent must resume the same search.",
+        None => "Allow it once?",
+    };
     let mut params = json!({
         "kind": "consent",
         "title": text.title,
@@ -313,7 +315,9 @@ pub(super) fn filing(card: &BudgetCard) -> Result<Value, &'static str> {
         params["require_presence"] = json!(true);
     }
     if card.explain_no_answer {
-        params["no_answer"] = json!(if card.estimate().is_some() {
+        params["no_answer"] = json!(if !original(card) {
+            "The request stays blocked without approval."
+        } else if card.estimate().is_some() {
             "The spend stays blocked while it exceeds the limit."
         } else {
             "The spend stays blocked while the limit is reached."
@@ -341,10 +345,16 @@ pub(super) fn filing(card: &BudgetCard) -> Result<Value, &'static str> {
     Ok(params)
 }
 
+fn original(card: &BudgetCard) -> bool {
+    card.filing_request
+        .as_ref()
+        .is_none_or(|r| r.format == CardFormat::Original)
+}
+
 fn uses_words(card: &BudgetCard) -> bool {
     card.filing_request
         .as_ref()
-        .is_some_and(|request| request.words_v1)
+        .is_some_and(|request| request.format == CardFormat::Translatable)
 }
 
 fn run_question(card: &BudgetCard) -> Option<&astrocyte_core::budget_holds::store::RunQuestion> {
@@ -426,7 +436,11 @@ fn describe_media(
         Some(_) => "This would exceed a media allowance.",
         None => "This would exceed a spending limit.",
     };
-    params["title"] = json!("Approve media spending");
+    params["title"] = json!(if original(card) {
+        "Approve media spending"
+    } else {
+        "Allow spending for media?"
+    });
     let output = &media.output;
     let (prompt, cost) = if let Some(maximum) = maximum {
         (
@@ -464,6 +478,11 @@ fn describe_media(
                 format!("{scope} {kind} allowance")
             } else {
                 let period = limit["period"].as_str().unwrap_or("spending");
+                let period = match period {
+                    _ if original(card) => period,
+                    "day" | "month" => period_adjective(period),
+                    _ => return Err("Saved media card has an invalid spending period."),
+                };
                 format!("{scope} {period} limit")
             };
             let amount = |member| {
@@ -485,7 +504,7 @@ fn describe_media(
         scope["workspace_id"] = json!(workspace_id);
     }
     scope["media"] = media_scope(context, media);
-    if card.explain_no_answer {
+    if card.explain_no_answer && original(card) {
         params["no_answer"] = json!("The media request stays blocked without approval.");
     }
     Ok(())

@@ -155,13 +155,28 @@ impl BudgetCard {
     }
 }
 
+/// A lost filing reply can mean the person already has the question. Changing
+/// either the English or the translation facts on retry makes a second card.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CardFormat {
+    #[default]
+    Original,
+    English,
+    Translatable,
+}
+
+impl CardFormat {
+    fn original(&self) -> bool {
+        *self == Self::Original
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
 pub struct CardFilingRequest {
     pub spender_module: String,
-    /// Part of the saved question, not a preference of the current reader.
-    /// Adding translation facts on a retry would create a second approval.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub words_v1: bool,
+    #[serde(default, skip_serializing_if = "CardFormat::original")]
+    pub format: CardFormat,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wording: Option<CardWaitWording>,
     /// Absent on Fonso media cards and on cards saved before this field existed.

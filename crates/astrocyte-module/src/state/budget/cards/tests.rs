@@ -137,7 +137,7 @@ fn remove_saved_balance(state: &SharedState, card: &str) {
     change_saved(
         state,
         card,
-        "json_remove(media_context,'$.filing_request.balance')",
+        "json_remove(media_context,'$.filing_request.balance','$.filing_request.format')",
     );
 }
 
@@ -1148,12 +1148,12 @@ fn budget_card_words_name_the_crossed_limit_per_scope() {
     );
     assert_eq!(
         prompt,
-        "This Fonso's $1.00 monthly limit has $1.00 left after reservations. This request could cost $2.00. Allow it once?"
+        "This Fonso's $1.00 monthly limit has $1.00 left, counting reservations. This request could cost $2.00. Allow it once?"
     );
     assert_eq!(
         facts,
         pairs(&[
-            ("Monthly limit", "$1.00"),
+            ("Fonso monthly limit", "$1.00"),
             ("Paid this month", "$0.00"),
             ("Reserved", "$0.00"),
             ("Estimated, price pending", "$0.00"),
@@ -1171,12 +1171,12 @@ fn budget_card_words_name_the_crossed_limit_per_scope() {
     );
     assert_eq!(
         prompt,
-        "This project's $1.00 daily limit has $1.00 left after reservations. This request could cost $2.00. Allow it once?"
+        "This project's $1.00 daily limit has $1.00 left, counting reservations. This request could cost $2.00. Allow it once?"
     );
     assert_eq!(
         facts,
         pairs(&[
-            ("Daily limit", "$1.00"),
+            ("Project daily limit", "$1.00"),
             ("Paid today", "$0.00"),
             ("Reserved", "$0.00"),
             ("Estimated, price pending", "$0.00"),
@@ -1194,12 +1194,12 @@ fn budget_card_words_name_the_crossed_limit_per_scope() {
     );
     assert_eq!(
         prompt,
-        "This sign-in's $1.00 monthly limit has $1.00 left after reservations. This request could cost $2.00. Allow it once?"
+        "This sign-in's $1.00 monthly limit has $1.00 left, counting reservations. This request could cost $2.00. Allow it once?"
     );
     assert_eq!(
         facts,
         pairs(&[
-            ("Monthly limit", "$1.00"),
+            ("Sign-in monthly limit", "$1.00"),
             ("Paid this month", "$0.00"),
             ("Reserved", "$0.00"),
             ("Estimated, price pending", "$0.00"),
@@ -1215,12 +1215,12 @@ fn budget_card_words_name_the_crossed_limit_per_scope() {
     );
     assert_eq!(
         prompt,
-        "Your $1.00 daily limit has $1.00 left after reservations. This request could cost $2.00. Allow it once?"
+        "Your $1.00 daily limit has $1.00 left, counting reservations. This request could cost $2.00. Allow it once?"
     );
     assert_eq!(
         facts,
         pairs(&[
-            ("Daily limit", "$1.00"),
+            ("Overall daily limit", "$1.00"),
             ("Paid today", "$0.00"),
             ("Reserved", "$0.00"),
             ("Estimated, price pending", "$0.00"),

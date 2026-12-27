@@ -11,7 +11,7 @@ use super::*;
 
 const DOLLAR: i64 = 1_000_000_000;
 const CENT: i64 = DOLLAR / 100;
-const SET: &str = "spend-card-balance-v1";
+const SET: &str = "spend-card-balance-v2";
 const SPENDER: &str = "example-spender";
 
 fn asking(mut settings: Value) -> SharedState {
@@ -55,7 +55,10 @@ async fn sample(state: &SharedState, params: &Value, now: i64) -> Value {
     let mut filings = cards::tests::filed(state, now).await;
     assert_eq!(filings.len(), 1);
     let mut filing = filings.remove(0);
-    assert_eq!(filing["title"], "Spending limit");
+    assert_eq!(
+        filing["title"],
+        "Allow this request to exceed a spending limit?"
+    );
     assert_eq!(filing["default"], "deny");
     assert_eq!(filing["require_presence"], true);
     for member in ["args_digest", "dedup_key", "requester_ref"] {
@@ -131,13 +134,13 @@ async fn remaining_and_used() -> [(&'static str, Value); 4] {
     let remaining = sample(&partly_used(), &asked("example-request", 4 * DOLLAR), NOW).await;
     assert_eq!(
         prompt(&remaining),
-        "Your $5.00 daily limit has $2.20 left after reservations. \
+        "Your $5.00 daily limit has $2.20 left, counting reservations. \
          This request could cost $4.00. Allow it once?"
     );
     assert_eq!(
         facts(&remaining),
         [
-            ("Daily limit", "$5.00"),
+            ("Overall daily limit", "$5.00"),
             ("Paid today", "$1.00"),
             ("Reserved", "$1.80"),
             ("Estimated, price pending", "$0.00"),
@@ -150,9 +153,9 @@ async fn remaining_and_used() -> [(&'static str, Value); 4] {
     let search = sample(&partly_used(), &search, NOW).await;
     assert_eq!(
         prompt(&search),
-        "Your $5.00 daily limit has $2.20 left after reservations. \
-         This request could cost $4.00. Allow once runs this search. \
-         If the agent has stopped waiting, it runs when the agent resumes it."
+        "Your $5.00 daily limit has $2.20 left, counting reservations. \
+         This request could cost $4.00. “Allow once” runs this search if the agent is still waiting. \
+         Otherwise, the agent must resume the same search."
     );
 
     let full = asking(json!({"overall": {"day_usd": 5}}));
@@ -176,7 +179,7 @@ async fn remaining_and_used() -> [(&'static str, Value); 4] {
     assert_eq!(facts(&unpriced)[4], ("Price", "Not known"));
     assert_eq!(
         unpriced["filing"]["params"]["no_answer"],
-        "The spend stays blocked while the limit is reached."
+        "The request stays blocked without approval."
     );
     [
         ("remaining.json", remaining),
@@ -192,22 +195,22 @@ async fn scopes() -> Vec<(&'static str, Value)> {
         (
             "sign-in.json",
             json!({"sign_in": {"example-sign-in": {"day_usd": 5}}}),
-            "This sign-in's $5.00 daily limit has $3.00 left after reservations.",
-            "Daily limit",
+            "This sign-in's $5.00 daily limit has $3.00 left, counting reservations.",
+            "Sign-in daily limit",
             "Paid today",
         ),
         (
             "project.json",
             json!({"project": {"example-project": {"month_usd": 5}}}),
-            "This project's $5.00 monthly limit has $3.00 left after reservations.",
-            "Monthly limit",
+            "This project's $5.00 monthly limit has $3.00 left, counting reservations.",
+            "Project monthly limit",
             "Paid this month",
         ),
         (
             "fonso.json",
             json!({"alfonso": {"example-fonso": {"month_usd": 5}}}),
-            "This Fonso's $5.00 monthly limit has $3.00 left after reservations.",
-            "Monthly limit",
+            "This Fonso's $5.00 monthly limit has $3.00 left, counting reservations.",
+            "Fonso monthly limit",
             "Paid this month",
         ),
     ] {
@@ -242,11 +245,11 @@ async fn several_limits() -> Value {
     let sample = sample(&state, &asked("example-request", 4 * DOLLAR), NOW).await;
     assert_eq!(
         prompt(&sample),
-        "This sign-in's $5.00 daily limit has $3.00 left after reservations. \
+        "This sign-in's $5.00 daily limit has $3.00 left, counting reservations. \
          This request could cost $4.00. \
          This Fonso's $2.00 monthly limit is used up. \
-         This project's $4.00 daily limit has $2.00 left after reservations. \
-         Your $5.00 monthly limit has $1.50 left after reservations. Allow it once?"
+         This project's $4.00 daily limit has $2.00 left, counting reservations. \
+         Your $5.00 monthly limit has $1.50 left, counting reservations. Allow it once?"
     );
     assert_eq!(
         facts(&sample)[5..],
@@ -296,13 +299,13 @@ async fn fleet_spend() -> Value {
     let sample = sample(&state, &asked("example-request", 5 * DOLLAR), now).await;
     assert_eq!(
         prompt(&sample),
-        "Your $10.00 daily limit has $4.10 left after reservations. \
+        "Your $10.00 daily limit has $4.10 left, counting reservations. \
          This request could cost $5.00. Allow it once?"
     );
     assert_eq!(
         facts(&sample),
         [
-            ("Daily limit", "$10.00"),
+            ("Overall daily limit", "$10.00"),
             ("Paid today", "$1.50"),
             ("Reserved", "$3.25"),
             ("Estimated, price pending", "$1.15"),
@@ -353,8 +356,8 @@ async fn budget_card_says_what_a_restored_reservation_adds() {
         assert_eq!(
             prompt(&body),
             format!(
-                "Your $10.00 daily limit has $5.00 left after reservations. {cost} \
-                 Including the earlier reservation, this would add $8.00 to the total. \
+                "Your $10.00 daily limit has $5.00 left, counting reservations. {cost} \
+                 Counting the earlier reservation for this work, the total would rise by $8.00. \
                  Allow it once?"
             )
         );
@@ -367,7 +370,7 @@ async fn budget_card_says_what_a_restored_reservation_adds() {
     step["hold_id"] = json!(open);
     assert_eq!(
         prompt(&sample(&state, &step, NOW + 1).await),
-        "Your $10.00 daily limit has $2.00 left after reservations. \
+        "Your $10.00 daily limit has $2.00 left, counting reservations. \
          This request could cost $3.00. Allow it once?"
     );
 }
@@ -386,8 +389,8 @@ async fn budget_card_counts_the_existing_reservation_on_a_newly_named_sign_in() 
     let body = sample(&state, &step, NOW + 1).await;
     assert_eq!(
         prompt(&body),
-        "This sign-in's $5.00 daily limit has $5.00 left after reservations. \
-         This request could cost $2.00. Including the earlier reservation, this would add $6.00 to the total. \
+        "This sign-in's $5.00 daily limit has $5.00 left, counting reservations. \
+         This request could cost $2.00. Counting the earlier reservation for this work, the total would rise by $6.00. \
          Allow it once?"
     );
     assert_eq!(facts(&body)[2], ("Reserved", "$0.00"));
@@ -400,7 +403,7 @@ async fn budget_card_shows_exact_amounts_and_a_zero_limit() {
     let sample_of_last_nano = sample(&state, &asked("example-request", 2), NOW).await;
     assert_eq!(
         prompt(&sample_of_last_nano),
-        "Your $5.00 daily limit has $0.000000001 left after reservations. \
+        "Your $5.00 daily limit has $0.000000001 left, counting reservations. \
          This request could cost $0.000000002. Allow it once?"
     );
     assert_eq!(
@@ -417,7 +420,7 @@ async fn budget_card_shows_exact_amounts_and_a_zero_limit() {
 }
 
 #[tokio::test]
-async fn spend_card_balance_v1_served_vectors() {
+async fn spend_card_balance_v2_served_vectors() {
     let mut samples = BTreeMap::from(remaining_and_used().await);
     samples.extend(scopes().await);
     samples.insert("fleet.json", fleet_spend().await);
@@ -439,6 +442,18 @@ async fn spend_card_balance_v1_served_vectors() {
     let readme = std::fs::read(dir.join("README.md")).unwrap();
     let mut hashes = format!("{:x}  README.md\n", Sha256::digest(readme));
     for (name, sample) in samples {
+        let mut original: Value = serde_json::from_slice(
+            &std::fs::read(sample_dir("spend-card-balance-v1").join(name)).unwrap(),
+        )
+        .unwrap();
+        let id = sample["reply"]["result"]["card_id"].clone();
+        assert_eq!(id, original["reply"]["result"]["card_id"]);
+        for key in ["title", "prompt", "no_answer"] {
+            original["filing"]["params"][key] = sample["filing"]["params"][key].clone();
+        }
+        original["filing"]["params"]["facts"][0]["label"] =
+            sample["filing"]["params"]["facts"][0]["label"].clone();
+        assert_eq!(original, sample, "only the wording changes: {name}");
         let mut bytes = serde_json::to_vec_pretty(&sample).unwrap();
         bytes.push(b'\n');
         writeln!(hashes, "{:x}  {name}", Sha256::digest(&bytes)).unwrap();

@@ -17,7 +17,7 @@ mod mirror;
 mod proof;
 pub use mirror::{
     append_event, load_cards, load_events, newest_event_cursor, page_events, save_card, BudgetCard,
-    CardBalance, CardContext, CardFilingRequest, CardWaitWording, LimitEvent, LimitKey,
+    CardBalance, CardContext, CardFilingRequest, CardFormat, CardWaitWording, LimitEvent, LimitKey,
     RunQuestion,
 };
 pub use proof::{CardParticipant, CardProof, CardTarget, FirstUse, ParticipantJoin, RunMark};

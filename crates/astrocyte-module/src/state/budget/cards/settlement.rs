@@ -133,7 +133,7 @@ impl SharedState {
                 // the same filing even if Approvals has since been updated.
                 if update.english_only {
                     if let Some(request) = &mut current.filing_request {
-                        request.words_v1 = false;
+                        request.format = CardFormat::English;
                     }
                 }
                 current.card_expires_at_ms = current.card_expires_at_ms.or(update.expires_at_ms);

@@ -167,12 +167,16 @@
   ],
   "phrases": [
     {
-      "code": "add_with_reservation",
-      "as": "sentence",
-      "about": "Including the earlier reservation, this would add {amount} to the total.",
+      "code": "allow_from_total",
+      "as": "button",
+      "about": "Allow up to {extra} above {total}",
       "values": [
         {
-          "name": "amount",
+          "name": "extra",
+          "type": "money"
+        },
+        {
+          "name": "total",
           "type": "money"
         }
       ]
@@ -183,9 +187,9 @@
       "about": "Allow once"
     },
     {
-      "code": "allow_run",
+      "code": "allow_over_limit",
       "as": "button",
-      "about": "Allow up to {extra} extra",
+      "about": "Allow up to {extra} over the limit",
       "values": [
         {
           "name": "extra",
@@ -194,9 +198,23 @@
       ]
     },
     {
-      "code": "allow_search",
+      "code": "already_counted",
       "as": "sentence",
-      "about": "Allow once runs this search."
+      "about": "{period} total is already {total}, including reservations.",
+      "values": [
+        {
+          "name": "period",
+          "type": "choice",
+          "options": [
+            "day",
+            "month"
+          ]
+        },
+        {
+          "name": "total",
+          "type": "money"
+        }
+      ]
     },
     {
       "code": "amount",
@@ -210,24 +228,24 @@
       ]
     },
     {
+      "code": "approval_ceiling",
+      "as": "label",
+      "about": "Approval ceiling {period}",
+      "values": [
+        {
+          "name": "period",
+          "type": "choice",
+          "options": [
+            "day",
+            "month"
+          ]
+        }
+      ]
+    },
+    {
       "code": "ask_once",
       "as": "sentence",
       "about": "Allow it once?"
-    },
-    {
-      "code": "blocked_at",
-      "as": "sentence",
-      "about": "The spend stays blocked while the limit is reached."
-    },
-    {
-      "code": "blocked_media",
-      "as": "sentence",
-      "about": "The media request stays blocked without approval."
-    },
-    {
-      "code": "blocked_over",
-      "as": "sentence",
-      "about": "The spend stays blocked while it exceeds the limit."
     },
     {
       "code": "blocked_request",
@@ -235,19 +253,9 @@
       "about": "The request stays blocked without approval."
     },
     {
-      "code": "blocked_step",
-      "as": "sentence",
-      "about": "The step stays blocked without approval."
-    },
-    {
       "code": "cost",
       "as": "label",
       "about": "Cost"
-    },
-    {
-      "code": "daily_limit",
-      "as": "label",
-      "about": "Daily limit"
     },
     {
       "code": "deny",
@@ -285,33 +293,10 @@
       "about": "Extra for this step only"
     },
     {
-      "code": "limit_balance",
-      "as": "value",
-      "about": "{limit} limit, {counted} counted, {left} left",
-      "values": [
-        {
-          "name": "counted",
-          "type": "money"
-        },
-        {
-          "name": "left",
-          "type": "money"
-        },
-        {
-          "name": "limit",
-          "type": "money"
-        }
-      ]
-    },
-    {
-      "code": "limit_remaining",
+      "code": "limit_amount",
       "as": "sentence",
-      "about": "{scope} {limit} {period} limit has {left} left after reservations.",
+      "about": "{scope} {period} limit is {limit}.",
       "values": [
-        {
-          "name": "left",
-          "type": "money"
-        },
         {
           "name": "limit",
           "type": "money"
@@ -333,6 +318,25 @@
             "project",
             "alfonso"
           ]
+        }
+      ]
+    },
+    {
+      "code": "limit_balance",
+      "as": "value",
+      "about": "{limit} limit, {counted} counted, {left} left",
+      "values": [
+        {
+          "name": "counted",
+          "type": "money"
+        },
+        {
+          "name": "left",
+          "type": "money"
+        },
+        {
+          "name": "limit",
+          "type": "money"
         }
       ]
     },
@@ -493,17 +497,12 @@
     {
       "code": "media_title",
       "as": "title",
-      "about": "Approve media spending"
+      "about": "Allow spending for media?"
     },
     {
       "code": "model",
       "as": "label",
       "about": "Model"
-    },
-    {
-      "code": "monthly_limit",
-      "as": "label",
-      "about": "Monthly limit"
     },
     {
       "code": "need_approval",
@@ -592,14 +591,58 @@
       ]
     },
     {
+      "code": "request_title",
+      "as": "title",
+      "about": "Allow this request to exceed a spending limit?"
+    },
+    {
       "code": "reserved",
       "as": "label",
       "about": "Reserved"
     },
     {
-      "code": "resume_search",
+      "code": "restored_reservation",
       "as": "sentence",
-      "about": "If the agent has stopped waiting, it runs when the agent resumes it."
+      "about": "Counting the earlier reservation for this work, the total would rise by {amount}.",
+      "values": [
+        {
+          "name": "amount",
+          "type": "money"
+        }
+      ]
+    },
+    {
+      "code": "room_left",
+      "as": "sentence",
+      "about": "{scope} {limit} {period} limit has {left} left, counting reservations.",
+      "values": [
+        {
+          "name": "left",
+          "type": "money"
+        },
+        {
+          "name": "limit",
+          "type": "money"
+        },
+        {
+          "name": "period",
+          "type": "choice",
+          "options": [
+            "day",
+            "month"
+          ]
+        },
+        {
+          "name": "scope",
+          "type": "choice",
+          "options": [
+            "overall",
+            "sign_in",
+            "project",
+            "alfonso"
+          ]
+        }
+      ]
     },
     {
       "code": "rule_asks",
@@ -607,40 +650,13 @@
       "about": "A media rule requires approval."
     },
     {
-      "code": "run_above_limit",
-      "as": "sentence",
-      "about": "Allow this run to go up to {extra} over the limit {period}?",
+      "code": "run_from_total",
+      "as": "title",
+      "about": "Allow this run up to {extra} above {total}?",
       "values": [
         {
           "name": "extra",
           "type": "money"
-        },
-        {
-          "name": "period",
-          "type": "choice",
-          "options": [
-            "day",
-            "month"
-          ]
-        }
-      ]
-    },
-    {
-      "code": "run_above_total",
-      "as": "sentence",
-      "about": "Allow this run to go up to {extra} above the current total of {total} {period}?",
-      "values": [
-        {
-          "name": "extra",
-          "type": "money"
-        },
-        {
-          "name": "period",
-          "type": "choice",
-          "options": [
-            "day",
-            "month"
-          ]
         },
         {
           "name": "total",
@@ -649,9 +665,9 @@
       ]
     },
     {
-      "code": "run_title",
+      "code": "run_over_limit",
       "as": "title",
-      "about": "Allow up to {extra} extra for this run?",
+      "about": "Allow this run up to {extra} over the limit?",
       "values": [
         {
           "name": "extra",
@@ -660,51 +676,14 @@
       ]
     },
     {
-      "code": "spending_limit",
-      "as": "title",
-      "about": "Spending limit"
-    },
-    {
-      "code": "step_above_limit",
+      "code": "search_resume",
       "as": "sentence",
-      "about": "Allow only this step, {extra} over the limit {period}?",
-      "values": [
-        {
-          "name": "extra",
-          "type": "money"
-        },
-        {
-          "name": "period",
-          "type": "choice",
-          "options": [
-            "day",
-            "month"
-          ]
-        }
-      ]
+      "about": "Otherwise, the agent must resume the same search."
     },
     {
-      "code": "step_above_total",
+      "code": "search_waiting",
       "as": "sentence",
-      "about": "Allow only this step, {extra} above the current total of {total} {period}?",
-      "values": [
-        {
-          "name": "extra",
-          "type": "money"
-        },
-        {
-          "name": "period",
-          "type": "choice",
-          "options": [
-            "day",
-            "month"
-          ]
-        },
-        {
-          "name": "total",
-          "type": "money"
-        }
-      ]
+      "about": "“Allow once” runs this search if the agent is still waiting."
     },
     {
       "code": "step_cost",
@@ -718,9 +697,24 @@
       ]
     },
     {
-      "code": "step_title",
+      "code": "step_from_total",
       "as": "title",
-      "about": "Allow {extra} extra for this step?",
+      "about": "Allow this step up to {extra} above {total}?",
+      "values": [
+        {
+          "name": "extra",
+          "type": "money"
+        },
+        {
+          "name": "total",
+          "type": "money"
+        }
+      ]
+    },
+    {
+      "code": "step_over_limit",
+      "as": "title",
+      "about": "Allow this step up to {extra} over the limit?",
       "values": [
         {
           "name": "extra",

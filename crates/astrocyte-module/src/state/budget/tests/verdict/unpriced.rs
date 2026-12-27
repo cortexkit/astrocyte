@@ -187,7 +187,7 @@ async fn budget_unpriced_card_says_the_price_is_unknown_and_approval_reserves_no
     assert_eq!(
         filed["facts"],
         json!([
-            {"label":"Daily limit", "value":"$5.00"},
+            {"label":"Overall daily limit", "value":"$5.00"},
             {"label":"Paid today", "value":"$5.00"},
             {"label":"Reserved", "value":"$0.00"},
             {"label":"Estimated, price pending", "value":"$0.00"},
@@ -196,7 +196,7 @@ async fn budget_unpriced_card_says_the_price_is_unknown_and_approval_reserves_no
     );
     assert_eq!(
         filed["no_answer"],
-        "The spend stays blocked while the limit is reached."
+        "The request stays blocked without approval."
     );
 
     cards::tests::approve_once(&state, &card_id, NOW + 2).await;

@@ -48,14 +48,14 @@ fn example(counted: u64, step: u64, extra: u64, reusable: bool) -> BudgetCard {
 fn run_card_shows_the_frozen_limit_and_distinguishes_one_step() {
     let samples = [
         ("remaining", example(280*CENT,400*CENT,500*CENT,true),
-         "Your $5.00 daily limit has $2.20 left after reservations. The next step could cost $4.00. Allow this run to go up to $5.00 over the limit today?",
-         "Allow up to $5.00 extra for this run?", "Allow up to $5.00 extra", ALLOW_RUN),
+         "Your $5.00 daily limit has $2.20 left, counting reservations. The next step could cost $4.00. Allow this run up to $5.00 over the limit?",
+         "Allow this run up to $5.00 over the limit?", "Allow up to $5.00 over the limit", ALLOW_RUN),
         ("over", example(700*CENT,8*CENT,100*CENT,true),
-         "Your $5.00 daily limit is used up. The next step could cost $0.08. Allow this run to go up to $1.00 above the current total of $7.00 today?",
-         "Allow up to $1.00 extra for this run?", "Allow up to $1.00 extra", ALLOW_RUN),
+         "Your daily limit is $5.00. Today's total is already $7.00, including reservations. The next step could cost $0.08. Allow this run up to $1.00 above $7.00?",
+         "Allow this run up to $1.00 above $7.00?", "Allow up to $1.00 above $7.00", ALLOW_RUN),
         ("once", example(280*CENT,800*CENT,580*CENT,false),
-         "Your $5.00 daily limit has $2.20 left after reservations. The next step could cost $8.00. Allow only this step, $5.80 over the limit today?",
-         "Allow $5.80 extra for this step?", "Allow once", ALLOW),
+         "Your $5.00 daily limit has $2.20 left, counting reservations. The next step could cost $8.00. Allow this step up to $5.80 over the limit?",
+         "Allow this step up to $5.80 over the limit?", "Allow once", ALLOW),
     ];
     for (name, card, prompt, title, label, id) in samples {
         let body = filing(&card).unwrap();
@@ -70,6 +70,26 @@ fn run_card_shows_the_frozen_limit_and_distinguishes_one_step() {
         assert_eq!(body["require_presence"], true);
         assert_eq!(body["facts"][1]["value"], "$1.00");
         assert_eq!(body["facts"][2]["label"], "Reserved");
+        let (nanos, amount) = match name {
+            "remaining" => (10 * ONE_DOLLAR, "$10.00"),
+            "over" => (8 * ONE_DOLLAR, "$8.00"),
+            "once" => (1080 * CENT, "$10.80"),
+            _ => unreachable!(),
+        };
+        assert_eq!(
+            body["facts"][6],
+            json!({"label":"Approval ceiling today", "value":amount})
+        );
+        let run_share = card
+            .filing_request
+            .as_ref()
+            .unwrap()
+            .run
+            .as_ref()
+            .unwrap()
+            .extra_nanos;
+        assert!(card.frozen_run_covers(nanos, run_share));
+        assert!(!card.frozen_run_covers(nanos + 1, run_share));
         assert_eq!(
             body["scope"],
             json!({"spend_kind":"limit","limit":"overall","agent_id":"sage"})
@@ -98,6 +118,23 @@ fn run_card_shows_the_frozen_limit_and_distinguishes_one_step() {
             .unwrap();
         }
     }
+}
+
+#[test]
+fn run_card_ceiling_stops_at_the_largest_representable_check() {
+    let max = cortexkit_role_budget::MAX_NANOS;
+    let mut card = example(max - CENT, CENT, ONE_DOLLAR, true);
+    card.filing_request.as_mut().unwrap().format = CardFormat::Translatable;
+    let body = filing(&card).unwrap();
+    assert_eq!(body["facts"][6]["value"], "$9007199.254740991");
+    assert_eq!(
+        body["words"]["facts"][6]["value"]["values"]["amount"]["nanos"],
+        max
+    );
+    assert_eq!(
+        super::super::super::admission::wire_amount(i128::from(max) + 1),
+        None
+    );
 }
 
 #[test]

@@ -2600,21 +2600,33 @@ Astrocyte files cards with `consent.request`. Cingulate passes the card's
 The scope is display data; it does not grant permission. The `prompt` and
 `facts` are human-readable, not fields apps need to parse.
 
+New cards keep their English text. When Approvals supports both `card-words/v1`
+and `consent-get-by-key/v1`, the Tracker can also send `words` for translation.
+It supplies all the text or none. It saves the format with the question so a
+retry cannot change an existing card. Media output descriptions stay in English,
+so media cards stay entirely in English. A missing reply is not a rejection:
+the Tracker looks up a translated filing by its original key before retrying it.
+Only a definite rejection before filing or a draft never sent can switch to
+English alone. The Tracker omits `no_answer` for services that do not support it.
+
 - An ordinary card has `scope.spend_kind: "limit"`, `limit` (the scope of
   the crossed limit), `agent_id` when known, and `project_id` or `credential_id`
-  for project or sign-in limits, respectively. Its title is `Spending limit`,
-  because a request can pass a limit that still has room. The card names every
+  for project or sign-in limits, respectively. Its title is
+  `Allow this request to exceed a spending limit?` The card names every
   limit that the request passes. The first sentence of the prompt, `scope.limit`
   and the first four facts are about the first one.
   - The first sentence says what is left, as in "Your $5.00 daily limit has $2.20
-    left after reservations.", or "Your $5.00 daily limit is used up." The other
+    left, counting reservations.", or "Your $5.00 daily limit is used up." If
+    the total already exceeds the limit, the card shows both amounts. The other
     scopes read "This sign-in's", "This project's" and "This Fonso's". What is left
     is the limit less everything counted: paid, reserved and estimated spend on all
     computers.
   - The next sentence is "This request could cost $4.00." or "The price of this
     request isn't known." When a step brings back the reservation of an ended hold,
     or first names a sign-in, it can add more than its own estimate. Then the card
-    adds "Including the earlier reservation, this would add $8.00 to the total."
+    adds "Counting the earlier reservation for this work, the total would rise
+    by $8.00." Approving a search runs it only if the agent is still waiting or
+    resumes that search.
   - Each further limit adds a sentence of the first form.
   - The facts are the limit, `Paid today` or `Paid this month`, `Reserved` (open
     holds), `Estimated, price pending` (ended holds whose reported call has no
@@ -2627,10 +2639,18 @@ The scope is display data; it does not grant permission. The `prompt` and
   before the Spending Tracker kept the split has the title `Spending limit reached`
   and its earlier text, also when it is sent again. A pending verdict for such
   a card omits `held_nanos` even on a route that accepts it. See the
-  [served examples](../crates/astrocyte-module/test-vectors/spend-card-balance-v1/README.md).
+  [served examples](../crates/astrocyte-module/test-vectors/spend-card-balance-v2/README.md).
   Tests: `budget_card_names_every_limit_that_the_request_passes`,
   `budget_card_sends_the_same_body_after_a_restart_and_more_spending`.
-- A media card has `scope.spend_kind: "media"`, no top-level `limit`, and
+- A run card names the run or a single step in its title. The ceiling at each
+  check is the greater of the original limit and the total counted at filing,
+  plus the extra shown, up to the largest amount the check can represent.
+  For a $5 limit with $7 counted, `Allow up to $1.00 above $7.00` means an $8
+  ceiling, not $6. A reusable answer must name `allow_run`; `allow_once` covers
+  only a one-step question. These checks do not cap a later bill or spending
+  on another computer.
+- A media card asks `Allow spending for media?` It has
+  `scope.spend_kind: "media"`, no top-level `limit`, and
   `request_id` plus the available owner IDs. `scope.workspace_id` is present
   for any reason when the request's project placement resolved a workspace at
   verdict time, and absent otherwise. A crossed workspace allowance row's

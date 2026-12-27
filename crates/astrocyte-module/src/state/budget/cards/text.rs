@@ -65,6 +65,16 @@ pub(super) fn valid_run(card: &BudgetCard, q: &RunQuestion) -> bool {
     }
 }
 
+/// The admission check compares the total to the higher of the frozen limit
+/// and the frozen count, plus the extra. No check accepts a larger wire amount.
+pub(super) fn ceiling(card: &BudgetCard, q: &RunQuestion) -> Option<i64> {
+    let start = u64::try_from(card.limit.limit_nanos.max(card.counted_nanos)).ok()?;
+    let ceiling = start
+        .checked_add(q.extra_nanos)?
+        .min(cortexkit_role_budget::MAX_NANOS);
+    i64::try_from(ceiling).ok()
+}
+
 pub(super) fn describe_run(
     card: &BudgetCard,
     q: &RunQuestion,
@@ -80,6 +90,7 @@ pub(super) fn describe_run(
         &limit.period_kind,
         limit.limit_nanos,
         card.counted_nanos,
+        original(card),
     );
     let step = usd(card.estimated_nanos);
     prompt.push_str(&format!(" The next step could cost {step}."));
@@ -89,26 +100,47 @@ pub(super) fn describe_run(
         .and_then(|r| r.balance)
         .and_then(|b| b.increase_nanos)
     {
-        prompt.push_str(&format!(
-            " Including the earlier reservation, this would add {} to the total.",
-            usd(increase)
-        ));
+        prompt.push_str(&reservation(card, increase));
     }
     let period = if limit.period_kind == "day" {
         "today"
     } else {
         "this month"
     };
-    let above = if card.counted_nanos > limit.limit_nanos {
-        format!("above the current total of {}", usd(card.counted_nanos))
-    } else {
-        "over the limit".to_owned()
-    };
     let facts = params["facts"]
         .as_array_mut()
         .ok_or("Missing spending facts.")?;
     let cost = facts.last_mut().ok_or("Missing estimated step cost.")?;
     *cost = fact("Estimated step cost", step);
+    if !original(card) {
+        let above = if card.counted_nanos > limit.limit_nanos {
+            format!("above {}", usd(card.counted_nanos))
+        } else {
+            "over the limit".to_owned()
+        };
+        let (subject, label) = if q.reusable {
+            ("run", "Extra for this run only")
+        } else {
+            ("step", "Extra for this step only")
+        };
+        facts.push(fact(label, &extra));
+        facts.push(fact(
+            format!("Approval ceiling {period}"),
+            usd(ceiling(card, q).ok_or("Invalid approval ceiling.")?),
+        ));
+        if q.reusable {
+            params["options"][0] = json!({"id":ALLOW_RUN,"label":format!("Allow up to {extra} {above}"),"effect":"grant"});
+        }
+        let title = format!("Allow this {subject} up to {extra} {above}?");
+        params["title"] = json!(title);
+        params["prompt"] = json!(format!("{prompt} {title}"));
+        return Ok(());
+    }
+    let above = if card.counted_nanos > limit.limit_nanos {
+        format!("above the current total of {}", usd(card.counted_nanos))
+    } else {
+        "over the limit".to_owned()
+    };
     if q.reusable {
         facts.push(fact("Extra for this run only", &extra));
         prompt.push_str(&format!(
@@ -162,13 +194,35 @@ fn owner_words(scope: &str) -> (&'static str, &'static str) {
     }
 }
 
-fn limit_sentence(scope: &str, period: &str, limit: i64, counted: i64) -> String {
+fn reservation(card: &BudgetCard, increase: i64) -> String {
+    let increase = usd(increase);
+    if original(card) {
+        format!(" Including the earlier reservation, this would add {increase} to the total.")
+    } else {
+        format!(
+            " Counting the earlier reservation for this work, the total would rise by {increase}."
+        )
+    }
+}
+
+fn limit_sentence(scope: &str, period: &str, limit: i64, counted: i64, original: bool) -> String {
     let whose = owner_words(scope).0;
     let (cap, adjective) = (usd(limit), period_adjective(period));
     let left = room_left(limit, counted);
     if left > 0 {
         let left = usd(left);
-        format!("{whose} {cap} {adjective} limit has {left} left after reservations.")
+        if original {
+            format!("{whose} {cap} {adjective} limit has {left} left after reservations.")
+        } else {
+            format!("{whose} {cap} {adjective} limit has {left} left, counting reservations.")
+        }
+    } else if counted > limit && !original {
+        let when = if period == "day" {
+            "Today's"
+        } else {
+            "This month's"
+        };
+        format!("{whose} {adjective} limit is {cap}. {when} total is already {}, including reservations.", usd(counted))
     } else {
         format!("{whose} {cap} {adjective} limit is used up.")
     }
@@ -187,11 +241,21 @@ fn balance_text(card: &BudgetCard, balance: CardBalance) -> Result<CardText, &'s
         "day" => ("Daily limit", "Paid today"),
         _ => ("Monthly limit", "Paid this month"),
     };
+    let limit_label = if original(card) {
+        limit_label.to_owned()
+    } else {
+        format!(
+            "{} {} limit",
+            owner_words(&key.scope).1,
+            period_adjective(&key.period_kind)
+        )
+    };
     let mut sentences = limit_sentence(
         &key.scope,
         &key.period_kind,
         key.limit_nanos,
         card.counted_nanos,
+        original(card),
     );
     let price_fact = if let Some(estimate) = card.estimate().map(usd) {
         sentences.push_str(&format!(" This request could cost {estimate}."));
@@ -200,10 +264,8 @@ fn balance_text(card: &BudgetCard, balance: CardBalance) -> Result<CardText, &'s
         sentences.push_str(" The price of this request isn't known.");
         fact("Price", "Not known")
     };
-    if let Some(increase) = balance.increase_nanos.map(usd) {
-        sentences.push_str(&format!(
-            " Including the earlier reservation, this would add {increase} to the total."
-        ));
+    if let Some(increase) = balance.increase_nanos {
+        sentences.push_str(&reservation(card, increase));
     }
     let mut facts = vec![
         fact(limit_label, usd(key.limit_nanos)),
@@ -217,7 +279,7 @@ fn balance_text(card: &BudgetCard, balance: CardBalance) -> Result<CardText, &'s
         let scope = limit["scope"].as_str().unwrap_or_default();
         let period = limit["period"].as_str().unwrap_or_default();
         sentences.push(' ');
-        sentences.push_str(&limit_sentence(scope, period, cap, counted));
+        sentences.push_str(&limit_sentence(scope, period, cap, counted, original(card)));
         facts.push(fact(
             format!(
                 "{} {} limit",
@@ -233,7 +295,11 @@ fn balance_text(card: &BudgetCard, balance: CardBalance) -> Result<CardText, &'s
         ));
     }
     Ok(CardText {
-        title: "Spending limit",
+        title: if original(card) {
+            "Spending limit"
+        } else {
+            "Allow this request to exceed a spending limit?"
+        },
         sentences,
         facts,
     })

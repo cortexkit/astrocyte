@@ -795,7 +795,7 @@ impl Published {
                 // A card that replaces another one shows the amounts of its own check.
                 card.filing_request = Some(CardFilingRequest {
                     balance,
-                    words_v1: capabilities.words,
+                    format: capabilities.format(),
                     run: Default::default(),
                     ..filing_request
                 });

@@ -23,7 +23,24 @@ fn card_sample(state: &SharedState, reply: &mut Value) -> Value {
     let mut card = state.with_budget_ledger(|ledger, _, _| ledger.cards()[id].clone());
     card.card_id = "example-card".into();
     reply["card_id"] = json!(card.card_id);
-    cards::filing(&card).unwrap()
+    let current = cards::filing(&card).unwrap();
+    // Keep the published media sets pinned to their original questions.
+    // New filings differ only in the title, explanation and period labels.
+    card.filing_request.as_mut().unwrap().format = Default::default();
+    let original = cards::filing(&card).unwrap();
+    let mut expected = original.clone();
+    expected["title"] = json!("Allow spending for media?");
+    if expected.get("no_answer").is_some() {
+        expected["no_answer"] = json!("The request stays blocked without approval.");
+    }
+    for row in expected["facts"].as_array_mut().unwrap() {
+        let label = row["label"].as_str().unwrap();
+        row["label"] = json!(label
+            .replace(" day limit", " daily limit")
+            .replace(" month limit", " monthly limit"));
+    }
+    assert_eq!(current, expected);
+    original
 }
 
 fn body(id: &str, usage: &str) -> Value {

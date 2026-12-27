@@ -25,8 +25,8 @@ async fn budget_card_sends_the_same_body_after_a_restart_and_more_spending() {
     for (saved_before_balances, title, prompt) in [
         (
             false,
-            "Spending limit",
-            "Your $5.00 daily limit has $3.00 left after reservations. \
+            "Allow this request to exceed a spending limit?",
+            "Your $5.00 daily limit has $3.00 left, counting reservations. \
              This request could cost $4.00. Allow it once?",
         ),
         (
@@ -93,13 +93,13 @@ async fn budget_card_that_replaces_another_shows_its_own_check() {
         assert!(state.flush_budget_mirror().unwrap());
         assert_eq!(
             saved_details(&state, &again)["filing_request"],
-            json!({"spender_module": "unknown", "balance":
+            json!({"spender_module": "unknown", "format":"english", "balance":
                 {"paid_nanos": 0, "held_nanos": 2 * ONE_DOLLAR, "estimated_nanos": 0}})
         );
         assert_eq!(
             filed(&state, NOW).await[0]["prompt"],
-            "Your $1.00 daily limit is used up. This request could cost $2.00. \
-             Your $3.00 monthly limit has $1.00 left after reservations. Allow it once?"
+            "Your daily limit is $1.00. Today's total is already $2.00, including reservations. This request could cost $2.00. \
+             Your $3.00 monthly limit has $1.00 left, counting reservations. Allow it once?"
         );
     }
 }
@@ -136,6 +136,6 @@ async fn budget_media_card_saves_no_balance() {
     assert_eq!(details["crossed_ordinary"].as_array().unwrap().len(), 1);
     assert_eq!(
         details["filing_request"],
-        json!({"spender_module": "unknown"})
+        json!({"spender_module": "unknown", "format":"english"})
     );
 }

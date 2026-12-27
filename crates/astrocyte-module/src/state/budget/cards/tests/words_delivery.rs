@@ -37,7 +37,7 @@ async fn budget_words_lost_reply_keeps_one_card_after_restart_or_downgrade() {
         peer.0.lock().unwrap().lose_next_reply = true;
         poll(&state, &peer, languages()).await;
         let body = peer.0.lock().unwrap().filings[0].clone();
-        assert_eq!(body["words"]["title"]["code"], "spending_limit");
+        assert_eq!(body["words"]["title"]["code"], "request_title");
         if answered {
             peer.answer(&id, "answered", Some(ALLOW), true);
         }

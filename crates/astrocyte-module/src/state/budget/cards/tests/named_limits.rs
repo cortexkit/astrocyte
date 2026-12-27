@@ -43,16 +43,16 @@ fn budget_card_names_every_limit_that_the_request_passes() {
         .with_budget_ledger(|ledger, _, _| filing(&ledger.cards()[pending_id(&reply)]).unwrap());
     assert_eq!(
         body["prompt"],
-        "This sign-in's $1.00 daily limit has $1.00 left after reservations. \
+        "This sign-in's $1.00 daily limit has $1.00 left, counting reservations. \
          This request could cost $2.00. \
-         This Fonso's $1.00 monthly limit has $1.00 left after reservations. \
-         This project's $1.00 daily limit has $1.00 left after reservations. \
+         This Fonso's $1.00 monthly limit has $1.00 left, counting reservations. \
+         This project's $1.00 daily limit has $1.00 left, counting reservations. \
          Your $1.00 monthly limit is used up. Allow it once?"
     );
     assert_eq!(
         body["facts"],
         json!([
-            {"label": "Daily limit", "value": "$1.00"},
+            {"label": "Sign-in daily limit", "value": "$1.00"},
             {"label": "Paid today", "value": "$0.00"},
             {"label": "Reserved", "value": "$0.00"},
             {"label": "Estimated, price pending", "value": "$0.00"},

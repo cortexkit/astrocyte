@@ -16,7 +16,7 @@ const MAX_WORDS_BYTES: usize = 262_144;
 /// A card gets a complete translation or keeps all of its English text.
 pub(super) fn project(card: &BudgetCard) -> Option<Value> {
     let request = card.filing_request.as_ref()?;
-    if request.run.is_damaged() {
+    if super::original(card) || request.run.is_damaged() {
         return None;
     }
     if media::saved_card_media(card).ok()?.is_some() {
@@ -148,7 +148,7 @@ struct OrdinaryLimit {
     cap: WordValue,
     counted: WordValue,
     left: WordValue,
-    has_room: bool,
+    comparison: std::cmp::Ordering,
 }
 
 impl OrdinaryLimit {
@@ -159,32 +159,48 @@ impl OrdinaryLimit {
             cap: money(cap)?,
             counted: money(counted)?,
             left: money(text::room_left(cap, counted))?,
-            has_room: cap > counted,
+            comparison: counted.cmp(&cap),
         })
     }
 
-    fn sentence(&self) -> Text {
+    fn sentences(&self, out: &mut Vec<Text>) {
         let base = [
             ("scope", self.scope.clone()),
             ("limit", self.cap.clone()),
             ("period", self.period.clone()),
         ];
-        if self.has_room {
-            phrase(
-                "limit_remaining",
+        match self.comparison {
+            std::cmp::Ordering::Less => out.push(phrase(
+                "room_left",
                 base.into_iter().chain([("left", self.left.clone())]),
-            )
-        } else {
-            phrase("limit_used", base)
+            )),
+            std::cmp::Ordering::Equal => out.push(phrase("limit_used", base)),
+            std::cmp::Ordering::Greater => {
+                out.push(phrase("limit_amount", base));
+                out.push(phrase(
+                    "already_counted",
+                    [
+                        ("period", self.period.clone()),
+                        ("total", self.counted.clone()),
+                    ],
+                ));
+            }
         }
+    }
+
+    fn label(&self) -> Text {
+        phrase(
+            "other_limit",
+            [
+                ("scope", self.scope.clone()),
+                ("period", self.period.clone()),
+            ],
+        )
     }
 
     fn further_fact(self) -> Fact {
         Fact {
-            label: phrase(
-                "other_limit",
-                [("scope", self.scope), ("period", self.period)],
-            ),
+            label: self.label(),
             value: phrase(
                 "limit_balance",
                 [
@@ -213,14 +229,18 @@ fn ordinary_words(
         key.limit_nanos,
         card.counted_nanos,
     )?;
-    let (limit_label, paid_label) = if key.period_kind == "day" {
-        ("daily_limit", "paid_today")
+    let paid_label = if key.period_kind == "day" {
+        "paid_today"
     } else {
-        ("monthly_limit", "paid_month")
+        "paid_month"
     };
-    let mut sentences = vec![limit.sentence()];
+    let mut sentences = Vec::new();
+    limit.sentences(&mut sentences);
     let mut facts = vec![
-        fact(limit_label, amount("amount", limit.cap)),
+        Fact {
+            label: limit.label(),
+            value: amount("amount", limit.cap),
+        },
         fact(paid_label, amount("amount", money(balance.paid_nanos)?)),
         fact("reserved", amount("amount", money(balance.held_nanos)?)),
         fact(
@@ -228,7 +248,7 @@ fn ordinary_words(
             amount("amount", money(balance.estimated_nanos)?),
         ),
     ];
-    let blocked = if let Some(estimate) = card.estimate() {
+    if let Some(estimate) = card.estimate() {
         let (cost, label) = if run.is_some() {
             ("step_cost", "estimated_step")
         } else {
@@ -237,21 +257,15 @@ fn ordinary_words(
         let estimate = money(estimate)?;
         sentences.push(amount(cost, estimate.clone()));
         facts.push(fact(label, amount("amount", estimate)));
-        "blocked_over"
     } else {
         sentences.push(bare("price_unknown"));
         facts.push(fact("price", bare("not_known")));
-        if balance.increase_nanos.is_some() {
-            "blocked_request"
-        } else {
-            "blocked_at"
-        }
-    };
+    }
     if let Some(increase) = balance.increase_nanos {
         if increase <= card.estimate().unwrap_or_default() {
             return None;
         }
-        sentences.push(amount("add_with_reservation", money(increase)?));
+        sentences.push(amount("restored_reservation", money(increase)?));
     }
     for row in &card.further_limits {
         let (cap, counted) = text::further_amounts(row).ok()?;
@@ -261,54 +275,57 @@ fn ordinary_words(
             cap,
             counted,
         )?;
-        sentences.push(further.sentence());
+        further.sentences(&mut sentences);
         facts.push(further.further_fact());
     }
-    let (title, allow, blocked) = if let Some(run) = run {
+    let (title, allow) = if let Some(run) = run {
         let extra = money(run.extra_nanos)?;
-        let question = [("extra", extra.clone()), ("period", limit.period)];
-        let (title, above_limit, above_total, label, allow) = if run.reusable {
+        let above = card.counted_nanos > key.limit_nanos;
+        let terms = |over_limit, above_total| {
+            if above {
+                phrase(
+                    above_total,
+                    [("extra", extra.clone()), ("total", limit.counted.clone())],
+                )
+            } else {
+                phrase(over_limit, [("extra", extra.clone())])
+            }
+        };
+        let (title, label, allow) = if run.reusable {
             (
-                "run_title",
-                "run_above_limit",
-                "run_above_total",
+                terms("run_over_limit", "run_from_total"),
                 "extra_run",
-                (ALLOW_RUN, phrase("allow_run", [("extra", extra.clone())])),
+                (ALLOW_RUN, terms("allow_over_limit", "allow_from_total")),
             )
         } else {
             (
-                "step_title",
-                "step_above_limit",
-                "step_above_total",
+                terms("step_over_limit", "step_from_total"),
                 "extra_step",
                 one_time(),
             )
         };
-        sentences.push(if card.counted_nanos > key.limit_nanos {
-            phrase(
-                above_total,
-                question.into_iter().chain([("total", limit.counted)]),
-            )
-        } else {
-            phrase(above_limit, question)
+        sentences.push(title.clone());
+        facts.push(fact(label, amount("amount", extra)));
+        facts.push(Fact {
+            label: phrase("approval_ceiling", [("period", limit.period)]),
+            value: amount("amount", money(text::ceiling(card, run)?)?),
         });
-        facts.push(fact(label, amount("amount", extra.clone())));
-        (phrase(title, [("extra", extra)]), allow, "blocked_step")
+        (title, allow)
     } else {
         match wording {
             Some(CardWaitWording::SearchV1) => {
-                sentences.extend([bare("allow_search"), bare("resume_search")])
+                sentences.extend([bare("search_waiting"), bare("search_resume")])
             }
             None => sentences.push(bare("ask_once")),
         }
-        (bare("spending_limit"), one_time(), blocked)
+        (bare("request_title"), one_time())
     };
     Some(Words::new(
         title,
         sentences,
         facts,
         allow,
-        card.explain_no_answer.then(|| bare(blocked)),
+        card.explain_no_answer.then(|| bare("blocked_request")),
     ))
 }
 
