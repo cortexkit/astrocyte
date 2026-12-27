@@ -305,6 +305,29 @@ fn doctor_newer_store() {
 }
 
 #[test]
+fn doctor_store_compatibility_does_not_invent_error_codes_for_unreadable_marks() {
+    let homes = Homes::new();
+    let path = homes.store();
+    let conn = idle_store(&path, build_version() + 1);
+    conn.execute_batch(
+        "CREATE TABLE cortexkit_schema_needed(namespace TEXT PRIMARY KEY, version INTEGER NOT NULL);
+         INSERT INTO cortexkit_schema_needed VALUES ('astrocyte', 'bad');",
+    ).unwrap();
+    drop(conn);
+    let before = snapshot(&homes.data);
+    for full in [false, true] {
+        let findings = homes.check(full);
+        let result = expect_one(&findings, "store.unreadable", Severity::Error);
+        assert_path(result, "path", &path);
+        assert!(result
+            .evidence()
+            .iter()
+            .all(|entry| entry.name() != "sqlite_code"));
+        assert_eq!(snapshot(&homes.data), before);
+    }
+}
+
+#[test]
 fn doctor_store_compatibility_checks_marked_next_steps_read_only() {
     let next = build_version() + 1;
     let migrations = [Migration {

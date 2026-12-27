@@ -58,14 +58,13 @@ def core_floor(path):
 
 
 def check_stores(path):
-    """`ck upgrade` copies only the databases named here before it replaces the
-    program, so a release that leaves one out can't be undone after a migration.
-    A test in astrocyte-core ties the number to the newest migration."""
+    """`ck upgrade` uses this number to decide whether undo needs a database copy.
+    A test in astrocyte-core checks it against the last required migration."""
     manifest = json.loads(Path(path).read_text())
     stores = manifest.get("stores") if isinstance(manifest, dict) else None
     version = stores.get("store.db") if isinstance(stores, dict) else None
     if type(version) is not int or version < 1:
-        raise ValueError(f"{path}: stores must name store.db with its schema version")
+        raise ValueError(f"{path}: stores must name store.db with its required schema version")
 
 
 def crate_updates(version):

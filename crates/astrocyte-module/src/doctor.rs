@@ -8,7 +8,7 @@ use cortexkit_doctor::{
     store::{NotRead, Store, READ_PRAGMAS},
     Evidence, EvidenceValue, Finding, FindingId, Fix, Mode, PathCategory, Severity,
 };
-use cortexkit_store::{MarkedOutcome, StoreError};
+use cortexkit_store::MarkedOutcome;
 use rusqlite::{config::DbConfig, ffi, Connection, OpenFlags};
 
 use crate::DEFAULT_MODULE_ID;
@@ -74,7 +74,7 @@ fn check_store(store: &str, mode: Mode) -> Result<Vec<Finding>, CheckError> {
                     | io::ErrorKind::InvalidInput
             ) =>
         {
-            return Ok(vec![unreadable(path, ffi::SQLITE_CANTOPEN)?]);
+            return Ok(vec![unreadable(path, Some(ffi::SQLITE_CANTOPEN))?]);
         }
         Err(not_read) => return Ok(vec![not_read.finding()]),
     };
@@ -91,17 +91,17 @@ fn check_store(store: &str, mode: Mode) -> Result<Vec<Finding>, CheckError> {
 fn inspect(uri: &str, path: &Path, mode: Mode) -> Result<Vec<Finding>, CheckError> {
     let conn = match open(uri) {
         Ok(conn) => conn,
-        Err(error) => return Ok(vec![unreadable(path, sqlite_code(&error))?]),
+        Err(error) => return Ok(vec![unreadable(path, Some(sqlite_code(&error)))?]),
     };
     // The shared check treats absent version records like a fresh store. A
     // Doctor check of an existing file must still report them as unreadable.
     if let Err(error) = schema_version(&conn) {
-        return Ok(vec![unreadable(path, sqlite_code(&error))?]);
+        return Ok(vec![unreadable(path, Some(sqlite_code(&error)))?]);
     }
     let outcome = match STORE_CHAIN.check(&conn, DEFAULT_MODULE_ID) {
         Ok(outcome) => outcome,
-        Err(StoreError::Damaged(_)) => return Ok(vec![unreadable(path, ffi::SQLITE_CORRUPT)?]),
-        Err(_) => return Ok(vec![unreadable(path, ffi::SQLITE_MISMATCH)?]),
+        // The store library does not expose the SQLite code for this read.
+        Err(_) => return Ok(vec![unreadable(path, None)?]),
     };
     let mut findings = Vec::from_iter(schema_finding(outcome)?);
     if mode == Mode::Full {
@@ -175,16 +175,12 @@ fn integrity_problems(conn: &Connection) -> rusqlite::Result<u64> {
     Ok(problems)
 }
 
-fn unreadable(path: &Path, code: i32) -> Result<Finding, CheckError> {
-    finding(
-        "store.unreadable",
-        Severity::Error,
-        UNREADABLE,
-        [
-            ("path", data_path(path)),
-            ("sqlite_code", EvidenceValue::Code(code.to_string())),
-        ],
-    )
+fn unreadable(path: &Path, code: Option<i32>) -> Result<Finding, CheckError> {
+    let mut evidence = vec![("path", data_path(path))];
+    if let Some(code) = code {
+        evidence.push(("sqlite_code", EvidenceValue::Code(code.to_string())));
+    }
+    finding("store.unreadable", Severity::Error, UNREADABLE, evidence)
 }
 
 fn sqlite_code(error: &rusqlite::Error) -> i32 {
