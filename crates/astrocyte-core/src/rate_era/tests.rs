@@ -3,6 +3,8 @@ use crate::test_support::conn;
 use crate::valuation::{value_event, EventTokens};
 use sha2::{Digest, Sha256};
 
+mod impact;
+
 #[test]
 fn regression_caught_up_rate_model_selection_seeks_version_index() {
     let mut costs = Vec::new();

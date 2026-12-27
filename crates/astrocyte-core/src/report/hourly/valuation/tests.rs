@@ -1882,6 +1882,67 @@ fn valuation_waits_for_summary_then_uses_second_rate_change_and_fences_rate_publ
 #[path = "fee_tests.rs"]
 mod fee_tests;
 
+#[test]
+fn only_hours_with_lifetime_writes_rebuild_for_a_new_combined_price() {
+    use crate::test_support::priced_era;
+    let mut conn = conn();
+    let history = json!({
+        "rate.input":[priced_era(0, None, 1)],
+        "rate.cache_write.mode.fast":[priced_era(0, None, 5)],
+        "rate.cache_write.above_context.100":[priced_era(0, None, 8)]
+    });
+    let publish_rates = |conn: &Connection, segments, version| {
+        let history = serde_json::from_value(json!({
+            "source":"synthetic", "provider_id":"provider", "model_id":"m",
+            "fact_prefix":"rate.", "eras":[], "served_by_key":segments
+        }))
+        .unwrap();
+        let rates = fetched(history, "provider", "m", None).unwrap();
+        publish(conn, &rates, version).unwrap();
+    };
+    publish_rates(&conn, history.clone(), 1);
+    for (hour, unit) in [
+        (0, "token"),
+        (1, "token_cache_1h"),
+        (2, "token"),
+        (3, "token_cache_1h"),
+        (4, "token"),
+    ] {
+        let request = serde_json::from_value(json!({
+            "producer":"opencode", "producer_ref":format!("step-{hour}"),"provider":"provider","model":"m",
+            "occurred_at_ms":hour*HOUR_MS+1,"charge_basis":"unknown",
+            "measurements":[{"role":"cache_write","unit":unit,"kind":"billed","source":"fixture","quantity_units":10,"quantity_exponent":0}]
+        })).unwrap();
+        ingest::record_event(&mut conn, &request, 1).unwrap();
+    }
+    conn.execute(
+        "INSERT INTO event_requested_mode SELECT event_key,'fast' FROM usage_event",
+        [],
+    )
+    .unwrap();
+    summaries(&mut conn);
+    drain(&mut conn);
+    let total = |conn: &Connection, hour| {
+        stored_cells(conn, hour)
+            .values()
+            .map(|c| c.numerator)
+            .sum::<i128>()
+    };
+    assert_eq!((total(&conn, 0), total(&conn, 1)), (50, 0));
+    let mut after = history.clone();
+    after["rate.cache_write.mode.fast.ttl.1h"] = json!([priced_era(0, None, 7)]);
+    after["rate.cache_write.above_context.100.mode.fast.ttl.1h"] = json!([priced_era(0, None, 9)]);
+    publish_rates(&conn, after, 2);
+    assert_eq!(drain(&mut conn), [1, 3]);
+    assert_eq!(
+        (total(&conn, 0), total(&conn, 1), total(&conn, 3)),
+        (50, 70, 70)
+    );
+    publish_rates(&conn, history, 3);
+    assert_eq!(drain(&mut conn), [1, 3]);
+    assert_eq!((total(&conn, 0), total(&conn, 1)), (50, 0));
+}
+
 #[path = "surface_tests.rs"]
 mod surface_tests;
 

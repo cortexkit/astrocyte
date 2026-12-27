@@ -16,6 +16,7 @@ use crate::multiplier::{self, ModelResolution, MultiplierError, RateState, Resol
 use crate::pricing::first_price::{first_priced_ms, FirstPrice};
 
 mod first_prices;
+mod impact;
 pub use first_prices::apply_first_prices_once;
 pub(crate) use first_prices::first_price_for;
 
@@ -344,23 +345,7 @@ pub fn mark_dirty(
     provider: &str,
     model: &str,
 ) -> Result<usize, MultiplierError> {
-    // A Linux debug measurement over 160,890 cells queued the busiest model's
-    // 16,089 hours in 50.6 ms, including queue inserts. Rate changes are rare;
-    // an extra summary index would cost every rebuild and enlarge backups.
-    conn.execute(
-        "WITH RECURSIVE referring(provider,model) AS (
-             SELECT ?1,?2 UNION
-             SELECT r.provider,r.model FROM rate_model r JOIN referring t
-             ON r.reference_provider=t.provider AND r.reference_model=t.model
-         ) INSERT OR IGNORE INTO rate_dirty_hour(hour_number)
-         SELECT DISTINCT c.hour_number FROM referring r
-         JOIN summary_value p ON p.value=r.provider
-         JOIN summary_value m ON m.value=r.model
-         JOIN summary_cell c ON c.provider=p.value_id AND c.model=m.value_id
-         WHERE c.kind=0",
-        params![provider, model],
-    )
-    .map_err(Into::into)
+    impact::Hours::all().queue(conn, provider, model)
 }
 
 /// Publish under the writer's transaction, after every network call has finished.
@@ -387,9 +372,12 @@ pub fn publish(
             || model.as_deref() != reference_model
     });
     // Whether calls that were refused for want of a row may have a price now.
-    let (changed, first_priced) = if first_read_or_other_target {
+    let (impact, first_priced) = if first_read_or_other_target {
         let has_prices = first_priced_ms(&fetched.segments).is_some();
-        (true, fetched.reference.is_some() || has_prices)
+        (
+            Some(impact::Hours::all()),
+            fetched.reference.is_some() || has_prices,
+        )
     } else {
         let stored = stored_segments(conn, &fetched.provider, &fetched.model)?;
         let first_price = |segments: &BTreeMap<_, _>| {
@@ -397,9 +385,12 @@ pub fn publish(
             let first = FirstPrice::of((&fetched.provider, &fetched.model), segments, &windows);
             Ok::<_, MultiplierError>((first_priced_ms(segments), first))
         };
-        let changed = stored != fetched.segments;
-        let first_priced = changed && first_price(&stored)? != first_price(&fetched.segments)?;
-        (changed, first_priced)
+        if stored == fetched.segments {
+            (None, false)
+        } else {
+            let first_priced = first_price(&stored)? != first_price(&fetched.segments)?;
+            (Some(impact::Hours::changed(stored, fetched)?), first_priced)
+        }
     };
     conn.execute(
         "INSERT INTO rate_model(provider,model,catalog_version,reference_provider,reference_model) VALUES(?1,?2,?3,?4,?5)
@@ -413,7 +404,7 @@ pub fn publish(
             params![reference.provider_id, reference.model_id],
         )?;
     }
-    if changed {
+    if let Some(hours) = &impact {
         conn.execute(
             "DELETE FROM rate_era WHERE provider=?1 AND model=?2",
             params![fetched.provider, fetched.model],
@@ -431,7 +422,7 @@ pub fn publish(
                 ])?;
             }
         }
-        mark_dirty(conn, &fetched.provider, &fetched.model)?;
+        hours.queue(conn, &fetched.provider, &fetched.model)?;
         conn.execute(
             "UPDATE rate_cache_state SET generation=generation+1 WHERE id=1",
             [],
@@ -440,7 +431,7 @@ pub fn publish(
     if first_priced {
         first_prices::enqueue_first_priced(conn, &fetched.provider, &fetched.model)?;
     }
-    Ok(changed)
+    Ok(impact.is_some())
 }
 
 /// The definitions kept beside the rates, taken out of the segments.
