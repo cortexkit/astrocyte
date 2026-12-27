@@ -14,6 +14,8 @@ pub(crate) struct Call {
     pub at: Option<i64>,
     pub model: (Option<String>, Option<String>),
     pub recorded: atoms::Figures,
+    // Attribution can exclude a call after the ledger has read its evidence.
+    pub(crate) credit_fault: Option<PaidExtraError>,
     pub value: Option<ListValue>,
     pub plan: PlanMember,
     pub attribution: Option<attribution::Attribution>,
@@ -164,14 +166,13 @@ impl<'a> Valuer<'a> {
     pub(crate) fn calls(
         &mut self,
         filter: &str,
+        paid_extras: bool,
         needs_attribution: impl Fn(i64) -> bool,
         mut observe: impl FnMut(Call) -> Result<(), ReportError>,
     ) -> Result<(), ReportError> {
         let stamps = attribution::stamps(self.conn, filter)?;
-        let mut visit = |ledger: &Ledger,
-                         event: &LedgerEvent,
-                         plan,
-                         mut value: Option<ListValue>| {
+        let mut visit = |call: LoadedCall<'_>, plan, mut value: Option<ListValue>| {
+            let LoadedCall { ledger, event, .. } = call;
             if event
                 .occurred_at_ms
                 .and_then(|at| self.explore_hours.get(&at.div_euclid(HOUR_MS)))
@@ -180,7 +181,7 @@ impl<'a> Valuer<'a> {
                 value = None;
             }
             let mut recorded = atoms::Figures::default();
-            recorded.observe(ledger, event)?;
+            call.record(&mut recorded)?;
             let attribution = if needs_attribution(event.key) {
                 Some(attribution::resolve(&mut self.resolver, self.conn, ledger, event, &stamps)?.0)
             } else {
@@ -191,6 +192,10 @@ impl<'a> Valuer<'a> {
                 at: event.occurred_at_ms,
                 model: atoms::event_model(ledger, event),
                 recorded,
+                credit_fault: call
+                    .credit
+                    .and_then(|credit| credit.as_ref().err())
+                    .copied(),
                 value,
                 plan,
                 attribution,
@@ -203,6 +208,11 @@ impl<'a> Valuer<'a> {
             &mut Cells::new(),
             Reduction {
                 visit: Some(&mut visit),
+                paid_extras: if paid_extras {
+                    CreditRead::Selected
+                } else {
+                    CreditRead::None
+                },
                 ..Default::default()
             },
         )?;

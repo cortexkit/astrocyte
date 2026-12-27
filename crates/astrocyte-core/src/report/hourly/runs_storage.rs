@@ -6,6 +6,7 @@ use super::{
     valuation::{execution::cells::Cell, PlanMember},
 };
 use crate::{
+    paid_extras::PaidExtrasSum,
     report::ReportError,
     store::{read_sql_integer, sql_integer},
     valuation::{Unvalued, UnvaluedReason},
@@ -56,7 +57,7 @@ pub(super) const CELL_COLUMNS: &[&str] = &[
 ];
 
 const OWNED_DETAILS: &str = "extra IN (SELECT value FROM json_each(?1))";
-pub(super) const DETAIL_TABLES: [Table; 3] = [
+pub(super) const DETAIL_TABLES: [Table; 4] = [
     Table {
         name: "runs_extra_money",
         keys: &["extra", "currency"],
@@ -75,10 +76,33 @@ pub(super) const DETAIL_TABLES: [Table; 3] = [
         values: &["hi", "lo"],
         owned: OWNED_DETAILS,
     },
+    Table {
+        name: "runs_extra_credit",
+        keys: &["extra"],
+        values: &[
+            "calls",
+            "estimated_calls",
+            "unpriced_calls",
+            "nanos_hi",
+            "nanos_lo",
+            "estimated_nanos_hi",
+            "estimated_nanos_lo",
+        ],
+        owned: OWNED_DETAILS,
+    },
 ];
 
 pub(crate) const WEIGHT_COLUMNS: &str = "v.value,w.hi,w.lo";
 pub(crate) const WEIGHT_VALUES: &str = "CROSS JOIN summary_value v ON v.value_id=w.member";
+const CREDIT_COLUMNS: &str = "x.calls,x.estimated_calls,x.unpriced_calls,
+    x.nanos_hi,x.nanos_lo,x.estimated_nanos_hi,x.estimated_nanos_lo";
+
+fn aggregate_credit_sql() -> String {
+    format!(
+        "SELECT {CREDIT_COLUMNS} FROM json_each(?1) i
+         CROSS JOIN runs_extra_credit x ON x.extra=i.value"
+    )
+}
 
 const TOKENS: [(&str, &str); 7] = [
     ("input", "token"),
@@ -112,6 +136,29 @@ fn join(hi: i64, lo: i64) -> i128 {
 
 pub(crate) fn read_money(row: &Row<'_>, at: usize) -> rusqlite::Result<(String, i128)> {
     Ok((row.get(at)?, join(row.get(at + 1)?, row.get(at + 2)?)))
+}
+
+fn read_credit(row: &Row<'_>) -> rusqlite::Result<PaidExtrasSum> {
+    Ok(PaidExtrasSum {
+        calls: read_sql_integer(row, 0)?,
+        estimated_calls: read_sql_integer(row, 1)?,
+        unpriced_calls: read_sql_integer(row, 2)?,
+        nanos: join(row.get(3)?, row.get(4)?),
+        estimated_nanos: join(row.get(5)?, row.get(6)?),
+    })
+}
+
+pub(crate) fn aggregate_credit(
+    conn: &Connection,
+    ids: &str,
+    figures: &mut Figures,
+) -> Result<(), ReportError> {
+    let mut stmt = conn.prepare_cached(&aggregate_credit_sql())?;
+    let mut rows = stmt.query([format!("[{ids}]")])?;
+    while let Some(row) = rows.next()? {
+        figures.add_paid_extras(read_credit(row)?)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn read_weight(row: &Row<'_>) -> Result<(PlanMember, i128), ReportError> {
@@ -159,6 +206,13 @@ fn read_recorded(conn: &Connection, row: &Row<'_>, at: usize) -> Result<Figures,
         }
     }
     if let Some(id) = row.get::<_, Option<i64>>(at + 13)? {
+        let mut stmt = conn.prepare_cached(&format!(
+            "SELECT {CREDIT_COLUMNS} FROM runs_extra_credit x WHERE x.extra=?1"
+        ))?;
+        let mut rows = stmt.query([id])?;
+        if let Some(row) = rows.next()? {
+            figures.add_paid_extras(read_credit(row)?)?;
+        }
         if row.get::<_, bool>(at + 5)? {
             let mut stmt =
                 conn.prepare_cached("SELECT currency,hi,lo FROM runs_extra_money WHERE extra=?1")?;
@@ -257,6 +311,7 @@ pub(super) struct Publication<'a> {
     money: Vec<TableRow>,
     quantities: Vec<TableRow>,
     weights: Vec<TableRow>,
+    credit: Vec<TableRow>,
 }
 
 impl<'a> Publication<'a> {
@@ -291,15 +346,17 @@ impl<'a> Publication<'a> {
             money: Vec::new(),
             quantities: Vec::new(),
             weights: Vec::new(),
+            credit: Vec::new(),
         })
     }
 
     pub(super) fn finish(self) -> Result<(), ReportError> {
         let kept = serde_json::to_string(&self.kept_groups)
             .map_err(|_| ReportError::Integrity("cannot encode Runs detail groups"))?;
-        for (table, rows) in DETAIL_TABLES
-            .iter()
-            .zip([self.money, self.quantities, self.weights])
+        for (table, rows) in
+            DETAIL_TABLES
+                .iter()
+                .zip([self.money, self.quantities, self.weights, self.credit])
         {
             if !rows.is_empty() || !self.kept_groups.is_empty() {
                 table.publish(self.conn, &[&kept], rows)?;
@@ -382,6 +439,25 @@ impl<'a> Publication<'a> {
                 lo.into(),
                 exponent.into(),
                 sql_integer(unknown)?.into(),
+            ]);
+        }
+        if let Some(credit) = figures
+            .paid_extras
+            .as_deref()
+            .filter(|credit| credit.calls != 0)
+        {
+            let id = self.group(keys, extra)?;
+            let (nanos_hi, nanos_lo) = split(credit.nanos);
+            let (estimated_hi, estimated_lo) = split(credit.estimated_nanos);
+            self.credit.push(vec![
+                id.into(),
+                sql_integer(credit.calls)?.into(),
+                sql_integer(credit.estimated_calls)?.into(),
+                sql_integer(credit.unpriced_calls)?.into(),
+                nanos_hi.into(),
+                nanos_lo.into(),
+                estimated_hi.into(),
+                estimated_lo.into(),
             ]);
         }
         let mut values = vec![
@@ -482,3 +558,6 @@ fn intern_weight_value(
         .map_err(|_| ReportError::Integrity("cannot encode Runs fee members"))?;
     Ok(intern_summary_value(conn, &json)?)
 }
+
+#[cfg(test)]
+mod tests;

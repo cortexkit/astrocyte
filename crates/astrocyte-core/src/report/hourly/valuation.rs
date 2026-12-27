@@ -155,8 +155,31 @@ fn reduce_with_book(
     )
 }
 
+#[derive(Clone, Copy)]
+struct LoadedCall<'a> {
+    ledger: &'a Ledger,
+    event: &'a LedgerEvent,
+    credit: Option<&'a Result<crate::paid_extras::PaidExtraContribution, PaidExtraError>>,
+}
+
+impl LoadedCall<'_> {
+    fn record(self, figures: &mut super::atoms::Figures) -> Result<(), ReportError> {
+        figures.observe(self.ledger, self.event)?;
+        if let Some(Ok(extra)) = self.credit {
+            if self
+                .event
+                .currency
+                .is_none_or(|id| self.ledger.values.name(id) == "USD")
+            {
+                figures.add_paid_extras(extra.sum)?;
+            }
+        }
+        Ok(())
+    }
+}
+
 type VisitCall<'a> =
-    dyn FnMut(&Ledger, &LedgerEvent, PlanMember, Option<ListValue>) -> Result<(), ReportError> + 'a;
+    dyn FnMut(LoadedCall<'_>, PlanMember, Option<ListValue>) -> Result<(), ReportError> + 'a;
 
 #[derive(Default, PartialEq, Eq)]
 enum CreditRead {
@@ -363,14 +386,19 @@ fn reduce_both(
             (Some(Err(_)), Some(_)) => (Some(&valuation_error), None),
             _ => (None, None),
         };
+        let call = LoadedCall {
+            ledger: &ledger,
+            event,
+            credit: credits.get(&event.key),
+        };
         // Only a rate that can still arrive holds the hour back.
         if identity.is_some() && (resolution.is_none() || event.occurred_at_ms.is_none()) {
             fetched = false;
             if let Some(runs) = runs.as_deref_mut() {
-                runs.observe(conn, &ledger, event, &stamps, &member, None)?;
+                runs.observe(conn, call, &stamps, &member, None)?;
             }
             if let Some(visit) = visit.as_deref_mut() {
-                visit(&ledger, event, member, None)?;
+                visit(call, member, None)?;
             }
             continue;
         }
@@ -416,10 +444,10 @@ fn reduce_both(
             }
         }
         if let Some(runs) = runs.as_deref_mut() {
-            runs.observe(conn, &ledger, event, &stamps, &member, Some(&value))?;
+            runs.observe(conn, call, &stamps, &member, Some(&value))?;
         }
         if let Some(visit) = visit.as_deref_mut() {
-            visit(&ledger, event, member, Some(value))?;
+            visit(call, member, Some(value))?;
             continue;
         }
         if !explore {

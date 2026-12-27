@@ -28,6 +28,9 @@ use rusqlite::{params, types::Value, Connection};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
+#[cfg(test)]
+mod paid_extras_tests;
+
 const HOUR_MS: i64 = 3_600_000;
 
 fn decode<T: serde::de::DeserializeOwned>(value: &str) -> Result<T, ReportError> {
@@ -156,6 +159,9 @@ where
 
 impl Amount {
     fn call(&mut self, call: &Call) -> Result<(), ReportError> {
+        if let Some(fault) = call.credit_fault {
+            return Err(fault.into());
+        }
         self.recorded.merge(&call.recorded)?;
         if let Some(value) = &call.value {
             add(&mut self.numerator, value.numerator)?;
@@ -582,6 +588,7 @@ impl Range {
         for filter in groups(ungrouped.into_iter()) {
             valuer.calls(
                 &filter,
+                false,
                 |_| true,
                 |call| {
                     if call
@@ -745,7 +752,7 @@ impl Range {
         };
         for filter in groups(owners.keys().copied()) {
             super::measure("range_valuation", || {
-                valuer.calls(&filter, unattributed, |call| {
+                valuer.calls(&filter, true, unattributed, |call| {
                     match owners
                         .get(&call.key)
                         .ok_or(ReportError::Integrity("unselected runs call"))?
@@ -897,7 +904,8 @@ impl Range {
               group_concat(c.extra) FILTER (WHERE c.has_extra_weight),
               group_concat(DISTINCT c.zero_weight_members) FILTER (WHERE c.zero_weight_members IS NOT NULL),
               c.weight_member,sum(c.weight_hi >> 32),sum(c.weight_hi & 4294967295),
-              sum((c.weight_lo >> 32) & 4294967295),sum(c.weight_lo & 4294967295)
+               sum((c.weight_lo >> 32) & 4294967295),sum(c.weight_lo & 4294967295),
+               group_concat(c.extra) FILTER (WHERE c.extra IS NOT NULL)
               {from} GROUP BY {period},c.weight_member"
         );
         #[cfg(test)]
@@ -957,6 +965,11 @@ impl Range {
                 )?;
             }
             other_money |= row.get::<_, i64>(9)? > 0;
+            // Only selected sparse groups need an indexed lookup. The covering
+            // scan already has their IDs, independent of money and fee weights.
+            if let Some(ids) = row.get::<_, Option<String>>(17)? {
+                runs_storage::aggregate_credit(conn, &ids, &mut self.executions.recorded)?;
+            }
             super::measure(weight_stage, || {
                 if let Some(id) = row.get::<_, Option<i64>>(12)? {
                     let weight = if current {
@@ -1283,6 +1296,7 @@ fn row_values(
     for filter in groups(keys.keys().copied()) {
         valuer.calls(
             &filter,
+            true,
             |_| false,
             |call| {
                 if exact_whole(call.at) {

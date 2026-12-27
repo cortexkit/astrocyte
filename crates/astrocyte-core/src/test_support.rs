@@ -85,6 +85,12 @@ pub(crate) fn add_plan_credit_schema_for_historical_report(conn: &Connection) {
     conn.execute_batch(ledger).unwrap();
 }
 
+/// A historical fixture using current Runs readers needs the sparse detail table.
+pub(crate) fn add_runs_credit_schema_for_historical_report(conn: &Connection) {
+    let (_, migration) = crate::store::migration_parts(117);
+    conn.execute_batch(migration.statements).unwrap();
+}
+
 pub(crate) fn measurement(role: &str, units: Option<i64>) -> MeasurementInput {
     MeasurementInput {
         role: role.into(),

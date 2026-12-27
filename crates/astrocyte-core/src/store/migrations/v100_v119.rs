@@ -832,3 +832,14 @@ ALTER TABLE thalamus_payer_record ADD COLUMN paid_credits INTEGER
 ALTER TABLE thalamus_payer_record ADD COLUMN provider_paid_credits INTEGER
     CHECK(provider_paid_credits IS NULL OR provider_paid_credits IN (0,1));
 "#;
+
+pub(in crate::store) const V117: &str = r#"
+CREATE TABLE runs_extra_credit (
+    extra INTEGER PRIMARY KEY REFERENCES runs_extra(id) ON DELETE CASCADE,
+    calls INTEGER NOT NULL CHECK(calls > 0),
+    estimated_calls INTEGER NOT NULL CHECK(estimated_calls BETWEEN 0 AND calls),
+    unpriced_calls INTEGER NOT NULL CHECK(unpriced_calls BETWEEN 0 AND calls),
+    nanos_hi INTEGER NOT NULL, nanos_lo INTEGER NOT NULL,
+    estimated_nanos_hi INTEGER NOT NULL, estimated_nanos_lo INTEGER NOT NULL
+) STRICT, WITHOUT ROWID;
+"#;

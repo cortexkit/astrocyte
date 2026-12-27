@@ -1,7 +1,7 @@
 //! What was recorded for the calls of one run or turn (a runner's atom), and
 //! which calls an execution's atoms have.
 use super::*;
-use crate::execution::Identity;
+use crate::{execution::Identity, paid_extras::PaidExtrasSum};
 
 const MEMBER_ATOMS: &str = "SELECT k.kind,k.name FROM execution_local_id owner
     CROSS JOIN execution_atom a ON a.execution_id=owner.local_id
@@ -19,6 +19,7 @@ pub struct Figures {
     pub covered_by_plan_calls: u64,
     pub unpriced_measurements: u64,
     pub pending_measurements: u64,
+    pub paid_extras: Option<Box<PaidExtrasSum>>,
     pub(super) quantities: Quantities,
 }
 
@@ -33,10 +34,19 @@ impl Figures {
         add_count(&mut self.unpriced_measurements, other.unpriced_measurements)?;
         add_count(&mut self.pending_measurements, other.pending_measurements)?;
         self.quantities.merge(&other.quantities)?;
+        if let Some(extras) = other.paid_extras.as_deref() {
+            self.add_paid_extras(*extras)?;
+        }
         for (currency, nanos) in &other.cost {
             sum(self.cost.entry(currency.clone()).or_default(), *nanos)?;
         }
         Ok(())
+    }
+
+    pub(crate) fn add_paid_extras(&mut self, extras: PaidExtrasSum) -> Result<(), ReportError> {
+        self.paid_extras
+            .get_or_insert_with(Default::default)
+            .checked_add(extras)
     }
 
     pub(super) fn observe(

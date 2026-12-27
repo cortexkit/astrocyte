@@ -1,7 +1,7 @@
 # Data model
 
 astrocyte keeps one SQLite ledger at `<data home>/cortexkit/astrocyte/store.db`.
-The schema is the `MIGRATIONS` chain in `crates/astrocyte-core/src/store.rs`, now at version 116.
+The schema is the `MIGRATIONS` chain in `crates/astrocyte-core/src/store.rs`, now at version 117.
 A schema change appends a migration; an applied
 migration is never edited. A binary refuses to serve a store whose schema is
 ahead of its own chain (test: `store_ahead_of_binary_refuses_startup_by_name`).
@@ -162,6 +162,7 @@ of one.
 | `valuation_run_hour_global` | Each row reduces a clean hour's figures for an unfiltered population. | The valuation pass replaces these rows. |
 | `runs_extra` | Each row identifies the sparse detail associated with a Runs cell or rollup. Cells with only ordinary integer figures do not need a detail row. | Deleting the parent cell removes its detail group. |
 | `runs_extra_money` | Each row holds an exact amount for a currency other than USD, or a USD sum too wide for one integer. | Deleted with the detail group. |
+| `runs_extra_credit` | Added in schema 117. Holds the recorded paid-extras subset for a Runs detail group as exact counts and wide money sums. Only groups with paid extras have a row; the migration backfills nothing. | Deleted with the detail group. |
 | `runs_extra_quantity` | Each row holds a token observation that needs an exponent, a wider sum, an uncommon role or unit, or an unknown count. | Deleted with the detail group. |
 | `runs_extra_weight` | Each row holds a nonzero exact fee allocation numerator and an interned plan member for a Runs cell or rollup with multiple members. | Deleted with the detail group. |
 | `runs_figure_state` | The singleton tracks changes to ledger summaries, attribution, rates, plans and key allowances that invalidate cached Runs totals. | Triggers advance its watermark, and the Runs watch sends a notice when it moves. |

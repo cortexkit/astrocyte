@@ -169,6 +169,7 @@ fn old_hours_of_a_provider_with_windows_are_valued_again_after_the_update() {
     }
     crate::test_support::add_media_purpose_schema(&conn);
     crate::test_support::add_plan_credit_schema_for_historical_report(&conn);
+    crate::test_support::add_runs_credit_schema_for_historical_report(&conn);
     let history = || window_history(OLLAMA.0, OLLAMA.1);
     publish(
         &conn,

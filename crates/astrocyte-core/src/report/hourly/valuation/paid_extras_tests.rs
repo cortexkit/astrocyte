@@ -538,7 +538,38 @@ fn spend_report_paid_extras_fault_is_selected_by_group_and_does_not_pin_maintena
         .unwrap(),
         0
     );
-    assert_eq!(drain(&mut conn), [2]);
+    prepare(&mut conn);
+    let mut valuations = ValuationMaintenance::default();
+    let mut earlier_fault = false;
+    for _ in 0..12 {
+        match valuations.read_chunk(&conn, now) {
+            Ok(true) => {
+                let tx = conn.transaction().unwrap();
+                assert!(valuations.publish(&tx).unwrap());
+                tx.commit().unwrap();
+            }
+            Err(error) if PaidExtraError::is_integrity(&error) => earlier_fault = true,
+            Ok(false) => (),
+            Err(error) => panic!("unexpected valuation error: {error:?}"),
+        }
+        let ready = execution::Valuer::new(&conn, now)
+            .unwrap()
+            .ready_hours(0, 3 * HOUR_MS)
+            .unwrap();
+        if earlier_fault && ready.contains(&2) {
+            assert!(!ready.contains(&0));
+            break;
+        }
+    }
+    assert!(earlier_fault);
+    assert_eq!(state(&conn, 2), "built");
+    assert_eq!(
+        execution::Valuer::new(&conn, now)
+            .unwrap()
+            .ready_hours(0, 3 * HOUR_MS)
+            .unwrap(),
+        BTreeSet::from([2])
+    );
     check(&reopened(&conn));
 
     price(&conn, &first, "input", "USD", 13, CONFIRMED);
@@ -788,18 +819,26 @@ fn spend_report_paid_extras_valuation_fault_is_fenced_at_publication() {
     // selecting the queued hour, the next run's figures never become ready.
     paid_valuation_call(&mut already_queued, "next-run", HOUR_MS + 1, 23);
     prepare(&mut already_queued);
+    let mut runs_fault = false;
     for _ in 0..8 {
-        let ready = valuation.read_chunk(&already_queued, now).unwrap();
+        let ready = valuation.read_chunk(&already_queued, now);
         assert!(
             valuation.pending.is_none(),
             "valuation retried an hour already queued for summary rebuild"
         );
-        if ready {
-            let tx = already_queued.transaction().unwrap();
-            valuation.publish(&tx).unwrap();
-            tx.commit().unwrap();
+        match ready {
+            Ok(true) => {
+                let tx = already_queued.transaction().unwrap();
+                valuation.publish(&tx).unwrap();
+                tx.commit().unwrap();
+            }
+            // Runs visits the dirty hour independently of report valuation.
+            Err(error) if PaidExtraError::is_integrity(&error) => runs_fault = true,
+            Ok(false) => (),
+            Err(error) => panic!("unexpected valuation error: {error:?}"),
         }
     }
+    assert!(runs_fault);
     assert!(execution::Valuer::new(&already_queued, now)
         .unwrap()
         .ready_hours(HOUR_MS, 2 * HOUR_MS)
