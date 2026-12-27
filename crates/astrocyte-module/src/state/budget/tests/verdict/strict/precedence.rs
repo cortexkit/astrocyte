@@ -191,7 +191,11 @@ fn budget_strict_placement_refile_marks_the_replacement_question() {
         &state,
         json!({"overall":{"day_usd":1}, "sign_in":{"b":{"day_usd":1}}, "at_limit":"card"}),
     );
-    let replacement = routing(&state, &second, NOW + 1);
+    // The cheaper retry is covered. Its estimate must not replace the
+    // approved quote, or the original would no longer replay after restart.
+    let mut cheaper = second.clone();
+    cheaper["est_cost_nanos"] = json!(500_000_000);
+    let replacement = routing(&state, &cheaper, NOW + 1);
     assert_eq!(replacement["decision"], "pending");
     assert_eq!(replacement["limit"]["scope"], "sign_in");
     assert_ne!(replacement["card_id"], old_card);
@@ -199,6 +203,9 @@ fn budget_strict_placement_refile_marks_the_replacement_question() {
     state.reload_budget().unwrap();
 
     // The strict refile, not the older hold, decides even if the clock rolls back.
+    let mut higher = second.clone();
+    higher["est_cost_nanos"] = json!(2_000_000_001_u64);
+    assert_mismatch(&state, &higher, OLD + 1);
     let replay = routing(&state, &second, OLD + 1);
     assert_eq!(replay["decision"], "pending");
     assert_eq!(replay["card_id"], replacement["card_id"]);
