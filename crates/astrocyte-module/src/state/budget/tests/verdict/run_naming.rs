@@ -283,7 +283,7 @@ fn budget_run_naming_saves_an_offer_only_for_an_eligible_quote_and_scope() {
 }
 
 #[test]
-fn budget_run_naming_unknown_machine_and_deferred_claim_spend_nothing() {
+fn budget_run_naming_unknown_machine_defers_claim_and_use_until_identified() {
     for machine in [None, Some("not-a-machine-id")] {
         let state = test_state();
         prepare(&state, Some(HOME), settings(), true);
@@ -341,17 +341,13 @@ fn budget_run_naming_unknown_machine_and_deferred_claim_spend_nothing() {
         assert!(state.flush_budget_mirror().unwrap());
         state.reload_budget_with_clock(|| NOW + 3).unwrap();
         hello(&state, Some(HOME));
-        // The original runner still cannot claim the answer: matching its
-        // saved request does not yet check the approved spending ceilings.
-        assert_eq!(
-            ask(&state, BROCA, &over("answer"), NOW + 3)["decision"],
-            "refuse"
-        );
-        assert_eq!(
-            ask(&state, BROCA, &over("next"), NOW + 3)["decision"],
-            "refuse"
-        );
-        assert!(!state.flush_budget_mirror().unwrap());
+        assert_eq!(hold(&ask(&state, BROCA, &over("answer"), NOW + 3)), hold_id);
+        assert_eq!(hold(&ask(&state, BROCA, &over("next"), NOW + 3)), hold_id);
+        state.with_budget_ledger(|ledger, _, _| {
+            assert!(ledger.cards()[&answer.card_id].first_use().is_some());
+            assert_eq!(ledger.cards()[&grant.card_id].state, "abandoned");
+        });
+        assert!(state.flush_budget_mirror().unwrap());
 
         state.reload_budget_with_clock(|| NOW + 4).unwrap();
         hello(&state, Some(OTHER));
@@ -362,8 +358,9 @@ fn budget_run_naming_unknown_machine_and_deferred_claim_spend_nothing() {
                 .cards()
                 .values()
                 .all(|card| card.state == "abandoned"));
-            assert!(ledger.holds.by_increment("answer").is_none());
-            assert!(ledger.holds.by_increment("next").is_none());
+            let hold = ledger.holds.by_hold_id(hold_id).unwrap();
+            assert_eq!(hold.original_estimate("answer"), Some(2 * DOLLAR));
+            assert_eq!(hold.original_estimate("next"), Some(2 * DOLLAR));
         });
         assert_eq!(binding(&state, "low").unwrap().run.run_id, "run");
     }

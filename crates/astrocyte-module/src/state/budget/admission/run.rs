@@ -32,7 +32,7 @@ pub(super) fn conflicting_owner(request: &Ask, owner: &HoldOwner) -> bool {
 }
 
 pub(super) struct ExistingTarget {
-    placement: PlacementId,
+    pub(super) placement: PlacementId,
     released_at_ms: Option<i64>,
 }
 
@@ -78,70 +78,11 @@ impl Published {
         }))
     }
 
-    pub(super) fn replay_run_card(
-        &mut self,
-        settings: &SpendLimits,
-        request: &Ask,
+    pub(super) fn deferred_run_refusal(
+        &self,
+        card: &BudgetCard,
         now: i64,
-    ) -> Result<Option<Verdict>, (String, String)> {
-        let Some(card) = self.ledger.run_card(&request.request_id) else {
-            return Ok(None);
-        };
-        // A saved answer must never pass through ordinary approval replay.
-        // Until claim checks the frozen ceilings, only pending replay and
-        // non-spending refusals are safe here, even on the right computer.
-        if card.state == "approved" {
-            let unsynced =
-                settings.when_unreachable == WhenUnreachable::Stop && !self.fleet.synced(now);
-            if unsynced || self.current_totals(now).is_none() {
-                let owner = HoldOwner {
-                    agent_id: card.agent_id.clone(),
-                    project_id: card.project_id.clone(),
-                    credential_id: card.credential_id.clone(),
-                };
-                let mut sign_ins = self
-                    .ledger
-                    .holds
-                    .by_request(&card.hold_request_id)
-                    .map_or_else(BTreeSet::new, Hold::sign_ins);
-                sign_ins.extend(card.credential_id.as_deref());
-                if let Some(first) = configured_limits(settings, &owner, sign_ins).first() {
-                    let periods = BudgetPeriods::at(now, self.zone.zone());
-                    let refusal = if unsynced {
-                        let spent =
-                            periods.map_or(0, |p| self.counted_for_unsynced_refusal(first, p, now));
-                        refuse_totals_unsynced(first.wire(periods, spent))
-                    } else {
-                        Verdict::Refuse {
-                            limit: first.wire(periods, 0),
-                        }
-                    };
-                    return Ok(Some(refusal));
-                }
-            }
-            return self
-                .deferred_run_refusal(card, now)
-                .map(Some)
-                .map_err(internal);
-        }
-        if card.state == "pending"
-            || card.state == "timed_out"
-            || (cards::refused(&card.state) && self.same_challenge(card, settings, now))
-        {
-            return self
-                .replay_blocked_card(card, request, settings, now)
-                .map(Some)
-                .map_err(internal);
-        }
-        // A refusal that no longer applies must not compete with the new
-        // question on reload. Card IDs are opaque, not a time ordering.
-        if cards::refused(&card.state) {
-            self.ledger.abandon_card(card.clone(), now);
-        }
-        Ok(None)
-    }
-
-    fn deferred_run_refusal(&self, card: &BudgetCard, now: i64) -> Result<Verdict, String> {
+    ) -> Result<Verdict, String> {
         let configured = ConfiguredLimit::from_key(&card.limit)?;
         let periods = BudgetPeriods::at(now, self.zone.zone());
         let spent = periods.map_or(0, |periods| {
@@ -172,9 +113,11 @@ impl Published {
             return;
         };
         let computer = computer.as_str().to_owned();
-        let question = crossing.and_then(|crossing| {
-            self.run_question(budget, card, request, target, run, &computer, crossing)
-        });
+        let question = crossing
+            .filter(|_| request.run_retry.as_ref().is_none_or(|retry| retry.proved))
+            .and_then(|crossing| {
+                self.run_question(budget, card, request, target, run, &computer, crossing)
+            });
         let target_proof = target.map_or_else(
             || CardTarget::New {
                 highest_issued_incarnation: self.ledger.holds.highest_incarnation(),
@@ -293,77 +236,5 @@ impl Published {
             extra_nanos,
             reusable,
         })
-    }
-
-    /// Find a grant in scope without using its permission. When two runs have
-    /// used the same hold, its spend cannot be split between them, even if the
-    /// step being checked now is on another hold.
-    pub(super) fn defer_run_grant(
-        &mut self,
-        request: &Ask,
-        owner: &HoldOwner,
-        target: Option<&ExistingTarget>,
-        (configured, crossed): (&[ConfiguredLimit], &[SpendLimit]),
-        periods: BudgetPeriods,
-        now: i64,
-    ) -> Result<Option<Verdict>, String> {
-        let Some(run) = request
-            .run
-            .as_ref()
-            .filter(|_| request.estimate.is_some() && !request.covers_run())
-        else {
-            return Ok(None);
-        };
-        let grants: Vec<_> = self
-            .ledger
-            .cards_for_run(run)
-            .filter(|card| {
-                card.first_use().is_some()
-                    && card.credential_id == request.credential_id
-                    && card.agent_id == owner.agent_id
-                    && card.project_id == owner.project_id
-                    && configured.iter().any(|limit| {
-                        let limit = limit.wire(Some(periods), 0);
-                        limit_key(&limit, periods) == card.limit
-                            && card
-                                .filing_request
-                                .as_ref()
-                                .and_then(|f| f.run.as_ref())
-                                .is_some_and(|q| {
-                                    u64::try_from(q.resets_at_ms).ok() == Some(limit.resets_at_ms)
-                                })
-                    })
-            })
-            .cloned()
-            .collect();
-        for card in grants {
-            let temporary = self.fleet.own().is_none()
-                || !self.matched.pass_succeeded()
-                || self.matched.repair_needed();
-            if !temporary
-                && self.ledger.holds.placements().any(|hold| {
-                    hold.excludes_run(run)
-                        && (hold.binds_run(run)
-                            || target.is_some_and(|target| target.placement == hold.placement_id())
-                            || card
-                                .proof
-                                .as_ref()
-                                .and_then(|p| p.participants.as_ref())
-                                .is_some_and(|ps| {
-                                    ps.iter().any(|p| p.placement == hold.placement_id())
-                                }))
-                })
-            {
-                self.ledger.abandon_card(card, now);
-                continue;
-            }
-            if crossed
-                .iter()
-                .any(|limit| limit_key(limit, periods) == card.limit)
-            {
-                return self.deferred_run_refusal(&card, now).map(Some);
-            }
-        }
-        Ok(None)
     }
 }

@@ -23,9 +23,12 @@ use crate::config::{AtLimit, PeriodLimits, SpendLimits, WhenUnreachable};
 mod media_admission;
 mod projection;
 mod run;
+mod run_permission;
+mod run_replay;
 mod strict;
 
-use projection::{Crossings, LimitCrossing};
+use projection::{Crossings, LimitCrossing, RunLimitProjection};
+use run_permission::Permission;
 
 type VerdictResult = Result<Verdict, (String, String)>;
 
@@ -56,6 +59,11 @@ pub(super) struct Ask {
     pub(super) card: Option<CardPolicy>,
     pub(super) est_covers: Option<EstCovers>,
     run: Option<RunIdentity>,
+    stated_run: Option<String>,
+    run_permissions: bool,
+    run_retry: Option<Box<run_permission::Retry>>,
+    run_recheck: run_replay::Recheck,
+    activate_run: bool,
     binding: Option<RunBinding>,
     placement_terms: Option<RequestTerms>,
     replaces_lapsed: bool,
@@ -85,6 +93,11 @@ impl TryFrom<VerdictAsk> for Ask {
                 card: request.card,
                 est_covers: request.est_covers,
                 run: None,
+                stated_run: request.run_id,
+                run_permissions: false,
+                run_retry: None,
+                run_recheck: run_replay::Recheck::No,
+                activate_run: false,
                 binding: None,
                 placement_terms: None,
                 replaces_lapsed: false,
@@ -102,6 +115,11 @@ impl TryFrom<VerdictAsk> for Ask {
                 card: request.card,
                 est_covers: None,
                 run: None,
+                stated_run: request.run_id,
+                run_permissions: false,
+                run_retry: None,
+                run_recheck: run_replay::Recheck::No,
+                activate_run: false,
                 binding: None,
                 placement_terms: None,
                 replaces_lapsed: false,
@@ -119,7 +137,17 @@ impl SharedState {
         spender_module: &str,
         now: i64,
     ) -> Result<VerdictReply, (String, String)> {
-        self.budget_verdict_with_clock(ask, spender_module, || now)
+        self.budget_verdict_for_test(ask, spender_module, || now)
+    }
+
+    #[cfg(test)]
+    pub(in crate::state) fn budget_verdict_for_test(
+        &self,
+        ask: VerdictAsk,
+        spender_module: &str,
+        clock: impl FnOnce() -> i64,
+    ) -> Result<VerdictReply, (String, String)> {
+        self.admit_budget_verdict(ask, spender_module, clock, true)
     }
 
     pub(crate) fn budget_verdict_with_clock(
@@ -128,11 +156,25 @@ impl SharedState {
         spender_module: &str,
         clock: impl FnOnce() -> i64,
     ) -> Result<VerdictReply, (String, String)> {
+        // A request from the daemon can find a saved approval even without
+        // run_id. Keep it unusable until startup can tell whether a crash lost
+        // a verdict that had already consumed the approval.
+        self.admit_budget_verdict(ask, spender_module, clock, false)
+    }
+
+    fn admit_budget_verdict(
+        &self,
+        ask: VerdictAsk,
+        spender_module: &str,
+        clock: impl FnOnce() -> i64,
+        run_permissions: bool,
+    ) -> Result<VerdictReply, (String, String)> {
         let strict = strict::requested(&ask, spender_module)?;
         let strict_ask = strict.then(|| ask.clone());
         let run = run::requested(&ask, spender_module);
         let mut request = Ask::try_from(ask)?;
         request.run = run;
+        request.run_permissions = run_permissions;
         if request.kind == Kind::Model {
             request.placement_terms =
                 Some(strict::original_terms(&request, spender_module, strict));
@@ -182,11 +224,22 @@ impl SharedState {
                 return Ok(VerdictReply::new(verdict));
             }
         } else {
-            published
-                .ledger
-                .expire_run_request(&request.request_id, now);
-            if let Some(verdict) = published.replay_run_card(settings, &request, now)? {
+            if let Some(verdict) = published
+                .prepare_run_retry(settings, &mut request, &mut terms, spender_module, now)
+                .map_err(internal)?
+            {
                 return Ok(published.with_card_reply(verdict));
+            }
+            if request.run_retry.is_none()
+                && request.run_recheck == run_replay::Recheck::No
+                && run_permissions
+            {
+                if let Some(verdict) = published
+                    .replay_bound_increment(settings, &mut request, spender_module, now)
+                    .map_err(internal)?
+                {
+                    return Ok(VerdictReply::new(verdict));
+                }
             }
         }
         // A spender that gave its hold back without spending asks again when its
@@ -201,7 +254,11 @@ impl SharedState {
         {
             published.ledger.holds.forget_released(&request.request_id);
         }
-        let lapsed = published.take_lapsed(&mut request, now, strict);
+        let replacement = request
+            .run_retry
+            .as_ref()
+            .is_some_and(|retry| retry.is_placement());
+        let lapsed = published.take_lapsed(&mut request, now, strict || replacement);
         let reply = published.answer(
             &self.0.budget,
             settings,
@@ -267,7 +324,7 @@ impl Published {
         now: i64,
         force_placement: bool,
     ) -> Option<Lapsed> {
-        let active = self.ledger.active_card(&request.request_id);
+        let active = self.ledger.placement_check_card(&request.request_id);
         let fresh_card = active.is_some_and(|card| card.hold_id.is_none());
         let marked_replacement = active.is_some_and(|card| {
             card.is_outstanding() && BudgetLedger::is_marked_placement_card(card)
@@ -276,10 +333,12 @@ impl Published {
         let holds = &mut self.ledger.holds;
         let hold = holds.by_increment(&request.request_id)?;
         let placement = hold.request_id() == request.request_id;
+        let bound_recheck = request.run_recheck == run_replay::Recheck::BoundIncrement;
+        let force_placement = force_placement || (bound_recheck && placement);
         // A late bill may match an older grant while its replacement is still
         // on a card. Keep attributing the bill, but do not replay the old grant.
         let superseded = (fresh_card || marked_replacement || force_placement) && placement;
-        let matched = self.matched.contains_key(hold.request_id());
+        let matched = !bound_recheck && self.matched.contains_key(hold.request_id());
         if matched && !superseded {
             return None;
         }
@@ -312,8 +371,10 @@ impl Published {
                 .holds
                 .by_request(request_id)
                 .is_some_and(|hold| {
-                    hold.placement_terms()
-                        .is_some_and(RequestTerms::is_strict_placement)
+                    hold.has_attribution_evidence()
+                        || hold
+                            .placement_terms()
+                            .is_some_and(RequestTerms::is_strict_placement)
                 })
     }
 
@@ -558,12 +619,14 @@ impl Published {
             });
         };
 
+        if let Some(retry) = request.run_retry.as_ref().filter(|retry| retry.approved) {
+            if self.run_proof_temporarily_unavailable() {
+                return self.deferred_run_refusal(&retry.card, now);
+            }
+        }
+
         let periods = totals.periods;
         let projection = self.crossings(totals, &limits, existing, &old_sign_ins, &request, now);
-        if let Some(projection) = projection.as_ref().ok().filter(|p| !p.unfileable()) {
-            let first = first.wire(Some(periods), projection.first_counted);
-            request.binding = self.new_run_binding(&request, existing, &first, periods)?;
-        }
         let target = existing.map(run::ExistingTarget::from);
         let placement = existing
             .map_or(request.request_id.as_str(), Hold::request_id)
@@ -579,51 +642,104 @@ impl Published {
             );
             Ok(reply)
         };
+        let projection = match projection {
+            Ok(crossings) => crossings,
+            Err(limit) => return record(&mut self.ledger, Verdict::Refuse { limit: *limit }),
+        };
+        let permission = if settings.at_limit == AtLimit::Card {
+            self.check_run_permission(
+                budget,
+                &request,
+                &owner,
+                target.as_ref(),
+                &projection,
+                periods,
+                now,
+            )?
+        } else {
+            Permission::Fresh
+        };
+        let (other, allowed) = match permission {
+            Permission::Deferred(reply) => return Ok(reply),
+            Permission::Other {
+                limit,
+                fileable: false,
+            } => {
+                return record(&mut self.ledger, Verdict::Refuse { limit });
+            }
+            Permission::Other {
+                limit,
+                fileable: true,
+            } => (Some(limit), None),
+            Permission::Allow { limit, activate } => {
+                request.activate_run = activate;
+                (None, Some(limit))
+            }
+            Permission::Fresh => (None, None),
+        };
+        if projection.unfileable() {
+            let limit = first.wire(Some(periods), projection.first_counted);
+            return record(&mut self.ledger, Verdict::Refuse { limit });
+        }
         let Crossings {
             limits: crossings,
             balance,
             first_projection,
+            first_counted,
             ..
-        } = match projection {
-            Ok(crossings) if crossings.unfileable() => {
-                // Without a usable run permission, keep the ordinary overflow refusal.
-                let limit = first.wire(Some(periods), crossings.first_counted);
-                return record(&mut self.ledger, Verdict::Refuse { limit });
-            }
-            Ok(crossings) => crossings,
-            Err(limit) => return record(&mut self.ledger, Verdict::Refuse { limit: *limit }),
-        };
+        } = projection;
         let crossed: Vec<_> = crossings
             .into_iter()
             .map(|crossing| crossing.limit)
             .collect();
-        if let Some(verdict) = self.defer_run_grant(
-            &request,
-            &owner,
-            target.as_ref(),
-            (&limits, &crossed),
-            periods,
-            now,
-        )? {
-            return Ok(verdict);
+        if let Some(retry) = request.run_retry.as_ref() {
+            active = self.ledger.run_card(&retry.card.request_id).cloned();
         }
+        let marked_allow = active.as_ref().filter(|card| {
+            card.names_run()
+                && run_permission::question(card).is_none()
+                && cards::names_limits(card, &crossed, periods)
+        });
+        let binding_limit = allowed.or_else(|| {
+            let card = marked_allow?;
+            let limit = ConfiguredLimit::from_key(&card.limit).ok()?;
+            let spent = self.counted_for_unsynced_refusal(&limit, periods, now);
+            Some(limit.wire(Some(periods), spent))
+        });
+        // A permission for one limit never stacks with another permission.
+        // Otherwise grant or file using the ordinary crossed limits.
+        let permitted = binding_limit.is_some();
+        let binding_limit =
+            binding_limit.unwrap_or_else(|| first.wire(Some(periods), first_counted));
+        request.binding = self.new_run_binding(
+            &request,
+            hold_id
+                .as_deref()
+                .and_then(|id| self.ledger.holds.by_hold_id(id)),
+            &binding_limit,
+            periods,
+        )?;
         if let Some(limit) = crossed.first().cloned() {
             let key = limit_key(&limit, periods);
             // Other spending can have reached a limit that an approved card said
             // nothing about. The request is then asked about again.
-            let approved = active
-                .as_ref()
-                .is_some_and(|card| cards::names_limits(card, &crossed, periods));
+            let approved = permitted
+                || active.as_ref().is_some_and(|card| {
+                    !card.names_run() && cards::names_limits(card, &crossed, periods)
+                });
             if !approved {
+                let refusal = || Verdict::Refuse {
+                    limit: other.clone().unwrap_or_else(|| limit.clone()),
+                };
                 if settings.at_limit != AtLimit::Card
                     || request.card == Some(CardPolicy::Never)
                     || (request.run.is_some() && self.fleet.own().is_none())
                 {
-                    return record(&mut self.ledger, Verdict::Refuse { limit });
+                    return record(&mut self.ledger, refusal());
                 }
                 let Some(capabilities) = self.card_capabilities else {
                     self.card_unavailable = true;
-                    return record(&mut self.ledger, Verdict::Refuse { limit });
+                    return record(&mut self.ledger, refusal());
                 };
                 let filing_request = active.take().and_then(|card| {
                     let filing_request = card.filing_request.clone();
@@ -791,6 +907,11 @@ impl Published {
         if hold_id.is_none() {
             terms = request.placement_terms.take().or(terms);
         }
+        let routing_join = hold_id
+            .as_deref()
+            .and_then(|id| self.ledger.holds.by_hold_id(id))
+            .is_some_and(|hold| hold.placed_by_routing() && !hold.has_run_binding());
+        let joined_run = request.binding.as_ref().map(|binding| binding.run.clone());
         if let Some(binding) = request.binding.take() {
             terms
                 .get_or_insert_with(|| media::terms_for_grant(&request))
@@ -821,6 +942,7 @@ impl Published {
         };
         let reply = granted(hold);
         let placement = hold.request_id().to_owned();
+        let placement_id = hold.placement_id();
         if let Some(terms) = terms {
             self.ledger.holds.set_terms(&request_id, terms);
         }
@@ -829,7 +951,14 @@ impl Published {
         }
         self.ledger.stage_grant(&placement, &request_id, now);
         if let Some(card) = active {
-            self.ledger.abandon_card(card, now);
+            if request.activate_run {
+                self.ledger.activate_run_grant(card, now);
+            } else {
+                self.ledger.abandon_card(card, now);
+            }
+        }
+        if let Some(run) = joined_run {
+            self.note_run_join(&run, &placement_id, routing_join, now);
         }
         if reopens {
             self.ledger.abandon_superseding_cards(&placement, now);
@@ -922,7 +1051,19 @@ impl Published {
             let fleet_amount = |local| add(local, remote_counted);
             let spent_wire = projection.before_nanos.and_then(fleet_amount);
             first_spent.get_or_insert(spent_wire.unwrap_or(MAX_NANOS));
-            let after = projection.after_nanos.and_then(fleet_amount);
+            let after_wide = projection
+                .after_nanos
+                .and_then(|local| local.checked_add(remote_counted));
+            if request.run_permissions && request.run.is_some() {
+                let wire = limit.wire(periods, spent_wire.unwrap_or(MAX_NANOS));
+                crossed.run_limits.push(RunLimitProjection {
+                    key: limit_key(&wire, totals.periods),
+                    limit: wire,
+                    after: after_wide,
+                    target_reserved: own_after,
+                });
+            }
+            let after = after_wide.and_then(wire_amount);
             let (Some(spent), Some(after)) = (spent_wire, after) else {
                 crossed.limits.push(LimitCrossing {
                     limit: limit.wire(periods, spent_wire.unwrap_or(MAX_NANOS)),

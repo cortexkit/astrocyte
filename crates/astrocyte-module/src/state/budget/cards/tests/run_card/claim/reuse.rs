@@ -1,0 +1,149 @@
+use super::*;
+
+#[tokio::test]
+async fn run_card_grants_for_two_keys_count_the_same_run_without_pooling_ceilings() {
+    let state = test_state();
+    ready(&state, 5);
+    assert_eq!(
+        approve_again(&state, &request("other", 5, None), AT)["decision"],
+        "allow"
+    );
+    let k1 = step("k1", 50 * CENT, None);
+    let mut k2 = step("k2", 3 * ONE_DOLLAR, None);
+    k2["credential_id"] = json!("K2");
+    let first = approve(&state, &approve_again(&state, &k1, AT), ALLOW_RUN, None).await;
+    assert_eq!(
+        run_question(&saved(&state, &first)).unwrap().extra_nanos,
+        5 * ONE_DOLLAR
+    );
+    assert_eq!(approve_again(&state, &k1, AT + 3)["decision"], "allow");
+    let no_card = |params: &Value| {
+        let mut params = params.clone();
+        params["card"] = json!("never");
+        params
+    };
+    assert_eq!(
+        approve_again(&state, &no_card(&k2), AT + 3)["decision"],
+        "refuse"
+    );
+    assert!(holds(&state, "k2").is_none());
+    let second = approve(&state, &approve_again(&state, &k2, AT + 3), ALLOW_RUN, None).await;
+    assert_eq!(
+        run_question(&saved(&state, &second))
+            .unwrap()
+            .run_counted_nanos,
+        50 * CENT
+    );
+    assert_eq!(approve_again(&state, &k2, AT + 6)["decision"], "allow");
+    reload_at(&state, AT + 7);
+
+    let back = no_card(&step("back", 150 * CENT, None));
+    assert_eq!(approve_again(&state, &back, AT + 7)["decision"], "allow");
+    assert_eq!(
+        holds(&state, "back").unwrap().original_estimate("back"),
+        Some(150 * CENT)
+    );
+    assert_eq!(
+        approve_again(&state, &no_card(&step("too-large", 1, None)), AT + 8)["decision"],
+        "refuse"
+    );
+    reload_at(&state, AT + 9);
+    assert_eq!(saved(&state, &first).state, "abandoned");
+    assert!(saved(&state, &second).first_use().is_some());
+    assert_eq!(saved(&state, &second).state, "approved");
+}
+
+#[tokio::test]
+async fn run_card_grant_zero_step_projects_the_whole_reservation_on_a_new_sign_in() {
+    let state = test_state();
+    ready(&state, 100);
+    set_sign_in_limit(&state, 1);
+    let ask = step("permission", 110 * CENT, None);
+    let id = approve(&state, &approve_again(&state, &ask, AT), ALLOW_RUN, None).await;
+    assert_eq!(approve_again(&state, &ask, AT + 3)["decision"], "allow");
+
+    let mut routing = request("placement", 2, None);
+    routing["credential_id"] = json!("K2");
+    let placed = admit(&state, &routing, "striatum", AT + 4);
+    let mut zero = step("zero", 0, placed["hold_id"].as_str());
+    zero["card"] = json!("never");
+    reload_at(&state, AT + 5);
+    let reply = approve_again(&state, &zero, AT + 5);
+    assert_eq!(reply["decision"], "refuse");
+    assert_eq!(reply["limit"]["scope"], "sign_in");
+    assert!(holds(&state, "zero").is_none());
+    assert_eq!(saved(&state, &id).state, "abandoned");
+
+    zero.as_object_mut().unwrap().remove("card");
+    let reply = approve_again(&state, &zero, AT + 6);
+    let card = saved(&state, pending_id(&reply));
+    assert!(card.names_run());
+    assert!(run_question(&card).is_none());
+    assert_eq!(card.estimated_nanos, 0);
+    assert_eq!(
+        holds(&state, "placement")
+            .unwrap()
+            .sign_ins()
+            .iter()
+            .copied()
+            .collect::<Vec<_>>(),
+        ["K2"]
+    );
+}
+
+#[tokio::test]
+async fn run_card_grant_adjusted_only_excess_retires_without_a_crossing_or_new_card() {
+    use astrocyte_core::budget_holds::MatchedSpend;
+
+    let state = test_state();
+    ready(&state, 5);
+    let routing = admit(&state, &request("placement", 0, None), "striatum", AT);
+    let hold = routing["hold_id"].as_str();
+    set_paid(&state, 0, 5 * ONE_DOLLAR);
+    let first = step("first", 8 * CENT, hold);
+    let id = approve(&state, &approve_again(&state, &first, AT), ALLOW_RUN, None).await;
+    assert_eq!(approve_again(&state, &first, AT + 3)["decision"], "allow");
+
+    // The total includes other jobs' priced spend. A settling bill comes in
+    // after both verdicts but carries the same millisecond as both grants.
+    set_paid(&state, 0, 4 * ONE_DOLLAR);
+    let settle_at = |millisecond| {
+        state
+            .0
+            .budget
+            .published
+            .write()
+            .unwrap()
+            .matched
+            .replace_amounts(
+                [(
+                    "placement".into(),
+                    MatchedSpend {
+                        newest_priced_ms: Some(millisecond),
+                        ..MatchedSpend::default()
+                    },
+                )]
+                .into(),
+            );
+    };
+    settle_at(AT + 4);
+    let events_before = state.with_budget_ledger(|ledger, _, _| ledger.events().clone());
+    for name in ["second", "third"] {
+        let ask = step(name, 90 * CENT, hold);
+        assert_eq!(approve_again(&state, &ask, AT + 5)["decision"], "allow");
+        assert_eq!(saved(&state, &id).state, "approved");
+    }
+    settle_at(AT + 5);
+    reload_at(&state, AT + 7);
+    let ask = step("fourth", 90 * CENT, hold);
+    assert_eq!(approve_again(&state, &ask, AT + 7)["decision"], "allow");
+    assert_eq!(
+        holds(&state, "fourth").unwrap().original_estimate("fourth"),
+        Some(90 * CENT)
+    );
+    assert_eq!(saved(&state, &id).state, "abandoned");
+    state.with_budget_ledger(|ledger, _, _| {
+        assert_eq!(*ledger.events(), events_before);
+        assert!(ledger.run_card("fourth").is_none());
+    });
+}
