@@ -107,6 +107,7 @@ dependencies = [
  "subc-transport",
  "tempfile",
  "tokio",
+ "tokio-util",
  "tracing",
 ]
 

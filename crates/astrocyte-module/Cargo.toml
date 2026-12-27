@@ -46,6 +46,7 @@ sha2 = { workspace = true }
 # `signal`: SIGTERM stops serving through the same stop-and-join path as
 # daemon EOF (see `serve_module` in src/main.rs).
 tokio = { workspace = true, features = ["signal"] }
+tokio-util = { workspace = true }
 rusqlite = { workspace = true }
 cortexkit-store = { workspace = true }
 cortexkit-store-types = { workspace = true }

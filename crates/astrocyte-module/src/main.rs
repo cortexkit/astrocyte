@@ -985,8 +985,7 @@ impl ModuleHandler for AstrocyteHandler {
         let outcome = if is_mutating_operation(method) {
             answer.await
         } else {
-            let cancelled = ctx.cancellation_token();
-            abandoned_read::stop_reads_when(move || cancelled.is_cancelled(), answer).await
+            abandoned_read::stop_reads_when(ctx.cancellation_token(), answer).await
         };
         route_reply::finish(method, outcome)
     }

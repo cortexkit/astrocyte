@@ -68,6 +68,7 @@ ruzstd = "=0.9.1"
 hex = "0.4"
 rusqlite = { version = "0.43", features = ["bundled", "hooks"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time"] }
+tokio-util = { version = "0.7", features = ["rt"] }
 chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
 chrono-tz = "0.10"
 iana-time-zone = "0.1"

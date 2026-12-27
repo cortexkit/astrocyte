@@ -156,10 +156,64 @@ fn unavailable() -> Refusal {
 /// whatever the round brought: a missing answer then says nothing about the
 /// computer that was asked.
 fn round<T>(runtime: &tokio::runtime::Runtime, questions: impl Future<Output = T>) -> Result<T> {
-    abandoned_read::check()?;
-    let answers = runtime.block_on(questions);
-    abandoned_read::check()?;
-    Ok(answers)
+    let Some(caller) = abandoned_read::cancellation() else {
+        return Ok(runtime.block_on(questions));
+    };
+    // Dropping the exchange releases its connection even when the peer is
+    // silent. Don't wait for the deadline to notice that the caller left.
+    runtime.block_on(async {
+        tokio::select! {
+            biased;
+            _ = caller.cancelled() => Err(abandoned_read::refusal()),
+            answers = questions => {
+                if caller.is_cancelled() {
+                    Err(abandoned_read::refusal())
+                } else {
+                    Ok(answers)
+                }
+            }
+        }
+    })
+}
+
+#[test]
+fn a_cancelled_round_drops_the_exchange_before_the_peer_deadline() {
+    use futures_util::FutureExt;
+    use tokio_util::sync::CancellationToken;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .start_paused(true)
+        .build()
+        .unwrap();
+    let token = CancellationToken::new();
+    let cancelled = abandoned_read::stop_reads_when(token.clone(), async {
+        round(&runtime, async {
+            token.cancel();
+            tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+            panic!("a departed caller waited for the peer deadline");
+        })
+    })
+    .now_or_never()
+    .unwrap();
+    assert_eq!(cancelled, Err::<(), _>(abandoned_read::refusal()));
+    let reply_race = CancellationToken::new();
+    let cancelled = abandoned_read::stop_reads_when(reply_race.clone(), async {
+        round(&runtime, async {
+            reply_race.cancel();
+            42
+        })
+    })
+    .now_or_never()
+    .unwrap();
+    assert_eq!(cancelled, Err(abandoned_read::refusal()));
+    let cancelled = abandoned_read::stop_reads_when(token, async {
+        round(&runtime, async {
+            panic!("a new exchange started after cancellation")
+        })
+    })
+    .now_or_never()
+    .unwrap();
+    assert_eq!(cancelled, Err::<(), _>(abandoned_read::refusal()));
 }
 
 struct Session {

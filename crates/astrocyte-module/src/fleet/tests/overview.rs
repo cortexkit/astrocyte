@@ -358,7 +358,7 @@ fn overview_fleet_skips_unmanaged_allowances_and_cancels_before_reporting() {
     let local = state(LOCAL);
     seed_plan(&local);
     let peer = state(OWNER);
-    let gone = Arc::new(AtomicBool::new(false));
+    let gone = CancellationToken::new();
     let cancel = gone.clone();
     let daemon = Daemon::start(move |target, request| {
         let cancel = cancel.clone();
@@ -372,7 +372,7 @@ fn overview_fleet_skips_unmanaged_allowances_and_cancels_before_reporting() {
             }
             let part = &request["params"];
             if part["part"] == "allowance_usage" {
-                cancel.store(true, Ordering::SeqCst);
+                cancel.cancel();
                 return Reply::Refusal("fed_busy", "busy");
             }
             assert_eq!(part["part"], "overview");
@@ -416,7 +416,7 @@ fn overview_fleet_skips_unmanaged_allowances_and_cancels_before_reporting() {
 fn overview_fleet_cancels_during_peer_report_without_opening_a_local_snapshot() {
     let local = state(LOCAL);
     let snapshots = ReadCount::watch(&local);
-    let gone = Arc::new(AtomicBool::new(false));
+    let gone = CancellationToken::new();
     let cancel = gone.clone();
     let daemon = Daemon::start(move |target, call| {
         let cancel = cancel.clone();
@@ -428,7 +428,7 @@ fn overview_fleet_cancels_during_peer_report_without_opening_a_local_snapshot() 
                 return peer_roster();
             }
             assert_eq!(call["params"]["part"], "overview");
-            cancel.store(true, Ordering::SeqCst);
+            cancel.cancel();
             std::future::pending().await
         }
     });

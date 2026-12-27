@@ -137,10 +137,10 @@ fn allowance_fleet_report_never_counts_unmarked_synced_usage() {
 fn a_cancelled_allowance_report_never_asks_for_the_figures() {
     let local = state(LOCAL);
     seed(&local, true);
-    let gone = Arc::new(AtomicBool::new(false));
-    let leaving = Arc::clone(&gone);
+    let gone = CancellationToken::new();
+    let leaving = gone.clone();
     let daemon = Daemon::start(move |target, request| {
-        let leaving = Arc::clone(&leaving);
+        let leaving = leaving.clone();
         async move {
             if open(&request) {
                 return Reply::Invalid;
@@ -148,7 +148,7 @@ fn a_cancelled_allowance_report_never_asks_for_the_figures() {
             if target == "callosum" {
                 return roster(vec![computer(OWNER, "owner", json!("Peer"), true, true)]);
             }
-            leaving.store(true, Ordering::SeqCst);
+            leaving.cancel();
             Reply::Refusal("internal", "store is busy")
         }
     });

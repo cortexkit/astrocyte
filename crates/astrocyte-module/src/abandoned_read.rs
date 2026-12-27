@@ -5,6 +5,7 @@
 //! one of the two pooled read connections from every other caller.
 
 use std::{future::Future, sync::Arc};
+use tokio_util::sync::CancellationToken;
 
 /// True once nobody can receive the answer any more. It never turns false again.
 pub(crate) type CallerGone = Arc<dyn Fn() -> bool + Send + Sync>;
@@ -13,30 +14,23 @@ tokio::task_local! {
     /// Operations are synchronous and reach the store through many functions,
     /// so the request's cancellation travels with its task, not as a parameter
     /// of each. Work outside a served read has none and is never stopped.
-    static CALLER_GONE: CallerGone;
+    static CALLER_GONE: CancellationToken;
 }
 
-/// Run `request` so that its store reads stop once `caller_gone` returns true.
+/// Stop store reads and pending peer exchanges when the caller leaves.
 /// Only for operations that never write: a write must finish or fail for
 /// reasons of its own, not because its caller stopped waiting.
-pub async fn stop_reads_when<F: Future>(
-    caller_gone: impl Fn() -> bool + Send + Sync + 'static,
-    request: F,
-) -> F::Output {
-    CALLER_GONE.scope(Arc::new(caller_gone), request).await
+pub async fn stop_reads_when<F: Future>(caller_gone: CancellationToken, request: F) -> F::Output {
+    CALLER_GONE.scope(caller_gone, request).await
+}
+
+pub(crate) fn cancellation() -> Option<CancellationToken> {
+    CALLER_GONE.try_with(Clone::clone).ok()
 }
 
 pub(crate) fn caller_gone() -> Option<CallerGone> {
-    CALLER_GONE.try_with(Arc::clone).ok()
-}
-
-/// Refuses to go on with a served read whose caller is gone. Work outside a
-/// served read always goes on.
-pub(crate) fn check() -> Result<(), (String, String)> {
-    if caller_gone().is_some_and(|gone| gone()) {
-        return Err(refusal());
-    }
-    Ok(())
+    let token = cancellation()?;
+    Some(Arc::new(move || token.is_cancelled()))
 }
 
 /// What a stopped read answers. The serve helper gives a request cancelled
