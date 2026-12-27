@@ -316,7 +316,8 @@ impl SharedState {
         let computers = match self.fleet_client().discover(access).await {
             Discovery::Roster(roster) => roster.computers.keys().cloned().collect(),
             Discovery::NoFleet => BTreeSet::new(),
-            Discovery::Transient => return,
+            // Turning off sharing doesn't unpair a computer or reset its usage.
+            Discovery::Disabled | Discovery::Transient => return,
         };
         self.0
             .budget

@@ -40,6 +40,7 @@ const OTHER: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 pub enum Reply {
     Result(Value),
     Refusal(&'static str, &'static str),
+    Unavailable(Value),
     Invalid,
 }
 
@@ -95,6 +96,7 @@ impl Daemon {
                                         target = body["target"]["module_id"].as_str().unwrap().into();
                                         match respond(target.clone(), body).await {
                                             Reply::Refusal(code, message) => (FrameType::Error, json!({"code":code,"message":message})),
+                                            Reply::Unavailable(detail) => (FrameType::Error, json!({"code":"target_unavailable","message":"unavailable","detail":detail})),
                                             _ => (FrameType::Response, json!({"op":"route.open","route_channel":7,"route_epoch":1})),
                                         }
                                     } else {
@@ -105,6 +107,7 @@ impl Daemon {
                                             Reply::Result(result) if target == "callosum" => (FrameType::Response, result),
                                             Reply::Result(result) => (FrameType::Response, json!({"result":result})),
                                             Reply::Refusal(code, message) => (FrameType::Error, json!({"code":code,"message":message})),
+                                            Reply::Unavailable(detail) => (FrameType::Error, json!({"code":"target_unavailable","message":"unavailable","detail":detail})),
                                             Reply::Invalid => (FrameType::Response, json!({"wrong":7})),
                                         }
                                     };
