@@ -64,7 +64,12 @@ async fn budget_reserved_amount_depends_only_on_the_asking_route() {
             ),
         )
         .await;
-        let mut reply = answer_of(&frame_for(&mut stream, channel, corr).await);
+        let frame = frame_for(&mut stream, channel, corr).await;
+        let mut reply = answer_of(&frame);
+        check_allow(
+            &frame.body,
+            matches!(channel, 8 | 9).then_some(cortexkit_role_budget::Limits::Set),
+        );
         let word = reply.as_object_mut().unwrap().remove("limits");
         assert_eq!(word, matches!(channel, 8 | 9).then(|| json!("set")));
         assert_eq!(reply, granted);
@@ -103,7 +108,9 @@ async fn budget_reserved_amount_depends_only_on_the_asking_route() {
         request_frame(8, 18, ops::OP_VERDICT, ask("reserved", 1_800_000_000)),
     )
     .await;
-    let mut reply = answer_of(&frame_for(&mut stream, 8, 18).await);
+    let frame = frame_for(&mut stream, 8, 18).await;
+    let mut reply = answer_of(&frame);
+    check_allow(&frame.body, Some(cortexkit_role_budget::Limits::None));
     assert_eq!(
         reply.as_object_mut().unwrap().remove("limits"),
         Some(json!("none"))
@@ -111,4 +118,18 @@ async fn budget_reserved_amount_depends_only_on_the_asking_route() {
     assert_eq!(reply, granted);
     drop(stream);
     let _ = served(serving, "serving did not end at EOF").await;
+}
+
+fn check_allow(body: &[u8], expected: Option<cortexkit_role_budget::Limits>) {
+    use cortexkit_role_budget::{
+        decode_verdict_reply_with_limits, encode_verdict_reply_with_limits, Verdict,
+    };
+    let (verdict, limits) = decode_verdict_reply_with_limits(body).unwrap();
+    assert!(matches!(verdict, Verdict::Allow { .. }));
+    assert_eq!(limits, expected);
+    let encoded = encode_verdict_reply_with_limits(&verdict, limits.as_ref()).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(body).unwrap(),
+        serde_json::from_slice::<Value>(&encoded).unwrap()
+    );
 }

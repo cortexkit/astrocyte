@@ -2178,7 +2178,18 @@ exceed the frame limit refuses `reply_too_large`.
 
 Astrocyte advertises `budget/v1`, `budget-media/v1`, `budget-card-wait/v1`,
 `budget-unpriced/v1`, `budget-unpriced-extend/v1`, `budget-run-estimate/v1`,
-`budget-strict-placement/v1` and `budget-run-approval/v1`.
+`budget-strict-placement/v1`, `budget-run-approval/v1` and `budget-limits-known/v1`.
+
+On routes that name `limits-known/v1`, every `allow` includes `limits`.
+`none` means the Tracker has a complete settings view and no limit or rule
+could apply to this kind of spending, including on another sign-in or project.
+Otherwise the answer is `set`, including while settings are unknown. A retry
+uses the current settings, even if it returns an earlier reservation. Other
+decisions and routes omit this field. If the Tracker stops answering, a
+caller that knows it is installed and enabled waits unless its last word for
+this kind was `none`. A prior refusal or open approval still stands.
+See [When the owner is absent or slow](https://docs.rs/crate/cortexkit-role-budget/0.1.21/source/CONTRACT.md).
+
 Limits count current USD charges for
 `metered_api` calls and counted reservations. Subscription-included calls do not
 count. Periods follow `spend_limits.time_zone` or, when unset, the computer's

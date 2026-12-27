@@ -15,7 +15,7 @@ pub mod share_read;
 pub use share_read::dispatch_share_read;
 
 use computers_member::Computers;
-use cortexkit_role_budget::{ReleaseReply, Verdict, WithdrawReply, MAX_NANOS};
+use cortexkit_role_budget::{Limits, ReleaseReply, Verdict, WithdrawReply, MAX_NANOS};
 use cortexkit_role_llm_runner::watermark::{WatermarkReply, NOT_A_READ_SOURCE, WATERMARK_GET};
 use serde_json::{json, Value};
 use subc_protocol::Principal;
@@ -1064,7 +1064,7 @@ pub(crate) fn op_verdict(
             let mut answer = serde_json::to_value(verdict)
                 .map_err(|error| ("internal".into(), error.to_string()))?;
             if include {
-                answer["limits"] = if limited { json!("set") } else { json!("none") };
+                answer["limits"] = json!(if limited { Limits::Set } else { Limits::None });
             }
             Ok(answer)
         });

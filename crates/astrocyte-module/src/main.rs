@@ -1137,7 +1137,9 @@ impl ModuleHandler for AstrocyteHandler {
                         open_spend_limit: caps
                             .iter()
                             .any(|cap| cap == cortexkit_role_budget::OPEN_SPEND_LIMIT_CONSUMER),
-                        limits_known: caps.iter().any(|cap| cap == "limits-known/v1"),
+                        limits_known: caps
+                            .iter()
+                            .any(|cap| cap == cortexkit_role_budget::LIMITS_KNOWN_CONSUMER),
                     },
                 ),
                 principal: request.principal.clone(),
@@ -1775,6 +1777,7 @@ fn manifest(module_id: &str) -> ModuleManifest {
                 cortexkit_role_budget::BUDGET_RUN_ESTIMATE_CAPABILITY.to_string(),
                 cortexkit_role_budget::BUDGET_STRICT_PLACEMENT_CAPABILITY.to_string(),
                 cortexkit_role_budget::BUDGET_RUN_APPROVAL_CAPABILITY.to_string(),
+                cortexkit_role_budget::LIMITS_KNOWN_CAPABILITY.to_string(),
                 subc_protocol::scope::BIND_NO_PROJECT_CAPABILITY.to_string(),
                 subc_protocol::scope::FLOW_SCOPES_CAPABILITY.to_string(),
                 subc_protocol::scope::SCOPE_FEDERATED_CAPABILITY.to_string(),
@@ -4401,6 +4404,7 @@ mod tests {
                 "budget-run-estimate/v1",
                 "budget-strict-placement/v1",
                 "budget-run-approval/v1",
+                "budget-limits-known/v1",
                 "bind-no-project/v1",
                 "flow-scopes/v1",
                 "scope-federated/v1"
