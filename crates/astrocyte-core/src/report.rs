@@ -1690,7 +1690,7 @@ pub struct CredentialSubscriptionRow {
     pub quantities: Vec<CoveredQuantity>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct SubscriptionCoverage {
     pub events_total: u64,
     pub events_unpriced: u64,
@@ -2031,29 +2031,33 @@ fn subscription_report_base(
     _request: &SubscriptionReportRequest,
     filter: Option<&str>,
 ) -> Result<SubscriptionReport, ReportError> {
-    reduce_subscription_events(conn, &load_subscription_events(conn, filter)?)
-}
-
-fn reduce_subscription_events(
-    conn: &Connection,
-    events: &[SubscriptionEvent],
-) -> Result<SubscriptionReport, ReportError> {
     let account_plans = load_subscriptions(conn, PlanLedger::Account)?;
     let credential_plans = load_subscriptions(conn, PlanLedger::Credential)?;
     let plans = SubscriptionMatches::new(conn, &account_plans, &credential_plans)?;
-    let mut rows: BTreeMap<SubscriptionBucketKey, SubscriptionAccumulator> = BTreeMap::new();
-    let mut credential_rows: BTreeMap<SubscriptionBucketKey, SubscriptionAccumulator> =
-        BTreeMap::new();
-    let mut coverage = SubscriptionCoverage {
-        events_total: 0,
-        events_unpriced: 0,
-        events_undated: 0,
-        zero_measurement_events: 0,
-        events_without_account: 0,
-        events_covered_by_credential: 0,
-    };
+    let mut totals = SubscriptionTotals::default();
+    let mut statement = conn.prepare(&subscription_events_sql(filter))?;
+    totals.read(statement.query([])?, &plans)?;
+    totals.finish(conn)
+}
 
-    for event in events {
+#[derive(Default)]
+struct SubscriptionTotals {
+    rows: BTreeMap<SubscriptionBucketKey, SubscriptionAccumulator>,
+    credential_rows: BTreeMap<SubscriptionBucketKey, SubscriptionAccumulator>,
+    coverage: SubscriptionCoverage,
+}
+
+impl SubscriptionTotals {
+    fn add(
+        &mut self,
+        plans: &SubscriptionMatches<'_>,
+        event: SubscriptionEvent,
+    ) -> Result<(), ReportError> {
+        let Self {
+            coverage,
+            rows,
+            credential_rows,
+        } = self;
         coverage.events_total = coverage
             .events_total
             .checked_add(1)
@@ -2069,7 +2073,7 @@ fn reduce_subscription_events(
                 .events_undated
                 .checked_add(1)
                 .ok_or(ReportError::Arithmetic)?;
-            continue;
+            return Ok(());
         };
         if event
             .account_ref
@@ -2083,11 +2087,11 @@ fn reduce_subscription_events(
                 .events_unpriced
                 .checked_add(1)
                 .ok_or(ReportError::Arithmetic)?;
-            continue;
+            return Ok(());
         }
         let Some(provider) = event.provider.as_deref() else {
             add_count(&mut coverage.events_unpriced, 1)?;
-            continue;
+            return Ok(());
         };
         let Some(found) = plans.find(
             provider,
@@ -2096,19 +2100,19 @@ fn reduce_subscription_events(
             occurred_at_ms,
         ) else {
             add_count(&mut coverage.events_unpriced, 1)?;
-            continue;
+            return Ok(());
         };
         let bucket_rows = if found.credential_row {
             add_count(&mut coverage.events_covered_by_credential, 1)?;
-            &mut credential_rows
+            credential_rows
         } else {
-            &mut rows
+            rows
         };
         let key = subscription_bucket(&found, occurred_at_ms)?;
         let accumulator = bucket_rows.entry(key).or_default();
         // The ordered loader yields each event once, and each event enters one bucket.
         add_count(&mut accumulator.covered_events, 1)?;
-        for measurement in &event.measurements {
+        for measurement in event.measurements {
             if measurement.head_outcome.as_deref() != Some("covered") {
                 continue;
             }
@@ -2121,22 +2125,30 @@ fn reduce_subscription_events(
             {
                 accumulator
                     .quantities
-                    .entry((measurement.unit.clone(), measurement.role.clone()))
+                    .entry((measurement.unit, measurement.role))
                     .or_default()
                     .add(units, exponent)?;
             }
         }
+        Ok(())
     }
 
-    Ok(SubscriptionReport {
-        rows: subscription_rows(rows)?,
-        credential_rows: subscription_rows(credential_rows)?
-            .into_iter()
-            .map(credential_row)
-            .collect(),
-        coverage,
-        ingest_freshness: load_ingest_freshness(conn)?,
-    })
+    fn finish(self, conn: &Connection) -> Result<SubscriptionReport, ReportError> {
+        let Self {
+            rows,
+            credential_rows,
+            coverage,
+        } = self;
+        Ok(SubscriptionReport {
+            rows: subscription_rows(rows)?,
+            credential_rows: subscription_rows(credential_rows)?
+                .into_iter()
+                .map(credential_row)
+                .collect(),
+            coverage,
+            ingest_freshness: load_ingest_freshness(conn)?,
+        })
+    }
 }
 
 /// The bucket an event covered by `plan` at `instant_ms` is counted in: the
@@ -2260,11 +2272,10 @@ thread_local! {
 }
 
 fn subscription_events_sql(filter: Option<&str>) -> String {
-    // Keep an event's measurements together in ledger order. On the filtered
-    // path, sort only the matches instead of letting rowid order favor a full
-    // ledger scan over a seek on the time index.
+    // Keep an event's measurements together in index order. Each filtered
+    // query covers one hour, so SQLite can stream the join without sorting it.
     let order = if filter.is_some() {
-        "+e.rowid"
+        "e.occurred_at_ms, e.event_key"
     } else {
         "e.rowid"
     };
@@ -2286,60 +2297,59 @@ fn subscription_events_sql(filter: Option<&str>) -> String {
     )
 }
 
-/// Reads only the subscription-included events, with their measurements and
-/// current charge heads, in one statement. The report never looks at any
-/// other event, so the charge-basis filter runs in SQL.
-fn load_subscription_events(
-    conn: &Connection,
-    filter: Option<&str>,
-) -> Result<Vec<SubscriptionEvent>, ReportError> {
-    let mut events = Vec::new();
-    let mut statement = conn.prepare(&subscription_events_sql(filter))?;
-    append_subscription_events(statement.query([])?, &mut events)?;
-    Ok(events)
-}
-
-fn append_subscription_events(
-    mut rows: rusqlite::Rows<'_>,
-    events: &mut Vec<SubscriptionEvent>,
-) -> Result<(), ReportError> {
-    let mut last_rowid = None;
-    while let Some(row) = rows.next()? {
-        let rowid: i64 = row.get(0)?;
-        if last_rowid != Some(rowid) {
-            last_rowid = Some(rowid);
-            let occurred_at_ms: Option<i64> = row.get(1)?;
-            #[cfg(test)]
-            SUBSCRIPTION_LEDGER_HOURS.with_borrow_mut(|hours| {
-                hours.insert(occurred_at_ms.map(|ms| ms.div_euclid(3_600_000)));
-            });
-            #[cfg(test)]
-            SUBSCRIPTION_LEDGER_EVENTS.set(SUBSCRIPTION_LEDGER_EVENTS.get() + 1);
-            events.push(SubscriptionEvent {
-                occurred_at_ms,
-                provider: row.get(2)?,
-                account_ref: row.get(3)?,
-                paying_credential: row.get(10)?,
-                measurements: Vec::new(),
+impl SubscriptionTotals {
+    // Pricing completeness depends on every measurement of one call, not on
+    // any other call. Keep just that call while its rows arrive.
+    fn read(
+        &mut self,
+        mut rows: rusqlite::Rows<'_>,
+        plans: &SubscriptionMatches<'_>,
+    ) -> Result<(), ReportError> {
+        let mut last_rowid = None;
+        let mut current = None;
+        while let Some(row) = rows.next()? {
+            let rowid: i64 = row.get(0)?;
+            if last_rowid != Some(rowid) {
+                if let Some(event) = current.take() {
+                    self.add(plans, event)?;
+                }
+                last_rowid = Some(rowid);
+                let occurred_at_ms: Option<i64> = row.get(1)?;
+                #[cfg(test)]
+                SUBSCRIPTION_LEDGER_HOURS.with_borrow_mut(|hours| {
+                    hours.insert(occurred_at_ms.map(|ms| ms.div_euclid(3_600_000)));
+                });
+                #[cfg(test)]
+                SUBSCRIPTION_LEDGER_EVENTS.set(SUBSCRIPTION_LEDGER_EVENTS.get() + 1);
+                current = Some(SubscriptionEvent {
+                    occurred_at_ms,
+                    provider: row.get(2)?,
+                    account_ref: row.get(3)?,
+                    paying_credential: row.get(10)?,
+                    measurements: Vec::new(),
+                });
+            }
+            // A NULL role is the LEFT JOIN's row for an event with no measurements.
+            let Some(role) = row.get::<_, Option<String>>(4)? else {
+                continue;
+            };
+            let event = current.as_mut().ok_or(ReportError::Integrity(
+                "stored row references an event absent from the ledger",
+            ))?;
+            event.measurements.push(SubscriptionMeasurement {
+                role,
+                unit: row.get(5)?,
+                quantity_units: row.get(6)?,
+                quantity_exponent: row.get(7)?,
+                head_outcome: row.get(8)?,
+                observed: required_text_column(row, 9)? == "observed",
             });
         }
-        // A NULL role is the LEFT JOIN's row for an event with no measurements.
-        let Some(role) = row.get::<_, Option<String>>(4)? else {
-            continue;
-        };
-        let event = events.last_mut().ok_or(ReportError::Integrity(
-            "stored row references an event absent from the ledger",
-        ))?;
-        event.measurements.push(SubscriptionMeasurement {
-            role,
-            unit: row.get(5)?,
-            quantity_units: row.get(6)?,
-            quantity_exponent: row.get(7)?,
-            head_outcome: row.get(8)?,
-            observed: required_text_column(row, 9)? == "observed",
-        });
+        if let Some(event) = current {
+            self.add(plans, event)?;
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 fn load_subscriptions(
@@ -3231,6 +3241,68 @@ mod tests {
         let report = read();
         assert_eq!(report["first_recorded_ms"], -1000);
         assert_eq!(report["rows"][0]["events_total"], 1);
+    }
+
+    #[test]
+    fn subscription_first_import_and_dirty_hours_do_not_sort_measurements() {
+        let conn = conn();
+        for filter in [
+            None,
+            Some("e.occurred_at_ms BETWEEN ?1 AND ?2"),
+            Some("e.occurred_at_ms IS NULL"),
+        ] {
+            let query = subscription_events_sql(filter);
+            let mut statement = conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {query}"))
+                .unwrap();
+            let params = vec![0_i64; statement.parameter_count()];
+            let plan = statement
+                .query_map(rusqlite::params_from_iter(params), |row| {
+                    row.get::<_, String>(3)
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            assert!(
+                !plan.iter().any(|line| line.contains("TEMP B-TREE")),
+                "{filter:?}: {plan:?}"
+            );
+            if filter.is_some() {
+                assert!(
+                    plan.iter()
+                        .any(|line| line
+                            .starts_with("SEARCH e USING INDEX usage_event_summary_time")),
+                    "{plan:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn subscription_stream_finishes_the_last_call_even_without_measurements() {
+        let conn = conn();
+        conn.execute_batch("INSERT INTO usage_event(event_id,producer,producer_ref,charge_basis,occurred_at_ms,recorded_at_ms) VALUES
+            ('late','fixture','late','subscription_included',200,200),
+            ('same','fixture','same','subscription_included',100,100),
+            ('early','fixture','early','subscription_included',100,100),
+            ('unknown','fixture','unknown','subscription_included',NULL,300);
+            INSERT INTO measurement(event_key,role,unit,kind,source,quantity_units,quantity_exponent)
+            SELECT event_key,'input','token','billed','fixture',10,0 FROM usage_event WHERE event_id IN ('same','early');").unwrap();
+        let request = SubscriptionReportRequest {};
+        let all = subscription_report(&conn, &request).unwrap();
+        assert_eq!(all.coverage.events_total, 4);
+        assert_eq!(all.coverage.events_undated, 1);
+        assert_eq!(all.coverage.zero_measurement_events, 2);
+        assert_eq!(all.coverage.events_unpriced, 3);
+        let dated = subscription_report_base(
+            &conn,
+            &request,
+            Some("e.occurred_at_ms BETWEEN 100 AND 200"),
+        )
+        .unwrap();
+        assert_eq!(dated.coverage.events_total, 3);
+        assert_eq!(dated.coverage.zero_measurement_events, 1);
+        assert_eq!(dated.coverage.events_unpriced, 3);
     }
 
     #[test]
