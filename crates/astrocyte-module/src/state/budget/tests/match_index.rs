@@ -150,6 +150,51 @@ fn budget_match_index_seeds_orphans_and_media_before_even_a_failed_first_pass() 
 }
 
 #[test]
+fn budget_match_index_plan_link_does_not_wake_the_spending_pass() {
+    let state = test_state();
+    let event = ingest(&state, "on-plan", NOW, "subscription_included");
+    state.reconcile_budget_at(NOW, zone("UTC"));
+    sql_write(&state, |tx| link(tx, &event, "placement", NOW));
+    assert_eq!(evidence(&state, "placement"), (Unrecorded, true, None));
+    assert!(!state.0.budget.signal.lock().unwrap().pending);
+    correct_basis(&state, &event, "metered_api");
+    assert_eq!(evidence(&state, "placement").0, Matched);
+    assert!(state.0.budget.signal.lock().unwrap().pending);
+}
+
+#[test]
+fn budget_match_index_another_bill_and_rollback_keep_the_committed_match() {
+    let directory = tempfile::tempdir().unwrap();
+    let state = leased_test_state(&directory);
+    without_daily_check(&state);
+    let first = ingest(&state, "first", NOW, "metered_api");
+    let second = ingest(&state, "second", NOW, "metered_api");
+    expired_placement(&state);
+    sql_write(&state, |tx| link(tx, &first, "placement", NOW));
+    state.reconcile_budget_at(NOW, zone("UTC"));
+    let outcome = EventRecordOutcome {
+        event_id: second,
+        disposition: RecordDisposition::Recorded,
+        transitions_written: 0,
+        quarantine_evidence_written: 0,
+        waiting_for_target: false,
+    };
+    let result: Result<(), String> = state.ordered_write(|tx| {
+        state
+            .link_budget_event(tx, &outcome, Some("placement"), NOW)
+            .unwrap();
+        assert_eq!(evidence(&state, "placement").0, Matched);
+        state.reconcile_budget_at(NOW, zone("UTC"));
+        assert_eq!(evidence(&state, "placement").0, Matched);
+        Err("cancel write".into())
+    });
+    assert_eq!(result, Err("cancel write".into()));
+    assert_eq!(evidence(&state, "placement").0, Matched);
+    correct_basis(&state, &first, "subscription_included");
+    assert_eq!(evidence(&state, "placement").0, Unrecorded);
+}
+
+#[test]
 fn budget_match_index_announces_each_removal_until_the_writer_settles() {
     for pruning in [false, true] {
         let state = test_state();
@@ -292,6 +337,11 @@ fn budget_match_index_announces_at_hold_read_and_retains_unread_link_evidence() 
 
 #[test]
 fn budget_match_index_marks_are_unreadable_if_leftovers_cannot_be_discarded() {
+    check_failed_discard(false);
+    check_failed_discard(true);
+}
+
+fn check_failed_discard(allow_final_cleanup: bool) {
     let state = test_state();
     without_daily_check(&state);
     let a = ingest(&state, "a", NOW, "metered_api");
@@ -309,7 +359,14 @@ fn budget_match_index_marks_are_unreadable_if_leftovers_cannot_be_discarded() {
             .map_err(|error| error.to_string())
         })
         .unwrap();
-    sql_write(&state, |tx| link(tx, &b, "b", NOW));
+    sql_write(&state, |tx| {
+        // A successful final cleanup must not let the previous transaction's
+        // marks count a second time.
+        if allow_final_cleanup {
+            tx.execute_batch("DROP TRIGGER temp.reject_leftovers")?;
+        }
+        link(tx, &b, "b", NOW)
+    });
     assert_eq!(evidence(&state, "a").0, Unknown);
     assert_eq!(evidence(&state, "b").0, Unknown);
     state.reconcile_budget_at(NOW, zone("UTC"));

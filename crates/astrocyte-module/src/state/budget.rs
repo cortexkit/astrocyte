@@ -89,7 +89,7 @@ pub(super) fn install_writer_marker(conn: &Connection) -> rusqlite::Result<()> {
 }
 
 /// What one write transaction means for the budget, read before it commits and
-/// applied by [`BudgetState::committed`] after.
+/// applied by [`BudgetState::settle_write`] after.
 struct Writes {
     reconcile: bool,
     /// Hours to read again although their revisions did not move.
@@ -135,7 +135,10 @@ impl<'a> BudgetWrite<'a> {
             let links = match_index::take_link_marks(&marks)?;
             marks.commit()?;
             Ok(Writes {
-                reconcile: changes != 0 || !hours.is_empty() || !links.is_empty(),
+                // Remember links to subscription calls for retries without
+                // recalculating spending. A pay-per-use link marks its hour;
+                // changing who paid marks the event itself.
+                reconcile: changes != 0 || !hours.is_empty(),
                 hours,
                 links,
             })
