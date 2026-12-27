@@ -529,6 +529,10 @@ mod tests {
         assert_eq!(limits["project"]["x-ck-absent"], "loosest");
         assert_eq!(limits["sign_in"]["x-ck-absent"], "loosest");
         assert!(limits["alfonso"].get("x-ck-absent").is_none());
+        let balanced = &limits["at_limit"]["x-ck-safety"]["balanced"]["value"];
+        assert_eq!(&limits["at_limit"]["default"], balanced);
+        let startup = config::default_desired().config.spend_limits;
+        assert_eq!(&json!(startup.at_limit), balanced);
         for (level, expected) in [
             ("open", "refuse"),
             ("balanced", "refuse"),
