@@ -687,7 +687,7 @@ pub(crate) fn dispatch_with_clock(
     clock: impl FnOnce() -> i64,
 ) -> OpResult {
     match method {
-        OP_VERDICT => op_verdict(state, &params, "unknown", clock),
+        OP_VERDICT => op_verdict(state, &params, "unknown", VerdictFormat::default(), clock),
         OP_BUDGET_RELEASE => op_budget_release(state, params, "unknown", clock),
         OP_BUDGET_WITHDRAW => {
             decode::budget_withdraw(params)?;
@@ -1005,43 +1005,61 @@ fn op_subscription_close(state: &SharedState, params: Value) -> OpResult {
     })
 }
 
-/// Dispatch a verdict using the module identity the daemon supplied when it bound the route.
-pub fn budget_verdict_for_module(state: &SharedState, params: &Value, module_id: &str) -> OpResult {
-    budget_verdict_for_module_with_clock(state, params, module_id, now_ms)
+/// Independent reply fields the caller can read. Neither gives permission to spend.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct VerdictFormat {
+    pub open_spend_limit: bool,
+    pub limits_known: bool,
 }
 
+/// Dispatch a verdict using the module identity the daemon supplied when it bound the route.
+pub fn budget_verdict_for_module(
+    state: &SharedState,
+    params: &Value,
+    module_id: &str,
+    format: VerdictFormat,
+) -> OpResult {
+    op_verdict(state, params, module_id, format, now_ms)
+}
+
+#[cfg(test)]
 pub(crate) fn budget_verdict_for_module_with_clock(
     state: &SharedState,
     params: &Value,
     module_id: &str,
     clock: impl FnOnce() -> i64,
 ) -> OpResult {
-    op_verdict(state, params, module_id, clock)
+    op_verdict(state, params, module_id, VerdictFormat::default(), clock)
 }
 
-fn op_verdict(
+pub(crate) fn op_verdict(
     state: &SharedState,
     params: &Value,
     spender_module: &str,
+    format: VerdictFormat,
     clock: impl FnOnce() -> i64,
 ) -> OpResult {
     let outcome = decode::verdict(params)
         .and_then(|ask| state.budget_verdict_with_clock(ask, spender_module, clock))
-        .and_then(|mut verdict| {
-            // Older runners discard the entire spending refusal if it gains a
-            // field they do not recognize. Keep the reservation in saved cards
-            // but omit it from verdicts until the readers have shipped.
-            if let Verdict::Refuse { limit } | Verdict::Pending { limit, .. } = &mut verdict.verdict
-            {
-                limit.held_nanos = None;
+        .and_then(|(mut verdict, limited)| {
+            // Older runners drop the entire limit on an unknown field. Filter
+            // the reply, never the saved decision: a retry can use another route.
+            if !format.open_spend_limit {
+                if let Verdict::Refuse { limit } | Verdict::Pending { limit, .. } =
+                    &mut verdict.verdict
+                {
+                    limit.held_nanos = None;
+                }
             }
-            serde_json::to_value(verdict).map_err(|error| ("internal".into(), error.to_string()))
+            let include = format.limits_known && matches!(verdict.verdict, Verdict::Allow { .. });
+            let mut answer = serde_json::to_value(verdict)
+                .map_err(|error| ("internal".into(), error.to_string()))?;
+            if include {
+                answer["limits"] = if limited { json!("set") } else { json!("none") };
+            }
+            Ok(answer)
         });
-    // A spender that gets no verdict proceeds as if the tracker were down, so
-    // without this line neither the spending module's log nor this one says
-    // why it got no verdict. Verdicts that are
-    // answered (allow, refuse, card) are recorded by the ledger and need no
-    // log line.
+    // A caller can see the absence of a verdict, but not why it failed.
     if let Err((code, detail)) = &outcome {
         tracing::warn!(
             caller = spender_module,

@@ -12,7 +12,6 @@ use astrocyte_module::{
 };
 
 use std::{
-    collections::HashMap,
     error::Error,
     ffi::OsString,
     fmt,
@@ -54,6 +53,8 @@ use config::DEFAULT_MODULE_ID;
 mod copy_restore;
 mod doctor;
 mod fleet_admission;
+mod route_binds;
+use route_binds::{RouteBind, RouteBinds};
 
 fn main() -> Result<std::process::ExitCode, Box<dyn Error>> {
     let mut args = std::env::args_os().skip(1);
@@ -891,7 +892,12 @@ impl AstrocyteHandler {
             (method, route.principal.as_ref())
         {
             let outcome = tokio::task::block_in_place(|| {
-                ops::budget_verdict_for_module(&self.state, &params, module_id)
+                ops::budget_verdict_for_module(
+                    &self.state,
+                    &params,
+                    module_id,
+                    route.verdict_format,
+                )
             });
             route_reply::from_dispatch(method, outcome)
         } else if let (ops::OP_BUDGET_RELEASE, Some(Principal::Reserved { module_id })) =
@@ -949,14 +955,25 @@ impl ModuleHandler for AstrocyteHandler {
         };
         // On initial delivery the SDK may successfully restore the active
         // view after a settings rejection. Keep the refusal visible after recovery.
-        let ConfigState::Failed { reasons, .. } = status else {
+        if let ConfigState::Failed { reasons, .. } = &status {
+            if let Some(reason) = reasons.first() {
+                tokio::task::block_in_place(|| {
+                    managed_settings::record_apply_failure(&self.state, reason.clone())
+                });
+            }
+        }
+        self.state.confirm_limit_settings(matches!(
+            status,
+            ConfigState::Unstamped(_) | ConfigState::Active(_) | ConfigState::Pending(_)
+        ));
+    }
+
+    async fn on_config_error(&self, error: subc_client_rs::config::ConfigError) {
+        let Some(_guard) = self.state.begin_budget_handler() else {
             return;
         };
-        if let Some(reason) = reasons.into_iter().next() {
-            tokio::task::block_in_place(|| {
-                managed_settings::record_apply_failure(&self.state, reason)
-            });
-        }
+        self.state.confirm_limit_settings(false);
+        tracing::warn!(%error, "module configuration request failed");
     }
 
     async fn handle(&self, ctx: RequestCtx, body: Vec<u8>) -> HandlerOutcome {
@@ -1114,6 +1131,15 @@ impl ModuleHandler for AstrocyteHandler {
                 may_read_feed,
                 may_check_restore: request.scope.is_none()
                     && matches!(request.principal, Some(Principal::Direct)),
+                verdict_format: request.consumer_capabilities.as_ref().map_or_else(
+                    ops::VerdictFormat::default,
+                    |caps| ops::VerdictFormat {
+                        open_spend_limit: caps
+                            .iter()
+                            .any(|cap| cap == cortexkit_role_budget::OPEN_SPEND_LIMIT_CONSUMER),
+                        limits_known: caps.iter().any(|cap| cap == "limits-known/v1"),
+                    },
+                ),
                 principal: request.principal.clone(),
                 is_computer_peer: fleet_admission::is_computer_peer(request),
                 is_from_computer: fleet_admission::is_from_computer(request),
@@ -1151,68 +1177,6 @@ impl ModuleHandler for AstrocyteHandler {
             }
             finish_connection_end(end, &outcome);
         }
-    }
-}
-
-/// What a route's bind decided, for this connection only.
-#[derive(Clone, Debug, Default)]
-struct RouteBind {
-    /// The flow the route was opened under. Only `ops::FLOW_OPERATION_NAMES`
-    /// may be called on such a route, subject to the usual principal checks.
-    flow: Option<String>,
-    /// Whether the bind's principal may use the live step feed (see
-    /// `step_feed::may_read_feed`).
-    may_read_feed: bool,
-    may_check_restore: bool,
-    /// The caller the daemon attested at bind. `watermark.get` answers for
-    /// this principal only (see `ops::watermark_get`).
-    principal: Option<Principal>,
-    /// Callosum relays this route from a paired computer with matching
-    /// harness and scope facts, so it may read the spending-figures share.
-    is_computer_peer: bool,
-    /// The harness or the scope names another computer. Such a route is
-    /// served nothing but the spending-figures share (see
-    /// `fleet_admission::refuse_computer_route`).
-    is_from_computer: bool,
-}
-
-/// Each bound route's `RouteBind`, keyed by the full route handle, so a
-/// channel reused under a new epoch never inherits an old flow or an old
-/// principal's access. A route with no recorded bind gets the default: no
-/// flow, no feed access and no principal.
-#[derive(Default)]
-struct RouteBinds(Mutex<HashMap<RouteHandle, RouteBind>>);
-
-impl RouteBinds {
-    /// Every bind replaces what the route held before.
-    fn record_bind(&self, route: RouteHandle, bind: RouteBind) {
-        self.0
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .insert(route, bind);
-    }
-
-    fn forget(&self, route: RouteHandle) {
-        self.0
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .remove(&route);
-    }
-
-    fn clear(&self) {
-        self.0
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .clear();
-    }
-
-    fn of(&self, route: RouteHandle) -> RouteBind {
-        self.0
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .get(&route)
-            .cloned()
-            .unwrap_or_default()
     }
 }
 
@@ -2113,6 +2077,8 @@ mod runs_v2_vector_check;
 #[cfg(test)]
 mod tests {
     mod copy_restore;
+    use std::collections::HashMap;
+    mod open_spend_limit;
     use super::*;
     mod budget_clean_close;
     mod ledger_confirmation;

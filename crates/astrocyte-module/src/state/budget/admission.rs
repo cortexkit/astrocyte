@@ -150,6 +150,7 @@ impl SharedState {
         clock: impl FnOnce() -> i64,
     ) -> Result<VerdictReply, (String, String)> {
         self.admit_budget_verdict(ask, spender_module, clock, true)
+            .map(|(reply, _)| reply)
     }
 
     pub(crate) fn budget_verdict_with_clock(
@@ -157,7 +158,7 @@ impl SharedState {
         ask: VerdictAsk,
         spender_module: &str,
         clock: impl FnOnce() -> i64,
-    ) -> Result<VerdictReply, (String, String)> {
+    ) -> Result<(VerdictReply, bool), (String, String)> {
         // The served run-approval feature is not enabled yet. Even a request
         // without run_id could otherwise take up a saved run approval.
         self.admit_budget_verdict(ask, spender_module, clock, false)
@@ -169,7 +170,7 @@ impl SharedState {
         spender_module: &str,
         clock: impl FnOnce() -> i64,
         run_permissions: bool,
-    ) -> Result<VerdictReply, (String, String)> {
+    ) -> Result<(VerdictReply, bool), (String, String)> {
         let strict = strict::requested(&ask, spender_module)?;
         let strict_ask = strict.then(|| ask.clone());
         let run = run::requested(&ask, spender_module);
@@ -211,6 +212,9 @@ impl SharedState {
         let now = media_now.unwrap_or_else(|| clock.expect("clock not yet read")());
         // A competing request must see the grant as soon as its limit check finishes.
         let settings = &desired.config.spend_limits;
+        // Take this from the same view as the decision, even on an early replay.
+        // The spender remembers whether *any* request of this kind could be limited.
+        let limited = desired.limits.for_kind(request.kind);
         if request
             .hold_id
             .as_deref()
@@ -226,23 +230,25 @@ impl SharedState {
             if let Some(verdict) =
                 published.strict_replay(settings, &request, ask, spender_module, now)?
             {
-                return Ok(VerdictReply::new(verdict));
+                return Ok((VerdictReply::new(verdict), limited));
             }
         } else {
             if let Some(verdict) = published
                 .prepare_run_retry(settings, &mut request, &mut terms, spender_module, now)
                 .map_err(internal)?
             {
-                return Ok(published.with_card_reply(verdict));
+                return Ok((published.with_card_reply(verdict), limited));
             }
             if request.run_retry.is_none() && request.run_recheck == run_replay::Recheck::No {
                 match published.pause_lookup(settings, &request, now) {
-                    PauseLookup::Hold(hold) => return Ok(VerdictReply::new(granted(hold))),
+                    PauseLookup::Hold(hold) => {
+                        return Ok((VerdictReply::new(granted(hold)), limited))
+                    }
                     PauseLookup::ReplayBlocked(card) => {
                         let verdict = published
                             .replay_blocked_card(card, &request, settings, now)
                             .map_err(internal)?;
-                        return Ok(published.with_card_reply(verdict));
+                        return Ok((published.with_card_reply(verdict), limited));
                     }
                     PauseLookup::CheckPlacementCard => check_placement_card = true,
                     PauseLookup::NotPaused if run_permissions => {
@@ -250,7 +256,7 @@ impl SharedState {
                             .replay_bound_increment(settings, &mut request, spender_module, now)
                             .map_err(internal)?
                         {
-                            return Ok(VerdictReply::new(verdict));
+                            return Ok((VerdictReply::new(verdict), limited));
                         }
                     }
                     PauseLookup::NotPaused => {}
@@ -297,7 +303,7 @@ impl SharedState {
                 published.ledger.stage_hold(&placement, now);
             }
         }
-        reply
+        reply.map(|answer| (answer, limited))
     }
 
     #[cfg(test)]

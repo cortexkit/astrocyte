@@ -160,6 +160,44 @@ fn budget_reconciliation_counts_heads_by_budget_date_and_resolves_each_owner_fie
 }
 
 #[test]
+fn budget_reconciliation_keeps_attempt_payers_separate_from_admission_routes() {
+    let conn = crate::test_support::conn();
+    let tx = conn.unchecked_transaction().unwrap();
+    for (name, producer, runner, selection, resolved, nanos) in [
+        ("transcript", "opencode", "thalamus", "earlier", None, 1),
+        ("side", "thalamus-harness", "thalamus", "side-key", None, 2),
+        ("empty", "pi", "thalamus", "", None, 4),
+        ("pool", "broca", "broca", "pool-route", None, 8),
+        ("key", "broca", "broca", "pool-route", Some("actual"), 16),
+    ] {
+        let mut request: EventRecordRequest = serde_json::from_value(json!({
+            "producer":producer,"producer_ref":name,"charge_basis":"metered_api",
+            "occurred_at_ms":NOW,"auth_selection":selection,
+            "measurements":[crate::test_support::measurement("input",Some(1))]
+        }))
+        .unwrap();
+        request.runner = Some(runner.into());
+        request.resolved_credential = resolved.map(str::to_owned);
+        let id = record_event_in_tx(&tx, &request, NOW, DeliveryPath::Read)
+            .unwrap()
+            .event_id;
+        link(&tx, &id, None, None);
+        price(&tx, &id, nanos, "USD");
+    }
+    let scopes = read_priced(&tx, periods()).unwrap().scopes;
+    assert_eq!(scopes[&Scope::Overall], amounts(31, 31));
+    for (key, nanos) in [
+        ("earlier", 1),
+        ("side-key", 2),
+        ("link-sign-in", 12),
+        ("actual", 16),
+    ] {
+        assert_eq!(scopes[&Scope::SignIn(key.into())], amounts(nanos, nanos));
+    }
+    assert!(!scopes.contains_key(&Scope::SignIn("pool-route".into())));
+}
+
+#[test]
 fn budget_reconciliation_indexed_scan_matches_randomized_full_scan() {
     struct ReferenceHold {
         /// When each part was granted, and how much.

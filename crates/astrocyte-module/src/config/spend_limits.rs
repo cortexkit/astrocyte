@@ -247,6 +247,18 @@ pub struct SpendLimits {
 }
 
 impl SpendLimits {
+    /// An empty per-key or project object sets no amount. A stated zero is a limit.
+    pub(crate) fn has_ordinary_limit(&self) -> bool {
+        !self.overall.is_empty()
+            || !self.alfonso_default.is_empty()
+            || self
+                .alfonso
+                .values()
+                .chain(self.project.values())
+                .chain(self.sign_in.values())
+                .any(|amounts| !amounts.is_empty())
+    }
+
     pub(super) fn is_default(&self) -> bool {
         *self == Self::default()
     }

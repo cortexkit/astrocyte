@@ -63,6 +63,30 @@ struct DesiredSnapshot {
     config: AstrocyteConfig,
     generation: u64,
     degraded: Option<String>,
+    // A cached view can enforce limits but cannot tell a caller to skip checks
+    // during an outage. Only this connection's confirmed settings can do that.
+    limits: LimitPresence,
+}
+
+#[derive(Clone, Copy)]
+enum LimitPresence {
+    Unknown,
+    // On first delivery the settings client may apply a fallback and report
+    // Active between a refused view and its final Failed notification.
+    Recovering,
+    Ordinary,
+    MediaOnly,
+    None,
+}
+
+impl LimitPresence {
+    fn for_kind(self, kind: cortexkit_role_budget::Kind) -> bool {
+        match self {
+            Self::Unknown | Self::Recovering | Self::Ordinary => true,
+            Self::MediaOnly => kind == cortexkit_role_budget::Kind::Media,
+            Self::None => false,
+        }
+    }
 }
 
 /// What the vault says about its credentials. One lock covers both members, so
@@ -479,6 +503,7 @@ impl SharedState {
                 config,
                 generation,
                 degraded: None,
+                limits: LimitPresence::Unknown,
             }),
             catalog: RwLock::new(None),
             charge_basis_cache: crate::charge_basis_cache::ChargeBasisCache::default(),
@@ -844,6 +869,7 @@ impl SharedState {
 
     /// Release attested consumers only after the daemon accepts this module's HELLO.
     pub fn acknowledge_module_hello(&self) {
+        self.confirm_limit_settings(false);
         // A stop can fall between saving settings and retiring a card under
         // those settings. Finish that work before the first verdict or request
         // to Approvals, but after checking the ledger's previous computer.
@@ -1084,17 +1110,39 @@ impl SharedState {
                 config,
                 generation,
                 degraded: None,
+                limits: match desired.limits {
+                    LimitPresence::Recovering => LimitPresence::Recovering,
+                    _ => LimitPresence::Unknown,
+                },
             };
         }
         self.refresh_projection_or_mark_stale();
         crate::bus_publications::publish_watermark(self);
     }
+    /// Only a complete delivery can tell a spender that no limits are set.
+    pub fn confirm_limit_settings(&self, complete: bool) {
+        let mut desired = self.0.desired.write().unwrap_or_else(|p| p.into_inner());
+        if complete && matches!(desired.limits, LimitPresence::Recovering) {
+            return;
+        }
+        let settings = &desired.config.spend_limits;
+        desired.limits = if !complete || desired.degraded.is_some() {
+            LimitPresence::Unknown
+        } else if settings.has_ordinary_limit() {
+            LimitPresence::Ordinary
+        } else if !settings.media.is_empty() {
+            LimitPresence::MediaOnly
+        } else {
+            LimitPresence::None
+        };
+    }
+
     pub(crate) fn mark_config_degraded(&self, message: String) {
-        self.0
-            .desired
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .degraded = Some(message);
+        {
+            let mut desired = self.0.desired.write().unwrap_or_else(|p| p.into_inner());
+            desired.limits = LimitPresence::Recovering;
+            desired.degraded = Some(message);
+        }
         self.refresh_projection_or_mark_stale();
     }
 

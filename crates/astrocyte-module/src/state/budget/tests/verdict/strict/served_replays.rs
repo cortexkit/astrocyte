@@ -37,6 +37,41 @@ fn race(state: &SharedState, a: &Value, b: &Value, now: i64) -> (Value, Value) {
 }
 
 #[test]
+fn budget_limits_known_strict_replay_uses_current_limits_not_saved_terms() {
+    let state = test_state();
+    ask_at_limit(&state, NOW);
+    state.confirm_limit_settings(true);
+    let proposal = quote(10);
+    let original = routing(&state, &proposal, NOW);
+    assert!(original["hold_id"].is_string());
+    assert!(state.flush_budget_mirror().unwrap());
+    let rows = saved(&state);
+    let ask = |p: &Value| {
+        let format = crate::ops::VerdictFormat {
+            limits_known: true,
+            ..Default::default()
+        };
+        crate::ops::op_verdict(&state, p, "striatum", format, || NOW + 1).unwrap()
+    };
+    for (settings, word) in [
+        (json!({"overall":{"day_usd":1}}), "set"),
+        (json!({}), "none"),
+    ] {
+        limits(&state, settings);
+        state.confirm_limit_settings(true);
+        let mut reply = ask(&proposal);
+        assert_eq!(
+            reply.as_object_mut().unwrap().remove("limits"),
+            Some(json!(word))
+        );
+        assert_eq!(reply, original);
+        assert_eq!(ask(&quote(11)), json!({"decision":"placement_mismatch"}));
+        assert!(!state.flush_budget_mirror().unwrap());
+        assert_eq!(saved(&state), rows);
+    }
+}
+
+#[test]
 fn budget_strict_placement_serializes_racing_initial_placements() {
     let directory = tempfile::tempdir().unwrap();
     let state = leased_test_state(&directory);
