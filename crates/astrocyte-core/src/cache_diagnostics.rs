@@ -4434,7 +4434,9 @@ mod tests {
             }
         }
         record_fixture(&mut upgraded, None);
-        upgraded.execute_batch(MIGRATIONS[position].statements).unwrap();
+        upgraded
+            .execute_batch(MIGRATIONS[position].statements)
+            .unwrap();
         for migration in &MIGRATIONS[through_recorder..] {
             upgraded.execute_batch(migration.statements).unwrap();
         }
