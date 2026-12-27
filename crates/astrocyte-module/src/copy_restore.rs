@@ -1,76 +1,90 @@
 //! Apply a copy-restore instruction before any shared state reads the ledger.
 
-use std::fs::{self, File, Metadata, OpenOptions};
-use std::io::{self, Read};
-use std::path::{Path, PathBuf};
+use std::fmt::Display;
+use std::fs;
+use std::path::Path;
 
-use cortexkit_store::SqliteStore;
-use serde::Deserialize;
+use astrocyte_core::store::MIGRATIONS;
+use cortexkit_restore::answer::codes;
+use cortexkit_restore::folder::{Destination, Restored};
+use cortexkit_store::{LeaseError, SqliteStore, StoreError};
+use rusqlite::Connection;
 
 use crate::{ModuleError, DEFAULT_MODULE_ID};
 
-const MAX_BYTES: u64 = 1024 * 1024;
+const STORE_FILE: &str = "store.db";
+const FIRST_PUBLIC_SCHEMA: u64 = 109;
 
-#[derive(Deserialize)]
-struct Marker {
-    format: String,
-    module: String,
-    entries: Vec<Entry>,
-    #[serde(rename = "restored_at_ms")]
-    _restored_at_ms: u64,
-}
-
-#[derive(Deserialize)]
-struct Entry {
-    id: String,
-}
-
-pub(super) struct Restore(PathBuf);
+pub(super) struct Restore(Restored);
 
 impl Restore {
-    fn error(&self, action: &str, error: &dyn std::fmt::Display) -> ModuleError {
-        ModuleError::Message(format!(
-            "{action} restore marker {}: {error}",
-            self.0.display()
-        ))
+    pub(super) fn take(store_path: &Path) -> Result<Option<Self>, ModuleError> {
+        let data_folder = store_path.parent().unwrap_or_else(|| Path::new(""));
+        Restored::take(data_folder)
+            .map(|restored| restored.map(Self))
+            .map_err(|error| {
+                ModuleError::Message(format!("read restore marker restored.json: {error}"))
+            })
     }
 
-    pub(super) fn read(store_path: &Path) -> Result<Option<Self>, ModuleError> {
-        let restore = Self(store_path.with_file_name("restored.json"));
-        let Some(file) = open_marker(&restore.0).map_err(|e| restore.error("read", &e))? else {
-            return Ok(None);
-        };
-        let mut bytes = Vec::new();
-        file.take(MAX_BYTES + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|e| restore.error("read", &e))?;
-        if bytes.len() > 1024 * 1024 {
-            return Err(restore.error("validate", &"more than 1 MiB"));
+    pub(super) fn check_placement(&self, store_path: &Path) -> Result<(), Failure> {
+        let handoff = &self.0.handoff;
+        if handoff.module != DEFAULT_MODULE_ID {
+            return Err(Failure {
+                error: ModuleError::Message(format!(
+                    "restored.json is for module {:?}, not {DEFAULT_MODULE_ID}",
+                    handoff.module
+                )),
+                code: codes::OTHER_MODULE,
+            });
         }
-        let marker: Marker =
-            serde_json::from_slice(&bytes).map_err(|error| restore.error("decode", &error))?;
-        if marker.format != "engram-restore/v1"
-            || marker.module != DEFAULT_MODULE_ID
-            || marker.entries.len() != 1
-            || marker.entries[0].id != "astrocyte/store"
+        let [entry] = handoff.entries.as_slice() else {
+            return Err(Failure::invalid(
+                "validate restored.json",
+                "expected exactly one astrocyte/store entry",
+            ));
+        };
+        if entry.id != "astrocyte/store"
+            || entry.destination() != Some(Destination::File(STORE_FILE))
+            || store_path.file_name().and_then(|name| name.to_str()) != Some(STORE_FILE)
         {
-            return Err(restore.error(
-                "validate",
-                &"expected engram-restore/v1 for astrocyte with exactly one astrocyte/store entry",
+            return Err(Failure::invalid(
+                "validate restored.json",
+                "expected astrocyte/store placed as the file store.db",
             ));
         }
-        // A normal start can create an empty store. A restore must never do so
-        // in place of a missing copy and then tell the service it succeeded.
-        let meta =
-            fs::symlink_metadata(store_path).map_err(|e| restore.error("check store for", &e))?;
-        require_regular_file(&meta).map_err(|e| restore.error("check store for", &e))?;
-        if meta.len() == 0 {
-            return Err(restore.error("check store for", &"empty ledger file"));
+        if let Some(&version) = entry.formats.get(STORE_FILE) {
+            check_version("declared store schema in restored.json", version)?;
         }
-        Ok(Some(restore))
+        // The restore command has already verified the handoff and placed the copy.
+        // Entry paths refer to its handoff folder, not this data folder.
+        let meta = fs::symlink_metadata(store_path)
+            .map_err(|error| Failure::invalid("inspect restored store file", error))?;
+        let regular = meta.is_file();
+        #[cfg(windows)]
+        let regular = {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+            regular && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+        };
+        if !regular || meta.len() == 0 {
+            return Err(Failure::invalid(
+                "inspect restored store file",
+                "expected a nonempty regular file, not a link",
+            ));
+        }
+        Ok(())
     }
 
-    pub(super) fn retire_cards(&self, store: &SqliteStore) -> Result<(), ModuleError> {
+    pub(super) fn check_store(&self, store: &SqliteStore) -> Result<(), Failure> {
+        // Check the leased writer's view, including its WAL, before any
+        // migration could turn a foreign SQLite file into a fresh ledger.
+        store
+            .with_conn(|conn| Ok(check_ledger(conn)))
+            .map_err(|error| Failure::invalid("inspect restored store", error))?
+    }
+
+    pub(super) fn retire_cards(&self, store: &SqliteStore) -> Result<(), Failure> {
         // Elicitation IDs belong to the old runtime. Do not invent an answer or
         // touch holds and matches that are still needed to count late charges.
         store.with_conn(|conn| {
@@ -82,54 +96,134 @@ impl Restore {
                 [],
             )?;
             tx.commit()
-        }).map_err(|error| self.error("apply", &error))
+        }).map_err(|error| Failure::invalid("retire restored cards", error))
     }
 
     /// Removal acknowledges success. Wait until both the write and the initial
     /// reads have succeeded, including opening the separate report readers.
-    pub(super) fn acknowledge(self) -> Result<(), ModuleError> {
-        fs::remove_file(&self.0).map_err(|error| self.error("remove", &error))
+    pub(super) fn done(self) -> Result<(), ModuleError> {
+        self.0.done().map_err(|error| {
+            ModuleError::Message(format!("remove restore marker restored.json: {error}"))
+        })
     }
 }
 
-fn open_marker(path: &Path) -> io::Result<Option<File>> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) => require_regular_file(&metadata)?,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error),
+pub(super) struct Failure {
+    error: ModuleError,
+    code: &'static str,
+}
+
+impl From<ModuleError> for Failure {
+    fn from(error: ModuleError) -> Self {
+        Self {
+            error,
+            code: codes::FOLDER_UNREADABLE,
+        }
     }
-    let mut options = OpenOptions::new();
-    options.read(true);
-    // Keep the open itself from following a link substituted after the check.
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::custom_flags(
-        &mut options,
-        libc::O_NOFOLLOW | libc::O_NONBLOCK,
+}
+
+impl Failure {
+    fn invalid(action: &str, error: impl Display) -> Self {
+        ModuleError::Message(format!("{action}: {error}")).into()
+    }
+
+    pub(super) fn open_store(error: StoreError) -> Self {
+        let code = match error {
+            StoreError::Lease(LeaseError::Held { .. }) => codes::IN_USE,
+            _ => codes::FOLDER_UNREADABLE,
+        };
+        Self {
+            error: ModuleError::Message(format!("open store: {error:?}")),
+            code,
+        }
+    }
+
+    pub(super) fn newer_store(error: ModuleError) -> Self {
+        Self {
+            error,
+            code: codes::UPDATE_REQUIRED,
+        }
+    }
+
+    pub(super) fn report(self, restore: Option<&Restore>) -> ModuleError {
+        if let Some(restore) = restore {
+            if let Err(error) = restore.0.refuse(self.code) {
+                return ModuleError::Message(format!(
+                    "{}; write restore refusal {}: {error}",
+                    self.error, self.code
+                ));
+            }
+        }
+        self.error
+    }
+}
+
+fn check_version(label: &str, version: u64) -> Result<(), Failure> {
+    let latest = u64::from(
+        MIGRATIONS
+            .last()
+            .expect("MIGRATIONS is never empty")
+            .version,
     );
-    #[cfg(windows)]
-    std::os::windows::fs::OpenOptionsExt::custom_flags(&mut options, FILE_FLAG_OPEN_REPARSE_POINT);
-    let file = options.open(path)?;
-    require_regular_file(&file.metadata()?)?;
-    Ok(Some(file))
-}
-
-#[cfg(windows)]
-const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-#[cfg(windows)]
-const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
-
-fn require_regular_file(metadata: &Metadata) -> io::Result<()> {
-    let regular = metadata.is_file();
-    #[cfg(windows)]
-    let regular = {
-        use std::os::windows::fs::MetadataExt;
-        regular && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
-    };
-    if !regular {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "expected a regular file, not a link",
+    if version > latest {
+        return Err(Failure::newer_store(ModuleError::Message(format!(
+            "{label} version {version} is ahead of this binary's highest migration {latest}"
+        ))));
+    }
+    if version < FIRST_PUBLIC_SCHEMA {
+        return Err(Failure::invalid(
+            label,
+            format_args!(
+                "version {version} precedes the first public schema {FIRST_PUBLIC_SCHEMA}"
+            ),
         ));
     }
     Ok(())
+}
+
+fn check_ledger(conn: &Connection) -> Result<(), Failure> {
+    let version: i64 = conn
+        .query_row(
+            "SELECT max(version) FROM cortexkit_schema_version WHERE namespace='astrocyte'",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|error| Failure::invalid("read restored store schema", error))?;
+    let version = u64::try_from(version)
+        .map_err(|_| Failure::invalid("read restored store schema", "negative schema version"))?;
+    check_version("restored store schema", version)?;
+
+    let tables: u32 = conn
+        .query_row(
+            "SELECT count(*) FROM sqlite_schema WHERE type='table'
+             AND name IN ('usage_event', 'measurement', 'priced_charge')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|error| Failure::invalid("read restored ledger tables", error))?;
+    if tables != 3 {
+        return Err(Failure::invalid(
+            "read restored ledger tables",
+            "expected usage_event, measurement and priced_charge",
+        ));
+    }
+
+    let quick_check = || -> rusqlite::Result<Option<String>> {
+        let mut query = conn.prepare("PRAGMA quick_check")?;
+        let mut rows = query.query([])?;
+        let Some(first) = rows.next()? else {
+            return Ok(Some("no result".into()));
+        };
+        let result: String = first.get(0)?;
+        if result != "ok" {
+            return Ok(Some(result));
+        }
+        Ok(rows.next()?.map(|_| "extra results after ok".into()))
+    };
+    match quick_check()
+        .map_err(|error| Failure::invalid("check restored store integrity", error))?
+    {
+        Some(problem) => Err(Failure::invalid("check restored store integrity", problem)),
+        None => Ok(()),
+    }
 }

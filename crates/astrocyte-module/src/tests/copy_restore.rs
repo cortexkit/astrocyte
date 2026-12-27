@@ -1,4 +1,6 @@
 use super::*;
+use cortexkit_restore::answer::codes;
+use cortexkit_restore::folder::{Restored, RestoredStatus};
 use rusqlite::types::Value as SqlValue;
 use std::fs;
 
@@ -14,13 +16,60 @@ fn start_at(path: &Path) -> Arc<SharedState> {
 fn marker() -> Value {
     json!({
         "format": "engram-restore/v1", "module": "astrocyte", "this_computer": false,
-        "entries": [{"id": "astrocyte/store", "path": "not-the-store", "future": {}}],
+        "entries": [{"id": "astrocyte/store", "path": "not-the-store", "to": "store.db",
+                     "to_is": "file", "future": {}}],
         "restored_at_ms": 1_798_400_000_000_i64, "future": [1, 2, 3]
     })
 }
 
 fn write_marker(path: &Path, marker: &Value) {
     fs::write(path, serde_json::to_vec(marker).unwrap()).unwrap();
+}
+
+fn assert_refusal(home: &Path, code: &str) {
+    assert!(home.join("restored.json").is_file());
+    assert_eq!(
+        Restored::status(home).unwrap(),
+        RestoredStatus::Refused { code: code.into() }
+    );
+}
+
+#[test]
+fn copy_restore_rejects_foreign_sqlite_before_migration() {
+    let home = tempfile::tempdir().unwrap();
+    let store = home.path().join("store.db");
+    let conn = rusqlite::Connection::open(&store).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE foreign_ledger(value TEXT); INSERT INTO foreign_ledger VALUES ('keep');",
+    )
+    .unwrap();
+    drop(conn);
+    write_marker(&home.path().join("restored.json"), &marker());
+
+    let error = open_state_at_store(store.to_str().unwrap())
+        .err()
+        .expect("startup migrated foreign SQLite as a new Spending Tracker ledger");
+    assert!(
+        error.to_string().contains("read restored store schema"),
+        "{error}"
+    );
+    assert_refusal(home.path(), codes::FOLDER_UNREADABLE);
+    let conn = rusqlite::Connection::open(&store).unwrap();
+    assert_eq!(
+        conn.query_row(
+            "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name='usage_event'",
+            [],
+            |row| row.get::<_, i64>(0)
+        )
+        .unwrap(),
+        0
+    );
+    assert_eq!(
+        conn.query_row("SELECT value FROM foreign_ledger", [], |row| row
+            .get::<_, String>(0))
+            .unwrap(),
+        "keep"
+    );
 }
 
 fn start_source(path: &Path) -> Arc<SharedState> {
@@ -138,16 +187,21 @@ fn copy_restore_consumes_marker_and_quiets_cards_on_a_new_home() {
     let before = evidence(&source_state);
     drop(source_state);
     fs::copy(&original, &copy).unwrap();
+    let original_bytes = fs::read(&original).unwrap();
 
     let instruction = destination.path().join("restored.json");
     let mut contents = marker();
-    contents["entries"][0]["path"] = json!(original);
     contents["computer"] = json!({"machine_id": OLD_COMPUTER});
+    contents["entries"][0]["formats"]["store.db"] = json!(MIGRATIONS.last().unwrap().version);
     write_marker(&instruction, &contents);
     let restored = start_at(&copy);
     assert!(
         !instruction.exists(),
         "startup must consume the restore marker"
+    );
+    assert_eq!(
+        Restored::status(destination.path()).unwrap(),
+        RestoredStatus::TakenOver
     );
     let expected = vec![
         ("draft".into(), "abandoned".into(), None, None),
@@ -181,6 +235,7 @@ fn copy_restore_consumes_marker_and_quiets_cards_on_a_new_home() {
     assert_eq!(cards(&start_at(&copy)), expected);
     assert!(!instruction.exists());
     assert_eq!(cards(&start_at(&copy)), expected);
+    assert_eq!(fs::read(&original).unwrap(), original_bytes);
     assert_eq!(cards(&start_at(&original))[4].1, "approved");
 }
 
@@ -190,15 +245,33 @@ fn copy_restore_does_not_acknowledge_a_missing_or_unusable_ledger() {
     let store = home.path().join("store.db");
     let instruction = home.path().join("restored.json");
     write_marker(&instruction, &marker());
-    assert_start_refused(&store);
+    assert!(start_failure(&store)
+        .to_string()
+        .contains("inspect restored store file"));
     assert!(!store.exists());
-    assert!(instruction.exists());
-    fs::write(&store, []).unwrap();
-    assert_start_refused(&store);
-    assert_eq!(fs::metadata(&store).unwrap().len(), 0);
-    assert!(instruction.exists());
+    assert_refusal(home.path(), codes::FOLDER_UNREADABLE);
+    fs::remove_file(home.path().join("restored-refused.json")).unwrap();
 
-    fs::remove_file(&instruction).unwrap();
+    fs::write(&store, []).unwrap();
+    assert!(start_failure(&store)
+        .to_string()
+        .contains("expected a nonempty regular file"));
+    assert_eq!(fs::metadata(&store).unwrap().len(), 0);
+    assert_refusal(home.path(), codes::FOLDER_UNREADABLE);
+    fs::remove_file(home.path().join("restored-refused.json")).unwrap();
+
+    let invalid_sqlite = [b'x'; 4096];
+    fs::write(&store, invalid_sqlite).unwrap();
+    let error = start_failure(&store);
+    assert!(error.to_string().contains("open store"), "{error}");
+    assert_eq!(fs::read(&store).unwrap(), invalid_sqlite);
+    assert_refusal(home.path(), codes::FOLDER_UNREADABLE);
+}
+
+#[test]
+fn copy_restore_does_not_acknowledge_hydration_failure() {
+    let home = tempfile::tempdir().unwrap();
+    let store = home.path().join("store.db");
     let state = start_source(&store);
     state
         .with_conn(|db| {
@@ -207,10 +280,70 @@ fn copy_restore_does_not_acknowledge_a_missing_or_unusable_ledger() {
         })
         .unwrap();
     drop(state);
-    write_marker(&instruction, &marker());
-    let err = open_state_at_store(store.to_str().unwrap()).err().unwrap();
+    write_marker(&home.path().join("restored.json"), &marker());
+    let err = start_failure(&store);
     assert!(err.to_string().contains("load saved fleet totals"), "{err}");
-    assert!(instruction.exists());
+    assert_refusal(home.path(), codes::FOLDER_UNREADABLE);
+}
+
+#[test]
+fn copy_restore_does_not_acknowledge_a_failed_card_update() {
+    let home = tempfile::tempdir().unwrap();
+    let store = home.path().join("store.db");
+    let state = start_source(&store);
+    state
+        .with_conn(|conn| {
+            conn.execute_batch(
+                "CREATE TRIGGER reject_restore BEFORE UPDATE ON budget_card
+             WHEN NEW.state='abandoned' BEGIN SELECT RAISE(ABORT,'card update blocked'); END;",
+            )
+            .unwrap();
+            Ok(())
+        })
+        .unwrap();
+    drop(state);
+    write_marker(&home.path().join("restored.json"), &marker());
+
+    let error = start_failure(&store);
+    assert!(error.to_string().contains("card update blocked"), "{error}");
+    assert_refusal(home.path(), codes::FOLDER_UNREADABLE);
+    assert_card_still_approved(&rusqlite::Connection::open(store).unwrap());
+}
+
+#[test]
+fn copy_restore_refuses_a_held_store_lease() {
+    let home = tempfile::tempdir().unwrap();
+    let store = home.path().join("store.db");
+    let running = start_source(&store);
+    write_marker(&home.path().join("restored.json"), &marker());
+
+    let error = start_failure(&store);
+    assert!(error.to_string().contains("open store"), "{error}");
+    assert_refusal(home.path(), codes::IN_USE);
+    running
+        .with_conn(|conn| {
+            assert_card_still_approved(conn);
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn copy_restore_reports_refusal_write_failure_alongside_the_startup_error() {
+    let home = tempfile::tempdir().unwrap();
+    let store = home.path().join("store.db");
+    let path = home.path().join("restored.json");
+    write_marker(&path, &marker());
+    fs::create_dir(home.path().join("restored-refused.json")).unwrap();
+
+    let error = start_failure(&store).to_string();
+    assert!(error.contains("inspect restored store file"), "{error}");
+    assert!(
+        error.contains("write restore refusal folder_unreadable"),
+        "{error}"
+    );
+    assert!(path.is_file());
+    assert!(!store.exists());
 }
 
 #[test]
@@ -221,11 +354,15 @@ fn copy_restore_invalid_markers_survive_and_do_not_change_cards() {
     drop(start_source(&store));
     for (field, invalid) in [
         ("format", json!("engram-restore/v2")),
-        ("module", json!("elsewhere")),
         ("entries", json!([{"id":"other/store"}])),
         (
             "entries",
-            json!([{"id":"astrocyte/store"},{"id":"astrocyte/store"}]),
+            json!([{"id":"astrocyte/store","path":"ledger-a","to":"store.db","to_is":"file"},
+                   {"id":"astrocyte/store","path":"ledger-b","to":"store.db","to_is":"file"}]),
+        ),
+        (
+            "entries",
+            json!([{"id":"astrocyte/store","path":store,"to":"store.db","to_is":"file"}]),
         ),
         ("restored_at_ms", Value::Null),
         ("restored_at_ms", json!(-1)),
@@ -251,11 +388,155 @@ fn copy_restore_invalid_markers_survive_and_do_not_change_cards() {
     assert_eq!(cards(&start_at(&store))[4].1, "approved");
 }
 
-fn assert_start_refused(path: &Path) {
-    let failure = open_state_at_store(path.to_str().unwrap())
+#[test]
+fn copy_restore_refuses_parsed_markers_without_placement_authority() {
+    let home = tempfile::tempdir().unwrap();
+    let store = home.path().join("store.db");
+    let path = home.path().join("restored.json");
+    drop(start_source(&store));
+
+    let mut cases = Vec::new();
+    let mut wrong_owner = marker();
+    wrong_owner["module"] = json!("elsewhere");
+    cases.push((wrong_owner, codes::OTHER_MODULE));
+    for entries in [
+        json!([]),
+        json!([{"id":"other/store","path":"ledger","to":"store.db","to_is":"file"}]),
+        json!([{"id":"astrocyte/store","path":"ledger"}]),
+        json!([{"id":"astrocyte/store","path":"ledger","to":"store.db","to_is":"folder"}]),
+        json!([{"id":"astrocyte/store","path":"ledger","to":"other.db","to_is":"file"}]),
+        json!([{"id":"astrocyte/store","path":"ledger","to":"store.db","to_is":"file"},
+               {"id":"extra","path":"extra","to":"extra.db","to_is":"file"}]),
+    ] {
+        let mut contents = marker();
+        contents["entries"] = entries;
+        cases.push((contents, codes::FOLDER_UNREADABLE));
+    }
+    for (contents, code) in cases {
+        write_marker(&path, &contents);
+        let error = start_failure(&store);
+        assert!(error.to_string().contains("restored.json"), "{error}");
+        assert_refusal(home.path(), code);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&fs::read(&path).unwrap()).unwrap(),
+            contents
+        );
+        fs::remove_file(home.path().join("restored-refused.json")).unwrap();
+    }
+    fs::remove_file(path).unwrap();
+    assert_eq!(cards(&start_at(&store))[4].1, "approved");
+}
+
+#[test]
+fn copy_restore_checks_declared_version_even_on_a_supported_store() {
+    let home = tempfile::tempdir().unwrap();
+    let store = home.path().join("store.db");
+    let path = home.path().join("restored.json");
+    drop(start_source(&store));
+    let latest = MIGRATIONS.last().unwrap().version;
+    for (version, code) in [
+        (latest + 1, codes::UPDATE_REQUIRED),
+        (108, codes::FOLDER_UNREADABLE),
+    ] {
+        let mut contents = marker();
+        contents["entries"][0]["formats"]["store.db"] = json!(version);
+        write_marker(&path, &contents);
+        let error = start_failure(&store);
+        assert!(
+            error.to_string().contains("declared store schema"),
+            "{error}"
+        );
+        assert_refusal(home.path(), code);
+        fs::remove_file(home.path().join("restored-refused.json")).unwrap();
+    }
+    fs::remove_file(path).unwrap();
+    assert_eq!(cards(&start_at(&store))[4].1, "approved");
+}
+
+#[test]
+fn copy_restore_refuses_a_newer_actual_schema_in_the_wal() {
+    let home = tempfile::tempdir().unwrap();
+    let store = home.path().join("store.db");
+    drop(start_source(&store));
+    let latest = MIGRATIONS.last().unwrap().version;
+    let conn = rusqlite::Connection::open(&store).unwrap();
+    conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;")
+        .unwrap();
+    conn.execute(
+        "INSERT INTO cortexkit_schema_version (namespace,version,applied_at_unix) VALUES ('astrocyte',?1,0)",
+        [latest + 1],
+    ).unwrap();
+    assert!(home.path().join("store.db-wal").metadata().unwrap().len() > 0);
+    let mut contents = marker();
+    contents["entries"][0]["formats"]["store.db"] = json!(latest);
+    write_marker(&home.path().join("restored.json"), &contents);
+
+    let error = start_failure(&store);
+    assert!(
+        error.to_string().contains(&format!(
+            "restored store schema version {} is ahead",
+            latest + 1
+        )),
+        "{error}"
+    );
+    assert_refusal(home.path(), codes::UPDATE_REQUIRED);
+    assert_card_still_approved(&conn);
+}
+
+#[test]
+fn copy_restore_refuses_a_store_missing_core_tables_or_failing_quick_check() {
+    for (damage, message) in [
+        ("DROP TABLE measurement", "read restored ledger tables"),
+        (
+            "DELETE FROM cortexkit_schema_version WHERE namespace='astrocyte' AND version > 108",
+            "precedes the first public schema",
+        ),
+        (
+            "PRAGMA ignore_check_constraints=ON;
+          CREATE TABLE broken (value INTEGER CHECK (value > 0));
+          INSERT INTO broken VALUES (-1);",
+            "check restored store integrity",
+        ),
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        let store = home.path().join("store.db");
+        drop(start_source(&store));
+        let conn = rusqlite::Connection::open(&store).unwrap();
+        conn.execute_batch(damage).unwrap();
+        drop(conn);
+        write_marker(&home.path().join("restored.json"), &marker());
+
+        let error = start_failure(&store);
+        assert!(error.to_string().contains(message), "{error}");
+        assert_refusal(home.path(), codes::FOLDER_UNREADABLE);
+        assert_card_still_approved(&rusqlite::Connection::open(store).unwrap());
+    }
+}
+
+fn start_failure(path: &Path) -> ModuleError {
+    open_state_at_store(path.to_str().unwrap())
         .err()
-        .expect("startup accepted an unusable marker");
+        .expect("startup accepted an unusable restore")
+}
+
+fn assert_card_still_approved(conn: &rusqlite::Connection) {
+    assert_eq!(
+        conn.query_row(
+            "SELECT state FROM budget_card WHERE card_id='yes'",
+            [],
+            |row| row.get::<_, String>(0)
+        )
+        .unwrap(),
+        "approved"
+    );
+}
+
+fn assert_start_refused(path: &Path) {
+    let failure = start_failure(path);
     assert!(failure.to_string().contains("restored.json"), "{failure}");
+    let home = path.parent().unwrap();
+    assert!(!home.join("restored-refused.json").exists());
+    assert!(!home.join("restored-progress.json").exists());
 }
 
 #[cfg(unix)]
@@ -273,6 +554,29 @@ fn copy_restore_never_follows_the_marker_symlink() {
     fs::remove_file(&outside).unwrap();
     assert_start_refused(&store);
     assert!(fs::symlink_metadata(&path).unwrap().is_symlink());
+}
+
+#[cfg(unix)]
+#[test]
+fn copy_restore_never_follows_the_store_symlink() {
+    let home = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let store = home.path().join("store.db");
+    let outside = other.path().join("store.db");
+    drop(start_source(&outside));
+    std::os::unix::fs::symlink(&outside, &store).unwrap();
+    write_marker(&home.path().join("restored.json"), &marker());
+
+    let error = start_failure(&store);
+    assert!(
+        error
+            .to_string()
+            .contains("expected a nonempty regular file"),
+        "{error}"
+    );
+    assert_refusal(home.path(), codes::FOLDER_UNREADABLE);
+    assert!(fs::symlink_metadata(&store).unwrap().is_symlink());
+    assert_eq!(cards(&start_at(&outside))[4].1, "approved");
 }
 
 #[cfg(windows)]
@@ -331,6 +635,10 @@ fn copy_restore_can_retry_when_windows_refuses_marker_removal() {
         "{error}"
     );
     assert!(path.is_file());
+    assert_eq!(
+        Restored::status(home.path()).unwrap(),
+        RestoredStatus::Pending { progress: None }
+    );
     let conn = rusqlite::Connection::open(&store).unwrap();
     assert_eq!(
         conn.query_row(
@@ -345,6 +653,10 @@ fn copy_restore_can_retry_when_windows_refuses_marker_removal() {
     drop(guard);
     assert_eq!(cards(&start_at(&store))[4].1, "abandoned");
     assert!(!path.exists());
+    assert_eq!(
+        Restored::status(home.path()).unwrap(),
+        RestoredStatus::TakenOver
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

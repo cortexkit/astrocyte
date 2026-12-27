@@ -314,10 +314,28 @@ fn open_state() -> Result<Arc<SharedState>, ModuleError> {
 }
 
 fn open_state_at_store(store_path: &str) -> Result<Arc<SharedState>, ModuleError> {
-    let restore = copy_restore::Restore::read(Path::new(store_path))?;
+    let restore = copy_restore::Restore::take(Path::new(store_path))?;
+    let state = prepare_state_at_store(store_path, restore.as_ref())
+        .map_err(|failure| failure.report(restore.as_ref()))?;
+    astrocyte_module::backup_list::write_beside(Path::new(store_path));
+    if let Some(restore) = restore {
+        restore.done()?;
+    }
+    Ok(Arc::new(state))
+}
+
+fn prepare_state_at_store(
+    store_path: &str,
+    restore: Option<&copy_restore::Restore>,
+) -> Result<SharedState, copy_restore::Failure> {
+    if let Some(restore) = restore {
+        restore.check_placement(Path::new(store_path))?;
+    }
     let descriptor = storage_descriptor_at_store(store_path);
-    let store = open_sqlite(&descriptor)
-        .map_err(|error| ModuleError::Message(format!("open store: {error:?}")))?;
+    let store = open_sqlite(&descriptor).map_err(copy_restore::Failure::open_store)?;
+    if let Some(restore) = restore {
+        restore.check_store(&store)?;
+    }
     // The lease is acquired by open_sqlite before migration. No serving socket
     // is opened until both the lease and migration have succeeded, so a long
     // migration delays registration; these lines let an operator tell that
@@ -333,19 +351,14 @@ fn open_state_at_store(store_path: &str) -> Result<Arc<SharedState>, ModuleError
         seconds = started.elapsed().as_secs_f64(),
         "store ready"
     );
-    refuse_store_ahead_of_binary(&outcome)?;
-    if let Some(restore) = &restore {
+    refuse_store_ahead_of_binary(&outcome).map_err(copy_restore::Failure::newer_store)?;
+    if let Some(restore) = restore {
         restore.retire_cards(&store)?;
     }
     store
         .with_conn(|conn| astrocyte_core::issued_numbers::lift_to_clock(conn, now_ms()))
         .map_err(|error| ModuleError::Message(format!("prepare cursors: {error}")))?;
-    let state = SharedState::from_store(store).map_err(ModuleError::Message)?;
-    astrocyte_module::backup_list::write_beside(Path::new(store_path));
-    if let Some(restore) = restore {
-        restore.acknowledge()?;
-    }
-    Ok(Arc::new(state))
+    SharedState::from_store(store).map_err(|error| ModuleError::Message(error).into())
 }
 
 /// The shared migrator deliberately skips every migration at or below the
