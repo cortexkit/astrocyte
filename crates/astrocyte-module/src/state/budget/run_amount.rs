@@ -145,7 +145,6 @@ fn price_scope(key: &LimitKey) -> Option<(Scope, PricePeriod)> {
 
 /// A precomputed ordinary projection at one limit. Admission supplies the
 /// projected reservation for its target, including reopen and sign-in effects.
-#[allow(dead_code)] // The request decoder cannot yet name a run.
 pub(super) struct RunCheck<'a> {
     pub run: &'a RunIdentity,
     pub limit: &'a LimitKey,
@@ -158,14 +157,12 @@ pub(super) struct RunCheck<'a> {
 }
 
 #[derive(Debug, Eq, PartialEq)]
-#[allow(dead_code)]
 pub(super) struct RunProjection {
     pub run_nanos: u64,
     pub adjusted_total: i128,
 }
 
 impl BudgetState {
-    #[allow(dead_code)] // The request decoder cannot yet name a run.
     pub(super) fn project_run(
         &self,
         published: &mut super::Published,

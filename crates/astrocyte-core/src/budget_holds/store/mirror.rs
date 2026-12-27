@@ -1,4 +1,4 @@
-use super::super::{placement::CheckSaved, valid_run_id, SavedField};
+use super::super::{placement::CheckSaved, valid_run_id, RunIdentity, RunSpender, SavedField};
 use super::{decode, encode, CardProof, RequestTerms};
 use rusqlite::{params, Connection, Row, Transaction};
 use serde::{Deserialize, Serialize};
@@ -88,6 +88,25 @@ impl BudgetCard {
                 .proof
                 .as_ref()
                 .is_some_and(|proof| proof.run_mark.as_ref().is_some())
+    }
+
+    pub fn named_run(&self) -> Option<(RunIdentity, &str)> {
+        if let Some(mark) = self
+            .proof
+            .as_ref()
+            .and_then(|proof| proof.run_mark.as_ref())
+        {
+            return Some((mark.run.clone(), &mark.computer));
+        }
+        let filing = self.filing_request.as_ref()?;
+        let question = filing.run.as_ref()?;
+        Some((
+            RunIdentity {
+                runner: RunSpender::from_module(&filing.spender_module)?,
+                run_id: question.run_id.clone(),
+            },
+            &question.computer,
+        ))
     }
 
     pub fn original_placement_terms(&self) -> Option<&RequestTerms> {

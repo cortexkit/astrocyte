@@ -1,0 +1,573 @@
+use super::*;
+use astrocyte_core::budget_holds::{
+    store::{BudgetCard, CardTarget, FirstUse},
+    RunBinding, RunIdentity, RunSpender, SavedField,
+};
+use cortexkit_role_budget::{decode_verdict_ask, ReleaseRequest};
+
+const DOLLAR: u64 = 1_000_000_000;
+const HOME: &str = "00000000000000000000000000000001";
+const OTHER: &str = "00000000000000000000000000000002";
+const BROCA: &str = "broca";
+const HARNESS: &str = "thalamus-harness";
+
+fn hello(state: &SharedState, machine: Option<&str>) {
+    state.identify_budget_computer_from_hello_at(machine, NOW);
+}
+
+fn prepare(state: &SharedState, machine: Option<&str>, settings: Value, presence: bool) {
+    limits(state, settings);
+    hello(state, machine);
+    state.publish_card_capabilities(Some(cards::tests::capabilities_with_presence(presence)));
+    state.reconcile_budget_at(NOW, zone("UTC"));
+}
+
+fn settings() -> Value {
+    json!({"overall":{"day_usd":5},"at_limit":"card"})
+}
+
+fn step(id: &str, run: &str, key: &str, nanos: u64, target: Option<&str>) -> Value {
+    let mut params = json!({
+        "request_id": id, "kind": "model", "run_id": run,
+        "credential_id": key, "est_cost_nanos": nanos,
+    });
+    if let Some(target) = target {
+        params["hold_id"] = json!(target);
+    }
+    params
+}
+
+fn ask(state: &SharedState, module: &str, params: &Value, at: i64) -> Value {
+    let ask = decode_verdict_ask(params).unwrap();
+    json!(state.budget_verdict(ask, module, at).unwrap())
+}
+
+fn card(state: &SharedState, reply: &Value) -> BudgetCard {
+    assert_eq!(reply["decision"], "pending");
+    let id = reply["card_id"].as_str().unwrap();
+    state.with_budget_ledger(|ledger, _, _| ledger.cards()[id].clone())
+}
+
+fn binding(state: &SharedState, id: &str) -> Option<RunBinding> {
+    state.with_budget_ledger(|ledger, _, _| {
+        ledger
+            .holds
+            .by_increment(id)?
+            .terms(id)?
+            .run_binding
+            .as_ref()
+            .cloned()
+    })
+}
+
+fn approve(state: &SharedState, mut card: BudgetCard, first_use: bool) -> BudgetCard {
+    card.state = "approved".into();
+    card.answered_at_ms = Some(NOW + 1);
+    card.sent_state = "sent".into();
+    card.elicitation_id = Some("example-approval".into());
+    if first_use {
+        card.proof.as_mut().unwrap().first_use = SavedField::Valid(FirstUse {
+            used_at_ms: NOW + 1,
+        });
+    }
+    state.with_budget_ledger(|ledger, _, _| ledger.stage_card(card.clone(), NOW + 1));
+    card
+}
+
+#[test]
+fn budget_run_naming_drops_only_the_claim_on_an_unbound_request() {
+    for (module, key, bad_field) in [
+        ("worker", "key", None),
+        (BROCA, "", None),
+        (BROCA, "key", Some("agent_id")),
+        (HARNESS, "key", Some("project_id")),
+    ] {
+        let state = test_state();
+        prepare(
+            &state,
+            Some(HOME),
+            json!({"alfonso":{"owner":{"day_usd":5}},"at_limit":"card"}),
+            true,
+        );
+        let placed = ask(
+            &state,
+            "striatum",
+            &json!({"request_id":"place", "kind":"model", "est_cost_nanos":0,
+            "agent_id":"owner", "project_id":"home", "credential_id":"key"}),
+            NOW,
+        );
+        let mut claim = step("step", "run", key, 6 * DOLLAR, Some(hold(&placed)));
+        if let Some(field) = bad_field {
+            claim[field] = json!("wrong");
+        }
+        let pending = ask(&state, module, &claim, NOW + 1);
+        let saved = card(&state, &pending);
+        assert_eq!(saved.limit.scope_id, "owner");
+        assert_eq!(saved.agent_id.as_deref(), Some("owner"));
+        assert_eq!(saved.project_id.as_deref(), Some("home"));
+        assert!(!saved.names_run());
+        assert!(binding(&state, "step").is_none());
+        assert!(!state.with_budget_ledger(|ledger, _, _| ledger
+            .holds
+            .by_request("place")
+            .unwrap()
+            .has_run_binding()));
+    }
+}
+
+#[test]
+fn budget_run_naming_cannot_upgrade_an_ordinary_question_on_either_sign_in() {
+    for key in ["original", "other"] {
+        let state = test_state();
+        prepare(&state, Some(HOME), settings(), true);
+        let first = json!({"request_id":"place", "kind":"model", "est_cost_nanos":6 * DOLLAR,
+            "credential_id":"original", "agent_id":"owner"});
+        let original = card(&state, &ask(&state, "striatum", &first, NOW));
+        let claim = step("place", "run", key, 8 * DOLLAR, None);
+        assert_eq!(card(&state, &ask(&state, BROCA, &claim, NOW + 1)), original);
+        approve(&state, original, false);
+
+        limits(
+            &state,
+            json!({"overall":{"day_usd":5},"alfonso":{"owner":{"day_usd":4}},"at_limit":"card"}),
+        );
+        let replacement = card(&state, &ask(&state, BROCA, &claim, NOW + 2));
+        assert!(!replacement.names_run());
+        assert_eq!(replacement.credential_id.as_deref(), Some("original"));
+        assert_eq!(
+            replacement.filing_request.as_ref().unwrap().spender_module,
+            "striatum"
+        );
+        assert_eq!(replacement.estimate(), Some(6_000_000_000));
+        assert_eq!(replacement.limit.scope, "alfonso");
+        assert_eq!(replacement.further_limits[0]["scope"], "overall");
+        approve(&state, replacement, false);
+        let granted = ask(&state, BROCA, &claim, NOW + 3);
+        assert!(binding(&state, "place").is_none());
+        assert!(state.flush_budget_mirror().unwrap());
+        state.reload_budget().unwrap();
+        assert_eq!(ask(&state, "striatum", &first, NOW + 4), granted);
+        assert!(binding(&state, "place").is_none());
+        assert_eq!(
+            hold(&granted),
+            state.with_budget_ledger(|ledger, _, _| {
+                let hold = ledger.holds.by_request("place").unwrap();
+                assert_eq!(hold.original_estimate("place"), Some(6 * DOLLAR));
+                hold.hold_id().to_owned()
+            })
+        );
+    }
+}
+
+#[test]
+fn budget_run_naming_binding_survives_reload_and_never_upgrades_a_repeat() {
+    let state = test_state();
+    let key = "apikey:openai:cash";
+    state.replace_vault_answers(BTreeMap::from([(
+        key.into(),
+        super::super::allowances::answer("0.50", "usd", "openai", NOW),
+    )]));
+    prepare(&state, Some(HOME), json!({}), true);
+    let old = step("place", "old-run", key, DOLLAR, None);
+    let placed = ask(&state, BROCA, &old, NOW);
+    let id = hold(&placed);
+    assert!(binding(&state, "place").is_none());
+    limits(&state, settings());
+    assert_eq!(
+        ask(
+            &state,
+            BROCA,
+            &step("place", "new-run", key, 9 * DOLLAR, None),
+            NOW + 1
+        ),
+        placed
+    );
+    assert!(binding(&state, "place").is_none());
+
+    let owner = |state: &SharedState| {
+        state.with_budget_ledger(|ledger, _, _| {
+            ledger.holds.by_request("place").unwrap().owner().clone()
+        })
+    };
+    let original_owner = owner(&state);
+    let first = step("first", "actual-run", key, DOLLAR, Some(id));
+    let second = step("second", "actual-run", key, DOLLAR, Some(id));
+    assert_eq!(hold(&ask(&state, HARNESS, &first, NOW + 2)), id);
+    assert_eq!(hold(&ask(&state, HARNESS, &second, NOW + 2)), id);
+    let saved = binding(&state, "first").unwrap();
+    assert_eq!(
+        saved.run,
+        RunIdentity {
+            runner: RunSpender::ThalamusHarness,
+            run_id: "actual-run".into()
+        }
+    );
+    assert_eq!(saved.limit.scope, "overall");
+    assert_eq!(saved.limit.limit_nanos, 5_000_000_000);
+    assert_eq!(saved.ordinal, 1);
+    assert_eq!(binding(&state, "second").unwrap().ordinal, 2);
+    assert_ne!(saved.counted_nanos, 0);
+    assert!(state.flush_budget_mirror().unwrap());
+    state.reload_budget().unwrap();
+    assert_eq!(binding(&state, "first"), Some(saved.clone()));
+    assert_eq!(owner(&state), original_owner);
+    assert!(binding(&state, "place").is_none());
+    assert_eq!(hold(&ask(&state, HARNESS, &first, NOW + 3)), id);
+    assert_eq!(binding(&state, "first"), Some(saved));
+    assert!(!state.flush_budget_mirror().unwrap());
+}
+
+#[test]
+fn budget_run_naming_saves_an_offer_only_for_an_eligible_quote_and_scope() {
+    for (conditions, presence, covers, is_question) in [
+        (settings(), true, false, true),
+        (settings(), false, false, false),
+        (settings(), true, true, false),
+        (
+            json!({"overall":{"day_usd":0},"at_limit":"card"}),
+            true,
+            false,
+            false,
+        ),
+        (
+            json!({"overall":{"day_usd":5},"sign_in":{"old":{"day_usd":5}},"at_limit":"card"}),
+            true,
+            false,
+            false,
+        ),
+        (
+            json!({"sign_in":{"old":{"day_usd":5}},"at_limit":"card"}),
+            true,
+            false,
+            false,
+        ),
+    ] {
+        let state = test_state();
+        prepare(&state, Some(HOME), conditions, presence);
+        let placed = ask(
+            &state,
+            "striatum",
+            &json!({"request_id":"place", "kind":"model", "est_cost_nanos":4 * DOLLAR,
+            "credential_id":"old"}),
+            NOW,
+        );
+        // The zero-limit case has no positive reservation to start from.
+        let target = placed.get("hold_id").and_then(Value::as_str);
+        let mut claim = step("step", "run", "key", 0, target);
+        claim["max_cost_nanos"] = json!(2 * DOLLAR);
+        if covers {
+            claim.as_object_mut().unwrap().remove("hold_id");
+            claim["est_cost_nanos"] = json!(6 * DOLLAR);
+            claim["max_cost_nanos"] = json!(6 * DOLLAR);
+            claim["est_covers"] = json!("run");
+        }
+        let pending = card(&state, &ask(&state, BROCA, &claim, NOW + 1));
+        assert!(pending.names_run());
+        let question = pending.filing_request.as_ref().unwrap().run.as_ref();
+        assert_eq!(question.is_some(), is_question);
+        if let Some(question) = question {
+            assert_eq!(pending.estimate(), Some(2_000_000_000));
+            assert_eq!(question.run_counted_nanos, 4 * DOLLAR);
+            assert_eq!(question.projected_nanos, 6 * DOLLAR);
+            assert!(matches!(
+                pending.proof.as_ref().unwrap().target.as_ref(),
+                Some(CardTarget::Existing { .. })
+            ));
+            assert_eq!(
+                cards::filing(&pending).unwrap()["options"][0]["id"],
+                "allow_run"
+            );
+        }
+        assert!(binding(&state, "step").is_none());
+    }
+}
+
+#[test]
+fn budget_run_naming_unknown_machine_and_deferred_claim_spend_nothing() {
+    for machine in [None, Some("not-a-machine-id")] {
+        let state = test_state();
+        prepare(&state, Some(HOME), settings(), true);
+        let placed = ask(
+            &state,
+            BROCA,
+            &step("place", "run", "key", 4 * DOLLAR, None),
+            NOW,
+        );
+        let hold_id = hold(&placed);
+        let over = |id| step(id, "run", "key", 2 * DOLLAR, Some(hold_id));
+        let pending_reply = ask(&state, BROCA, &over("pending"), NOW + 1);
+        let pending = card(&state, &pending_reply);
+        let answer = approve(
+            &state,
+            card(&state, &ask(&state, BROCA, &over("answer"), NOW + 1)),
+            false,
+        );
+        let grant = approve(
+            &state,
+            card(&state, &ask(&state, BROCA, &over("grant"), NOW + 1)),
+            true,
+        );
+        assert!(state.flush_budget_mirror().unwrap());
+        state.reload_budget().unwrap();
+        hello(&state, machine);
+        let alone =
+            json!({"request_id":"answer", "kind":"model", "est_cost_nanos":0, "card":"never"});
+        for claim in [over("answer"), alone, over("next")] {
+            let reply = ask(&state, BROCA, &claim, NOW + 2);
+            assert_eq!(reply["decision"], "refuse");
+            assert_eq!(reply["limit"]["scope"], "overall");
+            assert_eq!(reply["limit"]["spent_nanos"], 4 * DOLLAR);
+            assert!(!state.flush_budget_mirror().unwrap());
+        }
+        assert_eq!(ask(&state, BROCA, &over("pending"), NOW + 2), pending_reply);
+        let new_run = step("new-crossing", "other-run", "key", 2 * DOLLAR, None);
+        assert_eq!(ask(&state, BROCA, &new_run, NOW + 2)["decision"], "refuse");
+        assert_eq!(
+            hold(&ask(
+                &state,
+                BROCA,
+                &step("low", "run", "key", 1, Some(hold_id)),
+                NOW + 2
+            )),
+            hold_id
+        );
+        assert_eq!(binding(&state, "low").unwrap().run.run_id, "run");
+        state.with_budget_ledger(|ledger, _, _| {
+            for unchanged in [&pending, &answer, &grant] {
+                assert_eq!(&ledger.cards()[&unchanged.card_id], unchanged);
+            }
+            assert_eq!(ledger.cards().len(), 3);
+        });
+        assert!(state.flush_budget_mirror().unwrap());
+        state.reload_budget().unwrap();
+        hello(&state, Some(HOME));
+        // The original runner still cannot claim the answer: matching its
+        // saved request does not yet check the approved spending ceilings.
+        assert_eq!(
+            ask(&state, BROCA, &over("answer"), NOW + 3)["decision"],
+            "refuse"
+        );
+        assert_eq!(
+            ask(&state, BROCA, &over("next"), NOW + 3)["decision"],
+            "refuse"
+        );
+        assert!(!state.flush_budget_mirror().unwrap());
+
+        state.reload_budget().unwrap();
+        hello(&state, Some(OTHER));
+        assert!(state.flush_budget_mirror().unwrap());
+        state.reload_budget().unwrap();
+        state.with_budget_ledger(|ledger, _, _| {
+            assert!(ledger
+                .cards()
+                .values()
+                .all(|card| card.state == "abandoned"));
+            assert!(ledger.holds.by_increment("answer").is_none());
+            assert!(ledger.holds.by_increment("next").is_none());
+        });
+        assert_eq!(binding(&state, "low").unwrap().run.run_id, "run");
+    }
+}
+
+#[test]
+fn budget_run_naming_shared_hold_retires_authority_across_placements() {
+    let state = test_state();
+    prepare(&state, Some(HOME), settings(), true);
+    let p1 = ask(
+        &state,
+        BROCA,
+        &step("p1", "r1", "key", 2 * DOLLAR, None),
+        NOW,
+    );
+    let p2 = ask(
+        &state,
+        BROCA,
+        &step("p2", "r1", "key", 2 * DOLLAR, None),
+        NOW,
+    );
+    let for_run = |id: &str, run: &str, incremental, target: &Value| {
+        step(id, run, "key", incremental, Some(hold(target)))
+    };
+    let grant = approve(
+        &state,
+        card(
+            &state,
+            &ask(
+                &state,
+                BROCA,
+                &for_run("original", "r1", 2 * DOLLAR, &p2),
+                NOW + 1,
+            ),
+        ),
+        true,
+    );
+    let foreign = card(
+        &state,
+        &ask(
+            &state,
+            BROCA,
+            &for_run("foreign", "r2", 2 * DOLLAR, &p1),
+            NOW + 1,
+        ),
+    );
+    assert!(foreign.proof.as_ref().unwrap().run_mark.as_ref().is_some());
+    assert!(binding(&state, "foreign").is_none());
+
+    let joined = ask(
+        &state,
+        BROCA,
+        &for_run("join", "r2", DOLLAR / 2, &p1),
+        NOW + 2,
+    );
+    assert_eq!(hold(&joined), hold(&p1));
+    assert_eq!(binding(&state, "join").unwrap().run.run_id, "r2");
+    assert!(state.flush_budget_mirror().unwrap());
+    state.reload_budget().unwrap();
+    for (run, target) in [("r1", &p2), ("r2", &p1)] {
+        let next = card(
+            &state,
+            &ask(
+                &state,
+                BROCA,
+                &for_run(&format!("next-{run}"), run, 2 * DOLLAR, target),
+                NOW + 3,
+            ),
+        );
+        assert!(next.proof.as_ref().unwrap().run_mark.as_ref().is_some());
+        assert!(next.filing_request.as_ref().unwrap().run.is_absent());
+    }
+    assert!(state.flush_budget_mirror().unwrap());
+    state.reload_budget().unwrap();
+    state.with_budget_ledger(|ledger, _, _| {
+        assert_eq!(ledger.cards()[&grant.card_id].state, "abandoned");
+        assert!(ledger.holds.by_increment("next-r1").is_none());
+        assert!(ledger.holds.by_increment("next-r2").is_none());
+    });
+}
+
+#[test]
+fn budget_run_naming_release_requires_the_runner_and_the_exact_run_id() {
+    let state = test_state();
+    prepare(&state, Some(HOME), settings(), true);
+    let placed = ask(
+        &state,
+        BROCA,
+        &step("placement", "run", "key", 4 * DOLLAR, None),
+        NOW,
+    );
+    let id = hold(&placed);
+    let grant = approve(
+        &state,
+        card(
+            &state,
+            &ask(
+                &state,
+                BROCA,
+                &step("start", "run", "key", 2 * DOLLAR, Some(id)),
+                NOW,
+            ),
+        ),
+        true,
+    );
+    let decoy = card(
+        &state,
+        &ask(
+            &state,
+            HARNESS,
+            &step("decoy", "run", "key", 6 * DOLLAR, None),
+            NOW,
+        ),
+    );
+    let missing = card(
+        &state,
+        &ask(
+            &state,
+            BROCA,
+            &step("missing", "run", "other", 6 * DOLLAR, Some("gone")),
+            NOW,
+        ),
+    );
+    let swapped = card(
+        &state,
+        &ask(
+            &state,
+            BROCA,
+            &step("swapped", "run", "other", 6 * DOLLAR, Some("swap")),
+            NOW,
+        ),
+    );
+    let release = |module: &str, hold_id: &str, run: &str| {
+        state.budget_release_for_module(
+            ReleaseRequest::new(hold_id).with_ended_run_id(run),
+            module,
+            NOW + 1,
+        )
+    };
+    for malformed in ["".to_owned(), "\n".to_owned(), "x".repeat(513)] {
+        assert_eq!(
+            release(BROCA, id, malformed.as_str()),
+            Err(("malformed".into(), "ended_run_id".into()))
+        );
+        assert!(!state.with_budget_ledger(|ledger, _, _| ledger
+            .holds
+            .by_hold_id(id)
+            .unwrap()
+            .is_released()));
+    }
+    assert!(release("striatum", id, "run").unwrap());
+    assert!(release(HARNESS, id, "other").unwrap());
+    assert!(!release(BROCA, "any", "run-extra").unwrap());
+    let swap =
+        |module| state.budget_release_for_module(ReleaseRequest::new("swap"), module, NOW + 1);
+    assert!(!swap(HARNESS).unwrap());
+    state.with_budget_ledger(|ledger, _, _| {
+        assert!(ledger.holds.by_hold_id(id).unwrap().is_released());
+        assert_eq!(ledger.cards()[&grant.card_id], grant);
+        assert_eq!(ledger.cards()[&decoy.card_id], decoy);
+        assert_eq!(ledger.cards()[&swapped.card_id], swapped);
+    });
+    assert!(!swap(BROCA).unwrap());
+    state.with_budget_ledger(|ledger, _, _| {
+        assert_eq!(ledger.cards()[&swapped.card_id].state, "abandoned");
+        assert_eq!(ledger.cards()[&missing.card_id], missing);
+        assert_eq!(ledger.cards()[&grant.card_id], grant);
+    });
+    assert!(!release(BROCA, "any", "run").unwrap());
+    assert!(state.flush_budget_mirror().unwrap());
+    state.reload_budget().unwrap();
+    state.with_budget_ledger(|ledger, _, _| {
+        assert_eq!(ledger.cards()[&grant.card_id].state, "abandoned");
+        assert_eq!(ledger.cards()[&missing.card_id].state, "abandoned");
+        assert_eq!(ledger.cards()[&decoy.card_id], decoy);
+    });
+}
+
+#[test]
+fn budget_run_naming_uses_the_pinned_verdict_decoder() {
+    let standard = step("step", "run", "key", DOLLAR, None);
+    let mut invalid_kind = standard.clone();
+    invalid_kind["kind"] = json!("search");
+    let mut no_key = standard.clone();
+    no_key.as_object_mut().unwrap().remove("credential_id");
+    let invalid_ids = [String::new(), "a\u{7f}".into(), "x".repeat(513)];
+    let invalid = invalid_ids.into_iter().map(|id| {
+        let mut params = standard.clone();
+        params["run_id"] = json!(id);
+        params
+    });
+    for params in invalid.chain([invalid_kind, no_key]) {
+        let error = decode_verdict_ask(&params).unwrap_err();
+        assert_eq!(error.code, "malformed");
+        assert_eq!(error.field, "run_id");
+    }
+    let state = test_state();
+    let mut both = standard;
+    both["strict_placement"] = json!(true);
+    assert_eq!(
+        state
+            .budget_verdict(decode_verdict_ask(&both).unwrap(), BROCA, NOW)
+            .unwrap_err(),
+        ("malformed".into(), "strict_placement".into()),
+    );
+    assert_no_acknowledgement(&state, "step");
+}

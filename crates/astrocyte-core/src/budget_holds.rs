@@ -222,6 +222,10 @@ impl Hold {
         self.released_at_ms.is_some()
     }
 
+    pub fn released_at_ms(&self) -> Option<i64> {
+        self.released_at_ms
+    }
+
     pub fn reservation(&self, matched: MatchedSpend) -> Result<i128, String> {
         self.reservation_after(matched, 0)
     }

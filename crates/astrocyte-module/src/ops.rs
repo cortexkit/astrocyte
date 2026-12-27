@@ -687,7 +687,7 @@ pub(crate) fn dispatch_with_clock(
 ) -> OpResult {
     match method {
         OP_VERDICT => op_verdict(state, &params, "unknown", clock),
-        OP_BUDGET_RELEASE => op_budget_release(state, params, clock),
+        OP_BUDGET_RELEASE => op_budget_release(state, params, "unknown", clock),
         OP_BUDGET_WITHDRAW => {
             decode::budget_withdraw(params)?;
             Err((
@@ -1048,11 +1048,26 @@ fn op_verdict(
     outcome
 }
 
-fn op_budget_release(state: &SharedState, params: Value, clock: impl FnOnce() -> i64) -> OpResult {
+pub fn budget_release_for_module(
+    state: &SharedState,
+    params: Value,
+    spender_module: &str,
+) -> OpResult {
+    op_budget_release(state, params, spender_module, crate::state::now_ms)
+}
+
+fn op_budget_release(
+    state: &SharedState,
+    params: Value,
+    spender_module: &str,
+    clock: impl FnOnce() -> i64,
+) -> OpResult {
     let request = decode::budget_release(params)?;
-    Ok(json!(ReleaseReply::new(
-        state.budget_release(&request.hold_id, clock())
-    )))
+    Ok(json!(ReleaseReply::new(state.budget_release_for_module(
+        request,
+        spender_module,
+        clock()
+    )?)))
 }
 
 pub async fn budget_withdraw_for_module(

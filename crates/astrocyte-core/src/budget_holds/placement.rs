@@ -82,6 +82,14 @@ pub enum RunSpender {
 }
 
 impl RunSpender {
+    pub fn from_module(module: &str) -> Option<Self> {
+        match module {
+            "broca" => Some(Self::Broca),
+            "thalamus-harness" => Some(Self::ThalamusHarness),
+            _ => None,
+        }
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Broca => "broca",

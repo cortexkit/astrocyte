@@ -1,7 +1,9 @@
 use std::collections::{btree_map::Entry, BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use astrocyte_core::budget_holds::{store, Hold, HoldIndex, HoldOwner, Increment, SavedField};
+use astrocyte_core::budget_holds::{
+    store, Hold, HoldIndex, HoldOwner, Increment, RunIdentity, SavedField,
+};
 use cortexkit_role_budget::{Period, SpendLimit, Verdict};
 use store::{BudgetCard, CardProof, CardTarget, LimitEvent, LimitKey};
 
@@ -30,6 +32,7 @@ pub struct BudgetLedger {
     cards: BTreeMap<String, BudgetCard>,
     active_cards: BTreeMap<String, String>,
     opted_cards: BTreeMap<String, BTreeSet<String>>,
+    run_cards: BTreeMap<RunIdentity, BTreeSet<String>>,
     pub(super) price_cards: BTreeSet<String>,
     pub(super) noted_placements: BTreeSet<astrocyte_core::budget_holds::PlacementId>,
     new_unsent_cards: BTreeSet<String>,
@@ -159,6 +162,7 @@ impl BudgetLedger {
         }
         self.index_price_card(&card);
         self.index_opted_card(&card);
+        self.index_run_card(&card);
         let eligible = ordinary_replay_eligible(&card);
         if eligible && card.state == "pending" && card.sent_state == "unsent" {
             // Only a draft created in this process is known not to have reached Cingulate.
@@ -199,16 +203,81 @@ impl BudgetLedger {
         }
     }
 
+    fn index_run_card(&mut self, card: &BudgetCard) {
+        let Some((run, _)) = card.named_run() else {
+            return;
+        };
+        if matches!(card.state.as_str(), "pending" | "approved") {
+            self.run_cards
+                .entry(run)
+                .or_default()
+                .insert(card.card_id.clone());
+        } else if let Entry::Occupied(mut entry) = self.run_cards.entry(run) {
+            entry.get_mut().remove(&card.card_id);
+            if entry.get().is_empty() {
+                entry.remove();
+            }
+        }
+    }
+
+    pub(super) fn run_card(&self, request_id: &str) -> Option<&BudgetCard> {
+        self.opted_cards
+            .get(request_id)?
+            .iter()
+            .rev()
+            .filter_map(|id| self.cards.get(id))
+            .find(|card| card.names_run())
+    }
+
+    pub(super) fn cards_for_run(&self, run: &RunIdentity) -> impl Iterator<Item = &BudgetCard> {
+        self.run_cards
+            .get(run)
+            .into_iter()
+            .flatten()
+            .map(|id| &self.cards[id])
+    }
+
+    pub(super) fn abandon_run(&mut self, run: &RunIdentity, now: i64) {
+        let cards: Vec<_> = self.cards_for_run(run).cloned().collect();
+        for card in cards {
+            self.abandon_card(card, now);
+        }
+    }
+
+    pub(super) fn abandon_other_computers(&mut self, computer: &str, now: i64) -> bool {
+        let cards: Vec<_> = self
+            .run_cards
+            .values()
+            .flatten()
+            .map(|id| &self.cards[id])
+            .filter(|card| card.named_run().is_some_and(|(_, saved)| saved != computer))
+            .cloned()
+            .collect();
+        let changed = !cards.is_empty();
+        for card in cards {
+            self.abandon_card(card, now);
+        }
+        changed
+    }
+
+    pub(super) fn abandon_unplaced_run_cards(&mut self, hold_id: &str, spender: &str, now: i64) {
+        let cards: Vec<_> = self
+            .run_cards
+            .iter()
+            .filter(|(run, _)| run.runner.as_str() == spender)
+            .flat_map(|(_, ids)| ids)
+            .map(|id| &self.cards[id])
+            .filter(|card| card.is_outstanding() && card.hold_id.as_deref() == Some(hold_id))
+            .cloned()
+            .collect();
+        for card in cards {
+            self.abandon_card(card, now);
+        }
+    }
+
     pub(super) fn placement_check_card(&self, request_id: &str) -> Option<&BudgetCard> {
-        self.active_card(request_id).or_else(|| {
-            // Until run admission is enabled, run questions are deliberately absent
-            // from ordinary replay. They still prove that an ID is not a new placement.
-            self.opted_cards
-                .get(request_id)?
-                .iter()
-                .filter_map(|id| self.cards.get(id))
-                .find(|card| card.names_run())
-        })
+        self.active_card(request_id)
+            .or_else(|| self.run_card(request_id))
     }
 
     pub(super) fn is_marked_placement_card(card: &BudgetCard) -> bool {
@@ -433,6 +502,7 @@ impl BudgetLedger {
                 }
                 ledger.index_price_card(&card);
                 ledger.index_opted_card(&card);
+                ledger.index_run_card(&card);
                 ledger.cards.insert(card.card_id.clone(), card);
             }
         }
@@ -469,6 +539,10 @@ impl BudgetLedger {
             .retain(|id| self.cards.contains_key(id));
         self.price_cards.retain(|id| self.cards.contains_key(id));
         self.opted_cards.retain(|_, ids| {
+            ids.retain(|id| self.cards.contains_key(id));
+            !ids.is_empty()
+        });
+        self.run_cards.retain(|_, ids| {
             ids.retain(|id| self.cards.contains_key(id));
             !ids.is_empty()
         });

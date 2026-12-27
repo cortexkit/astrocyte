@@ -816,6 +816,13 @@ impl AstrocyteHandler {
                 ops::budget_verdict_for_module(&self.state, &params, module_id)
             });
             route_reply::from_dispatch(method, outcome)
+        } else if let (ops::OP_BUDGET_RELEASE, Some(Principal::Reserved { module_id })) =
+            (method, route.principal.as_ref())
+        {
+            let outcome = tokio::task::block_in_place(|| {
+                ops::budget_release_for_module(&self.state, params, module_id)
+            });
+            route_reply::from_dispatch(method, outcome)
         } else if let (ops::OP_BUDGET_WITHDRAW, Some(Principal::Reserved { module_id })) =
             (method, route.principal.as_ref())
         {
@@ -834,7 +841,7 @@ impl AstrocyteHandler {
 impl ModuleHandler for AstrocyteHandler {
     async fn on_hello_ack(&self, ack: &subc_protocol::ModuleHelloAckBody) {
         self.state
-            .identify_budget_computer(ack.machine_id.as_deref().and_then(|id| id.parse().ok()));
+            .identify_budget_computer_from_hello(ack.machine_id.as_deref());
         self.state.acknowledge_module_hello();
     }
 
@@ -3799,6 +3806,13 @@ mod tests {
                 ops::OP_BUDGET_RELEASE,
                 json!({"hold_id":hold_id, "ended_run_id":"run"}),
                 "ended_run_id",
+            ),
+            (
+                25,
+                6,
+                ops::OP_BUDGET_RELEASE,
+                json!({"hold_id":hold_id, "spender_module":"broca"}),
+                "spender_module",
             ),
         ] {
             send(&mut stream, request_frame(channel, corr, method, params)).await;
