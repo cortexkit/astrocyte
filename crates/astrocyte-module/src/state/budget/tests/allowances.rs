@@ -31,7 +31,12 @@ fn date(day: u32) -> i64 {
         .timestamp_millis()
 }
 
-fn answer(amount: &str, unit: &str, provider: &str, first_seen_at_ms: i64) -> VaultAnswer {
+pub(super) fn answer(
+    amount: &str,
+    unit: &str,
+    provider: &str,
+    first_seen_at_ms: i64,
+) -> VaultAnswer {
     VaultAnswer {
         decision: VaultBasis {
             basis: ChargeBasis::MeteredApi,

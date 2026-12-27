@@ -13,7 +13,7 @@ mod routing_samples;
 mod run_estimate;
 mod samples;
 mod second_admission;
-mod strict;
+pub(super) mod strict;
 mod unpriced;
 use crate::ops::{dispatch_with_clock, OP_BUDGET_RELEASE, OP_VERDICT};
 use serde_json::Value;

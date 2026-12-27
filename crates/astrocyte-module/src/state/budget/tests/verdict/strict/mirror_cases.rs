@@ -1,8 +1,85 @@
 use super::*;
 use astrocyte_core::budget_holds::{
-    store::{CardProof, CardTarget, RunMark},
-    RunIdentity, RunSpender, SavedField,
+    store::{CardProof, CardTarget, LimitKey, RunMark},
+    RequestTerms, RunBinding, RunIdentity, RunSpender, SavedField,
 };
+
+#[test]
+fn budget_strict_placement_cleanup_keeps_released_link_target() {
+    for strict_original in [false, true] {
+        let state = test_state();
+        ask_at_limit(&state, NOW);
+        let mut proposal = quote(100);
+        proposal["agent_id"] = json!("agent");
+        proposal["project_id"] = json!("project");
+        if !strict_original {
+            proposal.as_object_mut().unwrap().remove("strict_placement");
+        }
+        let first = routing(&state, &proposal, NOW);
+        let id = hold(&first);
+        if !strict_original {
+            // Only the extension is run-bound; the placement is still unmarked.
+            assert_eq!(
+                hold(&verdict(&state, extension("step", 0, id), NOW + 1)),
+                id
+            );
+            state.with_budget_ledger(|ledger, _, _| {
+                ledger.holds.set_terms(
+                    "step",
+                    RequestTerms {
+                        run_binding: SavedField::Valid(RunBinding {
+                            run: RunIdentity {
+                                runner: RunSpender::Broca,
+                                run_id: "run".into(),
+                            },
+                            newest_priced_ms: None,
+                            limit: LimitKey {
+                                scope: "overall".into(),
+                                scope_id: "overall".into(),
+                                period_kind: "day".into(),
+                                period_start_ms: NOW,
+                                limit_nanos: 1_000_000_000,
+                            },
+                            counted_nanos: 0,
+                            resets_at_ms: NOW + 86_400_000,
+                            ordinal: 1,
+                        }),
+                        ..RequestTerms::default()
+                    },
+                );
+            });
+        }
+        assert!(state.budget_release(id, NOW + 2));
+        let original = placed(&state).unwrap();
+        assert!(original.is_open(NOW + 3)); // The released hold still reserves during grace.
+        assert!(original.is_released());
+        assert!(state.flush_budget_mirror().unwrap());
+        limits(&state, json!({}));
+        for restart in [false, true] {
+            if restart {
+                state.reload_budget().unwrap();
+            }
+            let mut cleanup = request(ID, 0);
+            cleanup["card"] = json!("never");
+            assert_eq!(
+                verdict(&state, cleanup, NOW + 3),
+                json!({"decision":"allow"})
+            );
+            assert_eq!(placed(&state), Some(original.clone()));
+            assert!(!state.flush_budget_mirror().unwrap());
+        }
+        linked(&state, "after-cleanup", "metered_api");
+        state.with_conn(|conn| {
+            let attribution: (String, String, String, i64) = conn.query_row(
+                "SELECT agent_id,project_id,credential_id,incarnation FROM budget_event_link WHERE request_id=?1",
+                [ID],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            ).unwrap();
+            assert_eq!(attribution, ("agent".into(), "project".into(), "a".into(), original.incarnation()));
+            Ok(())
+        }).unwrap();
+    }
+}
 
 #[test]
 fn budget_strict_placement_keeps_later_card_beside_older_link() {
@@ -99,12 +176,26 @@ fn budget_strict_placement_upkeep_keeps_outstanding_questions_and_their_holds() 
         state.reconcile_budget_inner(NOW, Some(zone("UTC")), PRUNE);
         assert!(state.flush_budget_mirror().unwrap());
         state.reload_budget().unwrap();
-        assert_eq!(placed(&state), Some(snapshot));
+        assert_eq!(placed(&state), Some(snapshot.clone()));
         state.with_budget_ledger(|ledger, _, _| {
             let card = &ledger.cards()[id];
             assert_eq!(card.hold_request_id, ID);
             assert_eq!(card.state, if approved { "approved" } else { "pending" });
             assert!(card.names_run() || card.is_strict_placement());
+        });
+
+        // Release ends a question on the expired hold, not a new placement question.
+        assert!(state.budget_release(hold(&original), NOW + 1));
+        assert_eq!(state.flush_budget_mirror().unwrap(), run_marked);
+        state.reload_budget().unwrap();
+        assert_eq!(placed(&state), Some(snapshot));
+        state.with_budget_ledger(|ledger, _, _| {
+            let expected = match (run_marked, approved) {
+                (true, _) => "abandoned",
+                (false, true) => "approved",
+                (false, false) => "pending",
+            };
+            assert_eq!(ledger.cards()[id].state, expected);
         });
     }
 }

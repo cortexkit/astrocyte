@@ -2,23 +2,24 @@ use super::*;
 use astrocyte_core::budget_holds::PredecessorSummary;
 use cortexkit_role_budget::decode_verdict_ask;
 
+mod match_evidence;
 mod mirror_cases;
 mod precedence;
 
 const ID: &str = "placement";
 const OLD: i64 = NOW - 31 * 60_000;
 
-fn quote(cost: u64) -> Value {
+pub(in super::super) fn quote(cost: u64) -> Value {
     json!({"request_id":ID, "kind":"model", "est_cost_nanos":cost,
         "credential_id":"a", "strict_placement":true})
 }
 
-fn routing(state: &SharedState, proposal: &Value, now: i64) -> Value {
+pub(in super::super) fn routing(state: &SharedState, proposal: &Value, now: i64) -> Value {
     let ask = decode_verdict_ask(proposal).unwrap();
     serde_json::to_value(state.budget_verdict(ask, "striatum", now).unwrap()).unwrap()
 }
 
-fn ask_at_limit(state: &SharedState, now: i64) {
+pub(in super::super) fn ask_at_limit(state: &SharedState, now: i64) {
     limits(state, json!({"overall":{"day_usd":1}, "at_limit":"card"}));
     state.0.budget.published.write().unwrap().card_capabilities =
         Some(cards::Capabilities::default());

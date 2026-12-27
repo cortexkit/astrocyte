@@ -338,6 +338,10 @@ impl Published {
         spender_module: &str,
         now: i64,
     ) -> Result<Verdict, String> {
+        let strict = request
+            .placement_terms
+            .as_ref()
+            .is_some_and(RequestTerms::is_strict_placement);
         let mut active = self.ledger.active_card(&request.request_id).cloned();
         if let Some(card) = &active {
             if matches!(card.state.as_str(), "pending" | "timed_out")
@@ -524,7 +528,13 @@ impl Published {
                     ..filing_request
                 });
                 card.further_limits = crossed[1..].iter().map(|limit| json!(limit)).collect();
-                if let Some(terms) = request.placement_terms.filter(|_| hold_id.is_none()) {
+                if let Some(mut terms) = request.placement_terms.filter(|_| hold_id.is_none()) {
+                    // A strict retry can file a new question at a second limit.
+                    // Keep the approved quote, but mark the new question as strict
+                    // so it supersedes the older placement even on clock rollback.
+                    if let Some(placement) = terms.placement.as_mut() {
+                        placement.strict |= strict;
+                    }
                     card.proof = SavedField::Valid(CardProof {
                         request_terms: SavedField::Valid(terms),
                         ..CardProof::default()
