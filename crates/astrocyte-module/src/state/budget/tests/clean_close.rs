@@ -121,6 +121,7 @@ fn budget_clean_close_an_active_handler_prevents_proof_and_late_work_cannot_save
     let guard = state.begin_budget_handler().unwrap();
     state.close_budget_ledger(true).unwrap();
     assert_eq!(count(&state, "SELECT clean FROM budget_clean_close"), 0);
+    assert!(state.begin_budget_handler().is_none());
 
     let ask = cortexkit_role_budget::decode_verdict_ask(&json!({"request_id":"late",
         "kind":"model", "est_cost_nanos":0}))
