@@ -217,3 +217,14 @@ pub(super) fn runs_detail(params: Value) -> Result<ComputersRead<DetailRequest>,
 pub(super) fn watermark(params: Value) -> Result<WatermarkRequest, Refusal> {
     typed_as(params, "invalid_params", "watermark")
 }
+
+pub(super) fn restore_here(params: Value) -> Result<(), Refusal> {
+    if params.as_object().is_some_and(|object| object.is_empty()) {
+        Ok(())
+    } else {
+        Err((
+            "malformed".into(),
+            "restore.here expects an empty object".into(),
+        ))
+    }
+}

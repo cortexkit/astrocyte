@@ -2,8 +2,8 @@
   "runner": "thalamus-harness",
   "harness": "claude-code",
   "entry": {
-    "session": "52a3ca5a-c774-478d-9576-78e488aca83e",
-    "session_ref": "a9125ea88f07afd6f945fe760cfadc71",
-    "owner_session": "ses_996f2ec3ef0b535d60baa17f4d05dec6"
+    "session": "01234567-89ab-4cde-8123-456789abcdef",
+    "session_ref": "9d3b02e99985fb0013adb57988e7d6d0",
+    "owner_session": "ses_0123456789abcdef0123456789abcdef"
   }
 }

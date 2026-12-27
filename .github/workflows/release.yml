@@ -252,6 +252,8 @@ jobs:
           python=python3
           [ "${{ runner.os }}" = "Windows" ] && python=python
           "$python" scripts/release/release_paths.py check "$bin"
+          "$bin" --causes > target/causes-astrocyte.json
+          cmp crates/astrocyte-module/test-vectors/causes-astrocyte.json target/causes-astrocyte.json
 
       - name: Generate third-party notices
         uses: cortexkit/commons/.github/actions/third-party-notices@2821cae466d14a7bd470215ab79b33406ec1bfd3
@@ -409,12 +411,14 @@ jobs:
           path: assets
           merge-multiple: true
 
-      - name: Add the manifest and the docs page, and check everything
+      - name: Add the manifest, docs page and causes, and check everything
         run: |
           set -euo pipefail
           cp astrocyte/release-manifest.json assets/
           cp astrocyte/docs/module/astrocyte.md assets/module-astrocyte.md
+          cp astrocyte/crates/astrocyte-module/test-vectors/causes-astrocyte.json assets/
           (cd assets && sha256sum module-astrocyte.md > module-astrocyte.md.sha256)
+          (cd assets && sha256sum causes-astrocyte.json > causes-astrocyte.json.sha256)
           python3 astrocyte/scripts/release/release.py assets assets
 
       - uses: actions/upload-artifact@v4

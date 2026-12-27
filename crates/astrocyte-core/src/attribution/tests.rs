@@ -71,7 +71,7 @@ fn tuple(conn: &Connection) -> Attribution {
 }
 
 #[test]
-fn attribution_real_roots_pair_bytes_match_pinned_checksum() {
+fn attribution_claude_roots_pair_bytes_match_pinned_checksum() {
     let bytes = include_bytes!("../../test-vectors/attribution-joins-v1/claude-roots.json");
     let pinned = include_str!("../../test-vectors/attribution-joins-v1/SHA256SUMS")
         .split_whitespace()

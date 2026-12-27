@@ -51,13 +51,30 @@ use subc_protocol::{
 
 use config::DEFAULT_MODULE_ID;
 
+mod copy_restore;
 mod doctor;
 mod fleet_admission;
 
 fn main() -> Result<std::process::ExitCode, Box<dyn Error>> {
     let mut args = std::env::args_os().skip(1);
-    if args.next().is_some_and(|arg| arg == "doctor") {
-        return Ok(doctor::run(&args.collect::<Vec<_>>()));
+    match args.next().as_deref().and_then(|arg| arg.to_str()) {
+        Some("doctor") => return Ok(doctor::run(&args.collect::<Vec<_>>())),
+        Some("restore") => {
+            return Ok(astrocyte_module::restore_check::command(
+                args,
+                restore_run,
+                &mut std::io::stdout().lock(),
+                &mut std::io::stderr().lock(),
+            )?);
+        }
+        _ => {}
+    }
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--causes")
+    {
+        print!("{}", astrocyte_module::causes::list().to_json());
+        return Ok(std::process::ExitCode::SUCCESS);
     }
     let process_started_at_ms = now_ms();
     // `--version` answers before logging, the launch nonce or any config is
@@ -138,6 +155,25 @@ fn main() -> Result<std::process::ExitCode, Box<dyn Error>> {
     // so the store is closed before `finish_process` can end the process.
     drop(runtime);
     Ok(finish_process(outcome))
+}
+
+/// A stopped module has no serving connection. Ask the local service only
+/// after parsing a valid `restore --here --run` request.
+fn restore_run(id: &str) -> Option<Value> {
+    use subc_client_rs::{ConsumerOptions, SubcConsumer};
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .ok()?;
+    runtime.block_on(async {
+        let options = ConsumerOptions::default();
+        let timeout = options.call_timeout;
+        let client = SubcConsumer::connect_default_local(options).await.ok()?;
+        let reply = client.restore_run(id, timeout).await;
+        client.close().await;
+        reply.ok()
+    })
 }
 
 /// Turn how serving ended into how the process ends.
@@ -306,9 +342,28 @@ fn open_state() -> Result<Arc<SharedState>, ModuleError> {
 }
 
 fn open_state_at_store(store_path: &str) -> Result<Arc<SharedState>, ModuleError> {
+    let restore = copy_restore::Restore::take(Path::new(store_path))?;
+    let state = prepare_state_at_store(store_path, restore.as_ref())
+        .map_err(|failure| failure.report(restore.as_ref()))?;
+    astrocyte_module::backup_list::write_beside(Path::new(store_path));
+    if let Some(restore) = restore {
+        restore.done()?;
+    }
+    Ok(Arc::new(state))
+}
+
+fn prepare_state_at_store(
+    store_path: &str,
+    restore: Option<&copy_restore::Restore>,
+) -> Result<SharedState, copy_restore::Failure> {
+    if let Some(restore) = restore {
+        restore.check_placement(Path::new(store_path))?;
+    }
     let descriptor = storage_descriptor_at_store(store_path);
-    let store = open_sqlite(&descriptor)
-        .map_err(|error| ModuleError::Message(format!("open store: {error:?}")))?;
+    let store = open_sqlite(&descriptor).map_err(copy_restore::Failure::open_store)?;
+    if let Some(restore) = restore {
+        restore.check_store(&store)?;
+    }
     // The lease is acquired by open_sqlite before migration. No serving socket
     // is opened until both the lease and migration have succeeded, so a long
     // migration delays registration; these lines let an operator tell that
@@ -324,14 +379,14 @@ fn open_state_at_store(store_path: &str) -> Result<Arc<SharedState>, ModuleError
         seconds = started.elapsed().as_secs_f64(),
         "store ready"
     );
-    refuse_store_ahead_of_binary(&outcome)?;
+    refuse_store_ahead_of_binary(&outcome).map_err(copy_restore::Failure::newer_store)?;
+    if let Some(restore) = restore {
+        restore.retire_cards(&store)?;
+    }
     store
         .with_conn(|conn| astrocyte_core::issued_numbers::lift_to_clock(conn, now_ms()))
         .map_err(|error| ModuleError::Message(format!("prepare cursors: {error}")))?;
-    astrocyte_module::backup_list::write_beside(Path::new(store_path));
-    SharedState::from_store(store)
-        .map(Arc::new)
-        .map_err(ModuleError::Message)
+    SharedState::from_store(store).map_err(|error| ModuleError::Message(error).into())
 }
 
 /// The shared migrator deliberately skips every migration at or below the
@@ -929,6 +984,12 @@ impl ModuleHandler for AstrocyteHandler {
         {
             return refused;
         }
+        if request.method == ops::OP_RESTORE_HERE && !route.may_check_restore {
+            return refusal(
+                "not_permitted",
+                "Restore checks require an unscoped local caller".into(),
+            );
+        }
         if ops::is_spend_limits_read(&request.method)
             && route.flow.is_none()
             && !route.may_read_feed
@@ -1051,6 +1112,8 @@ impl ModuleHandler for AstrocyteHandler {
             RouteBind {
                 flow,
                 may_read_feed,
+                may_check_restore: request.scope.is_none()
+                    && matches!(request.principal, Some(Principal::Direct)),
                 principal: request.principal.clone(),
                 is_computer_peer: fleet_admission::is_computer_peer(request),
                 is_from_computer: fleet_admission::is_from_computer(request),
@@ -1100,6 +1163,7 @@ struct RouteBind {
     /// Whether the bind's principal may use the live step feed (see
     /// `step_feed::may_read_feed`).
     may_read_feed: bool,
+    may_check_restore: bool,
     /// The caller the daemon attested at bind. `watermark.get` answers for
     /// this principal only (see `ops::watermark_get`).
     principal: Option<Principal>,
@@ -2048,11 +2112,13 @@ mod runs_v2_vector_check;
 
 #[cfg(test)]
 mod tests {
+    mod copy_restore;
     use super::*;
     mod budget_clean_close;
     mod ledger_confirmation;
     #[cfg(unix)]
     mod registration_shutdown;
+    mod restore_here;
     use crate::test_support::{self as refresher, test_state, HANG_GUARD};
 
     #[test]
@@ -2062,6 +2128,7 @@ mod tests {
             status: SpendHealth::Ok,
             degraded_reason: None,
             summary: None,
+            causes: None,
             capacity_runtime: Value::Null,
             spend_last_attempt_ms: Some(1),
             multiplier_plan_refusal: Some("plan.prices refused".into()),
@@ -2085,6 +2152,7 @@ mod tests {
             status: SpendHealth::Degraded,
             degraded_reason: Some("ingest_freshness_unavailable".into()),
             summary: None,
+            causes: None,
             capacity_runtime: Value::Null,
             spend_last_attempt_ms: None,
             multiplier_plan_refusal: None,
@@ -2898,6 +2966,7 @@ mod tests {
                 "usage.steps.read",
                 "usage.steps.subscribe",
                 "watermark.get",
+                "restore.here",
             ])
         );
     }

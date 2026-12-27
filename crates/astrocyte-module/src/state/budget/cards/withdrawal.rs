@@ -98,6 +98,9 @@ impl SharedState {
             return Ok(false);
         };
 
+        if !self.can_contact_approval(&card) {
+            return Ok(false);
+        }
         let (update, withdrawn) = if let Some(id) = &card.elicitation_id {
             withdraw_peer_card(peer, &card, id).await?
         } else if never_sent {

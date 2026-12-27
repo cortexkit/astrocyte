@@ -43,6 +43,12 @@ Everything works the same on macOS, Linux and Windows.
 
 Copies of a call in forked, resumed or moved sessions count once.
 
+### Restoring the spending ledger
+
+When Backup and Restore copies back the ledger, Spending Tracker keeps the recorded spending and limits history. It reads new session data from the current computer's configured sources, not from paths recorded in the backup.
+
+The Tracker sets aside pending spending cards and does not carry over an unused approval or resume work from the backup. It keeps existing reservations and matching records so that charges reported late can still be counted. This applies even when restoring to the same computer. An ordinary restart on the same computer does not set aside cards merely because the Tracker restarted.
+
 ## Security
 
 **What it reads.** The session files of the AI apps above, on this computer. It takes model names, token counts, times, session ids and folder names from them. It doesn't store your messages or the replies.

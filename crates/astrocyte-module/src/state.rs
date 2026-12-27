@@ -844,6 +844,10 @@ impl SharedState {
 
     /// Release attested consumers only after the daemon accepts this module's HELLO.
     pub fn acknowledge_module_hello(&self) {
+        // A stop can fall between saving settings and retiring a card under
+        // those settings. Finish that work before the first verdict or request
+        // to Approvals, but after checking the ledger's previous computer.
+        self.retire_changed_questions(&self.desired_config().spend_limits, now_ms());
         self.0.quota_bus.acknowledge_hello();
     }
 
@@ -1467,6 +1471,7 @@ pub struct Health {
     pub degraded_reason: Option<String>,
     /// The same problem in one sentence for a person.
     pub summary: Option<String>,
+    pub causes: Option<cortexkit_causes::Causes>,
     pub capacity_runtime: Value,
     pub spend_last_attempt_ms: Option<i64>,
     pub multiplier_plan_refusal: Option<String>,
@@ -1562,7 +1567,7 @@ impl PublicProjection {
             .map(|source| source.source_key.as_str())
             .collect::<Vec<_>>();
         let cold = !late_sources.is_empty();
-        let (summary, fails_work) = self.problem(&desired, late_sources, now_ms);
+        let (summary, causes, fails_work) = self.problem(&desired, late_sources, now_ms);
         let degraded_reason = desired
             .degraded
             .clone()
@@ -1615,6 +1620,7 @@ impl PublicProjection {
             },
             degraded_reason,
             summary,
+            causes,
             capacity_runtime: projection
                 .capacity_runtime
                 .as_ref()
@@ -1664,7 +1670,7 @@ impl PublicProjection {
         desired: &DesiredSnapshot,
         late_sources: Vec<&str>,
         now_ms: i64,
-    ) -> (Option<String>, bool) {
+    ) -> (Option<String>, Option<cortexkit_causes::Causes>, bool) {
         let state = &self.0;
         let failed = state
             .0
@@ -1682,12 +1688,16 @@ impl PublicProjection {
             stopped_without_peers: state.fleet_sync_degraded(&desired.config.spend_limits, now_ms),
             peer_unreadable: state.fleet_record_unreadable(now_ms),
             unread: state.set_aside_watch().unread_sources(now_ms),
-            failed_source: failed.keys().next().map(String::as_str),
+            failed_sources: failed.keys().map(String::as_str).collect(),
             late_sources,
             ..Default::default()
         };
         state.0.budget.name_problems(&mut reasons);
-        (health_summary::sentence(&reasons), reasons.fails_work())
+        (
+            health_summary::sentence(&reasons),
+            reasons.causes(),
+            reasons.fails_work(),
+        )
     }
 }
 

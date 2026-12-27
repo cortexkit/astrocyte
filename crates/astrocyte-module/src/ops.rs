@@ -89,6 +89,7 @@ pub const OP_STEPS_READ: &str = "usage.steps.read";
 /// How fast all agents produce tokens (`speed`), served to the same principals
 /// as the step feed.
 pub const OP_SPEED_READ: &str = "usage.speed.read";
+pub const OP_RESTORE_HERE: &str = "restore.here";
 /// `log-read-watermark/v1`: how far astrocyte has durably read the calling
 /// module's own logs (see `watermark_get`). The serving handler answers it for
 /// the principal the daemon attested at route bind. The name is the capability
@@ -142,7 +143,7 @@ const fn same_str(left: &str, right: &str) -> bool {
 
 /// The closed public surface consumed by dispatch, the manifest, and the schema
 /// artifact. Exact name-set parity prevents a same-sized but incorrect surface.
-pub const PUBLIC_OPERATION_NAMES: [&str; 37] = [
+pub const PUBLIC_OPERATION_NAMES: [&str; 38] = [
     OP_VERDICT,
     OP_BUDGET_RELEASE,
     OP_BUDGET_WITHDRAW,
@@ -180,6 +181,7 @@ pub const PUBLIC_OPERATION_NAMES: [&str; 37] = [
     OP_STEPS_READ,
     OP_SPEED_READ,
     OP_WATERMARK_GET,
+    OP_RESTORE_HERE,
 ];
 
 /// Reads admitted on a flow's route, shared by the manifest and serving checks.
@@ -500,9 +502,8 @@ fn operation_params_schema(name: &str) -> Value {
                 "quota_providers": {"type": ["array", "null"], "items": string},
             }),
         ),
-        OP_WATERMARK_GET | OP_LIMITS_STATUS | OP_LIMITS_SUBSCRIBE | OP_SPEED_READ => {
-            closed_object(&[], json!({}))
-        }
+        OP_WATERMARK_GET | OP_LIMITS_STATUS | OP_LIMITS_SUBSCRIBE | OP_SPEED_READ
+        | OP_RESTORE_HERE => closed_object(&[], json!({})),
         OP_ALLOWANCE_LEFT => closed_object(
             &["credentials"],
             json!({
@@ -733,6 +734,10 @@ pub(crate) fn dispatch_with_clock(
             .map(|page| json!(page))
             .map_err(|refusal| (refusal.code, refusal.message)),
         OP_SPEED_READ => crate::speed::read(state, params),
+        OP_RESTORE_HERE => {
+            decode::restore_here(params)?;
+            Ok(crate::restore_check::here(state))
+        }
         // Dispatch knows no route principal, so the request is decoded and
         // then refused as if from a caller astrocyte does not read. The
         // serving handler answers it with the route's bind principal.
@@ -2037,6 +2042,7 @@ mod tests {
             "usage.steps.read",
             "usage.steps.subscribe",
             "watermark.get",
+            "restore.here",
         ]
         .into_iter()
         .collect::<std::collections::BTreeSet<_>>();
@@ -2147,6 +2153,7 @@ mod tests {
             OP_STEPS_SUBSCRIBE => step_feed::decode_subscribe(params).map(drop),
             OP_STEPS_READ => step_feed::decode_read(params).map(drop),
             OP_SPEED_READ => speed::decode_read(params).map(drop),
+            OP_RESTORE_HERE => decode::restore_here(params),
             OP_WATERMARK_GET => decode::watermark(params).map(drop),
             other => panic!("{other} has no decode step"),
         }
@@ -2197,6 +2204,7 @@ mod tests {
             ),
             sample(OP_LIMITS_STATUS, vec![json!({})], json!({"unknown":1})),
             sample(OP_SPEED_READ, vec![json!({})], json!({"window_ms":1})),
+            sample(OP_RESTORE_HERE, vec![json!({})], json!({"replace":true})),
             sample(
                 OP_ALLOWANCE_LEFT,
                 vec![json!({"credentials":["example-key"]})],

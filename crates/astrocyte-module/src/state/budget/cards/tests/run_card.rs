@@ -8,6 +8,7 @@ const CENT: u64 = ONE_DOLLAR / 100;
 
 mod claim;
 mod lifecycle;
+mod restored;
 
 /// Build a synthetic saved question. These tests cover the consent exchange,
 /// not the runner's request or the subsequent decision to allow a step.

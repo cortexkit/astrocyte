@@ -9,6 +9,7 @@ use astrocyte_core::budget_holds::{store, RequestTerms};
 mod approval_vectors;
 mod balance;
 mod card_never;
+mod copy_restore;
 mod named_limits;
 mod run_card;
 mod run_estimate;
@@ -816,6 +817,11 @@ async fn budget_card_check_asks_the_daemon_for_approvals_only() {
             .await
             .unwrap(),
     );
+    // Even a connected consumer waits until the daemon acknowledges the module.
+    assert!(state.card_tick(&mut consumer).await.is_ok());
+    assert!(!available());
+    assert!(asked.lock().unwrap().is_empty());
+    state.acknowledge_module_hello();
     assert!(state.card_tick(&mut consumer).await.is_ok());
     assert!(available());
     state.with_budget_ledger(|ledger, _, _| {

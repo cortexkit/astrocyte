@@ -12,6 +12,7 @@ mod bus_publications;
 mod cache_steps_vectors;
 mod capacity_map;
 mod catalog_trust;
+pub mod causes;
 mod charge_basis_cache;
 pub mod config;
 mod event_wakes;
@@ -30,6 +31,7 @@ mod quota_events;
 mod quota_history;
 mod recent_steps;
 mod refresher;
+pub mod restore_check;
 #[cfg(test)]
 mod rewrite_causes_vectors;
 #[doc(hidden)]

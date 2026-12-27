@@ -71,6 +71,18 @@ class ReleaseChecks(unittest.TestCase):
         self.assertEqual(workflow.count("contents: write"), 1)
         self.assertIn("contents: write", jobs["publish"])
 
+    def test_build_compares_each_programs_causes_to_the_file_being_published(self):
+        workflow = (ROOT / ".github/workflows/release.yml").read_text()
+        build = workflow.split("\n  build:\n", 1)[1].split("\n  assets:\n", 1)[0]
+        self.assertIn(
+            '"$bin" --causes > target/causes-astrocyte.json\n'
+            f'          cmp {release.CAUSES_SOURCE} target/causes-astrocyte.json',
+            build,
+        )
+        assets = workflow.split("\n  assets:\n", 1)[1].split("\n  publish:\n", 1)[0]
+        self.assertIn(f"cp astrocyte/{release.CAUSES_SOURCE} assets/", assets)
+        self.assertIn(f"sha256sum {release.CAUSES} > {release.CAUSES}.sha256", assets)
+
     def test_manifest_floor_checks_type_and_format(self):
         manifest = self.directory / "release-manifest.json"
         for invalid in ("null", "21", '"v0.21.3"', '"01.21.3"', '"0.21.3-alpha"'):
@@ -144,6 +156,20 @@ class ReleaseChecks(unittest.TestCase):
         page.write_text("# Spending Tracker\n")
         checksum = hashlib.sha256(page.read_bytes()).hexdigest()
         (self.directory / "module-astrocyte.md.sha256").write_text(f"{checksum}  {page.name}\n")
+        causes = self.directory / "causes-astrocyte.json"
+        causes.write_bytes(b'{"schema":"cortexkit.causes/v1","owner":"astrocyte","causes":[]}\n')
+        checksum = hashlib.sha256(causes.read_bytes()).hexdigest()
+        (self.directory / "causes-astrocyte.json.sha256").write_text(f"{checksum}  {causes.name}\n")
+
+    def test_release_requires_checked_causes(self):
+        self.write_inventory()
+        causes = self.directory / "causes-astrocyte.json"
+        causes.write_bytes(b"{}")
+        with self.assertRaisesRegex(ValueError, "causes-astrocyte.json: checksum mismatch"):
+            release.check_assets(self.directory)
+        causes.unlink()
+        with self.assertRaisesRegex(ValueError, "missing.*causes-astrocyte.json"):
+            release.check_assets(self.directory)
 
     def test_docs_page_is_released_with_its_checksum(self):
         self.write_inventory()
@@ -210,6 +236,8 @@ class ReleaseChecks(unittest.TestCase):
         self.write_programs(commit)
         shutil.copyfile(self.directory / "release-manifest.json", checkout / "release-manifest.json")
         shutil.copyfile(self.directory / "module-astrocyte.md", checkout / "docs/module/astrocyte.md")
+        (checkout / release.CAUSES_SOURCE).parent.mkdir(parents=True)
+        shutil.copyfile(self.directory / release.CAUSES, checkout / release.CAUSES_SOURCE)
         release.check_tested_assets(self.directory, checkout, commit)
 
         with self.assertRaisesRegex(ValueError, "wasn't built from b2b2"):
@@ -221,7 +249,7 @@ class ReleaseChecks(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "no ticket from Apple"):
             release.check_tested_assets(self.directory, checkout, commit)
         self.write_programs(commit)
-        for name in ("release-manifest.json", "docs/module/astrocyte.md"):
+        for name in ("release-manifest.json", "docs/module/astrocyte.md", release.CAUSES_SOURCE):
             with self.subTest(name=name):
                 original = (checkout / name).read_bytes()
                 (checkout / name).write_bytes(original + b" ")
@@ -299,7 +327,11 @@ class ReleaseChecks(unittest.TestCase):
             release.subprocess, "Popen", side_effect=download
         ) as requests:
             release.verify_release("draft", "owner/repo", "v0.1.0", self.directory)
-            self.assertEqual(requests.call_count, 13)
+            self.assertEqual(len(paths), 15)
+            self.assertCountEqual(
+                [int(call.args[0][-1].rsplit("/", 1)[1]) for call in requests.call_args_list],
+                range(len(paths)),
+            )
             with self.assertRaisesRegex(ValueError, "already has a GitHub release or draft"):
                 release.check_new_draft("owner/repo", "v0.1.0")
             wrong_asset = "ck-astrocyte-windows-x64.zip.sha256"

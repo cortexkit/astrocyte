@@ -735,9 +735,16 @@ impl SharedState {
             if published.ledger.is_closed() {
                 return;
             }
-            let retired = computer
-                .as_ref()
-                .is_some_and(|id| published.ledger.abandon_other_computers(id.as_str(), now));
+            let retired = computer.as_ref().is_some_and(|id| {
+                let moved = published
+                    .fleet
+                    .history
+                    .last()
+                    .is_some_and(|entry| entry.computer != id.as_str());
+                published
+                    .ledger
+                    .retire_copied_cards(id.as_str(), moved, now)
+            });
             let identified = published
                 .fleet
                 .identify(computer, now, &desired.config.spend_limits);

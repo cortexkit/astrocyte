@@ -21,7 +21,9 @@ TICKET = f"{APP}/Contents/CodeResources"
 WORKFLOW = ".github/workflows/release.yml"
 # The documentation site takes a module's page from its release, under this name.
 PAGE = "module-astrocyte.md"
-CHECKSUMMED = ARCHIVES | {PAGE}
+CAUSES = "causes-astrocyte.json"
+CAUSES_SOURCE = f"crates/astrocyte-module/test-vectors/{CAUSES}"
+CHECKSUMMED = ARCHIVES | {PAGE, CAUSES}
 ASSETS = CHECKSUMMED | {f"{name}.sha256" for name in CHECKSUMMED} | {"release-manifest.json"}
 
 
@@ -156,6 +158,7 @@ def check_assets(directory):
     core_floor(directory / "release-manifest.json")
     check_stores(directory / "release-manifest.json")
     check_sidecar(directory / PAGE)
+    check_sidecar(directory / CAUSES)
     for name in sorted(ARCHIVES):
         archive = directory / name
         check_sidecar(archive)
@@ -170,14 +173,18 @@ def check_assets(directory):
                 raise ValueError(f"{name} must contain only the nonempty root files {binary} and {notices}")
             if bundle.testzip() is not None:
                 raise ValueError(f"{name}: ZIP member checksum mismatch")
-    print(f"release: checked all {len(ARCHIVES)} ZIPs, the docs page, sidecars and release-manifest.json")
+    print(f"release: checked all {len(ARCHIVES)} ZIPs, the docs page, causes, sidecars and release-manifest.json")
 
 
 def check_tested_assets(directory, checkout, commit):
     """Check that the files of an earlier run are this commit's release."""
     directory, checkout = Path(directory), Path(checkout)
     check_assets(directory)
-    for name, source in (("release-manifest.json", "release-manifest.json"), (PAGE, "docs/module/astrocyte.md")):
+    for name, source in (
+        ("release-manifest.json", "release-manifest.json"),
+        (PAGE, "docs/module/astrocyte.md"),
+        (CAUSES, CAUSES_SOURCE),
+    ):
         if (directory / name).read_bytes() != (checkout / source).read_bytes():
             raise ValueError(f"{name} differs from {source} at {commit}")
     for name in sorted(ARCHIVES):
