@@ -20,6 +20,7 @@ use astrocyte_core::{
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+use tokio::time::Instant;
 
 use super::{
     client::{self, Discovery, Failure},
@@ -39,6 +40,14 @@ use crate::{
 
 mod overview;
 pub(crate) use overview::read_overview;
+
+#[cfg(test)]
+type SessionClock = Arc<std::sync::OnceLock<tokio::runtime::Handle>>;
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static PAUSE_SESSION_CLOCK: std::cell::Cell<Option<SessionClock>> = const { std::cell::Cell::new(None) };
+}
 
 pub(crate) fn read_report(
     state: &SharedState,
@@ -157,11 +166,18 @@ struct Session {
     access: PeerAccess,
     local: String,
     roster: Arc<Roster>,
+    #[cfg(test)]
+    _clock: Option<tokio::sync::oneshot::Sender<()>>,
     runtime: tokio::runtime::Runtime,
+    deadline: Option<Instant>,
 }
 
 impl Session {
     fn discover(state: &SharedState) -> Result<Self> {
+        Self::discover_with_deadline(state, None)
+    }
+
+    fn discover_with_deadline(state: &SharedState, deadline: Option<Instant>) -> Result<Self> {
         let local = state.attested_computer().ok_or_else(unavailable)?;
         let client = state.fleet_client();
         let access = client.access(state).ok_or_else(unavailable)?;
@@ -171,14 +187,44 @@ impl Session {
             .enable_all()
             .build()
             .map_err(|_| unavailable())?;
-        let Discovery::Roster(roster) = round(&runtime, client.discover(&access))? else {
+        #[cfg(test)]
+        let clock = PAUSE_SESSION_CLOCK.take().map(|handle| {
+            let (stop, parked) = tokio::sync::oneshot::channel();
+            runtime.block_on(async {
+                tokio::time::pause();
+                // The socket fake runs on another thread. Only advance time
+                // when it asks, not while the client is waiting for its I/O.
+                drop(tokio::task::spawn_blocking(move || parked.blocking_recv()));
+            });
+            handle.set(runtime.handle().clone()).unwrap();
+            stop
+        });
+        let Discovery::Roster(roster) = round(&runtime, client.discover_before(&access, deadline))?
+        else {
             return Err(unavailable());
         };
         Ok(Self {
             access,
             local,
             roster,
+            #[cfg(test)]
+            _clock: clock,
             runtime,
+            deadline,
+        })
+    }
+
+    fn fetch_batch<T: DeserializeOwned>(
+        &self,
+        jobs: BTreeMap<String, Vec<Value>>,
+    ) -> Result<BTreeMap<String, RemoteReply<Vec<T>>>> {
+        round(&self.runtime, async {
+            match self.deadline {
+                Some(deadline) => {
+                    client::fetch_with_deadline(&self.access, &self.roster, jobs, deadline).await
+                }
+                None => client::fetch(&self.access, &self.roster, jobs).await,
+            }
         })
     }
 
@@ -190,10 +236,7 @@ impl Session {
             .into_iter()
             .map(|(id, params)| (id, vec![params]))
             .collect();
-        let replies = round(
-            &self.runtime,
-            client::fetch(&self.access, &self.roster, jobs),
-        )?;
+        let replies = self.fetch_batch(jobs)?;
         Ok(replies
             .into_iter()
             .map(|(id, reply)| {
@@ -340,10 +383,7 @@ impl Session {
                 .others(&self.local)
                 .map(|id| (id.into(), queries.clone()))
                 .collect();
-            let replies = round(
-                &self.runtime,
-                client::fetch::<UsagePart>(&self.access, &self.roster, jobs),
-            )?;
+            let replies = self.fetch_batch::<UsagePart>(jobs)?;
             for (id, reply) in replies {
                 match reply.and_then(|parts| {
                     plan.peer_usage(parts)
