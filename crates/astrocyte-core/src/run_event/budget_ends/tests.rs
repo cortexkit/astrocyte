@@ -43,6 +43,18 @@ fn budget_end_evidence_replay_keeps_first_header_or_late_id() {
         write(&covered, Some("ignored")),
         (RecordOutcome::Replayed, vec![thalamus("original")])
     );
+    // A conflicting delivery must not retire a run's spending approval, even
+    // when an exact replay of the stored event would identify the run.
+    assert_eq!(
+        write(
+            &RunEvent {
+                body: b"conflict",
+                ..covered
+            },
+            Some("original")
+        ),
+        (RecordOutcome::SetAside, vec![])
+    );
     let uncovered = turn("b", "turn-b", Kind::Ended);
     let long = "a".repeat(513);
     assert_eq!(write(&uncovered, None), (RecordOutcome::Inserted, vec![]));
@@ -150,6 +162,17 @@ fn budget_end_evidence_legacy_learned_row_is_not_proof_until_a_real_final_segmen
     assert_eq!(
         record_with_budget_ends(&tx, &event, "fixture", 20, None).unwrap(),
         (RecordOutcome::Inserted, vec![run.clone()])
+    );
+    let conflicting = RunEvent {
+        runner: Runner::Broca {
+            run_id: "different-run",
+            session: None,
+        },
+        ..event
+    };
+    assert_eq!(
+        record_with_budget_ends(&tx, &conflicting, "conflict", 21, None).unwrap(),
+        (RecordOutcome::SetAside, vec![])
     );
     tx.commit().unwrap();
     assert_eq!(

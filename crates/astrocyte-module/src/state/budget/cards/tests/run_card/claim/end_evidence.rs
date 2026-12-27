@@ -136,6 +136,104 @@ async fn budget_end_evidence_live_end_is_applied_only_after_commit_and_on_a_new_
 }
 
 #[tokio::test]
+async fn budget_end_evidence_late_header_retires_only_the_original_runner_and_id() {
+    let state = test_state();
+    sign_in_limits(&state);
+    let (target, _) = grant(&state, "thalamus-harness", "first", "run", "k1").await;
+    let (other_runner, _) = grant(&state, "broca", "second", "run", "k2").await;
+    let (other_run, _) = grant(&state, "thalamus-harness", "third", "Run", "k3").await;
+    state.flush_budget_mirror().unwrap();
+    let event = end(Runner::Thalamus {
+        turn_id: "opaque-turn",
+        harness: "pi",
+        ended_at_ms: None,
+    });
+    let deliver = |event: &RunEvent<'_>, header| {
+        crate::run_events::write_event(&state, event, "fixture", header).unwrap()
+    };
+    deliver(&event, None);
+    deliver(
+        &RunEvent {
+            body: b"conflict",
+            ..event
+        },
+        Some("run"),
+    );
+    assert_eq!(saved(&state, &target).state, "approved");
+    deliver(&event, Some("run"));
+    assert_eq!(saved(&state, &target).state, "abandoned");
+    deliver(&event, Some("Run"));
+    for id in [&other_runner, &other_run] {
+        assert_eq!(saved(&state, id).state, "approved");
+    }
+    // The retirement has not been flushed. Recover it from the late ID alone.
+    state.reload_budget_with_clock(|| AT + 11).unwrap();
+    assert_eq!(saved(&state, &target).state, "abandoned");
+    for id in [&other_runner, &other_run] {
+        assert_eq!(saved(&state, id).state, "approved");
+    }
+}
+
+#[tokio::test]
+async fn budget_end_evidence_conflicting_segment_cannot_end_a_run() {
+    use crate::refresher::{
+        broca_source::{
+            tests::{add_segment, create_store, source},
+            BROCA_SOURCE_KEY,
+        },
+        drain_once,
+    };
+    for marked in [false, true] {
+        let state = test_state();
+        sign_in_limits(&state);
+        let (card, _) = grant(&state, "broca", "grant", "run", "k1").await;
+        state.flush_budget_mirror().unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("run-index.db");
+        create_store(&path, "store", 1);
+        let mut segment: Value = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/test-vectors/broca-refresh-spending-v1/warm-fact.json"
+        )))
+        .unwrap();
+        segment["usage_in_attempts"] = json!(marked);
+        segment["warm"] = json!(false);
+        segment["fact_id"] = json!("same-id");
+        segment["occurred_at_ms"] = json!(AT + 5);
+        add_segment(&path, 1, "same-id", &segment.to_string());
+        let source = source(&path);
+        let drain = |now| drain_once(&state, &source, BROCA_SOURCE_KEY, 20, now).unwrap();
+        assert_eq!(drain(AT + 6).consumed_ordinal, Some(1));
+        assert_eq!(saved(&state, &card).state, "approved");
+
+        // A replaced store repeats the ID with a different measurement and
+        // a terminal reason. That reason belongs to the rejected copy.
+        segment["usage"]["input_tokens"] = json!(99);
+        segment["terminal_reason"] = json!("interrupted");
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute("UPDATE export_meta SET source_epoch=2", [])
+            .unwrap();
+        db.execute(
+            "UPDATE export_facts SET segment_json=?1",
+            [segment.to_string()],
+        )
+        .unwrap();
+        let result = drain(AT + 7);
+        if marked {
+            let rejected = state.with_conn(|db| db.query_row(
+                "SELECT count(*) FROM set_aside_record WHERE reason LIKE 'conflicting evidence for BROCA segment %'", [], |row| row.get::<_, i64>(0)
+            ).map_err(|e| e.to_string())).unwrap();
+            assert_eq!(rejected, 1);
+        } else {
+            assert_eq!(result.quarantined_redeliveries, 1);
+        }
+        assert_eq!(saved(&state, &card).state, "approved");
+        state.reload_budget_with_clock(|| AT + 8).unwrap();
+        assert_eq!(saved(&state, &card).state, "approved");
+    }
+}
+
+#[tokio::test]
 async fn budget_end_evidence_reload_retires_saved_authority_even_without_a_retirement_flush() {
     for (spender, runner, late) in [
         (
