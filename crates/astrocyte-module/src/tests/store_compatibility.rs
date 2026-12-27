@@ -23,6 +23,7 @@ fn store_compatibility_startup_writes_after_a_harmless_step() {
     let descriptor = storage_descriptor_at_store(&path);
     let store = open_sqlite(&descriptor).unwrap();
     let upgraded = store.migrate_marked(DEFAULT_MODULE_ID, newer).unwrap();
+    assert_eq!(upgraded.migrated.applied, 1);
     assert_eq!(upgraded.migrated.recorded, next);
     assert_eq!(upgraded.needed, Some(STORE_CHAIN.needed()));
     drop(store);
@@ -49,10 +50,9 @@ fn store_compatibility_startup_writes_after_a_harmless_step() {
         .unwrap();
     assert_eq!(before_migrate.migrated.recorded, next);
     assert_eq!(before_migrate.needed, upgraded.needed);
-    assert!(store
-        .migrate_marked(DEFAULT_MODULE_ID, newer)
-        .unwrap()
-        .can_serve());
+    let reopened = store.migrate_marked(DEFAULT_MODULE_ID, newer).unwrap();
+    assert!(reopened.can_serve());
+    assert_eq!(reopened.migrated.applied, 0);
     let rows = store
         .with_conn(|conn| {
             let producer_ref: String = conn.query_row(

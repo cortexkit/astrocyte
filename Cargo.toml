@@ -41,7 +41,7 @@ cortexkit-windows-program-info = "=0.1.0"
 cortexkit-paths = "=0.1.3"
 tracing = "0.1"
 
-cortexkit-store = { version = "=0.5.13", features = ["sqlite"] }
+cortexkit-store = { version = "=0.5.14", features = ["sqlite"] }
 cortexkit-store-types = "=0.2.4"
 cortexkit-provider-usage = "=0.19.0"
 cortexkit-bus-naming = "=0.5.33"

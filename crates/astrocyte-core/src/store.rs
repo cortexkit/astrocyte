@@ -228,15 +228,7 @@ pub fn migrate_store(store: &SqliteStore) -> Result<MarkedOutcome, StoreError> {
         tracing::info!(target: "astrocyte", moved, "re-anchored vault subscription intervals on credentials");
     }
     let mut outcome = store.migrate_marked("astrocyte", STORE_CHAIN)?;
-    // The marked check in cortexkit-store 0.5.13 reports no writes. Count the
-    // known steps completed after the last prefix, not any newer store steps.
-    let final_applied = MIGRATIONS
-        .iter()
-        .filter(|m| m.version > reanchored.recorded && m.version <= outcome.migrated.recorded)
-        .count();
-    outcome.migrated.applied = applied
-        + reanchored.applied
-        + u32::try_from(final_applied).expect("the number of migrations fits in u32");
+    outcome.migrated.applied += applied + reanchored.applied;
     Ok(outcome)
 }
 
@@ -1632,6 +1624,25 @@ mod tests {
             manifest["stores"],
             serde_json::json!({"store.db": STORE_CHAIN.needed()})
         );
+    }
+
+    #[test]
+    fn store_compatibility_counts_only_new_steps_when_upgrading_the_first_public_store() {
+        // Version 0.1.0 saved the last step it ran, but not the lowest
+        // step a program must understand to open this store.
+        let (_directory, store) = migration_store();
+        let (public, _) = migration_parts(110);
+        assert_eq!(store.migrate("astrocyte", public).unwrap().recorded, 109);
+        let latest = MIGRATIONS.last().unwrap().version;
+        let first = migrate_store(&store).unwrap();
+        assert_eq!(first.migrated.applied, latest - 109);
+        assert_eq!(first.migrated.recorded, latest);
+        assert_eq!(first.needed, Some(STORE_CHAIN.needed()));
+        assert!(first.can_serve());
+        let second = migrate_store(&store).unwrap();
+        assert_eq!(second.migrated.applied, 0);
+        assert_eq!(second.migrated.recorded, latest);
+        assert_eq!(second.needed, first.needed);
     }
 
     #[test]
