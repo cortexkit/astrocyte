@@ -44,13 +44,13 @@ mod parent_session_refs {
         }).unwrap();
 
         assert_eq!(
-            migrate_store(&store).unwrap().recorded,
+            migrate_store(&store).unwrap().migrated.recorded,
             MIGRATIONS.last().unwrap().version
         );
         let after = store.with_conn(revisions).unwrap();
         assert_eq!(after, [before[0] + 1, before[1]]);
         // Reopening the migrated store does not mark the children again.
-        assert_eq!(migrate_store(&store).unwrap().applied, 0);
+        assert_eq!(migrate_store(&store).unwrap().migrated.applied, 0);
         assert_eq!(store.with_conn(revisions).unwrap(), after);
     }
 
@@ -71,13 +71,13 @@ mod parent_session_refs {
             })
             .unwrap();
 
-        let outcome = migrate_store(&store).unwrap();
+        let outcome = migrate_store(&store).unwrap().migrated;
         assert_eq!(outcome.recorded, MIGRATIONS.last().unwrap().version);
         assert_eq!(
             outcome.applied,
             u32::try_from(MIGRATIONS.len() - before.len()).unwrap()
         );
-        assert_eq!(migrate_store(&store).unwrap().applied, 0);
+        assert_eq!(migrate_store(&store).unwrap().migrated.applied, 0);
         store
             .with_conn(|conn| {
                 let read = || {

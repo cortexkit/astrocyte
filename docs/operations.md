@@ -302,10 +302,12 @@ read. Tests: `a_time_in_the_future_is_due`,
 
 ## 8. Going back from 0.1.1 to 0.1.0
 
-Version 0.1.0 cannot open a store newer than 109. Version 0.1.1 upgrades it to
-113, so `ck upgrade --undo` restores the copy made before the update. The same
-applies if the update rolls back automatically. The Tracker reads each source
-again from its saved position. It cannot recover:
+Version 0.1.1 records which schema step a build must know; every step through
+113 is required. Startup and `ck doctor` use that record to check newer stores.
+Version 0.1.0 does not read it and refuses any store newer than 109, including
+113. `ck upgrade --undo` and automatic rollback to 0.1.0 still restore the copy
+made before the update. The Tracker reads each source again from its saved
+position. It cannot recover:
 
 - calls of chats whose files were deleted in between. Third-Party Harnesses deletes
   the files of a finished job after about an hour, once the Spending Tracker has read

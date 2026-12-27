@@ -43,10 +43,11 @@ fn runs_v2_prepare_bench_copy() {
     let store = writer(&resolved);
     let started = Instant::now();
     let outcome = store::migrate_store(&store).unwrap();
+    assert!(outcome.can_serve(), "benchmark store is incompatible");
     println!(
         "migration: {:?} (schema {})",
         started.elapsed(),
-        outcome.recorded
+        outcome.migrated.recorded
     );
 
     let started = Instant::now();
@@ -307,7 +308,7 @@ fn analytics_report_copy_measurement() {
         return;
     }
     let store = writer(&path);
-    store::migrate_store(&store).unwrap();
+    assert!(store::migrate_store(&store).unwrap().can_serve());
     store.with_conn(|conn|conn.execute_batch("UPDATE summary_hour SET format_version=4; UPDATE summary_audit_state SET next_due_ms=9223372036854775807")).unwrap();
     let conn = reader(&path);
     measure(&conn, "all_stale");
@@ -469,6 +470,8 @@ fn build(path: &Path) {
     let started = Instant::now();
     let initial_load = load();
     let outcome = store::migrate_store(&store).unwrap();
+    assert!(outcome.can_serve(), "benchmark store is incompatible");
+    let outcome = outcome.migrated;
     emit(
         serde_json::json!({"mode":"migration","seconds":started.elapsed().as_secs_f64(),"recorded":outcome.recorded,"applied":outcome.applied,"load_before":initial_load,"load_after":load()}),
     );

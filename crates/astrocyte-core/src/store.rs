@@ -8,8 +8,8 @@ mod migrations;
 use std::{num::TryFromIntError, time::Duration};
 
 use cortexkit_store::{
-    Isolation, Migration, MigrationOutcome, SqliteStore, StorageBackend, StorageDescriptor,
-    StoreError,
+    Isolation, MarkedChain, MarkedOutcome, Migration, SqliteStore, StorageBackend,
+    StorageDescriptor, StoreError,
 };
 use rusqlite::{Connection, Row};
 
@@ -179,7 +179,7 @@ fn probe_sqlite_capabilities(conn: &Connection) -> rusqlite::Result<()> {
 /// SQLite requires foreign keys off outside the rebuild transaction: otherwise
 /// dropping the old self-referencing charge table deletes every text index row
 /// individually. Migrations 23 and 33 check rebuilt foreign keys before commit.
-pub fn migrate_store(store: &SqliteStore) -> Result<MigrationOutcome, StoreError> {
+pub fn migrate_store(store: &SqliteStore) -> Result<MarkedOutcome, StoreError> {
     store.with_conn(|conn| set_foreign_keys(conn, true))?;
     let mut applied = 0;
     for version in [23, 33] {
@@ -227,8 +227,16 @@ pub fn migrate_store(store: &SqliteStore) -> Result<MigrationOutcome, StoreError
         })?;
         tracing::info!(target: "astrocyte", moved, "re-anchored vault subscription intervals on credentials");
     }
-    let mut outcome = store.migrate("astrocyte", MIGRATIONS)?;
-    outcome.applied += applied + reanchored.applied;
+    let mut outcome = store.migrate_marked("astrocyte", STORE_CHAIN)?;
+    // The marked check in cortexkit-store 0.5.13 reports no writes. Count the
+    // known steps completed after the last prefix, not any newer store steps.
+    let final_applied = MIGRATIONS
+        .iter()
+        .filter(|m| m.version > reanchored.recorded && m.version <= outcome.migrated.recorded)
+        .count();
+    outcome.migrated.applied = applied
+        + reanchored.applied
+        + u32::try_from(final_applied).expect("the number of migrations fits in u32");
     Ok(outcome)
 }
 
@@ -777,6 +785,8 @@ pub const MIGRATIONS: &[Migration] = &[
         statements: migrations::v100_v119::V113,
     },
 ];
+
+pub const STORE_CHAIN: MarkedChain<'static> = MarkedChain::new(MIGRATIONS, &[]);
 
 #[cfg(test)]
 pub(crate) fn migration_parts(version: u32) -> (&'static [Migration], &'static Migration) {
@@ -1615,12 +1625,12 @@ mod tests {
     /// `ck upgrade` copies the databases that the release manifest names, and
     /// compares their versions between two releases.
     #[test]
-    fn the_release_manifest_names_the_newest_schema_version() {
+    fn the_release_manifest_names_the_needed_schema_version() {
         let manifest: serde_json::Value =
             serde_json::from_str(include_str!("../../../release-manifest.json")).unwrap();
         assert_eq!(
             manifest["stores"],
-            serde_json::json!({"store.db": MIGRATIONS.last().unwrap().version})
+            serde_json::json!({"store.db": STORE_CHAIN.needed()})
         );
     }
 
@@ -1630,7 +1640,10 @@ mod tests {
         // Versions run 1..=latest without gaps, so a fresh store applies all of them.
         // Reading the latest from the chain keeps this test valid for new migrations.
         let latest = MIGRATIONS.last().unwrap().version;
-        let first = migrate_store(&store).unwrap();
+        let fresh = migrate_store(&store).unwrap();
+        assert!(fresh.can_serve());
+        assert_eq!(fresh.needed, Some(STORE_CHAIN.needed()));
+        let first = fresh.migrated;
         // The rebuild runner must return the outcome after later migrations too.
         assert_eq!(
             (first.applied, first.recorded, first.chain_max),
@@ -1644,12 +1657,14 @@ mod tests {
                 .unwrap(),
             1
         );
-        let second = migrate_store(&store).unwrap();
+        let reopened = migrate_store(&store).unwrap();
+        assert!(reopened.can_serve());
+        assert_eq!(reopened.needed, fresh.needed);
+        let second = reopened.migrated;
         assert_eq!(
             (second.applied, second.recorded, second.chain_max),
             (0, latest, latest)
         );
-        assert!(!second.store_ahead());
         store
             .with_conn(|conn| {
                 assert_eq!(
@@ -1660,15 +1675,17 @@ mod tests {
                     "INSERT INTO cortexkit_schema_version VALUES ('astrocyte',?1,1)",
                     [latest + 1],
                 )?;
+                conn.execute_batch("DROP TABLE cortexkit_schema_needed")?;
                 Ok(())
             })
             .unwrap();
         let ahead = migrate_store(&store).unwrap();
+        assert!(!ahead.can_serve());
+        let ahead = ahead.migrated;
         assert_eq!(
             (ahead.applied, ahead.recorded, ahead.chain_max),
             (0, latest + 1, latest)
         );
-        assert!(ahead.store_ahead());
     }
 
     #[test]

@@ -2,9 +2,10 @@
 
 astrocyte keeps one SQLite ledger at `<data home>/cortexkit/astrocyte/store.db`.
 The schema is the `MIGRATIONS` chain in `crates/astrocyte-core/src/store.rs`, now at version 113.
-A schema change appends a migration; an applied
-migration is never edited. A binary refuses to serve a store whose schema is
-ahead of its own chain (test: `store_ahead_of_binary_refuses_startup_by_name`).
+A schema change appends a migration; an applied migration is never edited.
+Startup and Doctor use `STORE_CHAIN` to check a newer store. It is refused
+unless the store records a required version this build knows. No step through
+113 is marked harmless. See the [rollback guidance](operations.md#8-going-back-from-011-to-010).
 
 Connection initialization checks JSON, triggers and partial indexes, verifies
 foreign-key enforcement, and sets a 5000 ms busy timeout. The report connection

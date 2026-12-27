@@ -9,10 +9,11 @@ use std::{
     process::Command,
 };
 
-use astrocyte_core::store::MIGRATIONS;
+use astrocyte_core::store::{migrate_store, storage_descriptor_at_store, MIGRATIONS, STORE_CHAIN};
 use common::{ckdev_binary, entries_under, output_within_guard};
 use cortexkit_doctor::{CheckOutput, EvidenceValue, Finding, FixClass, PathCategory, Severity};
 use cortexkit_doctor_conformance::{Adapter, Outcome};
+use cortexkit_store::{open_sqlite, HarmlessStep, MarkedChain, Migration};
 use rusqlite::{config::DbConfig, ffi, Connection};
 
 struct Homes {
@@ -230,6 +231,31 @@ fn doctor_unreadable_store_without_namespace_row() {
     );
 }
 
+#[test]
+fn doctor_unreadable_store_with_missing_or_damaged_schema_records() {
+    for (sql, code) in [
+        ("DROP TABLE cortexkit_schema_version", ffi::SQLITE_ERROR),
+        (
+            "UPDATE cortexkit_schema_version SET version='bad' WHERE namespace='astrocyte'",
+            ffi::SQLITE_MISMATCH,
+        ),
+    ] {
+        let homes = Homes::new();
+        let path = homes.store();
+        let conn = idle_store(&path, build_version());
+        conn.execute_batch(sql).unwrap();
+        drop(conn);
+        let before = snapshot(&homes.data);
+        let findings = homes.check(false);
+        let finding = expect_one(&findings, "store.unreadable", Severity::Error);
+        assert_eq!(
+            evidence(finding, "sqlite_code"),
+            &EvidenceValue::Code(code.to_string())
+        );
+        assert_eq!(snapshot(&homes.data), before);
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn doctor_does_not_open_a_store_file_linked_to_another_folder() {
@@ -275,6 +301,48 @@ fn doctor_newer_store() {
             &EvidenceValue::Version(build_version().to_string())
         );
         assert!(finding.summary().contains("ck upgrade"));
+    }
+}
+
+#[test]
+fn doctor_store_compatibility_checks_marked_next_steps_read_only() {
+    let next = build_version() + 1;
+    let migrations = [Migration {
+        version: next,
+        statements: "CREATE TABLE future_notes (note TEXT NOT NULL);",
+    }];
+    let harmless = [HarmlessStep {
+        version: next,
+        because: "the old program ignores this table and usage events need no note",
+    }];
+    for marks in [&harmless[..], &[]] {
+        let homes = Homes::new();
+        let path = homes.store();
+        let descriptor = storage_descriptor_at_store(path.to_str().unwrap());
+        let store = open_sqlite(&descriptor).unwrap();
+        assert!(migrate_store(&store).unwrap().can_serve());
+        let upgraded = store
+            .migrate_marked("astrocyte", MarkedChain::new(&migrations, marks))
+            .unwrap();
+        assert_eq!(upgraded.migrated.recorded, next);
+        let expected_needed = if marks.is_empty() {
+            next
+        } else {
+            STORE_CHAIN.needed()
+        };
+        assert_eq!(upgraded.needed, Some(expected_needed));
+        drop(store);
+
+        let before = snapshot(&homes.data);
+        for full in [false, true] {
+            let findings = homes.check(full);
+            if marks.is_empty() {
+                expect_one(&findings, "store.newer_than_program", Severity::Error);
+            } else {
+                assert!(findings.is_empty(), "harmless step: {findings:?}");
+            }
+            assert_eq!(snapshot(&homes.data), before);
+        }
     }
 }
 

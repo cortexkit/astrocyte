@@ -2,12 +2,13 @@
 
 use std::{ffi::OsString, io, path::Path, process::ExitCode};
 
-use astrocyte_core::store::MIGRATIONS;
+use astrocyte_core::store::STORE_CHAIN;
 use cortexkit_doctor::{
     module::{self, CheckError, FixOutcome, FixRefusal},
     store::{NotRead, Store, READ_PRAGMAS},
     Evidence, EvidenceValue, Finding, FindingId, Fix, Mode, PathCategory, Severity,
 };
+use cortexkit_store::{MarkedOutcome, StoreError};
 use rusqlite::{config::DbConfig, ffi, Connection, OpenFlags};
 
 use crate::DEFAULT_MODULE_ID;
@@ -88,12 +89,21 @@ fn check_store(store: &str, mode: Mode) -> Result<Vec<Finding>, CheckError> {
 /// connection must be closed on return, because the library asks again then
 /// whether anybody has used the store meanwhile.
 fn inspect(uri: &str, path: &Path, mode: Mode) -> Result<Vec<Finding>, CheckError> {
-    let opened = open(uri).and_then(|conn| schema_version(&conn).map(|version| (conn, version)));
-    let (conn, version) = match opened {
-        Ok(opened) => opened,
+    let conn = match open(uri) {
+        Ok(conn) => conn,
         Err(error) => return Ok(vec![unreadable(path, sqlite_code(&error))?]),
     };
-    let mut findings = Vec::from_iter(schema_finding(version)?);
+    // The shared check treats absent version records like a fresh store. A
+    // Doctor check of an existing file must still report them as unreadable.
+    if let Err(error) = schema_version(&conn) {
+        return Ok(vec![unreadable(path, sqlite_code(&error))?]);
+    }
+    let outcome = match STORE_CHAIN.check(&conn, DEFAULT_MODULE_ID) {
+        Ok(outcome) => outcome,
+        Err(StoreError::Damaged(_)) => return Ok(vec![unreadable(path, ffi::SQLITE_CORRUPT)?]),
+        Err(_) => return Ok(vec![unreadable(path, ffi::SQLITE_MISMATCH)?]),
+    };
+    let mut findings = Vec::from_iter(schema_finding(outcome)?);
     if mode == Mode::Full {
         // A failed query also means the integrity check could not pass.
         let problems = integrity_problems(&conn);
@@ -131,13 +141,8 @@ fn schema_version(conn: &Connection) -> rusqlite::Result<u32> {
     )
 }
 
-fn schema_finding(version: u32) -> Result<Option<Finding>, CheckError> {
-    let program = MIGRATIONS
-        .iter()
-        .map(|migration| migration.version)
-        .max()
-        .ok_or(CheckError)?;
-    if version <= program {
+fn schema_finding(outcome: MarkedOutcome) -> Result<Option<Finding>, CheckError> {
+    if outcome.can_serve() {
         return Ok(None);
     }
     finding(
@@ -145,10 +150,13 @@ fn schema_finding(version: u32) -> Result<Option<Finding>, CheckError> {
         Severity::Error,
         NEWER_THAN_PROGRAM,
         [
-            ("store_version", EvidenceValue::Version(version.to_string())),
+            (
+                "store_version",
+                EvidenceValue::Version(outcome.migrated.recorded.to_string()),
+            ),
             (
                 "program_version",
-                EvidenceValue::Version(program.to_string()),
+                EvidenceValue::Version(outcome.migrated.chain_max.to_string()),
             ),
         ],
     )

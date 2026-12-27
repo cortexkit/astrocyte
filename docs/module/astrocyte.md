@@ -120,7 +120,7 @@ Spending Tracker has no `ck` commands of its own. `ck health astrocyte` shows it
 
 ## Troubleshooting
 
-`ck doctor` checks that its store can be opened, belongs to this version, isn't damaged and can be read only by you. For each problem it says what to do.
+`ck doctor` checks that its store can be opened by this version, isn't damaged and can be read only by you. For each problem it says what to do.
 
 - **Analytics is empty after the first start:** the history of your AI apps is still being read. With a very long history that takes several minutes, and the figures grow meanwhile.
 - **An app's calls are missing:** check that it isn't skipped under **Settings → Spending Tracker**, and that its session files are in their usual folder. If a variable moved them, set it for the CortexKit service: on macOS with `launchctl setenv`, on Linux in a file in `~/.config/environment.d/`, on Windows as a variable of your user account. Then restart the service.
