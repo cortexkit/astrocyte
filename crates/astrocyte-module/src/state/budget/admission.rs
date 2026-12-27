@@ -410,14 +410,15 @@ impl Published {
         let mut named = None;
         // An ordinary question still decides on its own terms. A retry cannot
         // use it to bind the request (or a replacement question) to a run.
-        let spender_module = active
-            .as_ref()
-            .filter(|_| request.run.take().is_some())
-            .and_then(|card| card.filing_request.as_ref())
-            .map_or_else(
-                || spender_module.to_owned(),
-                |file| file.spender_module.clone(),
-            );
+        let saved_spender = if let (Some(card), Some(_)) = (&active, &request.run) {
+            request.run = None;
+            card.filing_request
+                .as_ref()
+                .map(|f| f.spender_module.clone())
+        } else {
+            None
+        };
+        let spender_module = saved_spender.as_deref().unwrap_or(spender_module);
         let existing = if let Some(card) = &active {
             named = media_admission::named_beside_card(&request, card);
             request.hold_id.clone_from(&card.hold_id);
@@ -494,7 +495,7 @@ impl Published {
                     hold_id,
                     active,
                     terms,
-                    &spender_module,
+                    spender_module,
                     now,
                 );
             }
@@ -514,7 +515,7 @@ impl Published {
                 hold_id,
                 active,
                 terms,
-                &spender_module,
+                spender_module,
                 now,
             );
         }
@@ -548,7 +549,7 @@ impl Published {
                 &reply,
                 periods,
                 &request.request_id,
-                &spender_module,
+                spender_module,
                 &owner,
                 now,
             );
@@ -599,7 +600,7 @@ impl Published {
                 let mut card =
                     cards::new_card(&request, &owner, placement, key, &limit, capabilities, now);
                 let filing_request = filing_request
-                    .unwrap_or_else(|| cards::filing_request(&request, &spender_module));
+                    .unwrap_or_else(|| cards::filing_request(&request, spender_module));
                 // A card that replaces another one shows the amounts of its own check.
                 card.filing_request = Some(CardFilingRequest {
                     balance,
@@ -650,7 +651,7 @@ impl Published {
             hold_id,
             active,
             terms,
-            &spender_module,
+            spender_module,
             now,
         )
     }

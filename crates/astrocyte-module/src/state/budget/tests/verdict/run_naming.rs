@@ -543,6 +543,113 @@ fn budget_run_naming_release_requires_the_runner_and_the_exact_run_id() {
 }
 
 #[test]
+fn budget_run_naming_replacement_retires_an_obsolete_denial_before_reload() {
+    let state = test_state();
+    prepare(&state, Some(HOME), settings(), true);
+    let claim = step("step", "run", "key", 6 * DOLLAR, None);
+    let mut previous = card(&state, &ask(&state, BROCA, &claim, NOW));
+    state.with_budget_ledger(|ledger, _, _| {
+        // Simulate an earlier filing whose ID sorts after its replacement.
+        ledger.abandon_card(previous.clone(), NOW);
+        previous.card_id = "budget-ffffffffffffffff-1-0".into();
+        previous.state = "denied".into();
+        previous.sent_state = "sent".into();
+        previous.answered_at_ms = Some(NOW + 1);
+        ledger.stage_card(previous.clone(), NOW + 1);
+    });
+    assert_eq!(ask(&state, BROCA, &claim, NOW + 2)["decision"], "refuse");
+    limits(&state, json!({"overall":{"day_usd":4},"at_limit":"card"}));
+    let second = ask(&state, BROCA, &claim, NOW + 3);
+    assert_eq!(card(&state, &second).limit.limit_nanos, 4_000_000_000);
+    assert!(state.flush_budget_mirror().unwrap());
+    state.reload_budget().unwrap();
+    assert_eq!(ask(&state, BROCA, &claim, NOW + 4), second);
+    state.with_budget_ledger(|ledger, _, _| {
+        assert_eq!(ledger.cards()[&previous.card_id].state, "abandoned");
+        assert_eq!(
+            ledger
+                .cards()
+                .values()
+                .filter(|c| c.is_outstanding())
+                .count(),
+            1
+        );
+    });
+    assert!(!state.flush_budget_mirror().unwrap());
+}
+
+#[test]
+fn budget_run_naming_zero_step_checks_the_existing_reservation_on_a_new_key() {
+    let state = test_state();
+    prepare(
+        &state,
+        Some(HOME),
+        json!({"overall":{"day_usd":5},"sign_in":{"second":{"day_usd":1}},"at_limit":"card"}),
+        true,
+    );
+    let placed = ask(
+        &state,
+        BROCA,
+        &step("initial", "run", "first", 2 * DOLLAR, None),
+        NOW,
+    );
+    let claim = step("step", "run", "second", 0, Some(hold(&placed)));
+    let pending = ask(&state, BROCA, &claim, NOW + 1);
+    let saved = card(&state, &pending);
+    assert_eq!(saved.limit.scope_id, "second");
+    assert_eq!(saved.counted_nanos, 0);
+    assert!(saved.proof.as_ref().unwrap().run_mark.as_ref().is_some());
+    assert!(saved.filing_request.as_ref().unwrap().run.is_absent());
+    assert!(binding(&state, "step").is_none());
+    assert!(state.flush_budget_mirror().unwrap());
+    state.reload_budget().unwrap();
+    assert_eq!(ask(&state, BROCA, &claim, NOW + 2), pending);
+}
+
+#[test]
+fn budget_run_naming_quote_is_before_free_credit_but_projection_is_after_it() {
+    for (has_price, projected) in [(false, 5_200_000_000), (true, 5_050_000_000)] {
+        check_free_credit(has_price, projected);
+    }
+}
+
+fn check_free_credit(has_price: bool, projected: u64) {
+    let state = test_state();
+    let key = "apikey:openai:cash";
+    state.replace_vault_answers(BTreeMap::from([(
+        key.into(),
+        super::super::allowances::answer("0.15", "usd", "openai", NOW),
+    )]));
+    if has_price {
+        // Last month's call establishes a price without consuming this month's credit.
+        super::super::allowances::seed_call(&state, key, NOW - 3 * 86_400_000, 1, 10_000_000);
+    }
+    prepare(&state, Some(HOME), settings(), true);
+    let first = step("initial", "run", "first", 5 * DOLLAR, None);
+    let id = ask(&state, BROCA, &first, NOW);
+    let mut claim = step("step", "run", key, 100_000_000, Some(hold(&id)));
+    claim["max_cost_nanos"] = json!(200_000_000);
+    let saved = card(&state, &ask(&state, BROCA, &claim, NOW + 1));
+    let q = saved.filing_request.as_ref().unwrap().run.as_ref().unwrap();
+    assert_eq!(saved.estimate(), Some(200_000_000));
+    assert_eq!(q.extra_nanos, 2 * DOLLAR);
+    assert_eq!(q.projected_nanos, projected);
+    assert_eq!(q.run_counted_nanos, 5 * DOLLAR);
+    assert_eq!(
+        saved
+            .proof
+            .as_ref()
+            .unwrap()
+            .participants
+            .as_ref()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(binding(&state, "step").is_none());
+}
+
+#[test]
 fn budget_run_naming_uses_the_pinned_verdict_decoder() {
     let standard = step("step", "run", "key", DOLLAR, None);
     let mut invalid_kind = standard.clone();

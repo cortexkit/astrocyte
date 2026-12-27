@@ -79,7 +79,7 @@ impl Published {
     }
 
     pub(super) fn replay_run_card(
-        &self,
+        &mut self,
         settings: &SpendLimits,
         request: &Ask,
         now: i64,
@@ -132,6 +132,11 @@ impl Published {
                 .replay_blocked_card(card, request, settings, now)
                 .map(Some)
                 .map_err(internal);
+        }
+        // A refusal that no longer applies must not compete with the new
+        // question on reload. Card IDs are opaque, not a time ordering.
+        if cards::refused(&card.state) {
+            self.ledger.abandon_card(card.clone(), now);
         }
         Ok(None)
     }
