@@ -82,6 +82,7 @@ dependencies = [
  "cortexkit-log",
  "cortexkit-paths",
  "cortexkit-provider-usage",
+ "cortexkit-restore",
  "cortexkit-role-budget",
  "cortexkit-role-llm-runner",
  "cortexkit-role-media",
@@ -604,6 +605,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a5c9f53f9ff54b543b70239584f1a47263ce9ca20a79a9352625936f3e6533c5"
 dependencies = [
  "serde",
+]
+
+[[package]]
+name = "cortexkit-restore"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "438861fd74dba6c0764116edd96c62170c916e142d3f2686dd983a73bd808e0d"
+dependencies = [
+ "cortexkit-causes",
+ "serde",
+ "serde_jcs",
+ "serde_json",
+ "sha2",
+ "subc-os",
+ "tempfile",
 ]
 
 [[package]]
@@ -2270,9 +2286,9 @@ dependencies = [
 
 [[package]]
 name = "subc-os"
-version = "0.1.91"
+version = "0.1.95"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b142bcd4fb64cd8051bed49aba75657700cbbb2dfe82fe6f584bba7cce493d78"
+checksum = "312423df1321446ba1cc4f99bf2803e52481b6422d455bfb10cbb23f2474f2d2"
 dependencies = [
  "libc",
  "plist",
