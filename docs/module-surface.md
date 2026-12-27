@@ -116,8 +116,8 @@ Test: `every_operation_name_reaches_its_own_handler`.
 
 | Operation | Kind | Request fields (required unless marked `?`) |
 |---|---|---|
-| `budget.verdict` | admission | `request_id`, `kind`, `est_cost_nanos?`, `max_cost_nanos?`, `agent_id?`, `project_id?`, `credential_id?`, `decision_id?`, `hold_id?`, `media?`, `card?`, `est_covers?`, `strict_placement?` |
-| `budget.release` | admission | `hold_id` |
+| `budget.verdict` | admission | `request_id`, `kind`, `est_cost_nanos?`, `max_cost_nanos?`, `agent_id?`, `project_id?`, `credential_id?`, `decision_id?`, `hold_id?`, `media?`, `card?`, `est_covers?`, `strict_placement?`, `run_id?` |
+| `budget.release` | admission | `hold_id`, `ended_run_id?` |
 | `budget.withdraw` | admission | `request_id` |
  | `spend.limits.status` | read | none |
  | `allowance.left` | read | 1–64 `credentials` |
@@ -2177,8 +2177,8 @@ exceed the frame limit refuses `reply_too_large`.
 ### Spend limits
 
 Astrocyte advertises `budget/v1`, `budget-media/v1`, `budget-card-wait/v1`,
-`budget-unpriced/v1`, `budget-unpriced-extend/v1`, `budget-run-estimate/v1` and
-`budget-strict-placement/v1`.
+`budget-unpriced/v1`, `budget-unpriced-extend/v1`, `budget-run-estimate/v1`,
+`budget-strict-placement/v1` and `budget-run-approval/v1`.
 Limits count current USD charges for
 `metered_api` calls and counted reservations. Subscription-included calls do not
 count. Periods follow `spend_limits.time_zone` or, when unset, the computer's
@@ -2253,6 +2253,26 @@ module, a different value or kind, or use on an extension gets `malformed` with
 present. Omit the flag for ordinary retries, including the zero-cost hold lookup
 under `budget-run-estimate/v1`.
 
+The daemon-attested modules `broca` and `thalamus-harness` can name their own
+run with `run_id` on a model request with `credential_id`. The run ID is opaque,
+has 1–512 characters, contains no control characters and is not a hold ID.
+Eligible priced model steps can receive an approval for one request or a
+reusable approval for the same machine, runner, run, sign-in, owner and limit
+period. To prove its claim, a retry repeats the original request ID, its run
+ID and sign-in, and supplies every field saved with the proposal, including its
+target when one was given. On a known hold, omitted Fonso and project come
+from its owner. Reuse never overrides another limit or bypasses a new budget
+check. The reply does not say whether a reusable approval was used.
+
+Approving a run does not reserve the whole extra amount. Each step reserves
+its own quote. The amount on the card limits both the increase above the
+greater of the original total and the limit, and the part of this run's
+increase that is still above the limit. Another job releasing a reservation
+cannot give this run a second allowance. Without the full retry, the same
+runner can claim only the original request, not permission for later steps.
+Another step that needs the same open question gets `refuse`, not the first
+step's card. An interrupted shutdown retires outstanding run approvals.
+
 - `{"decision":"allow"}` permits spend without a reservation. When a hold
   is placed or extended, the reply includes `hold_id` and `hold_expires_at_ms`.
 - `{"decision":"placement_mismatch"}` means do not spend. Only a strict request
@@ -2277,8 +2297,8 @@ under `budget-run-estimate/v1`.
   It requires `at_limit` set to `card` and Cingulate's
   `card-requester-astrocyte/v1`; without that capability Astrocyte refuses
   and reports degraded health. Retry with the same `request_id` for the card
-  outcome. If approved, a retry grants the original terms, not any new amount.
-  A pending repeat reports the original `spent_nanos`. The approval passes every
+  outcome. A retry checks the original quote, not any new amount. A pending
+  repeat reports the original `spent_nanos`. An ordinary approval passes every
   limit that the card named, with the same amount and for the same day or month.
   If other spending has reached
   another limit since, the request is asked about again: `pending` with a new
@@ -2461,6 +2481,13 @@ time of the last exchange. Tests:
 `budget_fleet_unreadable_record_counts_for_a_month_across_restarts`. Without the hub, local totals remain available; only `stop` degrades
 health for an unsynced fleet connection.
 
+A paused Model Runner step looks up the **placement** ID, not its own step
+ID, with `kind: "model"`, `est_cost_nanos: 0` and `card: "never"`, without a
+sign-in, run or hold ID. While its question is still open or approved and
+unclaimed, this lookup can return the expired hold unchanged. That reply does
+not reopen the hold, claim the answer or permit the step. The runner must
+repeat the original step on that hold.
+
 A spender that lost its terms can look up an already granted ordinary hold
 by `request_id` with `est_cost_nanos: 0`, without the old sign-in or marker.
 A lookup never bypasses a pending or answered card and never replaces an
@@ -2475,7 +2502,11 @@ checked. If no limit applies, a zero estimate allows without a hold. Later paid
 extensions still have to pass the limit check.
 
 `budget.release` takes `hold_id` and returns `{"released":true}` for a known
-hold or `{"released":false}` otherwise. It abandons its open cards.
+hold or `{"released":false}` otherwise. It abandons its open cards. A runner
+swapping holds omits `ended_run_id`. When the run ends, `broca` or
+`thalamus-harness` can include `ended_run_id` to retire the cards and reusable
+approvals for its own run, including when the hold is unknown. The field has
+the same grammar as `run_id`; a malformed value does not release the hold.
 
 A card that stops mattering without an answer is also withdrawn from Cingulate
 with `consent.withdraw`: its limit changed or no longer asks, its day or month

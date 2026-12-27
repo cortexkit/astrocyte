@@ -261,7 +261,7 @@ fn run_card_saved_first_use_and_participants_round_trip_without_an_active_reques
 }
 
 #[test]
-fn run_card_saved_question_is_fileable_but_not_claimed_through_ordinary_replay() {
+fn run_card_saved_question_is_fileable_but_not_claimed_without_a_machine_identity() {
     for marked_only in [false, true] {
         let state = test_state();
         prepare(&state, 5, 100);
@@ -313,7 +313,10 @@ fn run_card_saved_question_is_fileable_but_not_claimed_through_ordinary_replay()
         let mut retry = request(&saved.request_id, 6, None);
         retry["card"] = json!("never");
         assert_eq!(
-            verdict(&state, retry, FIRST_OF_MONTH + 3)["decision"],
+            crate::ops::budget_verdict_for_module_with_clock(&state, &retry, "broca", || {
+                FIRST_OF_MONTH + 3
+            })
+            .unwrap()["decision"],
             "refuse"
         );
         state.with_budget_ledger(|ledger, _, _| {

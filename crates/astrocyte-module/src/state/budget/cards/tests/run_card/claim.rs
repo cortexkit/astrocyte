@@ -30,8 +30,7 @@ fn step(id: &str, nanos: u64, hold: Option<&str>) -> Value {
 }
 
 fn admit(state: &SharedState, params: &Value, spender: &str, now: i64) -> Value {
-    let ask = cortexkit_role_budget::decode_verdict_ask(params).unwrap();
-    json!(state.budget_verdict(ask, spender, now).unwrap())
+    crate::ops::budget_verdict_for_module_with_clock(state, params, spender, || now).unwrap()
 }
 
 async fn approve(state: &SharedState, reply: &Value, choice: &str, expires: Option<i64>) -> String {
@@ -297,7 +296,7 @@ async fn run_card_claim_unproved_lookup_and_once_cannot_activate_reuse() {
 }
 
 #[tokio::test]
-async fn run_card_claim_unmarked_served_lookup_cannot_use_an_internal_answer() {
+async fn run_card_claim_unmarked_served_lookup_by_the_runner_claims_only_once() {
     let state = test_state();
     ready(&state, 5);
     let ask = step("permission", 6 * ONE_DOLLAR, None);
@@ -307,17 +306,24 @@ async fn run_card_claim_unmarked_served_lookup_cannot_use_an_internal_answer() {
     let before = saved(&state, &id);
     let lookup =
         json!({"kind":"model", "request_id":"permission", "est_cost_nanos":0, "card":"never"});
-    // Broca filed this question. Check its lookup too: an unknown caller
-    // would be refused even if the service enabled claims before startup was safe.
-    for spender in ["unknown", "broca"] {
-        let reply =
-            crate::ops::budget_verdict_for_module_with_clock(&state, &lookup, spender, || AT + 3)
-                .unwrap();
-        assert_eq!(reply["decision"], "refuse", "{spender}");
-        assert_eq!(saved(&state, &id), before);
-        assert!(holds(&state, "permission").is_none());
-    }
-    assert_eq!(approve_again(&state, &ask, AT + 4)["decision"], "allow");
+    let reply = admit(&state, &lookup, "unknown", AT + 3);
+    assert_eq!(reply["decision"], "refuse");
+    assert_eq!(saved(&state, &id), before);
+    assert!(holds(&state, "permission").is_none());
+
+    let claimed = approve_again(&state, &lookup, AT + 3);
+    assert_eq!(claimed["decision"], "allow");
+    reload_at(&state, AT + 4);
+    assert_eq!(approve_again(&state, &ask, AT + 4), claimed);
+    let consumed = saved(&state, &id);
+    assert_eq!(consumed.state, "abandoned");
+    assert!(consumed.first_use().is_none());
+    assert_eq!(
+        holds(&state, "permission")
+            .unwrap()
+            .original_estimate("permission"),
+        Some(6 * ONE_DOLLAR)
+    );
 }
 
 fn set_sign_in_limit(state: &SharedState, amount: u64) {

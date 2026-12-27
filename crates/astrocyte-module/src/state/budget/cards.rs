@@ -982,5 +982,7 @@ fn settle(card: &mut BudgetCard, outcome: &str, now: i64) {
     card.sent_state = "sent".into();
 }
 
+#[cfg(feature = "test-support")]
+mod test_peer;
 #[cfg(test)]
 pub(super) mod tests;

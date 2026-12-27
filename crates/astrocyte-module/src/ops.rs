@@ -242,6 +242,8 @@ pub fn operation_schemas() -> Value {
 fn operation_params_schema(name: &str) -> Value {
     let string = json!({"type": "string"});
     let request_id = json!({"type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[!-~]+(?![\\s\\S])"});
+    let run_id =
+        json!({"type": "string", "minLength": 1, "maxLength": 512, "pattern": RUN_ID_PATTERN});
     let optional_string = json!({"type": ["string", "null"]});
     let i64_value = json!({"type": "integer", "minimum": i64::MIN, "maximum": i64::MAX});
     let optional_i64 =
@@ -275,9 +277,13 @@ fn operation_params_schema(name: &str) -> Value {
                 "card": {"enum": ["never"]},
                 "est_covers": {"enum": ["run"]},
                 "strict_placement": {"enum": [true]},
+                "run_id": run_id,
             }),
         ),
-        OP_BUDGET_RELEASE => closed_object(&["hold_id"], json!({"hold_id": string})),
+        OP_BUDGET_RELEASE => closed_object(
+            &["hold_id"],
+            json!({"hold_id": string, "ended_run_id": run_id}),
+        ),
         OP_BUDGET_WITHDRAW => closed_object(&["request_id"], json!({"request_id": request_id})),
         OP_REPORT => closed_object(
             &["grouping", "grain", "timezone"],
@@ -539,6 +545,9 @@ fn runs_filters_schema(string: &Value, optional_string: &Value) -> Value {
         }),
     )
 }
+
+/// Run IDs can contain spaces but never Unicode control characters.
+const RUN_ID_PATTERN: &str = r"^[^\u0000-\u001f\u007f-\u009f]+(?![\s\S])";
 
 /// Matches text with a character that isn't white space. The class lists what
 /// Unicode calls white space, because `\s` in a JSON Schema pattern is a
@@ -2199,6 +2208,8 @@ mod tests {
                 vec![
                     json!({"request_id":"minimal", "kind":"model"}),
                     json!({"request_id":"strict", "kind":"model", "strict_placement":true}),
+                    json!({"request_id":"runner", "kind":"model", "credential_id":"sign-in",
+                        "est_cost_nanos":1, "run_id":"opaque run id"}),
                     json!({"request_id":"whole-task", "kind":"model", "est_cost_nanos":3000000, "est_covers":"run"}),
                     json!({"request_id":"zero", "kind":"model", "est_cost_nanos":0}),
                     json!({"request_id":"no-card", "kind":"embedding", "est_cost_nanos":1, "card":"never"}),
@@ -2212,7 +2223,10 @@ mod tests {
             ),
             sample(
                 OP_BUDGET_RELEASE,
-                vec![json!({"hold_id":"hold"})],
+                vec![
+                    json!({"hold_id":"hold"}),
+                    json!({"hold_id":"hold", "ended_run_id":"opaque run id"}),
+                ],
                 json!({"hold_id": null}),
             ),
             sample(
@@ -2606,6 +2620,11 @@ mod tests {
                             return Err(format!("{value} is blank"));
                         }
                     }
+                    Some(RUN_ID_PATTERN) => {
+                        if text.chars().any(char::is_control) {
+                            return Err(format!("{value} contains a control character"));
+                        }
+                    }
                     _ => panic!("the schema checker does not understand the pattern {pattern}"),
                 }
             }
@@ -2862,6 +2881,39 @@ mod tests {
                 named, listed,
                 "{name}: samples and schema name different members"
             );
+        }
+    }
+
+    #[test]
+    fn budget_run_id_schemas_and_decoders_agree_on_boundaries() {
+        for (method, member, base) in [
+            (
+                OP_VERDICT,
+                "run_id",
+                json!({"request_id":"r", "kind":"model", "credential_id":"a"}),
+            ),
+            (OP_BUDGET_RELEASE, "ended_run_id", json!({"hold_id":"hold"})),
+        ] {
+            let schema = operation_params_schema(method);
+            for (id, valid) in [
+                (json!(" run id "), true),
+                (json!("é".repeat(512)), true),
+                (json!("é".repeat(513)), false),
+                (json!(""), false),
+                (json!("run\n"), false),
+                (json!("run\u{0085}"), false),
+                (Value::Null, false),
+            ] {
+                let mut params = base.clone();
+                params[member] = id;
+                assert_eq!(schema_accepts(&schema, &params).is_ok(), valid, "{params}");
+                let decoded = decode_step(method, params);
+                if valid {
+                    decoded.unwrap();
+                } else {
+                    assert_eq!(decoded, Err(("malformed".into(), member.into())));
+                }
+            }
         }
     }
 

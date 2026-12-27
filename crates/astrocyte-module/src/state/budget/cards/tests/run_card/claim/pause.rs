@@ -59,14 +59,6 @@ async fn run_card_pause_broca_locates_expired_hold_before_repeating_the_step() {
                         located, placement,
                         "two_limits={two_limits} approved={approved} unknown={unknown}"
                     );
-                    let served = crate::ops::budget_verdict_for_module_with_clock(
-                        &state,
-                        &probe,
-                        "broca",
-                        || now,
-                    )
-                    .unwrap();
-                    assert_eq!(served, placement);
                     let format = crate::ops::VerdictFormat {
                         limits_known: true,
                         ..Default::default()
@@ -226,7 +218,7 @@ fn run_card_pause_near_misses_and_missing_questions_check_the_quote_afresh() {
 
 #[tokio::test]
 async fn run_card_pause_placement_question_decides_before_the_steps_question() {
-    for allow in [true, false] {
+    for (allow, strict) in [(true, false), (false, false), (true, true), (false, true)] {
         let state = test_state();
         ready(&state, 5);
         let placement = admit(&state, &request("placement", 2, None), "striatum", AT);
@@ -237,7 +229,11 @@ async fn run_card_pause_placement_question_decides_before_the_steps_question() {
         let step_id = approve(&state, &pending, ALLOW_RUN, None).await;
         let step_answer = saved(&state, &step_id);
         let now = AT + FORTY_MINUTES;
-        let replacement = admit(&state, &request("placement", 6, None), "striatum", now);
+        let mut replacement_ask = request("placement", 6, None);
+        if strict {
+            replacement_ask["strict_placement"] = json!(true);
+        }
+        let replacement = admit(&state, &replacement_ask, "striatum", now);
         let replacement_id = pending_id(&replacement);
         reload_at(&state, now + 1);
         assert_eq!(

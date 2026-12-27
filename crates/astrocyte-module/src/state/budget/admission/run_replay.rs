@@ -145,18 +145,6 @@ impl Published {
                     .map(Some);
             }
         }
-        if !request.run_permissions {
-            if !valid || expired {
-                self.ledger.abandon_card(card, now);
-                return Ok(None);
-            }
-            if card.state == "approved" {
-                return self.deferred_run_refusal(&card, now).map(Some);
-            }
-            return self
-                .replay_blocked_card(&card, request, settings, now)
-                .map(Some);
-        }
         if valid
             && !expired
             && conflicts(
