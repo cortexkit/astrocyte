@@ -4,7 +4,7 @@ use super::{
 };
 use crate::budget_holds::store::CURRENT_HEAD;
 use crate::budget_periods::BudgetPeriods;
-use crate::budget_totals::Scope;
+use crate::budget_totals::{Scope, SIGN_IN_SQL};
 use crate::calendar::local_date;
 use crate::fact::ChargeBasis;
 use crate::paid_extras::{PaidExtraCall, PaidExtraError, PaidExtrasSum};
@@ -63,7 +63,7 @@ fn credit_sql(calls: &str) -> String {
     format!(
         "SELECT calls.budget_date,calls.event_key,
                 COALESCE(l.agent_id,s.agent_id,b.agent_id,v.agent_id),COALESCE(l.project_id,s.project_id),
-                COALESCE(e.resolved_credential,l.credential_id,NULLIF(e.auth_selection,'')),
+                {SIGN_IN_SQL},
                 e.runner,e.session,e.run_ref,e.flow_ref,b.agent_id,b.agent_run_id,b.flow_id,b.call_kind,
                 credit.paid_credits,credit.provider_paid_credits,e.currency IS NOT NULL,
                 m.kind<>'observed',m.quantity_units IS 0,c.outcome,c.charge_nanos,

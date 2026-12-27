@@ -108,6 +108,62 @@ fn head(state: &SharedState, id: &str, role: &str, price: Option<(&str, i64, &st
 }
 
 #[test]
+fn budget_paid_extras_keep_the_attempt_payer_when_the_reservation_names_another_key() {
+    let state = test_state();
+    let later = "apikey:anthropic:later";
+    limits(
+        &state,
+        json!({"sign_in":{(SIGN_IN):{"day_usd":5},(later):{"day_usd":5}}}),
+    );
+    state.reconcile_budget_at(NOW, zone("UTC"));
+    let reply = crate::ops::budget_verdict_for_module_with_clock(
+        &state,
+        &json!({"request_id":"switch","kind":"model","credential_id":later,"est_cost_nanos":USD}),
+        "thalamus-harness",
+        || NOW,
+    )
+    .unwrap();
+    assert!(reply["hold_id"].is_string());
+    let mut event: EventRecordRequest = serde_json::from_value(json!({
+        "producer":"thalamus-harness", "producer_ref":"side-answer", "session":"fixture-session",
+        "provider":"anthropic", "model":"fixture", "charge_basis":"metered_api",
+        "auth_selection":SIGN_IN,"occurred_at_ms":NOW,"measurements":[measurement("input",1)]
+    }))
+    .unwrap();
+    event.runner = Some("thalamus".into());
+    event.budget_request_id = Some("switch".into());
+    event.plan_credit = Some(ROUTED);
+    let id = state
+        .ordered_write(|tx| {
+            let id = state
+                .record_read_event_in_tx(tx, &event, NOW + 1)
+                .map_err(|e| format!("{e:?}"))?
+                .event_id;
+            let linked: String = tx
+                .query_row(
+                    "SELECT credential_id FROM budget_event_link WHERE request_id='switch'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(linked, later);
+            Ok((id, true))
+        })
+        .unwrap();
+    head(&state, &id, "input", Some(("USD", USD, GOOD)));
+    state.reconcile_budget_at(NOW + 2, zone("UTC"));
+    let answer = status(&state, NOW + 2);
+    for period in ["day", "month"] {
+        let earlier = &answer["sign_in"][SIGN_IN][period];
+        let other = &answer["sign_in"][later][period];
+        assert_eq!(earlier["priced_nanos"], USD);
+        assert_eq!(earlier["paid_extras"], extras(USD, USD, 1, 1, 0));
+        assert_eq!(other["priced_nanos"], 0);
+        assert!(other["paid_extras"].is_null());
+    }
+}
+
+#[test]
 fn budget_paid_extras_keeps_the_recorded_amount_before_allowances_on_each_scope() {
     let state = test_state();
     limits(

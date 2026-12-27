@@ -81,7 +81,7 @@ impl RecordedCall {
              LEFT JOIN charge_basis_decision c USING(event_key)
              LEFT JOIN charge_basis_deferred q USING(event_key)
              LEFT JOIN chargeability_transition t ON t.event_key=e.event_key AND t.resolved_by='later_record'
-              LEFT JOIN plan_credit p USING(event_key)
+             LEFT JOIN plan_credit p ON p.event_key=e.event_key
              WHERE e.event_key=?1",
         )?.query_row([key], |row| {
             let recorded_basis = basis(23, &row.get::<_, String>(23)?)?;

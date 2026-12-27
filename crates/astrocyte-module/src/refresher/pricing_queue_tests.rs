@@ -489,7 +489,7 @@ fn plan_credit_pricing_refusal_is_not_requeued_by_first_price_or_restart() {
     assert!(restarted.queued().is_empty());
     assert_eq!(
         restarted.charges(),
-        BTreeMap::from([(1, (1, 1)), (2, (2, 0))])
+        BTreeMap::from([(1, (1, 1)), (2, (2, 1))])
     );
     let explanation = crate::ops::dispatch(
         &restarted.state,

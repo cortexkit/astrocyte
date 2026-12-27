@@ -611,7 +611,7 @@ fn read_plan_in_tx(
                     "SELECT MAX(version) FROM cortexkit_schema_version WHERE namespace='astrocyte'",
                     [],
                     |row| row.get::<_, Option<i64>>(0),
-                ).is_ok_and(|version| version.is_some_and(|version| version < 116)) =>
+                ).is_ok_and(|version| version.is_some_and(|version| version < 119)) =>
         {
             read_event(&event_sql("NULL,NULL", ""))
         }
@@ -3571,7 +3571,7 @@ mod tests {
         );
         conn.execute_batch(
             "CREATE TABLE cortexkit_schema_version(namespace TEXT, version INTEGER);
-             INSERT INTO cortexkit_schema_version VALUES ('astrocyte',116);
+             INSERT INTO cortexkit_schema_version VALUES ('astrocyte',119);
              ALTER TABLE plan_credit RENAME TO inaccessible_plan_credit;",
         )
         .unwrap();

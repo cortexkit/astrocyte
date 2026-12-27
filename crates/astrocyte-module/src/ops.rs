@@ -2316,6 +2316,8 @@ mod tests {
         let mut fleet_overview = overview::params();
         fleet_overview["computers"] = json!("fleet");
         fleet_overview["compare_grain"] = json!("hour");
+        let mut shared_credit_overview = fleet_overview.clone();
+        shared_credit_overview["credit_history"] = json!("shared");
         fleet_overview["where"] = json!({"origin":["unmanaged"],"model":[null,"sample"]});
         vec![
             sample(
@@ -2418,6 +2420,7 @@ mod tests {
                     json!({"grouping": ["provider", "model"], "grain": "day", "timezone": "UTC", "computers": "this"}),
                     json!({"grouping": ["producer", "model"], "grain": "hour", "timezone": "UTC", "from_ms": 0, "to_ms": 1, "where": {"work_class": [null, "review"]}}),
                     json!({"grouping": [], "grain": "day", "timezone": "UTC", "from_ms": null, "to_ms": null}),
+                    json!({"grouping": [], "grain": "day", "timezone": "UTC", "computers": "fleet", "credit_history": "shared"}),
                 ],
                 json!({"grouping": "provider", "grain": "day", "timezone": "UTC"}),
             ),
@@ -2431,7 +2434,7 @@ mod tests {
             ),
             sample(
                 OP_OVERVIEW,
-                vec![overview::params(), fleet_overview],
+                vec![overview::params(), fleet_overview, shared_credit_overview],
                 json!({"timezone": "UTC", "current": null}),
             ),
             sample(
@@ -2637,6 +2640,7 @@ mod tests {
                     json!({"v":2,"from_ms":0,"to_ms":1}),
                     json!({"v":2,"from_ms":0,"to_ms":1,"limit":50,"after":null}),
                     json!({"v":2,"from_ms":0,"to_ms":1,"where":{"status":["stopped"]},"include_unmanaged":true,"computers":"this"}),
+                    json!({"v":2,"from_ms":0,"to_ms":1,"computers":"fleet","credit_history":"shared"}),
                 ],
                 json!({"v":2,"from_ms":"bad","to_ms":1}),
             ),
@@ -2664,6 +2668,7 @@ mod tests {
                     json!({"v":2,"key":{"computer":"fixture","kind":"job","id":{"job_kind":"seat","id":"attempt"}},"limit":200,"after":null}),
                     json!({"v":2,"key":{"computer":"fixture","kind":"run","id":{"runner":"broca","run_id":"run"}},"from_ms":0,"to_ms":1,"computers":"this"}),
                     json!({"v":2,"key":{"computer":"fixture","kind":"run","id":{"runner":"broca","run_id":"run"}},"view":"summary"}),
+                    json!({"v":2,"key":{"computer":"fixture","kind":"run","id":{"runner":"broca","run_id":"run"}},"computers":"fleet","credit_history":"shared"}),
                 ],
                 json!({"v":2,"key":{"computer":"fixture","kind":"run","id":{"runner":"broca","turn_id":"wrong"}}}),
             ),
