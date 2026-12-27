@@ -1,5 +1,4 @@
 use super::*;
-use astrocyte_core::store::storage_descriptor_at_store;
 use cortexkit_restore::{
     manifest::How,
     plan::{Plan, PlanModule},
@@ -18,7 +17,12 @@ fn service(path: &Path) -> RestoreRunReply {
     let body = json!({
         "op":"restore.run", "state":"running", "run":"rr_1234", "confirmed_at_ms": 1,
         "plan_sha256":plan.canonical_digest().unwrap(), "plan":plan,
-        "step":{"phase":"here","module":"astrocyte", "storage":storage_descriptor_at_store(path.to_str().unwrap())}
+        // The service supplies this descriptor. The local writer's namespace
+        // does not appear on the wire.
+        "step":{"phase":"here","module":"astrocyte", "storage":{
+            "module_id":"astrocyte", "storage_namespace":"default",
+            "isolation":{"kind":"module"},"backend":{"backend":"sqlite","path":path}
+        }}
     });
     RestoreRunReply::decode(&serde_json::to_vec(&body).unwrap()).unwrap()
 }
@@ -48,7 +52,7 @@ fn stopped_here_requires_the_confirmed_step_and_store() {
     );
     assert_eq!(check(Path::new("relative/store.db")), "run_unknown");
     assert_eq!(check(&path.with_file_name("another.db")), "run_unknown");
-    for mode in 0..7 {
+    for mode in 0..10 {
         let mut reply = service(&path);
         let step = reply.step.as_mut().unwrap();
         match mode {
@@ -58,16 +62,105 @@ fn stopped_here_requires_the_confirmed_step_and_store() {
             3 => step.storage.as_mut().unwrap()["storage_namespace"] = json!("other"),
             4 => step.storage.as_mut().unwrap()["module_id"] = json!("other"),
             5 => reply.plan_sha256 = Some("2".repeat(64)),
+            6 => step.storage.as_mut().unwrap()["isolation"] = json!({"kind":"other"}),
+            7 => {
+                step.storage.as_mut().unwrap()["backend"] =
+                    json!({"backend":"postgres", "dsn":"fixture", "database":"fixture"})
+            }
+            8 => reply.step = None,
             _ => reply.state = cortexkit_restore::run::RunState::Stopped,
         }
         assert_eq!(
             answer(Some("rr_1234"), |_| Some(reply)).code,
-            "run_unknown",
+            if mode == 2 {
+                "no_destination"
+            } else {
+                "run_unknown"
+            },
             "case {mode}"
         );
     }
     assert_eq!(check(&path), "nothing");
     assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn stopped_here_run_uses_the_service_path_and_never_treats_no_reply_as_an_empty_store() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("store.db");
+    let run = |body: Option<serde_json::Value>, code: &str| {
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let status = command(
+            ["--json", "--run", "rr_1234", "--here"]
+                .into_iter()
+                .map(OsString::from),
+            |id| {
+                assert_eq!(id, "rr_1234");
+                body
+            },
+            &mut stdout,
+            &mut stderr,
+        )
+        .unwrap();
+        assert!(stderr.is_empty());
+        assert_eq!(stdout.iter().filter(|&&b| b == b'\n').count(), 1);
+        let reply: Answer = serde_json::from_slice(&stdout).unwrap();
+        assert_eq!(reply.code, code);
+        assert_eq!(
+            status,
+            if code == "nothing" {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        );
+    };
+    let mut body = serde_json::to_value(service(&path)).unwrap();
+    body["finished"] = json!([]);
+    run(None, "run_unknown");
+    run(
+        Some(json!({"error":{"code":"unknown_control_op"}})),
+        "run_unknown",
+    );
+    run(Some(json!({"result":body})), "run_unknown");
+    run(Some(body.clone()), "nothing");
+    assert!(!path.exists());
+    fs::write(&path, b"unreadable").unwrap();
+    run(Some(body.clone()), "here_unreadable");
+    assert_eq!(fs::read(path).unwrap(), b"unreadable");
+    body["step"].as_object_mut().unwrap().remove("storage");
+    run(Some(body.clone()), "no_destination");
+    body["step"]["module"] = json!("other");
+    run(Some(body), "run_unknown");
+}
+
+#[test]
+fn stopped_here_rejects_changes_and_bad_arguments_before_lookup() {
+    for args in [
+        vec![],
+        vec!["--here", "--run"],
+        vec!["--here", "--run", ""],
+        vec!["--here", "--replace"],
+        vec!["--here", "unexpected"],
+        vec!["folder", "--check"],
+        vec!["folder"],
+        vec!["--undo", "folder"],
+        vec!["--here", "--run", "one", "--run", "two"],
+    ] {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let status = command(
+            args.into_iter().map(OsString::from),
+            |_| panic!("looked up an invalid call"),
+            &mut out,
+            &mut err,
+        )
+        .unwrap();
+        assert_eq!(status, ExitCode::from(2));
+        assert!(out.is_empty());
+        assert!(String::from_utf8(err).unwrap().contains("usage: restore"));
+    }
 }
 
 #[test]

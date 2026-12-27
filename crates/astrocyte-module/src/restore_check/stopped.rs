@@ -1,11 +1,12 @@
 //! Read the destination before a copy restore. The service, not this program,
 //! owns the file exchange and undo. Never open a writer to do the check.
 
-use std::{fs, io, path::Path};
+use std::{ffi::OsString, fs, io, path::Path, process::ExitCode};
 
 use cortexkit_doctor::store::{Store, READ_PRAGMAS};
 use cortexkit_restore::{
-    answer::{codes, Answer, AnswerResult},
+    answer::{codes, Answer, AnswerError, AnswerResult},
+    call::{Call, CallError},
     run::{Phase, RestoreRunReply},
 };
 use cortexkit_store::{Isolation, StorageBackend, StorageDescriptor};
@@ -50,36 +51,88 @@ fn inspect(path: &Path) -> Result<(), Refusal> {
     }
 }
 
-fn run_store(id: &str, reply: RestoreRunReply) -> Option<String> {
-    let (_, step) = reply.verify_step_for(id, DEFAULT_MODULE_ID).ok()?;
+enum DestinationError {
+    Unconfirmed,
+    Missing,
+}
+
+fn run_store(id: &str, reply: RestoreRunReply) -> Result<String, DestinationError> {
+    use DestinationError::{Missing, Unconfirmed};
+
+    let (_, step) = reply
+        .verify_step_for(id, DEFAULT_MODULE_ID)
+        .map_err(|_| Unconfirmed)?;
     if step.phase != Phase::Here {
-        return None;
+        return Err(Unconfirmed);
     }
-    let storage: StorageDescriptor = serde_json::from_value(step.storage.clone()?).ok()?;
+    let storage: StorageDescriptor =
+        serde_json::from_value(step.storage.clone().ok_or(Missing)?).map_err(|_| Unconfirmed)?;
+    // The service sends "default" here. The local writer uses "astrocyte"
+    // to prove ownership of the database when it opens it for writing.
     if storage.module_id != DEFAULT_MODULE_ID
-        || storage.storage_namespace != DEFAULT_MODULE_ID
+        || storage.storage_namespace != "default"
         || !matches!(storage.isolation, Isolation::Module)
     {
-        return None;
+        return Err(Unconfirmed);
     }
     match storage.backend {
         StorageBackend::Sqlite { path }
             if Path::new(&path).is_absolute()
-                && Path::new(&path).file_name()?.to_str()? == "store.db" =>
+                && Path::new(&path)
+                    .file_name()
+                    .is_some_and(|name| name == "store.db") =>
         {
-            Some(path)
+            Ok(path)
         }
-        _ => None,
+        _ => Err(Unconfirmed),
     }
+}
+
+/// Only the read-only destination check belongs to this program. The service
+/// places the copy and takes it back, so no folder argument is accepted here.
+pub fn command(
+    args: impl Iterator<Item = OsString>,
+    lookup: impl FnOnce(&str) -> Option<serde_json::Value>,
+    out: &mut impl io::Write,
+    err: &mut impl io::Write,
+) -> Result<ExitCode, AnswerError> {
+    let call = match Call::parse(args) {
+        Ok(call) if call.is_here() => call,
+        result => {
+            let error = result
+                .err()
+                .unwrap_or_else(|| CallError::new("this program only supports restore --here"));
+            let _ = error.write_report(err);
+            return Ok(ExitCode::from(2));
+        }
+    };
+    let answer = answer(call.run.as_deref(), |id| {
+        RestoreRunReply::from_value(lookup(id)?).ok()
+    });
+    Ok(if answer.write_to(out)? == 0 {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
 }
 
 /// Answer `restore --here`. During a run, use only the destination the service
 /// returns for this restore ID. A failed lookup must not fall through to HOME.
-pub fn answer(id: Option<&str>, lookup: impl FnOnce(&str) -> Option<RestoreRunReply>) -> Answer {
+fn answer(id: Option<&str>, lookup: impl FnOnce(&str) -> Option<RestoreRunReply>) -> Answer {
+    let no_destination = || {
+        Answer::refused(
+            codes::NO_DESTINATION,
+            "The folder for spending records could not be located.",
+        )
+    };
     let store = match id {
-        Some(id) => match lookup(id).and_then(|reply| run_store(id, reply)) {
-            Some(store) => store,
-            None => {
+        Some(id) => match lookup(id)
+            .ok_or(DestinationError::Unconfirmed)
+            .and_then(|reply| run_store(id, reply))
+        {
+            Ok(store) => store,
+            Err(DestinationError::Missing) => return no_destination(),
+            Err(DestinationError::Unconfirmed) => {
                 return Answer::refused(
                     codes::RUN_UNKNOWN,
                     "The service could not confirm this restore step.",
@@ -90,10 +143,7 @@ pub fn answer(id: Option<&str>, lookup: impl FnOnce(&str) -> Option<RestoreRunRe
     };
     let path = Path::new(&store);
     if !path.is_absolute() {
-        return Answer::refused(
-            codes::NO_DESTINATION,
-            "The folder for spending records could not be located.",
-        );
+        return no_destination();
     }
     match inspect(path) {
         Ok(()) => Answer::new(
