@@ -138,58 +138,76 @@ mod tests {
     }
 
     #[test]
-    fn every_reason_has_a_sentence_that_the_service_relays() {
+    fn every_reason_keeps_its_sentence_and_whether_work_can_continue() {
         let longest = "claude-code-thalamus";
         let all = [
-            Reasons {
-                records_unreadable: true,
-                ..Reasons::default()
-            },
-            Reasons {
-                settings_refused: true,
-                ..Reasons::default()
-            },
-            Reasons {
-                limits_failed: true,
-                ..Reasons::default()
-            },
-            Reasons {
-                stopped_without_peers: true,
-                ..Reasons::default()
-            },
-            Reasons {
-                stopped_without_peers: true,
-                peer_unreadable: true,
-                ..Reasons::default()
-            },
-            Reasons {
-                approvals_missing: true,
-                ..Reasons::default()
-            },
-            Reasons {
-                unread: vec![longest.into(), "opencode-thalamus".into()],
-                ..Reasons::default()
-            },
-            Reasons {
-                failed_sources: vec![longest],
-                ..Reasons::default()
-            },
-            Reasons {
-                time_zone_unknown: true,
-                ..Reasons::default()
-            },
-            Reasons {
-                late_sources: vec![longest, "opencode-thalamus"],
-                ..Reasons::default()
-            },
+            (
+                Reasons { records_unreadable: true, ..Reasons::default() },
+                "Spending Tracker can't read its own records. If this stays, run `ck doctor`",
+                true,
+            ),
+            (
+                Reasons { settings_refused: true, ..Reasons::default() },
+                "The new settings could not be used, so the earlier ones stay in force. To see why, run `ck health astrocyte --verbose`",
+                true,
+            ),
+            (
+                Reasons { limits_failed: true, ..Reasons::default() },
+                "Spending limits could not be brought up to date, so they may be checked with earlier totals. To see why, run `ck health astrocyte --verbose`",
+                true,
+            ),
+            (
+                Reasons { stopped_without_peers: true, ..Reasons::default() },
+                "Paid work under a spending limit is stopped, because this computer can't reach your other computers. It goes on once it can.",
+                false,
+            ),
+            (
+                Reasons { stopped_without_peers: true, peer_unreadable: true, ..Reasons::default() },
+                "Paid work under a spending limit is stopped, because the totals of one of your computers can't be read. Updating CortexKit on all of them usually fixes this.",
+                false,
+            ),
+            (
+                Reasons { approvals_missing: true, ..Reasons::default() },
+                "You can't be asked at a spending limit, because Approvals isn't available. Paid work over a limit is refused until it is.",
+                false,
+            ),
+            (
+                Reasons { unread: vec![longest.into(), "opencode-thalamus".into()], ..Reasons::default() },
+                "New records of Claude Code in Third-Party Harnesses and OpenCode in Third-Party Harnesses could not be read, so spending may be missing. Updating CortexKit usually fixes this.",
+                false,
+            ),
+            (
+                Reasons { failed_sources: vec![longest], ..Reasons::default() },
+                "Some new calls of Claude Code in Third-Party Harnesses could not be recorded. To see why, run `ck health astrocyte --verbose`",
+                false,
+            ),
+            (
+                Reasons { time_zone_unknown: true, ..Reasons::default() },
+                "The time zone of this computer is unknown, so the days and months of spending limits start at midnight UTC.",
+                false,
+            ),
+            (
+                Reasons { late_sources: vec![longest, "opencode-thalamus"], ..Reasons::default() },
+                "The newest calls of Claude Code in Third-Party Harnesses and OpenCode in Third-Party Harnesses are not in yet. They are added with the next read.",
+                false,
+            ),
         ];
-        let sentences = all.map(|reasons| sentence(&reasons).unwrap());
-        for sentence in &sentences {
-            assert!(relayed(sentence), "{sentence}");
+        let mut sentences = std::collections::BTreeSet::new();
+        let mut codes = std::collections::BTreeSet::new();
+        for (reasons, expected, fails_work) in all {
+            let actual = sentence(&reasons).unwrap();
+            assert_eq!(actual, expected);
+            assert!(relayed(&actual), "{actual}");
+            assert_eq!(reasons.fails_work(), fails_work, "{expected}");
+            assert!(sentences.insert(actual));
+            let causes = reasons.causes().unwrap();
+            assert!(codes.insert(causes.first().code.clone()));
+            for entry in causes.as_slice() {
+                crate::causes::list().allows(entry).unwrap();
+            }
         }
-        let distinct = sentences.iter().collect::<std::collections::BTreeSet<_>>();
-        assert_eq!(distinct.len(), sentences.len());
         assert_eq!(sentence(&Reasons::default()), None);
+        assert!(!Reasons::default().fails_work());
     }
 
     #[test]
@@ -245,17 +263,58 @@ mod tests {
     #[test]
     fn health_says_the_weightiest_problem() {
         let state = crate::state::test_state();
-        let says = |start: &str| {
-            let summary = state.public_projection().health(10_000).summary.unwrap();
-            assert!(summary.starts_with(start), "{summary}");
+        let says = |status, detail, summary| {
+            let health = state.public_projection().health(10_000);
+            assert_eq!(
+                (
+                    health.status.as_str(),
+                    health.degraded_reason.as_deref(),
+                    health.summary.as_deref()
+                ),
+                (status, detail, summary),
+            );
         };
-        says("The newest calls of Model Runner are not in yet.");
+        says(
+            "degraded",
+            Some("ingest_freshness_unavailable"),
+            Some("The newest calls of Model Runner are not in yet. They are added with the next read."),
+        );
+        let says_producer = || {
+            says(
+                "degraded",
+                Some("producer pi degraded: unreadable store"),
+                Some("Some new calls of Pi could not be recorded. To see why, run `ck health astrocyte --verbose`"),
+            );
+        };
         state.mark_producer_degraded("pi", "unreadable store".into());
-        says("Some new calls of Pi could not be recorded.");
+        says_producer();
+        state
+            .ordered_write(|tx| {
+                tx.execute("UPDATE source_runtime SET last_success_ms = 9000", [])
+                    .map_err(|error| error.to_string())?;
+                Ok(((), true))
+            })
+            .unwrap();
+        says_producer();
+        let says_settings = || {
+            says(
+                "degraded",
+                Some("invalid settings"),
+                Some("The new settings could not be used, so the earlier ones stay in force. To see why, run `ck health astrocyte --verbose`"),
+            );
+        };
         state.mark_config_degraded("invalid settings".into());
-        says("The new settings could not be used");
+        says_settings();
+        state.clear_producer_degraded("pi");
+        says_settings();
+        let records =
+            Some("Spending Tracker can't read its own records. If this stays, run `ck doctor`");
         *state.0.projection_degraded.write().unwrap() = Some("projection stale".into());
-        says("Spending Tracker can't read its own records.");
+        says("degraded", Some("invalid settings"), records);
+        state.0.desired.write().unwrap().degraded = None;
+        says("degraded", Some("projection stale"), records);
+        *state.0.projection_degraded.write().unwrap() = None;
+        says("ok", None, None);
     }
 
     /// Without this, an update is taken back on a computer where the first read

@@ -985,10 +985,26 @@ fn fleet_merged_size_is_refused_at_the_frame_boundary() {
         .iter()
         .all(|computer| computer["included"] == true));
     assert_eq!(reply["windows"].as_array().unwrap().len(), 2);
+    let reply_bytes = serde_json::to_vec(&json!({"result": reply})).unwrap().len();
     let method = ops::OP_QUOTA_HISTORY;
     let served =
         crate::route_reply::finish(method, crate::route_reply::from_dispatch(method, outcome));
-    assert!(
-        matches!(served, subc_client_rs::HandlerOutcome::ErrorWithDetail {code,..} if code == "reply_too_large")
+    let subc_client_rs::HandlerOutcome::ErrorWithDetail {
+        code,
+        message,
+        detail,
+    } = served
+    else {
+        panic!("an oversized merged quota reply must be refused with its size");
+    };
+    assert_eq!(code, "reply_too_large");
+    assert_eq!(
+        message,
+        "Read reply exceeds the frame limit; narrow the request"
+    );
+    assert_eq!(detail["reply_bytes"], reply_bytes);
+    assert_eq!(
+        detail["limit_bytes"],
+        subc_protocol::MAX_DELIVERED_FRAME_LEN - subc_protocol::HEADER_LEN
     );
 }

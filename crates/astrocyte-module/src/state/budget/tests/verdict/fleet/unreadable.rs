@@ -43,6 +43,13 @@ fn budget_fleet_unreadable_record_of_another_computer_is_not_a_sync() {
         vec![0xff],
     ] {
         let state = tracked_state();
+        state
+            .ordered_write(|tx| {
+                tx.execute("DELETE FROM source_runtime", [])
+                    .map_err(|error| error.to_string())?;
+                Ok(((), true))
+            })
+            .unwrap();
         let mode = |mode: &str| {
             limits(
                 &state,
@@ -65,12 +72,16 @@ fn budget_fleet_unreadable_record_of_another_computer_is_not_a_sync() {
         assert_eq!(entry["stale"], true);
         assert_eq!(entry["written_at_ms"], NOW);
         assert_eq!(entry["time_zone"], "UTC");
-        assert!(state
-            .public_projection()
-            .health(NOW)
-            .summary
-            .unwrap()
-            .contains("the totals of one of your computers can't be read"));
+        let health = state.public_projection().health(NOW);
+        assert_eq!(health.status.as_str(), "degraded");
+        assert_eq!(
+            health.degraded_reason.as_deref(),
+            Some("spend_totals_unsynced")
+        );
+        assert_eq!(
+            health.summary.as_deref(),
+            Some("Paid work under a spending limit is stopped, because the totals of one of your computers can't be read. Updating CortexKit on all of them usually fixes this.")
+        );
         mode("keep_going");
         hold(&verdict(&state, request("keep-going", 1), NOW));
         assert_eq!(listed(&state, PEER, NOW).unwrap()["stale"], true);

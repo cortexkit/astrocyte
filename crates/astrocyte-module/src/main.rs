@@ -2011,6 +2011,7 @@ mod runs_v2_vector_check;
 mod tests {
     use super::*;
     mod ledger_confirmation;
+    mod legacy_app_read_errors;
     #[cfg(unix)]
     mod registration_shutdown;
     use crate::test_support::{self as refresher, test_state, HANG_GUARD};
@@ -4487,8 +4488,10 @@ mod tests {
             )
             .await;
             let reply = frame_for(&mut stream, channel, 101).await;
+            assert_eq!(reply.header.ty, FrameType::Error);
             let body: ErrorBody = serde_json::from_slice(&reply.body).unwrap();
             assert_eq!(body.code, "not_found");
+            assert_eq!(body.message, "runs request refused: not_found");
         }
         drop(stream);
         let _ = served(serving, "serving did not end at EOF").await;
