@@ -1,7 +1,9 @@
 use super::*;
 
+mod pause;
 mod proof;
 mod recheck;
+mod replay;
 mod reuse;
 
 const AT: i64 = FIRST_OF_MONTH + 10;

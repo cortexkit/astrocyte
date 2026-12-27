@@ -29,6 +29,7 @@ mod strict;
 
 use projection::{Crossings, LimitCrossing, RunLimitProjection};
 use run_permission::Permission;
+use run_replay::PauseLookup;
 
 type VerdictResult = Result<Verdict, (String, String)>;
 
@@ -221,6 +222,7 @@ impl SharedState {
         {
             return Err(malformed("hold_id"));
         }
+        let mut check_placement_card = false;
         if let Some(ask) = strict_ask.as_ref() {
             if let Some(verdict) =
                 published.strict_replay(settings, &request, ask, spender_module, now)?
@@ -234,15 +236,27 @@ impl SharedState {
             {
                 return Ok((published.with_card_reply(verdict), limited));
             }
-            if request.run_retry.is_none()
-                && request.run_recheck == run_replay::Recheck::No
-                && run_permissions
-            {
-                if let Some(verdict) = published
-                    .replay_bound_increment(settings, &mut request, spender_module, now)
-                    .map_err(internal)?
-                {
-                    return Ok((VerdictReply::new(verdict), limited));
+            if request.run_retry.is_none() && request.run_recheck == run_replay::Recheck::No {
+                match published.pause_lookup(settings, &request, now) {
+                    PauseLookup::Hold(hold) => {
+                        return Ok((VerdictReply::new(granted(hold)), limited))
+                    }
+                    PauseLookup::ReplayBlocked(card) => {
+                        let verdict = published
+                            .replay_blocked_card(card, &request, settings, now)
+                            .map_err(internal)?;
+                        return Ok((published.with_card_reply(verdict), limited));
+                    }
+                    PauseLookup::CheckPlacementCard => check_placement_card = true,
+                    PauseLookup::NotPaused if run_permissions => {
+                        if let Some(verdict) = published
+                            .replay_bound_increment(settings, &mut request, spender_module, now)
+                            .map_err(internal)?
+                        {
+                            return Ok((VerdictReply::new(verdict), limited));
+                        }
+                    }
+                    PauseLookup::NotPaused => {}
                 }
             }
         }
@@ -252,6 +266,7 @@ impl SharedState {
         // still reserves its amount for usage that arrives late. That isn't waited
         // for: who asks again says that nothing was spent.
         if !strict
+            && !check_placement_card
             && request.hold_id.is_none()
             && !published.matched.contains_key(&request.request_id)
             && !published.keeps_released_placement(&request.request_id)
@@ -262,7 +277,11 @@ impl SharedState {
             .run_retry
             .as_ref()
             .is_some_and(|retry| retry.is_placement());
-        let lapsed = published.take_lapsed(&mut request, now, strict || replacement);
+        let lapsed = published.take_lapsed(
+            &mut request,
+            now,
+            strict || replacement || check_placement_card,
+        );
         let reply = published.answer(
             &self.0.budget,
             settings,
@@ -790,6 +809,7 @@ impl Published {
                     &request,
                     target.as_ref(),
                     first_projection,
+                    limit.resets_at_ms,
                 );
                 let reply = cards::pending(&card, limit);
                 self.ledger.stage_card(card, now);

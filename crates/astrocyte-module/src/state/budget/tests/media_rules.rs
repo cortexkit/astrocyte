@@ -835,6 +835,42 @@ async fn media_rules_decline_replays_and_an_ordinary_card_stays_pending_when_med
 }
 
 #[test]
+fn run_card_conflict_with_a_media_hold_keeps_the_media_refusal_even_when_only_the_hold_changed() {
+    let state = prepared_with_presence(true);
+    settings(
+        &state,
+        json!({
+            "media":[rule("allow",json!({"overall":true}),"all",once(20,NOW))],
+            "overall":{"day_usd":5},"at_limit":"card"
+        }),
+    );
+    state.identify_budget_computer_from_hello_at(Some("00000000000000000000000000000001"), NOW);
+    let media = verdict(&state, request("media", "alfonso", DOLLAR), NOW);
+    assert!(media["hold_id"].is_string());
+    let model = |params: &Value| {
+        let ask = cortexkit_role_budget::decode_verdict_ask(params).unwrap();
+        state
+            .budget_verdict(ask, "broca", NOW + 1)
+            .map(|v| json!(v))
+    };
+    let mut step = json!({"request_id":"paid", "kind":"model", "run_id":"run",
+        "credential_id":"a", "est_cost_nanos": 6 * DOLLAR});
+    let question = model(&step).unwrap();
+    assert_eq!(question["decision"], "pending");
+    let id = question["card_id"].as_str().unwrap();
+    let before = state.with_budget_ledger(|ledger, _, _| ledger.cards()[id].clone());
+    assert!(before.names_run());
+    step["hold_id"] = media["hold_id"].clone();
+    assert_eq!(model(&step), Err(("malformed".into(), "hold_id".into())));
+    state.with_budget_ledger(|ledger, _, _| {
+        assert_eq!(before, ledger.cards()[id]);
+        assert!(ledger.holds.by_increment("paid").is_none());
+    });
+    step["request_id"] = json!("fresh");
+    assert_eq!(model(&step), Err(("malformed".into(), "hold_id".into())));
+}
+
+#[test]
 fn budget_strict_placement_model_step_cannot_extend_a_fonso_media_hold() {
     let state = prepared();
     settings(

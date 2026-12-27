@@ -95,11 +95,15 @@ impl CheckSaved for CardTarget {
 pub struct RunMark {
     pub run: RunIdentity,
     pub computer: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets_at_ms: Option<i64>,
 }
 
 impl CheckSaved for RunMark {
     fn is_valid(&self) -> bool {
-        self.run.is_valid() && !self.computer.is_empty()
+        self.run.is_valid()
+            && !self.computer.is_empty()
+            && self.resets_at_ms.is_none_or(|reset| reset >= 0)
     }
 }
 

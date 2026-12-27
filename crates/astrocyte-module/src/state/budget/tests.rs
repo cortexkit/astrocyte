@@ -172,7 +172,7 @@ fn zone(name: &str) -> BudgetTimezone {
     BudgetTimezone::Local(name.parse().unwrap())
 }
 
-fn ingest(state: &SharedState, reference: &str, at: i64, basis: &str) -> String {
+pub(super) fn ingest(state: &SharedState, reference: &str, at: i64, basis: &str) -> String {
     dispatch(state, OP_EVENT_INGEST, json!({
         "producer":"fixture", "producer_ref":reference,"run_ref":"run",
         "provider":"anthropic", "model":"claude", "occurred_at_ms":at, "charge_basis":basis,

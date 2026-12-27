@@ -2,7 +2,7 @@ use std::collections::{btree_map::Entry, BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use astrocyte_core::budget_holds::{
-    store, Hold, HoldIndex, HoldOwner, Increment, RunIdentity, SavedField,
+    store, Hold, HoldIndex, HoldOwner, Increment, PlacementId, RunIdentity, SavedField,
 };
 use cortexkit_role_budget::{Period, SpendLimit, Verdict};
 use store::{BudgetCard, CardProof, CardTarget, LimitEvent, LimitKey};
@@ -35,6 +35,7 @@ pub struct BudgetLedger {
     active_cards: BTreeMap<String, String>,
     opted_cards: BTreeMap<String, BTreeSet<String>>,
     run_cards: BTreeMap<RunIdentity, RunQuestions>,
+    run_targets: BTreeMap<PlacementId, BTreeSet<String>>,
     pub(super) price_cards: BTreeSet<String>,
     pub(super) noted_placements: BTreeSet<astrocyte_core::budget_holds::PlacementId>,
     new_unsent_cards: BTreeSet<String>,
@@ -209,6 +210,21 @@ impl BudgetLedger {
         let Some((run, _)) = card.named_run() else {
             return;
         };
+        if let Some(CardTarget::Existing { placement, .. }) =
+            card.proof.as_ref().and_then(|proof| proof.target.as_ref())
+        {
+            if card.is_outstanding() {
+                self.run_targets
+                    .entry(placement.clone())
+                    .or_default()
+                    .insert(card.card_id.clone());
+            } else if let Entry::Occupied(mut targets) = self.run_targets.entry(placement.clone()) {
+                targets.get_mut().remove(&card.card_id);
+                if targets.get().is_empty() {
+                    targets.remove();
+                }
+            }
+        }
         let scope = (card.limit.clone(), card.credential_id.clone());
         if matches!(card.state.as_str(), "pending" | "approved") {
             self.run_cards
@@ -244,6 +260,14 @@ impl BudgetLedger {
             .get(run)
             .into_iter()
             .flat_map(|questions| questions.values().flatten())
+            .map(|id| &self.cards[id])
+    }
+
+    pub(super) fn run_cards_targeting(&self, hold: &Hold) -> impl Iterator<Item = &BudgetCard> {
+        self.run_targets
+            .get(&hold.placement_id())
+            .into_iter()
+            .flatten()
             .map(|id| &self.cards[id])
     }
 
@@ -588,6 +612,10 @@ impl BudgetLedger {
             .retain(|id| self.cards.contains_key(id));
         self.price_cards.retain(|id| self.cards.contains_key(id));
         self.opted_cards.retain(|_, ids| {
+            ids.retain(|id| self.cards.contains_key(id));
+            !ids.is_empty()
+        });
+        self.run_targets.retain(|_, ids| {
             ids.retain(|id| self.cards.contains_key(id));
             !ids.is_empty()
         });

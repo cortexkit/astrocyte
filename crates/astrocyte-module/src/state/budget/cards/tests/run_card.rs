@@ -277,6 +277,7 @@ fn run_card_saved_question_is_fileable_but_not_claimed_through_ordinary_replay()
                     run_id: q.run_id.clone(),
                 },
                 computer: q.computer.clone(),
+                resets_at_ms: Some(q.resets_at_ms),
             });
             request.run = SavedField::Absent;
         }
