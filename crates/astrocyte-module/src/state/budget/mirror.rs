@@ -1,9 +1,9 @@
 use std::collections::{btree_map::Entry, BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use astrocyte_core::budget_holds::{store, Hold, HoldIndex, HoldOwner, Increment};
+use astrocyte_core::budget_holds::{store, Hold, HoldIndex, HoldOwner, Increment, SavedField};
 use cortexkit_role_budget::{Period, SpendLimit, Verdict};
-use store::{BudgetCard, LimitEvent, LimitKey};
+use store::{BudgetCard, CardProof, CardTarget, LimitEvent, LimitKey};
 
 use super::{BudgetPeriods, SharedState};
 
@@ -29,6 +29,7 @@ pub struct BudgetLedger {
     pub holds: HoldIndex,
     cards: BTreeMap<String, BudgetCard>,
     active_cards: BTreeMap<String, String>,
+    opted_cards: BTreeMap<String, BTreeSet<String>>,
     pub(super) price_cards: BTreeSet<String>,
     pub(super) noted_placements: BTreeSet<astrocyte_core::budget_holds::PlacementId>,
     new_unsent_cards: BTreeSet<String>,
@@ -76,6 +77,20 @@ fn ordinary_replay_eligible(card: &BudgetCard) -> bool {
         })
 }
 
+fn staged_incarnation(card: &BudgetCard) -> Option<i64> {
+    let CardTarget::New {
+        highest_issued_incarnation,
+    } = card.proof.as_ref()?.target.as_ref()?
+    else {
+        return None;
+    };
+    Some(*highest_issued_incarnation)
+}
+
+fn tracks_placement(card: &BudgetCard) -> bool {
+    card.names_run() || card.is_strict_placement() || staged_incarnation(card).is_some()
+}
+
 impl BudgetLedger {
     pub(super) fn stage_grant(&mut self, placement: &str, request: &str, now: i64) {
         let hold = self.holds.by_request(placement).expect("just granted");
@@ -120,11 +135,30 @@ impl BudgetLedger {
         &self.cards
     }
 
-    pub fn stage_card(&mut self, card: BudgetCard, now: i64) {
+    pub fn stage_card(&mut self, mut card: BudgetCard, now: i64) {
+        if !self.cards.contains_key(&card.card_id)
+            && card.is_outstanding()
+            && card.hold_request_id == card.request_id
+            && (card.names_run() || card.is_strict_placement())
+            && card
+                .proof
+                .as_ref()
+                .is_none_or(|proof| proof.target.is_absent())
+        {
+            if card.proof.is_absent() {
+                card.proof = SavedField::Valid(CardProof::default());
+            }
+            if let Some(proof) = card.proof.as_mut() {
+                proof.target = SavedField::Valid(CardTarget::New {
+                    highest_issued_incarnation: self.holds.highest_incarnation(),
+                });
+            }
+        }
         if self.cards.get(&card.card_id) == Some(&card) {
             return;
         }
         self.index_price_card(&card);
+        self.index_opted_card(&card);
         let eligible = ordinary_replay_eligible(&card);
         if eligible && card.state == "pending" && card.sent_state == "unsent" {
             // Only a draft created in this process is known not to have reached Cingulate.
@@ -151,6 +185,51 @@ impl BudgetLedger {
         self.cards.get(self.active_cards.get(request_id)?)
     }
 
+    fn index_opted_card(&mut self, card: &BudgetCard) {
+        if card.state != "abandoned" && card.first_use().is_none() && tracks_placement(card) {
+            self.opted_cards
+                .entry(card.request_id.clone())
+                .or_default()
+                .insert(card.card_id.clone());
+        } else if let Entry::Occupied(mut entry) = self.opted_cards.entry(card.request_id.clone()) {
+            entry.get_mut().remove(&card.card_id);
+            if entry.get().is_empty() {
+                entry.remove();
+            }
+        }
+    }
+
+    pub(super) fn placement_check_card(&self, request_id: &str) -> Option<&BudgetCard> {
+        self.active_card(request_id).or_else(|| {
+            // Until run admission is enabled, run questions are deliberately absent
+            // from ordinary replay. They still prove that an ID is not a new placement.
+            self.opted_cards
+                .get(request_id)?
+                .iter()
+                .filter_map(|id| self.cards.get(id))
+                .find(|card| card.names_run())
+        })
+    }
+
+    pub(super) fn is_marked_placement_card(card: &BudgetCard) -> bool {
+        card.hold_request_id == card.request_id && tracks_placement(card)
+    }
+
+    pub(super) fn abandon_superseding_cards(&mut self, request_id: &str, now: i64) {
+        let superseding: Vec<_> = self
+            .opted_cards
+            .get(request_id)
+            .into_iter()
+            .flatten()
+            .filter_map(|id| self.cards.get(id))
+            .filter(|card| Self::is_marked_placement_card(card))
+            .cloned()
+            .collect();
+        for card in superseding {
+            self.abandon_card(card, now);
+        }
+    }
+
     pub(super) fn never_attempted_card(&self, card_id: &str) -> bool {
         self.new_unsent_cards.contains(card_id)
     }
@@ -164,16 +243,25 @@ impl BudgetLedger {
         self.stage_card(card, now);
     }
 
-    pub(super) fn abandon_open_cards(&mut self, hold_request_id: &str, now: i64) {
+    pub(super) fn abandon_open_cards(&mut self, hold_request_id: &str, hold_id: &str, now: i64) {
         let open: Vec<_> = self
             .active_cards
             .values()
+            .chain(self.opted_cards.values().flatten().filter(|id| {
+                self.cards
+                    .get(*id)
+                    .is_some_and(|card| !ordinary_replay_eligible(card))
+            }))
             .filter_map(|id| self.cards.get(id))
             .filter(|card| {
                 card.hold_request_id == hold_request_id
-                    && (card.state == "pending"
-                        || (card.state == "approved"
-                            && self.holds.by_increment(&card.request_id).is_none()))
+                    && card.is_outstanding()
+                    && if tracks_placement(card) {
+                        card.hold_id.as_deref() == Some(hold_id)
+                    } else {
+                        card.state == "pending"
+                            || self.holds.by_increment(&card.request_id).is_none()
+                    }
             })
             .cloned()
             .collect();
@@ -303,6 +391,7 @@ impl BudgetLedger {
 
     pub(super) fn load(conn: &rusqlite::Connection) -> rusqlite::Result<Self> {
         let mut holds = store::load_holds(conn)?;
+        let linked = store::linked_incarnations(conn)?;
         let cards = store::load_cards(conn)?;
         let events = store::load_events(conn)?;
         let newest_committed_cursor = store::newest_event_cursor(conn)?;
@@ -321,8 +410,20 @@ impl BudgetLedger {
             ..Self::default()
         };
         let now = crate::state::now_ms();
+        for (request, incarnation) in &linked {
+            if ledger.holds.note_lost_successor(request, *incarnation) {
+                ledger.stage_hold(request, now);
+            }
+        }
         for card in cards {
-            if card.state != "abandoned" && super::cards::damaged_saved_authority(&card) {
+            let spent = card.is_outstanding()
+                && staged_incarnation(&card).is_some_and(|staged| {
+                    linked
+                        .get(&card.request_id)
+                        .is_some_and(|&latest| latest > staged)
+                });
+            if spent || (card.state != "abandoned" && super::cards::damaged_saved_authority(&card))
+            {
                 ledger.abandon_card(card, now);
             } else {
                 if ordinary_replay_eligible(&card) {
@@ -331,6 +432,7 @@ impl BudgetLedger {
                         .insert(card.request_id.clone(), card.card_id.clone());
                 }
                 ledger.index_price_card(&card);
+                ledger.index_opted_card(&card);
                 ledger.cards.insert(card.card_id.clone(), card);
             }
         }
@@ -343,7 +445,18 @@ impl BudgetLedger {
         links_before_ms: i64,
         events_before_ms: i64,
     ) {
-        let requests: BTreeSet<_> = requests.into_iter().collect();
+        let protected: BTreeSet<_> = self
+            .opted_cards
+            .values()
+            .flatten()
+            .filter_map(|id| self.cards.get(id))
+            .filter(|card| card.is_outstanding())
+            .map(|card| card.hold_request_id.as_str())
+            .collect();
+        let requests: BTreeSet<_> = requests
+            .into_iter()
+            .filter(|request| !protected.contains(request.as_str()))
+            .collect();
         for request in &requests {
             self.holds.remove(request);
             self.pending.holds.remove(request);
@@ -355,6 +468,10 @@ impl BudgetLedger {
         self.new_unsent_cards
             .retain(|id| self.cards.contains_key(id));
         self.price_cards.retain(|id| self.cards.contains_key(id));
+        self.opted_cards.retain(|_, ids| {
+            ids.retain(|id| self.cards.contains_key(id));
+            !ids.is_empty()
+        });
         self.pending
             .cards
             .retain(|_, card| !requests.contains(&card.hold_request_id));

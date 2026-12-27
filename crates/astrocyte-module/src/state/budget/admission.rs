@@ -2,9 +2,9 @@ use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use astrocyte_core::budget_holds::{
-    store::{BudgetCard, CardBalance, CardContext, CardFilingRequest},
+    store::{BudgetCard, CardBalance, CardContext, CardFilingRequest, CardProof},
     AllowanceGrant, Hold, HoldOwner, Increment, Lapsed, RequestTerms, ReservationAmounts,
-    ReservedSpend,
+    ReservedSpend, SavedField,
 };
 use astrocyte_core::budget_totals::{BudgetTotals, Scope};
 use astrocyte_core::verdict::project_spend;
@@ -21,6 +21,7 @@ use super::{
 use crate::config::{AtLimit, PeriodLimits, SpendLimits, WhenUnreachable};
 
 mod media_admission;
+mod strict;
 
 type VerdictResult = Result<Verdict, (String, String)>;
 
@@ -50,6 +51,7 @@ pub(super) struct Ask {
     pub(super) media: Option<MediaSpend>,
     pub(super) card: Option<CardPolicy>,
     pub(super) est_covers: Option<EstCovers>,
+    placement_terms: Option<RequestTerms>,
     replaces_lapsed: bool,
 }
 
@@ -76,6 +78,7 @@ impl TryFrom<VerdictAsk> for Ask {
                 media: request.media,
                 card: request.card,
                 est_covers: request.est_covers,
+                placement_terms: None,
                 replaces_lapsed: false,
             },
             VerdictAsk::Unpriced(request) => Self {
@@ -90,6 +93,7 @@ impl TryFrom<VerdictAsk> for Ask {
                 media: None,
                 card: request.card,
                 est_covers: None,
+                placement_terms: None,
                 replaces_lapsed: false,
             },
             _ => return Err(malformed("params")),
@@ -104,7 +108,13 @@ impl SharedState {
         spender_module: &str,
         now: i64,
     ) -> Result<VerdictReply, (String, String)> {
+        let strict = strict::requested(&ask, spender_module)?;
+        let strict_ask = strict.then(|| ask.clone());
         let mut request = Ask::try_from(ask)?;
+        if request.kind == Kind::Model {
+            request.placement_terms =
+                Some(strict::original_terms(&request, spender_module, strict));
+        }
         let mut terms = media::request_terms(&request);
         if let Some(terms) = terms
             .as_mut()
@@ -137,15 +147,26 @@ impl SharedState {
         {
             return Err(malformed("hold_id"));
         }
+        if let Some(ask) = strict_ask.as_ref() {
+            if let Some(verdict) =
+                published.strict_replay(settings, &request, ask, spender_module, now)?
+            {
+                return Ok(VerdictReply::new(verdict));
+            }
+        }
         // A spender that gave its hold back without spending asks again when its
         // plan changed, perhaps for another sign-in. The old hold is over, so
         // returning it would let the request pass unchecked. For two minutes it
         // still reserves its amount for usage that arrives late. That isn't waited
         // for: who asks again says that nothing was spent.
-        if request.hold_id.is_none() && !published.matched.contains_key(&request.request_id) {
+        if !strict
+            && request.hold_id.is_none()
+            && !published.matched.contains_key(&request.request_id)
+            && !published.keeps_released_placement(&request.request_id)
+        {
             published.ledger.holds.forget_released(&request.request_id);
         }
-        let lapsed = published.take_lapsed(&mut request, now);
+        let lapsed = published.take_lapsed(&mut request, now, strict);
         let reply = published.answer(settings, request, terms, spender_module, now);
         if let Some(lapsed) = lapsed {
             if let Some(placement) = published.ledger.holds.settle_lapsed(lapsed) {
@@ -165,7 +186,7 @@ impl SharedState {
                 ledger.holds.release(hold_id, now);
                 ledger.stage_hold(&request_id, now);
             }
-            ledger.abandon_open_cards(&request_id, now);
+            ledger.abandon_open_cards(&request_id, hold_id, now);
             true
         })
     }
@@ -176,36 +197,60 @@ impl Published {
     /// then, and other spending can have used its room. So if no call was matched to
     /// it, its question is a new one. A hold with a call was spent on, and its spender
     /// only asks for it again.
-    fn take_lapsed(&mut self, request: &mut Ask, now: i64) -> Option<Lapsed> {
-        let fresh_card = self
-            .ledger
-            .active_card(&request.request_id)
-            .is_some_and(|card| card.hold_id.is_none());
+    fn take_lapsed(
+        &mut self,
+        request: &mut Ask,
+        now: i64,
+        force_placement: bool,
+    ) -> Option<Lapsed> {
+        let active = self.ledger.active_card(&request.request_id);
+        let fresh_card = active.is_some_and(|card| card.hold_id.is_none());
+        let marked_replacement = active.is_some_and(|card| {
+            card.is_outstanding() && BudgetLedger::is_marked_placement_card(card)
+        });
+        let keep_released = self.keeps_released_placement(&request.request_id);
         let holds = &mut self.ledger.holds;
         let hold = holds.by_increment(&request.request_id)?;
         let placement = hold.request_id() == request.request_id;
         // A late bill may match an older grant while its replacement is still
         // on a card. Keep attributing the bill, but do not replay the old grant.
-        let superseded = fresh_card && placement;
+        let superseded = (fresh_card || marked_replacement || force_placement) && placement;
         let matched = self.matched.contains_key(hold.request_id());
         if matched && !superseded {
             return None;
         }
-        let released_with_evidence = !matched
+        let released_to_recheck = !matched
             && placement
             && request.hold_id.is_none()
             && hold.is_released()
-            && hold.has_attribution_evidence();
+            && (hold.has_attribution_evidence() || keep_released);
         // A step that has lost its hold's ID still belongs to that hold.
         let step_of = (!placement).then(|| hold.hold_id().to_owned());
         let lapsed = holds.take_lapsed(
             &request.request_id,
             now,
-            superseded || released_with_evidence,
+            force_placement
+                || marked_replacement
+                || (superseded && hold.is_released())
+                || released_to_recheck,
         )?;
         request.hold_id = request.hold_id.take().or(step_of);
         request.replaces_lapsed = placement && (superseded || request.hold_id.is_none());
         Some(lapsed)
+    }
+
+    fn keeps_released_placement(&self, request_id: &str) -> bool {
+        self.ledger
+            .active_card(request_id)
+            .is_some_and(BudgetCard::is_strict_placement)
+            || self
+                .ledger
+                .holds
+                .by_request(request_id)
+                .is_some_and(|hold| {
+                    hold.placement_terms()
+                        .is_some_and(RequestTerms::is_strict_placement)
+                })
     }
 
     /// Answer a decoded question from its open hold or card, or judge it.
@@ -330,6 +375,7 @@ impl Published {
                 .media_context
                 .as_ref()
                 .map(|context| context.terms.clone());
+            request.placement_terms = card.original_placement_terms().cloned();
             request.est_covers = terms
                 .as_ref()
                 .filter(|terms| terms.covers_run())
@@ -478,6 +524,12 @@ impl Published {
                     ..filing_request
                 });
                 card.further_limits = crossed[1..].iter().map(|limit| json!(limit)).collect();
+                if let Some(terms) = request.placement_terms.filter(|_| hold_id.is_none()) {
+                    card.proof = SavedField::Valid(CardProof {
+                        request_terms: SavedField::Valid(terms),
+                        ..CardProof::default()
+                    });
+                }
                 card.media_context = terms.map(|terms| CardContext {
                     terms,
                     rule_id: None,
@@ -623,9 +675,16 @@ impl Published {
             credential_id: request.credential_id,
             granted_at_ms: now,
         };
+        let reopens = hold_id.as_deref().is_some_and(|id| {
+            self.ledger
+                .holds
+                .by_hold_id(id)
+                .is_some_and(|hold| hold.is_released() || !hold.is_open(now))
+        });
         let hold = if let Some(id) = hold_id {
             self.ledger.holds.extend(&id, increment)?
         } else {
+            terms = request.placement_terms.or(terms);
             let id = request.hold_id.unwrap_or_else(|| self.mint_hold_id(now));
             let hold = self.ledger.place_hold(id, owner, increment)?;
             if covers_run {
@@ -644,6 +703,9 @@ impl Published {
         self.ledger.stage_grant(&placement, &request_id, now);
         if let Some(card) = active {
             self.ledger.abandon_card(card, now);
+        }
+        if reopens {
+            self.ledger.abandon_superseding_cards(&placement, now);
         }
         Ok(reply)
     }

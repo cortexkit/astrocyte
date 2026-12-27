@@ -80,6 +80,29 @@ impl BudgetCard {
         self.proof.as_ref()?.first_use.as_ref()
     }
 
+    pub fn names_run(&self) -> bool {
+        self.filing_request
+            .as_ref()
+            .is_some_and(|request| request.run.as_ref().is_some())
+            || self
+                .proof
+                .as_ref()
+                .is_some_and(|proof| proof.run_mark.as_ref().is_some())
+    }
+
+    pub fn original_placement_terms(&self) -> Option<&RequestTerms> {
+        self.proof.as_ref()?.request_terms.as_ref()
+    }
+
+    pub fn is_strict_placement(&self) -> bool {
+        self.original_placement_terms()
+            .is_some_and(RequestTerms::is_strict_placement)
+    }
+
+    pub fn is_outstanding(&self) -> bool {
+        matches!(self.state.as_str(), "pending" | "approved") && self.first_use().is_none()
+    }
+
     /// Once and reusable questions have the same frozen money test. The answer
     /// and first-use record, not this result, determine whether reuse is possible.
     pub fn frozen_run_covers(&self, projected: u64, run_projected: u64) -> bool {

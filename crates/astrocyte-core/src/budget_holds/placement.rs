@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use super::{store::LimitKey, Hold, MatchedSpend};
+use super::{store::LimitKey, Hold, MatchedSpend, RequestTerms};
 
 /// Zero identifies a placement written before incarnations were recorded.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Deserialize, Serialize)]
@@ -174,6 +174,12 @@ impl CheckSaved for PlacementTerms {
         !self.spender_module.is_empty()
             && !self.spender_module.chars().any(char::is_control)
             && (!self.strict || self.spender_module == "striatum")
+    }
+}
+
+impl RequestTerms {
+    pub fn is_strict_placement(&self) -> bool {
+        self.placement.as_ref().is_some_and(|terms| terms.strict)
     }
 }
 

@@ -559,6 +559,20 @@ impl HoldIndex {
         self.highest_incarnation = self.highest_incarnation.max(incarnation);
     }
 
+    /// Record that a bill was linked to a newer placement than the saved hold.
+    pub fn note_lost_successor(&mut self, request_id: &str, linked_incarnation: i64) -> bool {
+        let Some(hold) = self.holds.get_mut(request_id) else {
+            return false;
+        };
+        if linked_incarnation <= hold.incarnation
+            || hold.predecessor_summary == PredecessorSummary::LostSuccessor
+        {
+            return false;
+        }
+        hold.predecessor_summary = PredecessorSummary::LostSuccessor;
+        true
+    }
+
     /// Forget a placement that its spender gave back unspent, so that the same
     /// request can be judged and placed again. The saved hold goes when the next
     /// one is saved under this request.
@@ -571,11 +585,16 @@ impl HoldIndex {
         }
     }
 
-    /// Take the grant out of an expired hold or a released hold superseded by a
-    /// new card. Pass the result to [`Self::settle_lapsed`] after the verdict.
-    pub fn take_lapsed(&mut self, request_id: &str, now: i64, superseded: bool) -> Option<Lapsed> {
+    /// Set aside an expired grant, or a placement that must be checked afresh
+    /// despite its reservation window. Settle it after the verdict.
+    pub fn take_lapsed(
+        &mut self,
+        request_id: &str,
+        now: i64,
+        force_placement: bool,
+    ) -> Option<Lapsed> {
         let hold = self.by_increment(request_id)?;
-        if hold.is_open(now) && !(superseded && hold.is_released()) {
+        if hold.is_open(now) && !(force_placement && hold.request_id == request_id) {
             return None;
         }
         let lapsed = Lapsed {
