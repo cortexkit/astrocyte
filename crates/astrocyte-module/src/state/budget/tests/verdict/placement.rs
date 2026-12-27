@@ -48,6 +48,9 @@ fn budget_placement_same_hold_id_replaces_owner_time_and_old_increments_on_disk(
     state.with_budget_ledger(|ledger, _, _| {
         assert_eq!(ledger.holds.by_request("placement"), Some(&replacement));
         assert!(ledger.holds.by_increment("old-step").is_none());
-        assert_eq!(ledger.holds.highest_incarnation(), replacement.incarnation());
+        assert_eq!(
+            ledger.holds.highest_incarnation(),
+            replacement.incarnation()
+        );
     });
 }
