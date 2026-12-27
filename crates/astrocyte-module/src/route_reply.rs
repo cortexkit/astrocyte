@@ -49,7 +49,36 @@ pub fn budget_malformed(field: &str) -> HandlerOutcome {
 }
 
 pub fn finish(method: &str, outcome: HandlerOutcome) -> HandlerOutcome {
-    finish_with_limit(method, outcome, BODY_LIMIT)
+    let outcome = finish_with_limit(method, outcome, BODY_LIMIT);
+    add_read_cause(method, outcome, BODY_LIMIT)
+}
+
+// Causes are optional. Never lose the original error or its recovery fields
+// just because the extra detail would push it over the frame limit.
+fn add_read_cause(method: &str, outcome: HandlerOutcome, limit: usize) -> HandlerOutcome {
+    let (code, message, original) = match &outcome {
+        HandlerOutcome::Error { code, message } => (code, message, None),
+        HandlerOutcome::ErrorWithDetail {
+            code,
+            message,
+            detail,
+        } if detail.is_object() && detail.get("causes").is_none() => (code, message, Some(detail)),
+        _ => return outcome,
+    };
+    let Some(problem) = crate::causes::Problem::read(method, code) else {
+        return outcome;
+    };
+    let causes = cortexkit_causes::Causes::from(problem.cause());
+    let detail = causes.add_to_detail(original.cloned());
+    let enriched = ErrorBody::new(code, message).with_detail(detail.clone());
+    if error_len(enriched).is_none_or(|bytes| bytes > limit) {
+        return outcome;
+    }
+    HandlerOutcome::ErrorWithDetail {
+        code: code.clone(),
+        message: message.clone(),
+        detail,
+    }
 }
 
 pub(crate) fn finish_with_limit(
@@ -118,6 +147,76 @@ struct Rows {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn translation_keeps_the_cursor_even_when_only_the_original_error_fits() {
+        let detail = json!({"through":"c7"});
+        let error = ErrorBody::new("cursor_expired", "expired").with_detail(detail.clone());
+        let original_len = error_len(error).unwrap();
+        let reply = |limit| {
+            add_read_cause(
+                ops::OP_STEPS_READ,
+                HandlerOutcome::ErrorWithDetail {
+                    code: "cursor_expired".into(),
+                    message: "expired".into(),
+                    detail: detail.clone(),
+                },
+                limit,
+            )
+        };
+        let HandlerOutcome::ErrorWithDetail { detail: full, .. } = reply(BODY_LIMIT) else {
+            panic!()
+        };
+        assert_eq!(full["through"], "c7");
+        assert_eq!(full["causes"][0]["code"], "step_position_expired");
+        let size = error_len(ErrorBody::new("cursor_expired", "expired").with_detail(full.clone()))
+            .unwrap();
+        assert!(size > original_len);
+        for (limit, expected) in [(original_len, &detail), (size - 1, &detail), (size, &full)] {
+            let HandlerOutcome::ErrorWithDetail { detail: actual, .. } = reply(limit) else {
+                panic!()
+            };
+            assert_eq!(&actual, expected);
+        }
+    }
+
+    #[test]
+    fn read_causes_are_more_specific_than_the_error_code() {
+        let list = crate::causes::list();
+        list.check().unwrap();
+        let original = || HandlerOutcome::ErrorWithDetail {
+            code: "not_found".into(),
+            message: "unchanged".into(),
+            detail: json!({"existing":42}),
+        };
+        for (method, expected) in [
+            (ops::OP_RUNS_DETAIL, "run_not_found"),
+            (ops::OP_CHARGE_EXPLAIN, "call_not_found"),
+        ] {
+            let HandlerOutcome::ErrorWithDetail {
+                code,
+                message,
+                detail,
+            } = finish(method, original())
+            else {
+                panic!("lost error")
+            };
+            assert_eq!(code, "not_found");
+            assert_eq!(message, "unchanged");
+            assert_eq!(
+                detail,
+                json!({"existing":42,"causes":[{"code":expected,"group":"not_found"}]})
+            );
+            let causes = cortexkit_causes::Causes::from_detail(&detail).unwrap();
+            list.allows(causes.first()).unwrap();
+        }
+        for method in [ops::OP_VERDICT, ops::OP_EVENT_INGEST, ops::OP_SHARE_READ] {
+            let HandlerOutcome::ErrorWithDetail { detail, .. } = finish(method, original()) else {
+                panic!("lost detail")
+            };
+            assert_eq!(detail, json!({"existing":42}));
+        }
+    }
 
     #[test]
     fn read_reply_uses_exact_body_size_and_keeps_refusal_code() {

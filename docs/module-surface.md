@@ -144,6 +144,7 @@ Test: `every_operation_name_reaches_its_own_handler`.
 | `usage.steps.read` | read | `origin?`, `after?`, `limit?`, `harness?`, `session?` |
 | `usage.speed.read` | read | none |
 | `watermark.get` | read | none |
+| `restore.here` | read | none |
 | `spend.event.ingest` | write | see §3.1 |
 | `spend.correction.ingest` | write | see §3.2 |
 | `spend.chargeability.settle` | write | `event_id`, `to_state`, `reason` |
@@ -153,6 +154,13 @@ Test: `every_operation_name_reaches_its_own_handler`.
 | `spend.event.reprice` | write | `event_id` |
 | `spend.basis.correct` | write | `event_id`, `corrected_basis`, `reason` |
 | `spend.multiplier.recompute` | write | `observation_day`, `quota_provider?` |
+
+`restore.here {}` is a read for an unscoped, direct caller on this computer.
+It returns `{"here_now":[]}` if the destination has no spending history.
+Otherwise it adds `"refused":{"code":"spending_history_here","values":{}}`.
+If the store cannot be checked, the code is `here_unreadable`. Both stop the
+restore. An empty answer is not permission to replace a store: the restore
+command must check again with the modules stopped, before anything changes.
 
 Times are Unix milliseconds. Money is signed integer nanounits of the named
 currency (`*_nanos`); `*_minor` amounts are minor units scaled by

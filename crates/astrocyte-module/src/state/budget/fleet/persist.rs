@@ -154,6 +154,13 @@ impl SharedState {
             let saved = fleet.history.partition_point(|entry| {
                 stored.since_ms.is_some_and(|since| entry.since_ms <= since)
             });
+            // Until the retiring batch commits, a restart must still see the
+            // previous identity so that it detects the copy again.
+            let computers = if published.ledger.copy_retirement_pending() {
+                Vec::new()
+            } else {
+                fleet.history[saved..].to_vec()
+            };
             // Save replaced records too: a later identity or publication can
             // make a previously hidden computer count again.
             (
@@ -161,7 +168,7 @@ impl SharedState {
                 fleet.remotes.clone(),
                 fleet.unreadable.clone(),
                 fleet.replacement_cutoffs.clone(),
-                fleet.history[saved..].to_vec(),
+                computers,
             )
         };
         let keep = |received: &Received| is_listed(&received.record, now, &settings);

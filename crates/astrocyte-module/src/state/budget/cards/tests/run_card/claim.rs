@@ -71,6 +71,68 @@ fn approve_again(state: &SharedState, params: &Value, now: i64) -> Value {
 }
 
 #[tokio::test]
+async fn copy_restore_rechecks_a_claimed_grant_before_another_step() {
+    let away = "00000000000000000000000000000002";
+    for history in [true, false] {
+        for owner in [MACHINE, away] {
+            let dir = tempfile::tempdir().unwrap();
+            let state = leased_test_state(&dir);
+            ready(&state, 5);
+            if history {
+                state.save_fleet_totals(AT).unwrap();
+            }
+            let original = step("paid", 6 * ONE_DOLLAR, None);
+            let id = approve(
+                &state,
+                &approve_again(&state, &original, AT),
+                ALLOW_RUN,
+                None,
+            )
+            .await;
+            let yes = approve_again(&state, &original, AT + 3);
+            let hold = yes["hold_id"].as_str().unwrap();
+            let mut next = step("next", 1, Some(hold));
+            next["card"] = json!("never");
+            let used = saved(&state, &id);
+            assert_eq!(used.first_use().unwrap().used_at_ms, AT + 3);
+            assert!(state.flush_budget_mirror().unwrap());
+            drop(state);
+
+            let state = leased_test_state(&dir);
+            state.reload_budget_with_clock(|| AT + 4).unwrap();
+            prepare(&state, 5, 100);
+            assert_eq!(approve_again(&state, &next, AT + 4)["decision"], "refuse");
+            assert!(holds(&state, "next").is_none());
+            assert_eq!(saved(&state, &id), used);
+            state.identify_budget_computer_from_hello_at(Some(owner), AT + 5);
+            let result = approve_again(&state, &next, AT + 5);
+            if owner == MACHINE {
+                assert_eq!(result["hold_id"], hold);
+                assert_eq!(
+                    holds(&state, "next").unwrap().original_estimate("next"),
+                    Some(1)
+                );
+            } else {
+                assert_eq!(result["decision"], "refuse");
+                assert!(holds(&state, "next").is_none());
+                assert!(state.cards_to_take_back(AT + 5).is_empty());
+                reload_at(&state, AT + 6);
+                state.identify_budget_computer_from_hello_at(Some(MACHINE), AT + 7);
+                assert_eq!(approve_again(&state, &next, AT + 7)["decision"], "refuse");
+                assert!(holds(&state, "next").is_none());
+                assert_eq!(saved(&state, &id).state, "abandoned");
+                assert_eq!(saved(&state, &id).elicitation_id, None);
+            }
+            assert_eq!(
+                holds(&state, "paid").unwrap().original_estimate("paid"),
+                Some(6 * ONE_DOLLAR)
+            );
+            assert_eq!(saved(&state, &id).first_use(), used.first_use());
+        }
+    }
+}
+
+#[tokio::test]
 async fn run_card_claim_below_limit_reloads_then_uses_exact_ceiling_and_retires_one_nano_over() {
     let state = test_state();
     ready(&state, 5);

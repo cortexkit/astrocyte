@@ -622,6 +622,53 @@ fn a_call_that_was_open_is_recorded_after_a_restart() {
     }
 }
 
+/// A tool can outlive the one scheduled reread of its row. Once the reader
+/// restarts, only the saved message ID can lead it back to the final counts.
+#[test]
+fn quiet_tools_survive_restart_even_after_the_second_look() {
+    let world = World::new(Layout::V2);
+    let reader = world.reader();
+    world.users("initial", 1, START - MINUTE);
+    world.read_all(&reader, START - MINUTE);
+    let cases = [
+        ("first", 5 * HOUR_MS + 24 * MINUTE),
+        ("second", 10 * HOUR_MS + 19 * MINUTE),
+        ("third", 12 * HOUR_MS + 45 * MINUTE),
+    ];
+    world.running_without_tokens("last", START);
+    for (id, _) in cases {
+        world.running_without_tokens(id, START);
+    }
+    world.users("later", 2_500, START + MINUTE);
+    assert_eq!(world.read_all(&reader, START + 2 * MINUTE), 0);
+    let finish = |id, at| {
+        world.finish(id, START, at);
+        world.sql(&format!(
+            "UPDATE t SET data=json_set(data,'$.finish','tool-calls') WHERE id='{id}'"
+        ));
+    };
+    for (id, age) in cases {
+        let at = START + age;
+        world.full(&reader, at - MINUTE);
+        finish(id, at);
+        assert_eq!(world.fast(&reader, at + 1).recorded, 0);
+        assert_eq!(world.full(&reader, at + 30_000).recorded, 1);
+    }
+    assert_eq!(days_at_rest(&world, &reader, 1..=2), 0);
+    assert_eq!(probe(&reader).look.0, world.position());
+    reader.save_position(&world.state).unwrap();
+    drop(reader);
+    let restarted = world.reader();
+    let end = START + 3 * DAY_MS;
+    world.read_all(&restarted, end - MINUTE);
+    assert_eq!(probe(&restarted).open, 1);
+    finish("last", end);
+    world.fast(&restarted, end + 1);
+    assert_eq!(world.full(&restarted, end + HOUR_MS).recorded, 1);
+    assert_eq!(world.recorded(), ["first", "last", "second", "third"]);
+    assert_eq!(probe(&restarted).open, 0);
+}
+
 /// A chat that was restored from a backup brings its open call back.
 #[test]
 fn an_open_call_is_still_waited_for_when_its_row_was_gone_for_a_while() {
