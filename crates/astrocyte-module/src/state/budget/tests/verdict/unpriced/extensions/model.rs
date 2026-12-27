@@ -4,6 +4,7 @@ const GRACE: i64 = 120_000;
 
 struct Report {
     event: String,
+    grants_at_call: usize,
     priced: Option<i64>,
 }
 
@@ -14,9 +15,6 @@ struct ModelHold {
     idle_deadline: i64,
     release_deadline: Option<i64>,
     report: Option<Report>,
-    // Estimates of an expired hold that was asked for again. They only cover the price
-    // of a call that belongs to it.
-    lapsed: i64,
 }
 
 impl ModelHold {
@@ -25,14 +23,18 @@ impl ModelHold {
             .min(self.release_deadline.unwrap_or(i64::MAX))
     }
 
-    fn estimates(&self) -> i64 {
-        let estimates = self.grants.iter().filter_map(|(_, estimate)| *estimate);
-        estimates.sum()
-    }
-
     fn reservation(&self) -> i64 {
-        let total = self.estimates();
-        (self.lapsed + total - self.priced().unwrap_or_default()).clamp(0, total)
+        // The one call in this model happens after all grants so far. Its
+        // price releases only those grants, regardless of when we learn it.
+        let settled = self
+            .report
+            .as_ref()
+            .filter(|r| r.priced.is_some())
+            .map_or(0, |r| r.grants_at_call);
+        self.grants[settled..]
+            .iter()
+            .filter_map(|(_, amount)| *amount)
+            .sum()
     }
 
     /// Without a reported call, a repeat after the hold's end is a new question. So is
@@ -43,14 +45,7 @@ impl ModelHold {
             return false;
         }
         if grant == 0 {
-            self.lapsed = if given_back {
-                0
-            } else {
-                self.lapsed + self.estimates()
-            };
             self.grants.truncate(1);
-        } else {
-            self.lapsed += self.grants[grant].1.unwrap_or_default();
         }
         self.release_deadline = None;
         self.idle_deadline = now + IDLE;
@@ -130,7 +125,6 @@ fn budget_unpriced_extension_random_sequences_follow_the_hold_model() {
                 idle_deadline: now + IDLE,
                 release_deadline: None,
                 report: None,
-                lapsed: 0,
             };
             run.assert_reply(&reply);
             model.push(run);
@@ -146,9 +140,7 @@ fn budget_unpriced_extension_random_sequences_follow_the_hold_model() {
                     run.release_deadline = None;
                     run.idle_deadline = now + IDLE;
                     run.assert_reply(&reply);
-                    if estimate.is_none() {
-                        assert_eq!(run.reservation(), before);
-                    }
+                    assert_eq!(run.reservation(), before + estimate.unwrap_or_default());
                 }
                 3 => {
                     let index = usize::try_from(draws()).unwrap() % run.grants.len();
@@ -187,6 +179,7 @@ fn budget_unpriced_extension_random_sequences_follow_the_hold_model() {
                     } else {
                         run.report = Some(Report {
                             event: report(&state, &run.grants[0].0, now),
+                            grants_at_call: run.grants.len(),
                             priced: None,
                         });
                     }

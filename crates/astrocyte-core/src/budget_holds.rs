@@ -71,6 +71,14 @@ pub struct RequestTerms {
     pub est_covers: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stack_media: bool,
+    /// A price through this instant cannot be for the new step. Saved only
+    /// on the grant, never on a pending question or the original placement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_after_ms: Option<i64>,
+    /// Matched cost above all preceding estimates when this step was granted.
+    /// Cumulative, not an amount to charge or a second reservation.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub prior_overrun_nanos: i128,
 }
 
 impl RequestTerms {
@@ -203,14 +211,36 @@ impl Hold {
         self.reservation_after(matched, 0)
     }
 
-    /// What the hold reserves with another grant of `increment_nanos`: the estimates
-    /// of the grants whose calls have no price yet, and never more than all
-    /// estimates less what was priced. An estimate that lapsed counts only in the
-    /// second part, for a call that is reported late.
-    ///
-    /// Without the first part, an estimate that was too high would stay reserved
-    /// until the run ends, such as those of a long chat whose prompt comes from
-    /// the cache. A marked placement instead reserves a run-wide floor, not a step.
+    /// Capture the ordering once under the same lock as the limit check.
+    /// A known bill precedes this grant even if their clocks tie or went
+    /// backwards. A stream can have one final bill dated at the start.
+    pub fn protect_step(&self, terms: &mut RequestTerms, matched: MatchedSpend, now: i64) {
+        let known = matched.newest_priced_ms;
+        let stream = terms.is_media() || self.placement_terms().is_some_and(RequestTerms::is_media);
+        terms.step_after_ms = if stream {
+            known
+        } else {
+            known.max(now.checked_sub(1))
+        };
+        if !self.covers_run() && matched.priced_nanos > 0 {
+            let mut excess = matched.priced_nanos - i128::from(self.lapsed_nanos);
+            for prior in self.increments.values() {
+                if excess <= 0 {
+                    break;
+                }
+                excess -= i128::from(prior.estimated_nanos);
+            }
+            terms.prior_overrun_nanos = excess.max(0);
+        }
+    }
+
+    fn awaiting_step(&self, step: &Increment, matched: MatchedSpend) -> bool {
+        self.terms(&step.request_id)
+            .is_some_and(|terms| matched.precedes(terms))
+    }
+
+    /// Settle earlier estimates before adding a new one. A run-wide quote
+    /// covers its steps; it is not itself a step.
     pub fn reservation_after(
         &self,
         matched: MatchedSpend,
@@ -223,23 +253,41 @@ impl Hold {
                 .increments
                 .values()
                 .filter(|step| {
-                    step.request_id != self.request_id && step.granted_at_ms >= settled_before
+                    step.request_id != self.request_id
+                        && (step.granted_at_ms >= settled_before
+                            || self.awaiting_step(step, matched))
                 })
                 .try_fold(increment_nanos, |open, step| {
                     checked_add(open, i128::from(step.estimated_nanos))
                 })?;
             return Ok(matched.reservation_for(placement)?.max(open_steps));
         }
-        let mut all = checked_add(increment_nanos, i128::from(self.lapsed_nanos))?;
-        let mut open = increment_nanos;
+        let mut all = i128::from(self.lapsed_nanos);
+        let mut open = 0;
+        let mut later_steps = 0;
+        let mut overrun = 0;
         for increment in self.increments.values() {
             let estimate = i128::from(increment.estimated_nanos);
             all = checked_add(all, estimate)?;
-            if increment.granted_at_ms >= settled_before {
+            let terms = self.terms(&increment.request_id);
+            let later = terms.is_some_and(|terms| matched.precedes(terms));
+            if let Some(terms) = terms {
+                overrun = overrun.max(terms.prior_overrun_nanos);
+            }
+            if later {
+                later_steps = checked_add(later_steps, estimate)?;
+            }
+            if later || increment.granted_at_ms >= settled_before {
                 open = checked_add(open, estimate)?;
             }
         }
-        Ok(matched.reservation_for(all)?.min(open))
+        // Partial charges can reduce a batch or a stream. They cannot pay
+        // for steps that were granted after the call, even on a late bill.
+        // Take the largest prior overrun once: a $4 bill against a $1 quote
+        // must not use up the next $1, even as that step is priced in parts.
+        let funded = checked_add(all, overrun)?;
+        let remaining = matched.reservation_for(funded)?.min(open).max(later_steps);
+        checked_add(remaining, increment_nanos)
     }
 
     /// Grants from before this time have their price. The calls of a run follow each
@@ -335,8 +383,10 @@ impl Hold {
             .iter()
             .filter_map(|(request, held)| {
                 let at = self.increments[request].granted_at_ms;
-                (at >= settled_before && held.grant.reused_quantity > 0 && eligible(request, held))
-                    .then_some((at, held.grant.reused_quantity))
+                ((at >= settled_before || self.awaiting_step(&self.increments[request], matched))
+                    && held.grant.reused_quantity > 0
+                    && eligible(request, held))
+                .then_some((at, held.grant.reused_quantity))
             })
             .collect();
         shares.sort_unstable();
@@ -758,6 +808,12 @@ pub struct MatchedSpend {
 }
 
 impl MatchedSpend {
+    fn precedes(self, terms: &RequestTerms) -> bool {
+        terms
+            .step_after_ms
+            .is_some_and(|after| self.newest_priced_ms.is_none_or(|at| at <= after))
+    }
+
     pub fn reservation_for(self, granted_nanos: i128) -> Result<i128, String> {
         granted_nanos
             .checked_sub(self.priced_nanos)

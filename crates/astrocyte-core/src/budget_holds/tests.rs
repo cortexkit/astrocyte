@@ -766,6 +766,8 @@ fn budget_run_estimate_allowance_only_uses_a_step_share_after_it_was_granted() {
             workspace_id: None,
             est_covers: Some("run".into()),
             stack_media: false,
+            step_after_ms: None,
+            prior_overrun_nanos: 0,
         },
     );
     holds.extend("hold", increment("later-step", 200)).unwrap();
