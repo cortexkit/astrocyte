@@ -597,6 +597,52 @@ async fn budget_card_resends_unknown_pending_with_same_id_and_recovers_unknown_a
 }
 
 #[tokio::test]
+async fn budget_card_step_waits_for_the_answer_even_when_another_reservation_expires() {
+    expiring_reservation(false).await;
+}
+
+#[tokio::test]
+async fn budget_card_step_stays_denied_when_another_reservation_expires() {
+    expiring_reservation(true).await;
+}
+
+async fn expiring_reservation(deny_before_expiry: bool) {
+    let now = FIRST_OF_MONTH;
+    let dir = tempfile::tempdir().unwrap();
+    let state = leased_test_state(&dir);
+    prepare(&state, 1, 10);
+    let peer = Fake::default();
+    let prior = verdict(&state, request("other", 1, None), now);
+    assert_eq!(prior["decision"], "allow");
+    // At minute 40 the other reservation is gone, but this run's is still open.
+    let start = now + FORTY_MINUTES / 2;
+    let placed = verdict(&state, request("run", 0, None), start);
+    let step = request("step", 1, Some(placed["hold_id"].as_str().unwrap()));
+    let pending = verdict(&state, step.clone(), start + 1);
+    let id = pending_id(&pending);
+    flush_and_file(&state, &peer, start + 2).await;
+    let later = now + FORTY_MINUTES;
+    let recheck = if deny_before_expiry { start + 3 } else { later };
+    assert_eq!(pending_id(&verdict(&state, step.clone(), recheck)), id);
+    peer.answer(id, "answered", Some(DENY), false);
+    tick(&state, &peer, recheck + 1).await;
+    assert!(state.flush_budget_mirror().unwrap());
+    drop(state);
+
+    let state = leased_test_state(&dir);
+    prepare(&state, 1, 10);
+    let refused = verdict(&state, step, later + 2);
+    assert_eq!(refused["decision"], "refuse");
+    assert_eq!(refused["limit"]["spent_nanos"], 0);
+    state.with_budget_ledger(|ledger, _, _| {
+        assert_eq!(ledger.cards()[id].state, "denied");
+        assert!(ledger.holds.by_increment("step").is_none());
+    });
+    let distinct = verdict(&state, request("independent", 1, None), later + 3);
+    assert_eq!(distinct["decision"], "allow");
+}
+
+#[tokio::test]
 async fn budget_card_denial_dismissal_expiry_and_missing_presence_refuse_after_reload() {
     let state = test_state();
     prepare(&state, 1, 10);
