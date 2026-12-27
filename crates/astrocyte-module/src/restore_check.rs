@@ -6,6 +6,9 @@ use serde_json::{json, Value};
 
 use crate::state::SharedState;
 
+mod stopped;
+pub use stopped::{answer, open_read_only};
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Refusal {
     SpendingHistoryHere,
