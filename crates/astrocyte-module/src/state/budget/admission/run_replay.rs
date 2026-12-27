@@ -1,7 +1,7 @@
 use astrocyte_core::budget_holds::store::CardTarget;
 
 use super::super::match_index::MatchState;
-use super::run_permission::{question, Retry};
+use super::run_permission::Retry;
 use super::*;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -9,6 +9,13 @@ pub(super) enum Recheck {
     No,
     LostCard,
     BoundIncrement,
+}
+
+pub(super) enum PauseLookup<'a> {
+    NotPaused,
+    CheckPlacementCard,
+    ReplayBlocked(&'a BudgetCard),
+    Hold(&'a Hold),
 }
 
 fn differs(supplied: Option<&str>, saved: Option<&str>) -> bool {
@@ -34,6 +41,61 @@ fn conflicts(
 }
 
 impl Published {
+    pub(super) fn pause_lookup(
+        &self,
+        settings: &SpendLimits,
+        request: &Ask,
+        now: i64,
+    ) -> PauseLookup<'_> {
+        if request.kind != Kind::Model
+            || request.estimate != Some(0)
+            || request.max_cost_nanos.is_some_and(|max| max != 0)
+            || request.card.is_some_and(|card| card != CardPolicy::Never)
+            || request.hold_id.is_some()
+            || request.credential_id.is_some()
+            || request.stated_run.is_some()
+            || request.est_covers.is_some()
+        {
+            return PauseLookup::NotPaused;
+        }
+        let Some(hold) = self.ledger.holds.by_request(&request.request_id) else {
+            return PauseLookup::NotPaused;
+        };
+        if run::conflicting_owner(request, hold.owner()) {
+            return PauseLookup::NotPaused;
+        }
+        let periods = BudgetPeriods::at(now, self.zone.zone());
+        let paused = self.ledger.run_cards_targeting(hold).any(|card| {
+            if cards::expired_run_question(card, now) || self.run_card_target(card).is_none() {
+                return false;
+            }
+            let mut sign_ins = hold.sign_ins();
+            sign_ins.extend(card.credential_id.as_deref());
+            self.run_card_limits_current(card, settings, hold.owner(), sign_ins, periods)
+        });
+        if !paused {
+            return PauseLookup::NotPaused;
+        }
+
+        // A question on the placement ID can decide the lookup, but the step's
+        // question only pins its target. It is never consumed by this lookup.
+        if let Some(card) = self.ledger.active_card(&request.request_id) {
+            if card.state == "timed_out"
+                || (cards::refused(&card.state) && self.same_challenge(card, settings, now))
+            {
+                return PauseLookup::ReplayBlocked(card);
+            }
+            if card.is_outstanding()
+                && (BudgetLedger::is_marked_placement_card(card)
+                    || hold.is_released()
+                    || !hold.is_open(now))
+            {
+                return PauseLookup::CheckPlacementCard;
+            }
+        }
+        PauseLookup::Hold(hold)
+    }
+
     pub(super) fn prepare_run_retry(
         &mut self,
         settings: &SpendLimits,
@@ -116,7 +178,7 @@ impl Published {
                 &limit,
                 periods,
                 card.counted_nanos,
-                question(&card).map(|q| q.resets_at_ms),
+                card.saved_run_reset(),
             )));
         }
         if card.state == "pending" {
@@ -226,8 +288,9 @@ impl Published {
             .collect();
         wire.iter().any(|limit| {
             limit_key(limit, periods) == card.limit
-                && question(card)
-                    .is_none_or(|q| u64::try_from(q.resets_at_ms).ok() == Some(limit.resets_at_ms))
+                && card
+                    .saved_run_reset()
+                    .is_none_or(|reset| u64::try_from(reset).ok() == Some(limit.resets_at_ms))
         }) && card.further_limits.iter().all(|saved| {
             wire.iter()
                 .any(|limit| cards::names_limit(std::slice::from_ref(saved), limit))
@@ -291,16 +354,8 @@ impl Published {
             return Ok(Some(granted(hold)));
         }
         if state == MatchState::Unknown {
-            let mut sign_ins = hold.sign_ins();
-            sign_ins.extend(request.credential_id.as_deref());
-            let periods = BudgetPeriods::at(now, self.zone.zone());
-            let limits = configured_limits(settings, hold.owner(), sign_ins);
-            return Ok(Some(limits.first().map_or_else(Verdict::allow, |limit| {
-                let spent = periods.map_or(0, |p| self.counted_for_unsynced_refusal(limit, p, now));
-                Verdict::Refuse {
-                    limit: limit.wire(periods, spent),
-                }
-            })));
+            let key = request.credential_id.as_deref().filter(|id| !id.is_empty());
+            return Ok(Some(self.unknown_lapsed_replay(settings, key, hold, now)));
         }
         if placement && request.hold_id.is_some() {
             request.agent_id = request
@@ -316,6 +371,25 @@ impl Published {
         // the next budget pass removes its amount from reservation accounting.
         request.run_recheck = Recheck::BoundIncrement;
         Ok(None)
+    }
+
+    pub(super) fn unknown_lapsed_replay(
+        &self,
+        settings: &SpendLimits,
+        key: Option<&str>,
+        hold: &Hold,
+        now: i64,
+    ) -> Verdict {
+        let mut sign_ins = hold.sign_ins();
+        sign_ins.extend(key);
+        let limits = configured_limits(settings, hold.owner(), sign_ins);
+        limits.first().map_or_else(Verdict::allow, |limit| {
+            let periods = BudgetPeriods::at(now, self.zone.zone());
+            let spent = periods.map_or(0, |p| self.counted_for_unsynced_refusal(limit, p, now));
+            Verdict::Refuse {
+                limit: limit.wire(periods, spent),
+            }
+        })
     }
 }
 

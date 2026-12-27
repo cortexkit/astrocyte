@@ -91,10 +91,8 @@ impl Published {
         let saved_period = BudgetPeriods::at(card.limit.period_start_ms, self.zone.zone());
         let mut limit = configured.wire(saved_period, spent);
         if let Some(reset) = card
-            .filing_request
-            .as_ref()
-            .and_then(|file| file.run.as_ref())
-            .and_then(|question| u64::try_from(question.resets_at_ms).ok())
+            .saved_run_reset()
+            .and_then(|reset| u64::try_from(reset).ok())
         {
             limit.resets_at_ms = reset;
         }
@@ -108,6 +106,7 @@ impl Published {
         request: &Ask,
         target: Option<&ExistingTarget>,
         crossing: Option<FirstProjection>,
+        resets_at_ms: u64,
     ) {
         let (Some(run), Some(computer)) = (&request.run, self.fleet.own()) else {
             return;
@@ -156,6 +155,7 @@ impl Published {
             proof.run_mark = SavedField::Valid(RunMark {
                 run: run.clone(),
                 computer,
+                resets_at_ms: i64::try_from(resets_at_ms).ok(),
             });
         }
     }

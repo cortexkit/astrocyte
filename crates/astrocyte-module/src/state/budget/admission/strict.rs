@@ -8,8 +8,7 @@ use cortexkit_role_budget::{
 
 use super::super::match_index::MatchState;
 use super::{
-    cards, configured_limits, granted, internal, malformed, media, Ask, BudgetLedger,
-    BudgetPeriods, Published, SpendLimits,
+    cards, granted, internal, malformed, media, Ask, BudgetLedger, Published, SpendLimits,
 };
 
 pub(super) fn requested(ask: &VerdictAsk, spender: &str) -> Result<bool, (String, String)> {
@@ -196,18 +195,11 @@ impl Published {
             return Ok(Some(granted(hold)));
         }
 
-        let mut sign_ins = hold.sign_ins();
-        sign_ins.extend(request.credential_id.as_deref());
-        let limits = configured_limits(settings, hold.owner(), sign_ins);
-        let verdict = limits.first().map_or_else(Verdict::allow, |limit| {
-            let periods = BudgetPeriods::at(now, self.zone.zone());
-            let spent = periods.map_or(0, |periods| {
-                self.counted_for_unsynced_refusal(limit, periods, now)
-            });
-            Verdict::Refuse {
-                limit: limit.wire(periods, spent),
-            }
-        });
-        Ok(Some(verdict))
+        Ok(Some(self.unknown_lapsed_replay(
+            settings,
+            request.credential_id.as_deref(),
+            hold,
+            now,
+        )))
     }
 }

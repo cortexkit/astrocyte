@@ -157,6 +157,7 @@ fn budget_strict_placement_upkeep_keeps_outstanding_questions_and_their_holds() 
                 card.proof = SavedField::Valid(CardProof {
                     run_mark: SavedField::Valid(RunMark {
                         computer: "00000000000000000000000000000001".into(),
+                        resets_at_ms: None,
                         run: RunIdentity {
                             runner: RunSpender::Broca,
                             run_id: "run".into(),

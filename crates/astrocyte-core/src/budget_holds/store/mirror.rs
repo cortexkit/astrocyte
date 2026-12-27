@@ -109,6 +109,18 @@ impl BudgetCard {
         ))
     }
 
+    /// The reset shown on the original run-naming card, if it was saved.
+    pub fn saved_run_reset(&self) -> Option<i64> {
+        if let Some(mark) = self
+            .proof
+            .as_ref()
+            .and_then(|proof| proof.run_mark.as_ref())
+        {
+            return mark.resets_at_ms;
+        }
+        Some(self.filing_request.as_ref()?.run.as_ref()?.resets_at_ms)
+    }
+
     pub fn original_placement_terms(&self) -> Option<&RequestTerms> {
         self.proof.as_ref()?.request_terms.as_ref()
     }
