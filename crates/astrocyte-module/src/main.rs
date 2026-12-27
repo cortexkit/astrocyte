@@ -1640,6 +1640,8 @@ fn manifest(module_id: &str) -> ModuleManifest {
                      "title": "Spending report", "description": "Read spending totals and trends."},
                     {"surface": "management", "name": ops::OP_FIRST_RECORDED, "audience": ["app"],
                      "title": "First recorded request", "description": "Read when request tracking began."},
+                    {"surface": "management", "name": ops::OP_OVERVIEW, "audience": ["app"],
+                     "title": "Spending overview", "description": "Read spending charts, changes and breakdowns for the selected periods."},
                     {"surface": "management", "name": ops::OP_QUOTA_HISTORY, "audience": ["app", "phone"],
                      "title": "Quota history", "description": "Read recorded quota usage over time."},
                     {"surface": "management", "name": ops::OP_MULTIPLIER_REPORT, "audience": ["app", "phone"],
@@ -1701,6 +1703,8 @@ fn manifest(module_id: &str) -> ModuleManifest {
         .expect("the context page requires both history and live steps")
         .operation_requires(ops::OP_FIRST_RECORDED, vec![ops::OP_REPORT.into()])
         .expect("spend.first_recorded has a valid spend.report requirement")
+        .operation_requires(ops::OP_OVERVIEW, vec![ops::OP_REPORT.into()])
+        .expect("spend.overview has a valid spend.report requirement")
         // Watches hold a request until cancellation; all other reads are unary.
         .operation_delivery(std::collections::BTreeMap::from([
             (
@@ -2873,6 +2877,7 @@ mod tests {
                 "spend.limits.subscribe",
                 "spend.multiplier.pace",
                 "spend.multiplier.report",
+                "spend.overview",
                 "spend.reconcile",
                 "spend.report",
                 "spend.share.read",
@@ -2894,6 +2899,50 @@ mod tests {
                 "watermark.get",
             ])
         );
+    }
+
+    #[test]
+    fn manifest_overview_publishes_the_operation_schema_without_the_capability() {
+        let manifest = manifest("astrocyte");
+        let (operations, schema) = manifest
+            .provides
+            .iter()
+            .find_map(|role| match role {
+                ProviderRole::ManagementSurface {
+                    operations,
+                    config_schema,
+                    ..
+                } => Some((operations, config_schema)),
+                _ => None,
+            })
+            .unwrap();
+        assert!(operations
+            .iter()
+            .any(|operation| operation.name == ops::OP_OVERVIEW));
+        let params = &schema["operations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|operation| operation["name"] == ops::OP_OVERVIEW)
+            .unwrap()["params"];
+        assert_eq!(
+            params["required"],
+            serde_json::json!(["timezone", "current", "previous", "grain", "split", "lists"])
+        );
+        assert_eq!(
+            params["properties"]["computers"]["enum"],
+            serde_json::json!(["this", "fleet"])
+        );
+        let wire = serde_json::to_value(manifest).unwrap();
+        assert_eq!(
+            wire["operation_requires"][ops::OP_OVERVIEW],
+            serde_json::json!([ops::OP_REPORT])
+        );
+        assert!(!wire["capabilities"]["provides"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|capability| capability == "spend-overview/v1"));
     }
 
     #[test]

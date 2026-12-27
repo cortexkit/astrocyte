@@ -1449,6 +1449,15 @@ pub fn spend_report_in_zone(
     zone: Tz,
 ) -> Result<SpendReport, ReportError> {
     let billing = local_billing(conn, request, zone)?;
+    read_billed_report(conn, request, now_ms, &billing)
+}
+
+fn read_billed_report(
+    conn: &Connection,
+    request: &ReportRequest,
+    now_ms: i64,
+    billing: &allowances::Billing,
+) -> Result<SpendReport, ReportError> {
     // Range changes only how finished day rows are presented, not which
     // calendar buckets are selected or how each bucket is valued.
     let fold_range = request.grain == "range";
@@ -1464,10 +1473,10 @@ pub fn spend_report_in_zone(
     };
     if analytics::attribution_request(request)? {
         return valuation::surface::attribution_report::report(
-            conn, request, now_ms, fold_range, &billing,
+            conn, request, now_ms, fold_range, billing,
         );
     }
-    valuation::surface::report(conn, request, now_ms, fold_range, &billing)
+    valuation::surface::report(conn, request, now_ms, fold_range, billing)
 }
 
 /// Read one to five compatible attribution breakdowns in the caller's snapshot.

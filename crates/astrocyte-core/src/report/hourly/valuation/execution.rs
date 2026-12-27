@@ -48,7 +48,7 @@ pub(crate) struct Valuer<'a> {
     run_hours: BTreeMap<i64, Option<bool>>,
     weights: BTreeMap<i64, DayWeights>,
     resolver: crate::attribution::Resolver,
-    cache_current: bool,
+    cache: surface::CacheState,
     pub(crate) now_ms: i64,
 }
 
@@ -61,7 +61,7 @@ impl<'a> Valuer<'a> {
             run_hours: BTreeMap::new(),
             weights: BTreeMap::new(),
             resolver: crate::attribution::Resolver::for_runs_calls(),
-            cache_current: surface::valuation_cache_current(conn)?,
+            cache: surface::valuation_cache_state(conn)?,
             now_ms,
         })
     }
@@ -71,7 +71,7 @@ impl<'a> Valuer<'a> {
     fn load_explore_hours(&mut self, from: i64, to: i64) -> Result<(), ReportError> {
         let query = format!(
             "{} AND s.hour_number BETWEEN ?1 AND ?2",
-            surface::HOUR_STATES
+            surface::hour_states(self.cache.refreshing)
         );
         let mut stmt = self.conn.prepare_cached(&query)?;
         let mut rows = stmt.query(params![
@@ -84,7 +84,7 @@ impl<'a> Valuer<'a> {
                 row.get(0)?,
                 HourState {
                     summary_clean,
-                    value_current: self.cache_current
+                    value_current: self.cache.current
                         && summary_clean
                         && row.get::<_, Option<bool>>(5)?.unwrap_or(false),
                 },
@@ -122,7 +122,7 @@ impl<'a> Valuer<'a> {
     }
 
     pub(crate) fn values_current(&self, hour: i64) -> bool {
-        self.cache_current
+        self.cache.current
             && self
                 .run_hours
                 .get(&hour)
@@ -137,7 +137,7 @@ impl<'a> Valuer<'a> {
         to: i64,
         hours: &BTreeSet<i64>,
     ) -> Result<BTreeSet<i64>, ReportError> {
-        if !self.cache_current || hours.is_empty() {
+        if !self.cache.current || hours.is_empty() {
             return Ok(BTreeSet::new());
         }
         let first = from.div_euclid(DAY_MS) + i64::from(from.rem_euclid(DAY_MS) != 0);

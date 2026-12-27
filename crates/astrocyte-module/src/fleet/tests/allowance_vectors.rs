@@ -158,6 +158,41 @@ fn checksums(samples: &[(&str, String)]) -> String {
 }
 
 #[test]
+fn overview_share_uses_the_askers_fraction_even_without_a_local_allowance() {
+    let peer = state(OWNER);
+    seed(&peer, false);
+    let window = json!({"from_ms":AT,"to_ms":AT+1,"compare_to_ms":AT});
+    let mut params = json!({
+        "part":"overview", "v":1, "now_ms":NOW, "timezone":"UTC",
+        "where":{"origin":["cortexkit"]},"current":window,"previous":window,
+        "grain":"day","split":"model","lists":["provider","alfonso"],"compare_grain":"hour"
+    });
+    for (fraction, expected) in [(None, 6_000_000), (Some(["1", "3"]), 2_000_000)] {
+        if let Some(fraction) = fraction {
+            params["allowance"] = json!({
+                "time_zone":"UTC", "fractions":{(KEY):{"2025-01-15":fraction}}
+            });
+        }
+        let reply = dispatch_share_read(&peer, params.clone()).unwrap();
+        let reports = reply["reports"].as_array().unwrap();
+        assert_eq!(reports.len(), 5);
+        for entry in reports {
+            let report = &entry["report"];
+            assert_eq!(
+                report["rows"][0]["metered_nanos"], expected,
+                "{}",
+                entry["slot"]
+            );
+            assert_eq!(
+                report["totals"][0]["metered_nanos"], expected,
+                "{}",
+                entry["slot"]
+            );
+        }
+    }
+}
+
+#[test]
 fn allowance_local_and_fleet_report_samples_match_handlers() {
     let samples = samples();
     for (name, result) in &samples {

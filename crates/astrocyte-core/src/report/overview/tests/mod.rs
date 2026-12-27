@@ -1,6 +1,10 @@
+mod calculation;
 mod changes;
 mod paths;
+mod peer;
+mod projection;
 mod reference;
+mod selection;
 
 use std::collections::BTreeMap;
 

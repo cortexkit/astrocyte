@@ -173,6 +173,88 @@ fn usd(report: &SpendReport) -> &SpendTotal {
 }
 
 #[test]
+fn attribution_batch_credit_owners_come_only_from_the_selected_calls() {
+    let mut conn = conn();
+    conn.execute(
+        "INSERT INTO vault_allowance_history VALUES('free','1970-01','2','token',1)",
+        [],
+    )
+    .unwrap();
+    for (producer, owner, key) in [
+        ("broca", "worker", "free"),
+        ("colliculus", "caller", "free"),
+        ("broca", "other", "paid"),
+    ] {
+        let mut event: ingest::EventRecordRequest = serde_json::from_value(json!({
+            "producer":producer, "producer_ref":owner,
+            "provider":"provider", "model":"a", "occurred_at_ms":1,
+            "charge_basis":"metered_api", "auth_selection":key,
+            "measurements":[{"role":"input","unit":"token","kind":"billed","source":"fixture","quantity_units":1,"quantity_exponent":0}]
+        })).unwrap();
+        event.runner = Some(producer.into());
+        let saved = ingest::record_event(&mut conn, &event, 1).unwrap();
+        let id = conn
+            .query_row(
+                "SELECT event_key FROM usage_event WHERE event_id=?1",
+                [saved.event_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        if producer == "broca" {
+            broca_stamp(
+                &mut conn,
+                owner,
+                CallKind::Segment,
+                ScopeStamp {
+                    agent_id: Some(owner.into()),
+                    ..ScopeStamp::default()
+                },
+            );
+        } else {
+            conn.execute(
+                "INSERT INTO media_caller(event_key,agent_id) VALUES(?1,?2)",
+                params![id, owner],
+            )
+            .unwrap();
+        }
+        price(&conn, id, "metered_api", 1);
+    }
+    rate(&conn, "a", 1_000_000_000);
+    summaries(&mut conn);
+    drain(&mut conn);
+    let (result, sql, _) = super::super::perf_tests::captured(&conn, || {
+        spend_report(&conn, &request(json!({})), NOW).unwrap()
+    });
+    let amounts = result
+        .rows
+        .iter()
+        .map(|row| (row.grouping["alfonso"].as_deref().unwrap(), row.total_nanos))
+        .collect::<BTreeMap<_, _>>();
+    assert_eq!(
+        amounts,
+        BTreeMap::from([("worker", 0), ("caller", 0), ("other", 3)])
+    );
+    assert_eq!(usd(&result).allowance_credit, AllowanceCredit::usd(6));
+    for table in ["broca_scope_stamp", "media_caller"] {
+        let reads: Vec<_> = sql.iter().filter(|s| s.contains(table)).collect();
+        assert_eq!(reads.len(), 1, "{reads:?}");
+        assert!(!reads[0].contains("usage_event"), "{}", reads[0]);
+        let plan = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {}", reads[0]))
+            .unwrap()
+            .query_map(["[1,2]"], |r| r.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert!(
+            plan.iter()
+                .any(|entry| entry.contains("USING INTEGER PRIMARY KEY (rowid=?)")),
+            "{plan:?}"
+        );
+    }
+}
+
+#[test]
 fn attribution_batch_projects_once_and_preserves_credit_rounding() {
     let mut conn = fully_rated_fixture();
     let mut queries = breakdowns();

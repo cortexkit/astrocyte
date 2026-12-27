@@ -616,6 +616,129 @@ fn paid_valuation_call(conn: &mut Connection, model: &str, at: i64, nanos: i64) 
     event
 }
 
+#[test]
+fn overview_keeps_bought_credit_once_in_each_report_across_computers() {
+    use crate::report::{
+        allowances::Billing,
+        overview::{self, OverviewPart, SelectionRequest},
+    };
+
+    let mut here = conn();
+    let mut there = conn();
+    let day = fees::DAY_MS;
+    paid_valuation_call(&mut here, "previous", 1, 9);
+    paid_valuation_call(&mut here, "here", day + 1, 21);
+    let call = record(
+        &mut there,
+        "there",
+        day + 2,
+        SIGN_IN,
+        PlanCredit::new(true, None),
+        &[("input", Some(10))],
+    );
+    price(&there, &call, "input", "USD", 42, ESTIMATED);
+    list_rates(&there, "there");
+    record(
+        &mut there,
+        "pending",
+        day + 3,
+        SIGN_IN,
+        PlanCredit::new(true, None),
+        &[("input", None)],
+    );
+    list_rates(&there, "pending");
+    let now = day * 3;
+    let selection = serde_json::from_value::<SelectionRequest>(json!({
+        "current":{"from_ms":day,"to_ms":2*day,"compare_to_ms":2*day},
+        "previous":{"from_ms":0,"to_ms":day,"compare_to_ms":day},
+        "timezone":"UTC","grain":"day","compare_grain":"day","split":"model","lists":["provider","alfonso"]
+    }))
+    .unwrap()
+    .validate()
+    .unwrap();
+    let read = |db: &Connection| {
+        overview::read_billed_parts(db, &selection, now, &Billing::default()).unwrap()
+    };
+    for pass in 0..3 {
+        for db in [&mut here, &mut there] {
+            match pass {
+                1 => summaries(db),
+                2 => {
+                    drain(db);
+                }
+                _ => {}
+            }
+        }
+        let part = OverviewPart {
+            selection: selection.request().clone(),
+            now_ms: now,
+            reports: read(&there),
+        };
+        let decoded = OverviewPart::decode_compact(&part.encode_compact().unwrap()).unwrap();
+        overview::check_peer(&selection, now, "there", &decoded).unwrap();
+        assert_eq!(
+            serde_json::to_value(&decoded).unwrap(),
+            serde_json::to_value(&part).unwrap()
+        );
+        let merged = overview::merge(
+            &selection,
+            now,
+            "here",
+            BTreeMap::from([
+                ("here".into(), read(&here)),
+                ("there".into(), decoded.reports),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(merged.len(), 5);
+        let display =
+            serde_json::to_value(overview::project_fleet(&selection, &merged).unwrap()).unwrap();
+        let totals = display["current"]["totals"].as_array().unwrap();
+        assert_eq!(totals.len(), 2);
+        for (currency, expected) in [
+            (json!("USD"), extras(63, 42, 2, 1, 0)),
+            (json!(null), extras(0, 0, 1, 1, 1)),
+        ] {
+            let total = totals
+                .iter()
+                .find(|t| t.get("currency") == Some(&currency))
+                .unwrap();
+            assert_eq!(total["paid_extras"], json!(expected));
+        }
+        assert_eq!(display["compare"]["totals"][0]["total_nanos"], 9);
+        assert_eq!(display.to_string().matches("\"paid_extras\"").count(), 2);
+        for entry in &merged {
+            if matches!(
+                entry.slot,
+                overview::Slot::Previous | overview::Slot::Compare
+            ) {
+                assert_eq!(
+                    entry.report.totals[0].paid_extras,
+                    Some(extras(9, 0, 1, 0, 0))
+                );
+                continue;
+            }
+            let total = entry
+                .report
+                .totals
+                .iter()
+                .find(|t| t.currency.as_deref() == Some("USD"))
+                .unwrap();
+            assert_eq!(total.total_nanos, 63);
+            assert_eq!(total.paid_extras, Some(extras(63, 42, 2, 1, 0)));
+            for total in &entry.report.totals {
+                let mut rows = PaidExtrasSum::default();
+                for row in &entry.report.rows {
+                    if row.currency == total.currency {
+                        rows.add_reported(row.paid_extras).unwrap();
+                    }
+                }
+                assert_eq!(rows.finish().unwrap(), total.paid_extras);
+            }
+        }
+    }
+}
+
 fn corrupt_head_without_invalidation(conn: &Connection, event: &str) {
     // Simulate corruption on disk rather than a new charge, so the existing
     // summary can still look current when valuation first discovers the fault.

@@ -7,7 +7,12 @@ use crate::report::hourly::attribution::{
 use crate::usage_origin::{self, Origin};
 
 pub(crate) const CELLS_SQL:&str="SELECT currency,attribution,provider,model,plan_key,recorded,list_numerator,unvalued FROM attribution_valuation_cell WHERE kind=?1 AND hour_number=?2";
-pub(crate) const HOURS_SQL:&str="SELECT s.hour_number,s.revision,s.built_revision,s.format_version,EXISTS(SELECT 1 FROM summary_dirty_hour d WHERE d.kind=s.kind AND d.hour_number=s.hour_number),v.state='built' AND v.config_generation=g.config_generation AND NOT EXISTS(SELECT 1 FROM rate_dirty_hour d WHERE d.hour_number=s.hour_number),a.summary_revision=s.revision AND a.summary_attribution_revision=a.revision AND a.valuation_revision=v.revision AND a.valuation_attribution_revision=a.revision,s.events_total FROM summary_hour s LEFT JOIN valuation_hour v USING(kind,hour_number) LEFT JOIN attribution_hour a USING(kind,hour_number) CROSS JOIN valuation_state g WHERE s.kind=0 AND s.hour_number BETWEEN ?1 AND ?2 ORDER BY s.hour_number";
+pub(crate) fn hours_sql(refreshing: bool) -> String {
+    format!(
+        "{} AND s.hour_number BETWEEN ?1 AND ?2 ORDER BY s.hour_number",
+        hour_states(refreshing)
+    )
+}
 
 struct Request<'a> {
     raw: &'a ReportRequest,
@@ -111,7 +116,12 @@ impl Dictionary<'_> {
         self.tuples.insert(id, tuple.clone());
         Ok(tuple)
     }
-    fn cells(&mut self, conn: &Connection, hour: Hour) -> Result<ReportCells, ReportError> {
+    fn cells(
+        &mut self,
+        conn: &Connection,
+        hour: Hour,
+        waiting: bool,
+    ) -> Result<ReportCells, ReportError> {
         let mut stmt = conn.prepare_cached(CELLS_SQL)?;
         let mut rows = stmt.query(params![hour.kind, hour.number])?;
         let mut cells = Vec::new();
@@ -121,12 +131,12 @@ impl Dictionary<'_> {
                 currency: self.values.get(row.get(0)?)?,
                 attribution,
                 origin,
-                provider: if self.dimensions[0] {
+                provider: if waiting || self.dimensions[0] {
                     self.values.get(row.get(2)?)?
                 } else {
                     None
                 },
-                model: if self.dimensions[1] {
+                model: if waiting || self.dimensions[1] {
                     self.values.get(row.get(3)?)?
                 } else {
                     None
@@ -156,7 +166,7 @@ impl Dictionary<'_> {
                     },
                     metered: payload.metered,
                     stamp_disagreement_calls: payload.stamp_disagreement_calls,
-                    ..Default::default()
+                    original_keys: payload.pending_keys,
                 },
             ));
         }
@@ -468,6 +478,11 @@ struct ProjectionRead {
     inputs: ReportInputs,
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(in crate::report) static PROJECTION_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn project(
     conn: &Connection,
     request: &Request<'_>,
@@ -475,9 +490,12 @@ fn project(
     now: i64,
     billing: &Billing,
 ) -> Result<ProjectionRead, ReportError> {
+    #[cfg(test)]
+    PROJECTION_READS.set(PROJECTION_READS.get() + 1);
+
     let origin_sql = usage_origin::event_sql(request.parsed.origin);
     let (from, to) = request.range(conn, now)?;
-    let cache_current = valuation_cache_current(conn)?;
+    let cache = valuation_cache_state(conn)?;
     let plans = PlanBook::for_origin(conn, request.parsed.origin)?;
     let book = FeeDays::from_book(&plans, from, to)?;
     let starts = book
@@ -529,9 +547,9 @@ fn project(
         .unwrap_or(fee_last)
         .max(fee_last)
     } else {
-        fee_last
+        request.parsed.last_scan_hour(to)?
     };
-    let mut stmt = conn.prepare_cached(HOURS_SQL)?;
+    let mut stmt = conn.prepare_cached(&hours_sql(cache.refreshing))?;
     let mut hours = stmt.query(params![first, last])?;
     while let Some(row) = hours.next()? {
         let hour = Hour {
@@ -542,18 +560,26 @@ fn project(
         let end = last.checked_add(1).ok_or(ReportError::Calendar)?;
         let clean = eligible(row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?);
         let main_current =
-            cache_current && clean && row.get::<_, Option<bool>>(5)?.unwrap_or(false);
-        let split_current = main_current && row.get::<_, Option<bool>>(6)?.unwrap_or(false);
+            cache.current && clean && row.get::<_, Option<bool>>(5)?.unwrap_or(false);
+        let waiting = cache.current && clean && row.get::<_, Option<bool>>(8)?.unwrap_or(false);
+        let split_current =
+            (main_current || waiting) && row.get::<_, Option<bool>>(7)?.unwrap_or(false);
         let cached = if split_current {
-            Some(dictionary.cells(conn, hour)?)
+            // Match the exact attribution keys of any partial hour read below.
+            Some(dictionary.cells(conn, hour, waiting)?)
         } else {
             None
         };
-        let expected: u64 = read_sql_integer(row, 7)?;
-        // The summary counts the whole hour. Check both origins before
-        // selecting the population for coverage and report rows.
+        let expected: u64 = read_sql_integer(row, 6)?;
         let (cells, fetched) = match cached {
-            Some(cells) if population(&cells)? == expected => (cells, true),
+            Some(cells)
+                if population(&cells)? == expected
+                    && cells
+                        .iter()
+                        .all(|(_, cell)| cell.original_keys.is_empty() == main_current) =>
+            {
+                (cells, main_current)
+            }
             _ => live.cells(&hour.filter())?,
         };
         let pending = if clean && !main_current {
@@ -566,7 +592,7 @@ fn project(
             if request.parsed.origin == Origin::Unmanaged || key.origin == Origin::Unmanaged {
                 continue;
             }
-            if main_current {
+            if main_current && fetched {
                 if hour.number <= fee_last {
                     day.weights.checked_add(
                         DayMember {
@@ -590,18 +616,21 @@ fn project(
         let mut at = start;
         while at < end {
             let bounds = analytics::bounds(at, request.parsed.timezone, request.parsed.grain)?;
-            let until = end.min(bounds.1);
-            if request.parsed.range.is_none() || (at >= from && at < to) {
+            let until = analytics::slice_end(
+                at,
+                end,
+                bounds.1,
+                request.parsed.timezone,
+                request.parsed.grain,
+            )?;
+            if request.parsed.includes_bucket(bounds.0) {
                 // Attributed cells intentionally do not keep the paying key.
                 // Resolve only the allowance calls from this part of the hour.
                 let mut stamps = None;
                 credits::base_calls(conn, (at, until), billing, request.parsed.origin, |call| {
                     let stamps = match &stamps {
                         Some(stamps) => stamps,
-                        None => stamps.insert(attribution::stamps(
-                            conn,
-                            &format!("occurred_at_ms>={at} AND occurred_at_ms<{until}"),
-                        )?),
+                        None => stamps.insert(attribution::credit_stamps(conn, call.ledger)?),
                     };
                     let (tuple, _) = attribution::resolve(
                         &mut live.resolver,

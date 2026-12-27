@@ -12,6 +12,10 @@ use crate::report::valuation::surface::{self, ListValue, RowValuation};
 use crate::report::valuation::{PlanMember, PlanRecord, PlanRecordId};
 use crate::runs::Quantity;
 
+// The compact peer format is a trial; the served operation still uses ordinary serde.
+#[allow(dead_code)]
+mod compact;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FeeSpan {
     pub start_ms: i64,
@@ -554,6 +558,66 @@ impl ReportPart {
             data_through_ms: fees.data_through_ms,
         }
     }
+
+    pub(super) fn first_recorded_ms(&self) -> Option<i64> {
+        self.disclosures.first_recorded_ms
+    }
+
+    pub(super) fn has_attribution_coverage(&self) -> bool {
+        self.disclosures.attribution_coverage.is_some()
+    }
+
+    pub(super) fn check_buckets(
+        &self,
+        grouping: &[String],
+        (start, end): (i64, i64),
+        timezone: Tz,
+        grain: Grain,
+    ) -> Result<(), ReportError> {
+        if self.fee_span
+            != Some(FeeSpan {
+                start_ms: start,
+                end_ms: end,
+            })
+        {
+            return Err(ReportError::Integrity(
+                "overview fee span differs from its request",
+            ));
+        }
+        let mut rows = BTreeSet::new();
+        for row in &self.rows {
+            let edges = (row.bucket_start_ms, row.bucket_end_ms);
+            if edges.0 < start
+                || edges.1 > end
+                || analytics::bounds(edges.0, timezone, grain)? != edges
+            {
+                return Err(ReportError::Integrity(
+                    "overview row is outside its report buckets",
+                ));
+            }
+            if row.grouping.len() != grouping.len()
+                || !grouping.iter().all(|key| row.grouping.contains_key(key))
+            {
+                return Err(ReportError::Integrity(
+                    "overview row has unexpected grouping keys",
+                ));
+            }
+            if !rows.insert((edges, &row.grouping, row.currency.as_deref())) {
+                return Err(ReportError::Integrity("overview slot repeats a row"));
+            }
+        }
+        let mut currencies = BTreeSet::new();
+        if !self
+            .totals
+            .iter()
+            .all(|total| currencies.insert(total.currency.as_deref()))
+        {
+            return Err(ReportError::Integrity(
+                "overview slot repeats a currency total",
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone)]
@@ -641,6 +705,19 @@ pub struct FleetReport {
     pub rows: Vec<SpendRow>,
     #[serde(flatten)]
     disclosures: Disclosures,
+}
+
+impl FleetReport {
+    pub fn first_recorded_ms(&self) -> Option<i64> {
+        self.disclosures.first_recorded_ms
+    }
+
+    pub fn attribution_coverage(&self) -> Option<&AttributionCoverage> {
+        self.disclosures
+            .attribution_coverage
+            .as_ref()
+            .map(|coverage| &coverage.0)
+    }
 }
 
 pub struct MergedReport {
@@ -931,10 +1008,9 @@ impl Disclosures {
     }
 }
 
-fn fee_span(parts: &BTreeMap<String, ReportPart>) -> (i64, i64) {
+fn fee_span<'a>(parts: impl Iterator<Item = (&'a str, &'a ReportPart)>) -> (i64, i64) {
     parts
-        .values()
-        .filter_map(|part| part.fee_span)
+        .filter_map(|(_, part)| part.fee_span)
         .fold(None, |hull, span| {
             Some(
                 hull.map_or((span.start_ms, span.end_ms), |(start, end): (i64, i64)| {
@@ -953,9 +1029,37 @@ pub fn merge(
     local_id: &str,
     parts: BTreeMap<String, ReportPart>,
 ) -> Result<MergedReport, ReportError> {
-    let local = parts.get(local_id).ok_or(ReportError::Integrity(
-        "fleet report is missing its local part",
-    ))?;
+    merge_parts(
+        request,
+        now_ms,
+        local_id,
+        parts.iter().map(|(id, part)| (id.as_str(), part)),
+    )
+}
+
+/// Exercise every check the merger makes for one computer, including fee
+/// allocation and rendering, without copying the input part.
+pub(super) fn check_single_part(
+    request: &ReportRequest,
+    now_ms: i64,
+    computer: &str,
+    part: &ReportPart,
+) -> Result<(), ReportError> {
+    merge_parts(request, now_ms, computer, std::iter::once((computer, part))).map(|_| ())
+}
+
+fn merge_parts<'a>(
+    request: &ReportRequest,
+    now_ms: i64,
+    local_id: &str,
+    parts: impl ExactSizeIterator<Item = (&'a str, &'a ReportPart)> + Clone,
+) -> Result<MergedReport, ReportError> {
+    let local = parts
+        .clone()
+        .find_map(|(id, part)| (id == local_id).then_some(part))
+        .ok_or(ReportError::Integrity(
+            "fleet report is missing its local part",
+        ))?;
     let bounds = if request.from_ms.is_some() || request.to_ms.is_some() {
         let span = local.fee_span.ok_or(ReportError::Integrity(
             "bounded report part is missing its fee span",
@@ -965,7 +1069,7 @@ pub fn merge(
         None
     };
     let fee_inputs = parts
-        .iter()
+        .clone()
         .map(|(computer, part)| {
             let records = part
                 .records
@@ -976,7 +1080,7 @@ pub fn merge(
                 weights: Weight::checked_weights(&part.weights)?,
                 not_current: part.not_current.iter().map(|d| d.0.clone()).collect(),
             };
-            Ok((computer.as_str(), records, day))
+            Ok((computer, records, day))
         })
         .collect::<Result<Vec<_>, ReportError>>()?;
     let fee_parts = fee_inputs
@@ -989,7 +1093,7 @@ pub fn merge(
         .collect::<Vec<_>>();
     let fees = FleetFees::new(
         &fee_parts,
-        bounds.unwrap_or_else(|| fee_span(&parts)),
+        bounds.unwrap_or_else(|| fee_span(parts.clone())),
         now_ms,
     )?;
 
@@ -997,7 +1101,8 @@ pub fn merge(
     let mut row_sums = BTreeMap::<BucketKey, RowSum<'_>>::new();
     let mut total_sums = BTreeMap::<Option<String>, FigureSum>::new();
     let mut computers = BTreeMap::new();
-    for (computer, part) in &parts {
+    let multiple = parts.len() > 1;
+    for (computer, part) in parts {
         if computer != local_id {
             disclosures.add(&part.disclosures)?;
         }
@@ -1026,7 +1131,7 @@ pub fn merge(
             })
             .collect::<Result<_, _>>()?;
         computers.insert(
-            computer.clone(),
+            computer.to_owned(),
             ComputerFigures {
                 totals,
                 ingest_freshness: part.disclosures.ingest_freshness.clone(),
@@ -1040,7 +1145,7 @@ pub fn merge(
         .oldest_resolved_at_ms
         .map(|old| now_ms.saturating_sub(old));
 
-    let totals = fleet_totals(request, &fees, &row_sums, total_sums, parts.len() > 1)?;
+    let totals = fleet_totals(request, &fees, &row_sums, total_sums, multiple)?;
     let rows = fleet_rows(request, &fees, row_sums, bounds)?;
     Ok(MergedReport {
         report: FleetReport {
@@ -1865,13 +1970,18 @@ mod tests {
         }
     }
 
-    #[test]
-    fn report_fleet_one_matches_local_plan_pending_and_attributed_reports() {
+    pub(super) fn pending_plan_fixture() -> Connection {
         let mut conn = conn();
         conn.execute("INSERT INTO account_subscription(account_ref,provider,plan_name,recurring_cost_minor,currency,amount_exponent,period,effective_from_ms) VALUES('login','vendor','plan',20,'USD',0,'month',0)", []).unwrap();
         record_call(&mut conn, "selected", Some(1), Some("thalamus"));
         record_call(&mut conn, "outside", Some(2 * DAY_MS), None);
         summaries(&mut conn);
+        conn
+    }
+
+    #[test]
+    fn report_fleet_one_matches_local_plan_pending_and_attributed_reports() {
+        let conn = pending_plan_fixture();
         let now = 3 * DAY_MS;
         for grouping in [&["plan", "plan_account"][..], &["alfonso"][..]] {
             let mut req = request("range", grouping);

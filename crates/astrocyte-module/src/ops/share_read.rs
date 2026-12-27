@@ -19,6 +19,8 @@ use astrocyte_core::{
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
+pub(super) mod overview;
+
 const VERSION: u64 = 1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,10 +32,11 @@ pub enum SharePart {
     MultiplierHours,
     AllowanceUsage,
     FirstRecorded,
+    Overview,
 }
 
 impl SharePart {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 8] = [
         Self::Report,
         Self::Quota,
         Self::RunsList,
@@ -41,6 +44,7 @@ impl SharePart {
         Self::MultiplierHours,
         Self::AllowanceUsage,
         Self::FirstRecorded,
+        Self::Overview,
     ];
 
     const fn tag(self) -> &'static str {
@@ -52,6 +56,7 @@ impl SharePart {
             Self::MultiplierHours => "multiplier_hours",
             Self::AllowanceUsage => "allowance_usage",
             Self::FirstRecorded => "first_recorded",
+            Self::Overview => "overview",
         }
     }
 }
@@ -71,6 +76,7 @@ enum Request {
     MultiplierHours(MultiplierHoursRequest),
     AllowanceUsage(UsageRequest),
     FirstRecorded(FirstRecordedRequest),
+    Overview(overview::Request),
 }
 
 #[derive(Deserialize)]
@@ -252,6 +258,7 @@ fn decode(params: Value) -> Result<Request, Refusal> {
             Ok(Request::AllowanceUsage(request))
         }
         SharePart::FirstRecorded => Ok(Request::FirstRecorded(decode_members(members)?)),
+        SharePart::Overview => overview::Request::decode(members).map(Request::Overview),
     }
 }
 
@@ -286,6 +293,7 @@ pub fn dispatch_share_read(state: &SharedState, params: Value) -> OpResult {
             origin: request.origin,
             first_recorded_ms: first_recorded::local(state, request.origin)?,
         }),
+        Request::Overview(request) => value(request.read(state)?),
         Request::AllowanceUsage(request) => {
             let part =
                 state.with_read_op(|conn| request.read_part(conn).map_err(map_report_error))?;
@@ -398,18 +406,8 @@ pub(super) fn params_schema() -> Value {
             }}}
         }),
     );
-    let mut report = operation_params_schema(super::OP_REPORT);
-    report["properties"]["allowance"] = allowance.clone();
-    report["required"]
-        .as_array_mut()
-        .unwrap()
-        .push(json!("where"));
-    report["properties"]["where"]["required"] = json!(["origin"]);
-    report["not"] = json!({
-        "required":["where","allowance"],
-        "properties":{"where":{"required":["origin"],
-            "properties":{"origin":{"enum":[["unmanaged"]]}}}}
-    });
+    let report = origin_and_allowance_schema(operation_params_schema(super::OP_REPORT), &allowance);
+    let overview = origin_and_allowance_schema(overview::selection_schema(), &allowance);
     let quota = operation_params_schema(super::OP_QUOTA_HISTORY);
     let runs = operation_params_schema(super::OP_RUNS_LIST);
     let mut detail = operation_params_schema(super::OP_RUNS_DETAIL);
@@ -449,7 +447,23 @@ pub(super) fn params_schema() -> Value {
         part_schema(&closed_object(&["origin"], json!({
             "origin": first_recorded::origin_schema()
         })), SharePart::FirstRecorded, &integer),
+        part_schema(&overview, SharePart::Overview, &integer),
     ]})
+}
+
+fn origin_and_allowance_schema(mut shape: Value, allowance: &Value) -> Value {
+    shape["properties"]["allowance"] = allowance.clone();
+    shape["required"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!("where"));
+    shape["properties"]["where"]["required"] = json!(["origin"]);
+    shape["not"] = json!({
+        "required":["where","allowance"],
+        "properties":{"where":{"required":["origin"],
+            "properties":{"origin":{"enum":[["unmanaged"]]}}}}
+    });
+    shape
 }
 
 fn part_schema(public: &Value, part: SharePart, integer: &Value) -> Value {
@@ -459,7 +473,7 @@ fn part_schema(public: &Value, part: SharePart, integer: &Value) -> Value {
     required.extend([json!("v"), json!("part")]);
     if matches!(
         part,
-        SharePart::Report | SharePart::RunsList | SharePart::RunsDetail
+        SharePart::Report | SharePart::RunsList | SharePart::RunsDetail | SharePart::Overview
     ) {
         required.push(json!("now_ms"));
         shape["properties"]["now_ms"] = integer.clone();
@@ -488,6 +502,7 @@ mod tests {
     use sha2::{Digest, Sha256};
 
     mod origin;
+    mod overview;
 
     const COMPUTER: &str = "00000000000000000000000000000001";
     const OTHER: &str = "00000000000000000000000000000002";
@@ -560,6 +575,7 @@ mod tests {
             let tag = &part["properties"]["part"]["enum"][0];
             tag != "allowance_usage"
                 && tag != "first_recorded"
+                && tag != "overview"
                 && part["properties"].get("view").is_none()
         });
         for part in parts {

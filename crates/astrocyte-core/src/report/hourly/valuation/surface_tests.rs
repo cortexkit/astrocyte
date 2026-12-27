@@ -1,6 +1,9 @@
 use super::*;
 use fees::{FeeDays, DAY_MS};
 
+#[path = "surface_tests/bounded.rs"]
+mod bounded;
+
 fn request(grouping: &[&str], from: i64, to: i64) -> ReportRequest {
     ReportRequest {
         grouping: grouping.iter().map(|s| (*s).into()).collect(),
@@ -661,6 +664,109 @@ fn report_surface_dirty_fallback_matches_built_across_five_timezones() {
         .unwrap();
     for (req, built) in expected {
         assert_eq!(report(&conn, &req), built, "{}", req.timezone);
+    }
+}
+
+#[test]
+fn report_surface_midnight_rollback_counts_each_call_in_its_local_date() {
+    let mut conn = conn();
+    rate(&conn, "A", 1_000_000_000);
+    // At 02:31 UTC Newfoundland went from November 1 at 00:01 back to
+    // October 31 at 23:01. The second local midnight was at 03:30 UTC.
+    let base = 1_257_040_800_000_i64;
+    for (minute, quantity) in [
+        (29, 2),
+        (30, 4),
+        (31, 8),
+        (59, 16),
+        (60, 32),
+        (89, 64),
+        (90, 128),
+    ] {
+        let key = event(
+            &mut conn,
+            &format!("minute-{minute}"),
+            base + minute * 60_000,
+            "A",
+            Some("account"),
+            None,
+            "metered_api",
+            quantity,
+        );
+        recorded_price(&conn, key, quantity);
+    }
+    for built in [false, true] {
+        if built {
+            ready(&mut conn);
+        }
+        for grain in ["day", "month"] {
+            for group in ["model", "plan", "alfonso"] {
+                let mut req = request(&[group], base, base + 2 * HOUR_MS);
+                req.timezone = "America/St_Johns".into();
+                req.grain = grain.into();
+                let reply = report(&conn, &req);
+                let actual = reply["rows"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|r| {
+                        (
+                            r["events_total"].as_u64().unwrap(),
+                            r["tokens"]["input"].as_u64().unwrap(),
+                            r["total_nanos"].as_i64().unwrap(),
+                            r["list_value"]["nanos"].as_i64().unwrap(),
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    actual,
+                    [(5, 122, 122, 244_000), (2, 132, 132, 264_000)],
+                    "built={built} {grain}/{group}"
+                );
+                assert_eq!(reply["totals"][0]["events_total"], 7);
+                assert_eq!(reply["totals"][0]["list_value"]["nanos"], 508_000);
+                // Select only the minute after the return to October. Rounding
+                // outward to a whole bucket must still include that minute.
+                req.from_ms = Some(base + 31 * 60_000);
+                req.to_ms = Some(base + 32 * 60_000);
+                let october = report(&conn, &req);
+                assert_eq!(
+                    october["totals"][0]["events_total"], 5,
+                    "October {built} {grain}/{group}"
+                );
+                assert_eq!(october["totals"][0]["list_value"]["nanos"], 244_000);
+                req.from_ms = Some(base + 90 * 60_000);
+                req.to_ms = Some(base + 91 * 60_000);
+                let november = report(&conn, &req);
+                assert_eq!(
+                    november["totals"][0]["events_total"], 2,
+                    "November {built} {grain}/{group}"
+                );
+                assert_eq!(november["totals"][0]["list_value"]["nanos"], 264_000);
+                req.from_ms = Some(base + 30 * 60_000);
+                req.to_ms = Some(base + 32 * 60_000);
+                assert_eq!(report(&conn, &req), reply, "reversed endpoint dates");
+            }
+        }
+    }
+}
+
+#[test]
+fn report_surface_midnight_rollback_can_reenter_a_date_on_the_next_utc_day() {
+    let mut conn = conn();
+    // Alaska changed the date line in 1867. Local October 18 continued
+    // into the next UTC day after the first October 19 midnight.
+    let later = -3_225_193_200_000_i64;
+    for (id, at) in [("before", later - DAY_MS), ("after", later)] {
+        let key = event(&mut conn, id, at, "A", None, None, "metered_api", 10);
+        recorded_price(&conn, key, 100);
+    }
+    for group in ["model", "alfonso"] {
+        let mut req = request(&[group], later, later + 1);
+        req.timezone = "America/Anchorage".into();
+        let answer = report(&conn, &req);
+        assert_eq!(answer["totals"][0]["events_total"], 2);
+        assert_eq!(answer["totals"][0]["total_nanos"], 200);
     }
 }
 

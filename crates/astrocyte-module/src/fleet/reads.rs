@@ -12,7 +12,9 @@ use astrocyte_core::{
     quota_history::{quota_part, QuotaHistoryRequest},
     report::{
         allowances::{Billing, Plan, UsagePart},
-        first_recorded_ms, fleet as report, ReportError, ReportRequest,
+        first_recorded_ms, fleet as report,
+        overview::Selection,
+        ReportError, ReportRequest,
     },
     usage_origin::Origin,
 };
@@ -35,6 +37,9 @@ use crate::{
     state::{now_ms, SharedState},
 };
 
+mod overview;
+pub(crate) use overview::read_overview;
+
 pub(crate) fn read_report(
     state: &SharedState,
     read: ComputersRead<ReportRequest>,
@@ -55,7 +60,7 @@ pub(crate) fn read_first_recorded(
     let (computers, parts) = Session::discover(state)?.all_checked(
         share,
         BTreeMap::new(),
-        |part: &FirstRecordedPart| {
+        |_, part: &FirstRecordedPart| {
             if part.origin != origin {
                 return Err(Failure::Invalid(
                     "first recorded reply has the wrong origin".into(),
@@ -109,6 +114,12 @@ pub(crate) fn run_detail(
 type Refusal = (String, String);
 type Result<T> = std::result::Result<T, Refusal>;
 type RemoteReply<T> = std::result::Result<T, Failure>;
+
+enum BillingRead<'a> {
+    Report(&'a ReportRequest),
+    Overview(&'a Selection),
+    Runs,
+}
 
 fn members(params: Value, now: Option<i64>) -> Result<Map<String, Value>> {
     let Value::Object(mut members) = params else {
@@ -208,14 +219,14 @@ impl Session {
         share: Value,
         rejected: BTreeMap<String, Failure>,
     ) -> Result<(Vec<Computer>, BTreeMap<String, T>)> {
-        self.all_checked(share, rejected, |_| Ok(()))
+        self.all_checked(share, rejected, |_, _| Ok(()))
     }
 
     fn all_checked<T: DeserializeOwned>(
         &self,
         share: Value,
         mut rejected: BTreeMap<String, Failure>,
-        check: impl Fn(&T) -> RemoteReply<()>,
+        check: impl Fn(&str, &T) -> RemoteReply<()>,
     ) -> Result<(Vec<Computer>, BTreeMap<String, T>)> {
         let mut remotes = self.fetch(
             self.roster
@@ -229,7 +240,7 @@ impl Session {
             .entries(&self.local, |id| {
                 let reply = remotes
                     .remove(id)
-                    .map(|reply| reply.and_then(|part| check(&part).map(|()| part)))
+                    .map(|reply| reply.and_then(|part| check(id, &part).map(|()| part)))
                     .or_else(|| rejected.remove(id).map(Err));
                 match reply {
                     Some(Ok(part)) => {
@@ -254,7 +265,7 @@ impl Session {
         now: i64,
     ) -> OpResult {
         let (billing, rejected) = match request.origin().map_err(map_report_error)? {
-            Origin::CortexKit => self.billing(state, now, Some(request))?,
+            Origin::CortexKit => self.billing(state, now, BillingRead::Report(request))?,
             Origin::Unmanaged => (Billing::default(), BTreeMap::new()),
         };
         if let Some(part) = billing.part() {
@@ -282,10 +293,9 @@ impl Session {
         })
     }
 
-    /// The free part of each key's days, from what every computer used. With a report
-    /// it covers the months of the report. A Runs read has none: a run can have calls
-    /// from long before the range, and only its own computer knows from when, so it
-    /// takes every month from the first with an allowance.
+    /// The free part of each key's days, from what every computer used. Reports
+    /// cover only their requested months. Runs can include calls from long before
+    /// the range, so they take every month from the first with an allowance.
     ///
     /// The second value holds the computers that gave no usage. The caller must leave
     /// their calls out.
@@ -293,18 +303,25 @@ impl Session {
         &self,
         state: &SharedState,
         now: i64,
-        report: Option<&ReportRequest>,
+        read: BillingRead<'_>,
     ) -> Result<(Billing, BTreeMap<String, Failure>)> {
         let zone = state.allowance_time_zone().zone();
-        let (plan, usage) = state.with_read_op(|conn| {
-            let plan = match report {
-                Some(request) => Plan::load(conn, request, zone, Some(now)),
-                None => Plan::up_to(conn, zone, now),
+        let inputs = state.with_read_op(|conn| -> Result<_> {
+            let plan = match read {
+                BillingRead::Report(request) => {
+                    Plan::load(conn, request, zone, Some(now)).map(Some)
+                }
+                BillingRead::Overview(selection) => selection.allowance_plan(conn, zone),
+                BillingRead::Runs => Plan::up_to(conn, zone, now).map(Some),
             }
             .map_err(map_report_error)?;
-            let usage = plan.local_usage(conn).map_err(map_report_error)?;
-            Ok((plan, usage))
+            plan.map(|plan| plan.local_usage(conn).map(|usage| (plan, usage)))
+                .transpose()
+                .map_err(map_report_error)
         })?;
+        let Some((plan, usage)) = inputs else {
+            return Ok((Billing::default(), BTreeMap::new()));
+        };
         let queries = plan
             .requests()
             .iter()
@@ -392,7 +409,7 @@ impl Session {
         let walk =
             Walk::plan(request, &self.local, self.roster.runs_roster()).map_err(map_runs_error)?;
         members.remove("after");
-        let (billing, rejected) = self.billing(state, now, None)?;
+        let (billing, rejected) = self.billing(state, now, BillingRead::Runs)?;
         if let Some(part) = billing.part() {
             members.insert("allowance".into(), json!(part));
         }
@@ -460,7 +477,7 @@ impl Session {
                 "not_found",
             )));
         }
-        let (billing, mut rejected) = self.billing(state, now, None)?;
+        let (billing, mut rejected) = self.billing(state, now, BillingRead::Runs)?;
         if let Some(failure) = rejected.remove(owner) {
             return Err(owner_unavailable(failure.reason()));
         }

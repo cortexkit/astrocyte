@@ -6,9 +6,7 @@ use chrono_tz::Tz;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
-use super::{
-    analytics, hourly::valuation::fees::Fraction, ParsedReport, ReportError, ReportRequest,
-};
+use super::{analytics, hourly::valuation::fees::Fraction, ReportError, ReportRequest};
 use crate::allowance::{
     billed_fraction, format_quantity, parse_quantity, BilledFraction, Days, Setting,
 };
@@ -397,6 +395,25 @@ pub struct Plan {
     settings: BTreeMap<NaiveDate, BTreeMap<String, Setting>>,
 }
 
+fn month_starts(
+    zone: Tz,
+    first: NaiveDate,
+    from: Option<i64>,
+    last: i64,
+) -> Result<impl Iterator<Item = NaiveDate>, ReportError> {
+    let first = match from {
+        Some(from) => first.max(month_at(zone, from)?),
+        None => first,
+    };
+    let last = month_at(zone, last)?;
+    // Like a single report, use the local months at the bounds. A rollback
+    // that briefly enters another month and returns doesn't add that month.
+    Ok(std::iter::successors(Some(first), |month| {
+        month.checked_add_months(Months::new(1))
+    })
+    .take_while(move |month| *month <= last))
+}
+
 impl Plan {
     pub fn load(
         conn: &Connection,
@@ -404,19 +421,7 @@ impl Plan {
         zone: Tz,
         fleet_now: Option<i64>,
     ) -> Result<Self, ReportError> {
-        let mut ordinary = request.clone();
-        if ordinary.grain == "range" {
-            ordinary.grain = "day".into();
-        }
-        if analytics::attribution_request(request)? {
-            ordinary
-                .grouping
-                .retain(|name| !analytics::is_attribution_dimension(name));
-            ordinary
-                .filters
-                .retain(|name, _| !analytics::is_attribution_dimension(name));
-        }
-        let parsed = ParsedReport::new(&ordinary)?;
+        let (parsed, _) = analytics::validate(request)?;
         if let Some((from, to)) = parsed.range {
             return Self::between(conn, zone, from, to);
         }
@@ -463,22 +468,43 @@ impl Plan {
         Self::months(conn, zone, None, now)
     }
 
+    /// Each span is already widened to its report's bucket boundaries. Count
+    /// months in the allowance calendar, with no usage requests for the gaps.
+    pub(super) fn for_spans(
+        conn: &Connection,
+        zone: Tz,
+        spans: impl IntoIterator<Item = (i64, i64)>,
+    ) -> Result<Self, ReportError> {
+        let Some(first) = first_month(conn)? else {
+            return Ok(Self::empty(zone));
+        };
+        let mut months = BTreeSet::new();
+        for (from, to) in spans {
+            months.extend(month_starts(zone, first, Some(from), to - 1)?);
+        }
+        Self::load_months(conn, zone, months)
+    }
+
     fn months(
         conn: &Connection,
         zone: Tz,
         from: Option<i64>,
         last: i64,
     ) -> Result<Self, ReportError> {
-        let mut plan = Self::empty(zone);
-        let Some(mut month) = first_month(conn)? else {
-            return Ok(plan);
+        let Some(first) = first_month(conn)? else {
+            return Ok(Self::empty(zone));
         };
-        if let Some(from) = from {
-            month = month.max(month_at(zone, from)?);
-        }
-        let last = month_at(zone, last)?;
+        Self::load_months(conn, zone, month_starts(zone, first, from, last)?)
+    }
+
+    fn load_months(
+        conn: &Connection,
+        zone: Tz,
+        months: impl IntoIterator<Item = NaiveDate>,
+    ) -> Result<Self, ReportError> {
+        let mut plan = Self::empty(zone);
         let mut batches = BTreeMap::<Vec<UsageKey>, (NaiveDate, usize)>::new();
-        while month <= last {
+        for month in months {
             let settings = crate::allowance::settings_at(conn, &month.format("%Y-%m").to_string())?;
             let next = month
                 .checked_add_months(Months::new(1))
@@ -515,7 +541,6 @@ impl Plan {
             if !settings.is_empty() {
                 plan.settings.insert(month, settings);
             }
-            month = next;
         }
         Ok(plan)
     }

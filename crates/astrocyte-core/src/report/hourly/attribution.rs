@@ -109,17 +109,47 @@ impl MediaAttribution {
     }
 }
 
-pub(super) fn stamps_sql(filter: &str) -> String {
+pub(super) fn stamps_sql(events: &str) -> String {
     format!(
         "SELECT s.event_key,s.agent_id,s.agent_run_id,s.flow_id,s.call_kind
-             FROM (SELECT event_key FROM usage_event WHERE {filter}) e
+             FROM ({events}) e
              CROSS JOIN broca_scope_stamp s ON s.event_key=e.event_key"
     )
 }
 
 pub(super) fn stamps(conn: &Connection, filter: &str) -> Result<ScopeStamps, ReportError> {
-    let mut statement = conn.prepare(&stamps_sql(filter))?;
-    let rows = statement.query_map([], |row| {
+    read_stamps(
+        conn,
+        &format!("SELECT event_key FROM usage_event WHERE {filter}"),
+        &[],
+    )
+}
+
+/// A credit applies only to the keys selected by the allowance reader. Even
+/// one such call in a busy hour used to fetch the owners of the whole hour.
+pub(super) fn credit_stamps(
+    conn: &Connection,
+    ledger: &Ledger,
+) -> Result<ScopeStamps, ReportError> {
+    let ids = ledger
+        .events
+        .iter()
+        .map(|event| event.key)
+        .collect::<Vec<_>>();
+    read_stamps(
+        conn,
+        "SELECT value AS event_key FROM json_each(?1)",
+        &[encode(&ids)?],
+    )
+}
+
+fn read_stamps(
+    conn: &Connection,
+    events: &str,
+    params: &[String],
+) -> Result<ScopeStamps, ReportError> {
+    let mut statement = conn.prepare(&stamps_sql(events))?;
+    let rows = statement.query_map(rusqlite::params_from_iter(params.iter()), |row| {
         Ok((
             row.get(0)?,
             (
@@ -136,10 +166,10 @@ pub(super) fn stamps(conn: &Connection, filter: &str) -> Result<ScopeStamps, Rep
     let mut statement = conn.prepare(&format!(
         "SELECT c.event_key,c.agent_id,c.purpose,
                 CASE WHEN json_type(c.device,'$.name')='text' THEN json_extract(c.device,'$.name') END
-         FROM (SELECT event_key FROM usage_event WHERE {filter}) e
+         FROM ({events}) e
          CROSS JOIN media_caller c ON c.event_key=e.event_key"
     ))?;
-    let rows = statement.query_map([], |row| {
+    let rows = statement.query_map(rusqlite::params_from_iter(params.iter()), |row| {
         Ok((
             row.get(0)?,
             MediaAttribution {
@@ -238,6 +268,10 @@ pub(super) struct Projection {
 pub(super) struct Payload {
     #[serde(flatten)]
     pub(super) recorded: Recorded,
+    // A pending hour has no list values. Keep its contributing summary
+    // keys until rates arrive so reports can defer the right plan fees.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub(super) pending_keys: BTreeSet<Key>,
     // The projection no longer has charge_basis in its key. Preserve its
     // exact metered portion before combining different charge bases.
     #[serde(with = "exact")]
@@ -250,6 +284,8 @@ pub(super) struct Payload {
 // through serde flatten. The stored representation stays byte-identical.
 #[derive(Deserialize)]
 struct ReadPayload {
+    #[serde(default)]
+    pending_keys: BTreeSet<Key>,
     #[serde(default)]
     base_rate_tier_untested_tokens: i64,
     cell: Cell,
@@ -270,6 +306,7 @@ impl From<ReadPayload> for Payload {
                 money: value.money,
             },
             metered: value.metered,
+            pending_keys: value.pending_keys,
             stamp_disagreement_calls: value.stamp_disagreement_calls,
         }
     }
@@ -369,30 +406,38 @@ pub(super) fn replace_valuation(
 ) -> Result<(), ReportError> {
     let mut values = HashMap::new();
     let mut rows = Vec::new();
-    if fetched {
-        for ((key, member), cell) in cells {
-            let [currency, tuple, provider, model] = key.ids(tx, &mut values)?;
-            let recorded = Payload {
-                recorded: cell.value.recorded,
-                metered: cell.metered,
-                stamp_disagreement_calls: cell.stamp_disagreement_calls,
-            };
-            rows.push(vec![
-                hour.kind.into(),
-                hour.number.into(),
-                currency.into(),
-                tuple.into(),
-                provider.into(),
-                model.into(),
-                encode(&member)?.into(),
-                member.plan.into(),
-                member.plan_account.into(),
-                member.record.as_ref().map(encode).transpose()?.into(),
-                encode(&recorded)?.into(),
-                cell.value.numerator.to_string().into(),
-                encode(&cell.value.unvalued)?.into(),
-            ]);
+    for ((key, member), mut cell) in cells {
+        if !fetched {
+            cell.value.numerator = 0;
+            cell.value.unvalued = Default::default();
+            cell.value.recorded.base_rate_tier_untested_tokens = 0;
         }
+        let [currency, tuple, provider, model] = key.ids(tx, &mut values)?;
+        let recorded = Payload {
+            recorded: cell.value.recorded,
+            pending_keys: if fetched {
+                BTreeSet::new()
+            } else {
+                cell.original_keys
+            },
+            metered: cell.metered,
+            stamp_disagreement_calls: cell.stamp_disagreement_calls,
+        };
+        rows.push(vec![
+            hour.kind.into(),
+            hour.number.into(),
+            currency.into(),
+            tuple.into(),
+            provider.into(),
+            model.into(),
+            encode(&member)?.into(),
+            member.plan.into(),
+            member.plan_account.into(),
+            member.record.as_ref().map(encode).transpose()?.into(),
+            encode(&recorded)?.into(),
+            cell.value.numerator.to_string().into(),
+            encode(&cell.value.unvalued)?.into(),
+        ]);
     }
     VALUATION_CELLS.publish(tx, params![hour.kind, hour.number], rows)?;
     tx.execute("UPDATE attribution_hour SET valuation_revision=?3,valuation_attribution_revision=?4 WHERE kind=?1 AND hour_number=?2",params![hour.kind,hour.number,main_revision,own_revision])?;

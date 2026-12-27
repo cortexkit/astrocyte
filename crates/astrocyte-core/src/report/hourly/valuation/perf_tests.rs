@@ -225,7 +225,10 @@ unsafe extern "C" fn trace(
     0
 }
 
-pub(super) fn captured<T>(conn: &Connection, read: impl FnOnce() -> T) -> (T, Vec<String>, u64) {
+pub(in crate::report) fn captured<T>(
+    conn: &Connection,
+    read: impl FnOnce() -> T,
+) -> (T, Vec<String>, u64) {
     let mut statements = Box::new(Vec::<String>::new());
     let counter = VmCounter::start(conn);
     unsafe {
@@ -400,9 +403,17 @@ fn valuation_perf_built_seven_day_report_stays_within_vm_budget() {
                 .collect();
             assert_eq!(
                 lookups.len(),
-                2,
-                "built reader must resolve only cell and quantity dictionary ids"
+                if ranged { 0 } else { 2 },
+                "only an all-time report needs the cell and quantity dictionaries"
             );
+            if ranged {
+                assert!(
+                    !statements
+                        .iter()
+                        .any(|sql| sql.contains("summary_quantity")),
+                    "a bounded report already has the quantities in its valuation cells"
+                );
+            }
             for sql in lookups {
                 let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
                 let plan = stmt

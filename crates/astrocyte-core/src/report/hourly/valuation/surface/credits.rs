@@ -60,74 +60,73 @@ impl Credits {
         }
         Ok(())
     }
+}
 
-    pub(super) fn ordinary(
-        &mut self,
-        conn: &Connection,
-        parsed: &ParsedReport,
-        range: (i64, i64),
-        billing: &Billing,
-        cells: &Cells,
-        pending: bool,
-    ) -> Result<(), ReportError> {
-        if parsed.origin == Origin::Unmanaged {
+pub(super) fn ordinary(
+    conn: &Connection,
+    parsed: &ParsedReport,
+    range: (i64, i64),
+    billing: &Billing,
+    cells: &Cells,
+    pending: bool,
+    mut observe: impl FnMut(
+        &Key,
+        &PlanMember,
+        NaiveDate,
+        &str,
+        BilledFraction,
+        i128,
+    ) -> Result<(), ReportError>,
+) -> Result<(), ReportError> {
+    if parsed.origin == Origin::Unmanaged {
+        return Ok(());
+    }
+    let (from, to) = range;
+    let metered = |key: &Key| {
+        key_origin(key) == Origin::CortexKit
+            && key.1.as_deref() == Some("USD")
+            && key.0[Grouping::ChargeBasis as usize].as_deref() == Some("metered_api")
+    };
+    if billing.one_local_day(from, to)? {
+        let Some((date, fractions)) = billing.day(from)? else {
+            return Ok(());
+        };
+        // Older cells never named metered payers. An unnamed cell can
+        // conceal an allowance key, so look up the interval's actual calls.
+        if !cells.iter().any(|((key, _), cell)| {
+            metered(key) && key.2.is_none() && cell.recorded.cell.heads != 0
+        }) {
+            let pending_member = PlanMember::non_pool("pending");
+            for ((key, member), cell) in cells {
+                let member = if pending { &pending_member } else { member };
+                if !metered(key) || !selects(parsed, key, member) || cell.recorded.cell.heads == 0 {
+                    continue;
+                }
+                if let Some((payer, &fraction)) = key
+                    .2
+                    .as_ref()
+                    .and_then(|payer| fractions.get_key_value(payer))
+                {
+                    observe(key, member, date, payer, fraction, cell.recorded.cell.heads)?;
+                }
+            }
             return Ok(());
         }
-        let (from, to) = range;
-        let metered = |key: &Key| {
-            key_origin(key) == Origin::CortexKit
-                && key.1.as_deref() == Some("USD")
-                && key.0[Grouping::ChargeBasis as usize].as_deref() == Some("metered_api")
-        };
-        if billing.one_local_day(from, to)? {
-            let Some((date, fractions)) = billing.day(from)? else {
-                return Ok(());
-            };
-            // Older cells never named metered payers. An unnamed cell can
-            // conceal an allowance key, so look up the interval's actual calls.
-            if !cells.iter().any(|((key, _), cell)| {
-                metered(key) && key.2.is_none() && cell.recorded.cell.heads != 0
-            }) {
-                let pending_member = PlanMember::non_pool("pending");
-                for ((key, member), cell) in cells {
-                    let member = if pending { &pending_member } else { member };
-                    if !metered(key)
-                        || !selects(parsed, key, member)
-                        || cell.recorded.cell.heads == 0
-                    {
-                        continue;
-                    }
-                    if let Some((payer, &fraction)) = key
-                        .2
-                        .as_ref()
-                        .and_then(|payer| fractions.get_key_value(payer))
-                    {
-                        self.observe(
-                            bucket(parsed, from, key, member)?,
-                            date,
-                            payer,
-                            fraction,
-                            cell.recorded.cell.heads,
-                        )?;
-                    }
-                }
-                return Ok(());
-            }
-        }
-        let member = PlanMember::non_pool(if pending { "pending" } else { "api" });
-        base_calls(conn, range, billing, parsed.origin, |call| {
-            if selects(parsed, &call.key, &member) {
-                self.observe(
-                    bucket(parsed, from, &call.key, &member)?,
-                    call.date,
-                    call.payer,
-                    call.fraction,
-                    call.event.priced_nanos,
-                )?;
-            }
-            Ok(())
-        })
     }
+    let member = PlanMember::non_pool(if pending { "pending" } else { "api" });
+    base_calls(conn, range, billing, parsed.origin, |call| {
+        if selects(parsed, &call.key, &member) {
+            observe(
+                &call.key,
+                &member,
+                call.date,
+                call.payer,
+                call.fraction,
+                call.event.priced_nanos,
+            )?;
+        }
+        Ok(())
+    })
 }
 
 fn subtract(value: &mut i64, credit: i128) -> Result<(), ReportError> {

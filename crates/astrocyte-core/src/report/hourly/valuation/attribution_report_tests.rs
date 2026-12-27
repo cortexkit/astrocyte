@@ -89,6 +89,83 @@ fn request(extra: serde_json::Value) -> ReportRequest {
 }
 
 #[test]
+fn attribution_rebuild_during_a_price_refresh_keeps_the_two_views_together() {
+    let mut conn = conn();
+    plan(&conn, PlanLedger::Account, "provider", "account", 0, None);
+    for (model, quantity) in [("kept", 10), ("waiting", 30)] {
+        rate(&conn, model, 1_000_000_000);
+        call(
+            &mut conn,
+            model,
+            1,
+            "session-a",
+            model,
+            "subscription_included",
+            quantity,
+        );
+    }
+    summaries(&mut conn);
+    drain(&mut conn);
+    let rows = |db: &Connection, grouping| {
+        let report = spend_report(db, &request(json!({"grouping":grouping})), DAY_MS).unwrap();
+        assert_eq!(report.rows.len(), 1);
+        let row = &report.rows[0];
+        assert_eq!(row.events_total, 2);
+        (
+            row.valuation.list_value.nanos,
+            row.valuation.list_value.not_yet_valued_hours,
+            row.valuation.deduced.as_ref().unwrap().nanos,
+            row.valuation.deduced.as_ref().unwrap().pending_days,
+        )
+    };
+    let before = rows(&conn, ["provider"]);
+    // The hour used a name that points to the withdrawn timeline, not the
+    // catalog name itself. A rate for an unrelated model must not hold it up.
+    rate(&conn, "source", 1_000_000_000);
+    conn.execute("UPDATE rate_model SET reference_provider='provider',reference_model='source' WHERE model='waiting'", []).unwrap();
+    conn.execute(
+        "INSERT INTO rate_model(provider,model) VALUES('provider','unused')",
+        [],
+    )
+    .unwrap();
+    facts(&mut conn);
+    assert_eq!(rows(&conn, ["provider"]), before);
+    assert_eq!(rows(&conn, ["alfonso"]), before);
+    assert!(before.0 > 0 && before.2 > 0);
+    // The catalog no longer vouches for one timeline. While it is being
+    // fetched, a new owner requires a fresh breakdown of this same hour.
+    conn.execute(
+        "UPDATE rate_model SET catalog_version=NULL WHERE model='source'",
+        [],
+    )
+    .unwrap();
+    assert_eq!(rows(&conn, ["provider"]), (0, 1, 0, 1));
+    assert_eq!(rows(&conn, ["alfonso"]), (0, 1, 0, 1));
+    // Nothing changed in the ordinary summary. Run the separate ownership pass.
+    assert!(attribution::next_summary(&conn, None).unwrap().is_some());
+    let mut summary = SummaryMaintenance::default();
+    assert!(summary.read_chunk(&conn, AFTER_EVERY_HOUR_MS).unwrap());
+    let tx = conn.transaction().unwrap();
+    summary.publish(&tx, AFTER_EVERY_HOUR_MS).unwrap();
+    tx.commit().unwrap();
+    assert!(attribution::next_summary(&conn, None).unwrap().is_none());
+    drain(&mut conn);
+    assert_eq!(state(&conn, 0), "not_yet_valued");
+    let ordinary = rows(&conn, ["provider"]);
+    let (split, sql, _) = super::perf_tests::captured(&conn, || rows(&conn, ["alfonso"]));
+    assert_eq!(ordinary, split);
+    assert_eq!(split, (0, 1, 0, 1));
+    assert!(sql
+        .iter()
+        .any(|q| q.contains("FROM attribution_valuation_cell WHERE")));
+    assert!(!sql.iter().any(|q| q.contains("FROM measurement")));
+    rate(&conn, "source", 1_000_000_000);
+    drain(&mut conn);
+    assert_eq!(rows(&conn, ["provider"]), before);
+    assert_eq!(rows(&conn, ["alfonso"]), before);
+}
+
+#[test]
 fn runs_v2_backfill_keeps_spend_report_on_clean_summaries() {
     let mut conn = Connection::open_in_memory().unwrap();
     crate::store::initialize_connection(&conn).unwrap();
@@ -699,7 +776,7 @@ fn attribution_report_broca_scope_join_seeks_stamps_by_call_key() {
     let plan = conn
         .prepare(&format!(
             "EXPLAIN QUERY PLAN {}",
-            stamps_sql("occurred_at_ms>=0 AND occurred_at_ms<3600000")
+            stamps_sql("SELECT event_key FROM usage_event WHERE occurred_at_ms>=0 AND occurred_at_ms<3600000")
         ))
         .unwrap()
         .query_map([], |row| row.get::<_, String>(3))
@@ -1278,7 +1355,7 @@ fn attribution_report_randomized_groups_sum_to_ordinary_totals_with_identical_mo
 
 #[test]
 fn attribution_report_query_plans_seek_split_hour_cells_for_each_required_shape() {
-    use super::super::surface::attribution_report::{CELLS_SQL, HOURS_SQL};
+    use super::super::surface::attribution_report::{hours_sql, CELLS_SQL};
     let conn = conn();
     for (name, days) in [
         ("alfonso-7d", 7),
@@ -1297,22 +1374,24 @@ fn attribution_report_query_plans_seek_split_hour_cells_for_each_required_shape(
             ["SEARCH attribution_valuation_cell USING INDEX sqlite_autoindex_attribution_valuation_cell_1 (kind=? AND hour_number=?)"],
             "{name}"
         );
-        let hours = conn
-            .prepare(&format!("EXPLAIN QUERY PLAN {HOURS_SQL}"))
-            .unwrap()
-            .query_map(params![0, days * 24], |row| row.get::<_, String>(3))
-            .unwrap()
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .unwrap();
-        assert!(
-            hours.iter().any(|step| step
-                == "SEARCH s USING PRIMARY KEY (kind=? AND hour_number>? AND hour_number<?)"),
-            "{name}: {hours:?}"
-        );
-        assert!(
-            !hours.iter().any(|step| step.contains("usage_event")),
-            "{name}: {hours:?}"
-        );
+        for refreshing in [false, true] {
+            let hours = conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {}", hours_sql(refreshing)))
+                .unwrap()
+                .query_map(params![0, days * 24], |row| row.get::<_, String>(3))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            assert!(
+                hours.iter().any(|step| step
+                    == "SEARCH s USING PRIMARY KEY (kind=? AND hour_number>? AND hour_number<?)"),
+                "{name}: {hours:?}"
+            );
+            assert!(
+                !hours.iter().any(|step| step.contains("usage_event")),
+                "{name}: {hours:?}"
+            );
+        }
     }
 }
 

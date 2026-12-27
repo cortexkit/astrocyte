@@ -11,6 +11,7 @@ mod analytics_vectors;
 pub(crate) mod computers_member;
 pub(crate) mod decode;
 mod first_recorded;
+mod overview;
 #[doc(hidden)]
 pub mod share_read;
 pub use share_read::dispatch_share_read;
@@ -56,6 +57,7 @@ pub fn is_spend_limits_read(name: &str) -> bool {
 
 pub const OP_REPORT: &str = "spend.report";
 pub const OP_FIRST_RECORDED: &str = "spend.first_recorded";
+pub const OP_OVERVIEW: &str = "spend.overview";
 pub const OP_SHARE_READ: &str = "spend.share.read";
 pub const OP_EVENT_INGEST: &str = "spend.event.ingest";
 pub const OP_CORRECTION_INGEST: &str = "spend.correction.ingest";
@@ -147,7 +149,7 @@ const fn same_str(left: &str, right: &str) -> bool {
 
 /// The closed public surface consumed by dispatch, the manifest, and the schema
 /// artifact. Exact name-set parity prevents a same-sized but incorrect surface.
-pub const PUBLIC_OPERATION_NAMES: [&str; 41] = [
+pub const PUBLIC_OPERATION_NAMES: [&str; 42] = [
     OP_VERDICT,
     OP_BUDGET_RELEASE,
     OP_BUDGET_WITHDRAW,
@@ -158,6 +160,7 @@ pub const PUBLIC_OPERATION_NAMES: [&str; 41] = [
     OP_LIMITS_SUBSCRIBE,
     OP_REPORT,
     OP_FIRST_RECORDED,
+    OP_OVERVIEW,
     OP_SHARE_READ,
     OP_EVENT_INGEST,
     OP_CORRECTION_INGEST,
@@ -263,6 +266,7 @@ fn operation_params_schema(name: &str) -> Value {
             &[],
             json!({"computers": computers_member::schema(), "origin": first_recorded::origin_schema()}),
         ),
+        OP_OVERVIEW => overview::params_schema(),
         OP_CORRECTION_INGEST => correction_ingest_schema(),
         OP_VERDICT => closed_object(
             &["request_id", "kind"],
@@ -774,6 +778,7 @@ pub(crate) fn dispatch_with_clock(
         OP_LIMITS_SUBSCRIBE => crate::spend_limits_feed::dispatch_subscribe(params),
         OP_REPORT => op_report(state, params, clock),
         OP_FIRST_RECORDED => first_recorded::dispatch(state, params),
+        OP_OVERVIEW => overview::dispatch(state, params, clock),
         OP_SHARE_READ => Err((
             "not_permitted".into(),
             "Share reads require a computer peer".into(),
@@ -2089,6 +2094,7 @@ mod tests {
             "spend.multiplier.pace",
             "spend.multiplier.recompute",
             "spend.multiplier.report",
+            "spend.overview",
             "spend.reconcile",
             "spend.report",
             "spend.share.read",
@@ -2196,6 +2202,7 @@ mod tests {
             OP_LIMITS_SUBSCRIBE => spend_limits_feed::decode_subscribe(params).map(drop),
             OP_REPORT => decode::report(params).map(drop),
             OP_FIRST_RECORDED => decode::first_recorded(params).map(drop),
+            OP_OVERVIEW => overview::decode(params).map(drop),
             OP_EVENT_INGEST => decode::event_ingest(params).map(drop),
             OP_CORRECTION_INGEST => decode::correction_ingest(params).map(drop),
             OP_CHARGEABILITY_SETTLE => decode::chargeability_settle(params).map(drop),
@@ -2246,6 +2253,10 @@ mod tests {
             valid,
             refused,
         };
+        let mut fleet_overview = overview::params();
+        fleet_overview["computers"] = json!("fleet");
+        fleet_overview["compare_grain"] = json!("hour");
+        fleet_overview["where"] = json!({"origin":["unmanaged"],"model":[null,"sample"]});
         vec![
             sample(
                 OP_VERDICT,
@@ -2350,6 +2361,11 @@ mod tests {
                     json!({"computers": "fleet", "origin": "unmanaged"}),
                 ],
                 json!({"origin": null}),
+            ),
+            sample(
+                OP_OVERVIEW,
+                vec![overview::params(), fleet_overview],
+                json!({"timezone": "UTC", "current": null}),
             ),
             sample(
                 OP_EVENT_INGEST,

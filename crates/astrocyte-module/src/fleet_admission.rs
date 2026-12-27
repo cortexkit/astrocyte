@@ -36,7 +36,7 @@ pub(super) fn refuse_device_read(method: &str, route: &RouteBind) -> Option<Hand
         return None;
     }
     let required = match method {
-        ops::OP_STEPS_SUMMARY | ops::OP_STEPS_HOSTS | ops::OP_FIRST_RECORDED
+        ops::OP_STEPS_SUMMARY | ops::OP_STEPS_HOSTS | ops::OP_FIRST_RECORDED | ops::OP_OVERVIEW
             if route.paired_device != Some(FederatedPeerClass::App) =>
         {
             "a paired desktop"
@@ -178,6 +178,8 @@ mod tests {
     use tokio::{net::TcpStream, task::JoinHandle, time::timeout};
 
     mod first_recorded;
+    mod overview;
+    mod overview_samples;
     mod phone_samples;
     mod route_bind_samples;
 

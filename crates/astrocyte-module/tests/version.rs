@@ -130,6 +130,14 @@ fn manifest_prints_the_hello_manifest_and_starts_nothing() {
         manifest["operation_requires"]["spend.first_recorded"],
         serde_json::json!(["spend.report"])
     );
+    assert!(!manifest["capabilities"]["provides"]
+        .as_array()
+        .unwrap()
+        .contains(&serde_json::json!("spend-overview/v1")));
+    assert_eq!(
+        manifest["operation_requires"]["spend.overview"],
+        serde_json::json!(["spend.report"])
+    );
     subc_protocol::manifest::validate_hello_provider_declarations(
         &serde_json::json!({"manifest":&manifest}),
     )
@@ -176,6 +184,7 @@ fn manifest_prints_the_hello_manifest_and_starts_nothing() {
                 {"surface": "management", "name": "spend.limits.subscribe", "audience": ["app", "phone"]},
                 {"surface": "management", "name": "spend.report", "audience": ["app", "phone"]},
                 {"surface": "management", "name": "spend.first_recorded", "audience": ["app"]},
+                {"surface": "management", "name": "spend.overview", "audience": ["app"]},
                 {"surface": "management", "name": "spend.quota.history", "audience": ["app", "phone"]},
                 {"surface": "management", "name": "spend.multiplier.report", "audience": ["app", "phone"]},
                 {"surface": "management", "name": "usage.runs.list", "audience": ["app", "phone"]},

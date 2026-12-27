@@ -127,6 +127,7 @@ Test: `every_operation_name_reaches_its_own_handler`.
 | `spend.limits.subscribe` | read, watch | none |
 | `spend.report` | read | `grouping` (string array), `grain`, `timezone`; optional paired `from_ms`/`to_ms`, `where`, `computers` |
 | `spend.first_recorded` | read | `computers?` (`this` or `fleet`), `origin?` (`cortexkit` or `unmanaged`) |
+| `spend.overview` | read | `timezone`, `current`, `previous`, `grain`, `split`, `lists`; optional `where`, `computers`, `compare_grain` |
 | `spend.share.read` | peer read | `v: 1`, `part` and fields per part (see §4.6) |
 | `spend.subscription.report` | read | none |
 | `spend.workclass.report` | read | none |
@@ -426,8 +427,8 @@ Reads never write. A refusal on a read is one of the codes below.
 
 ### Fleet reads
 
-`spend.report`, `spend.first_recorded`, `spend.quota.history`, `usage.runs.list` and
-`usage.runs.detail` accept `computers: "this"` or `computers: "fleet"`.
+`spend.report`, `spend.first_recorded`, `spend.overview`, `spend.quota.history`,
+`usage.runs.list` and `usage.runs.detail` accept `computers: "this"` or `computers: "fleet"`.
 Omitting `computers` is the same as `"this"`: the reply is byte-for-byte the
 local reply, and no discovery or peer request runs. `"fleet"` needs this
 computer's attested box ID and a successful Connected Devices roster. If
@@ -435,7 +436,8 @@ either is unavailable the read refuses `fleet_unavailable`; a successful
 roster with no other participating computers still gives a fleet reply.
 Local apps can request `"fleet"`, as can Callosum's paired desktop app routes
 (`fed-app:`). Paired phone routes (`fed-phone:`) can also request `"fleet"` for
-the reads they can call, which do not include `spend.first_recorded`. Other `reserved:callosum` relay routes, including
+the reads they can call, which do not include `spend.first_recorded` or
+`spend.overview`. Other `reserved:callosum` relay routes, including
 `fed-computer:` share routes, get `not_permitted` before discovery. Where an
 operation already admits flows, flow routes can still read `"this"` but get
 `not_permitted` for `"fleet"`. For exact request and reply samples, see
@@ -534,6 +536,22 @@ or `spend.limits.media_check`.
   and to paired desktop apps with `spend.report` permission through Callosum,
   never to phones, flows or peer computers. See
   [first-recorded-v1](../crates/astrocyte-module/test-vectors/first-recorded-v1/README.md).
+
+- `spend.overview` reads the current split chart, leading changes, and whole-period
+  breakdowns for one selection. Its two required windows each have `from_ms`,
+  `to_ms` and `compare_to_ms`; the cutoffs affect only changes. An optional
+  `compare_grain` adds the ungrouped previous chart. The operation has the same
+  population default and filter syntax as `spend.report`. A fleet reply includes
+  only computers that contributed to every result and uses the same `computers`
+  fields as `spend.first_recorded`. A complete allowance usage reply still
+  affects the shared allowance if that computer fails to return its Overview
+  figures. Only `current.totals` includes `paid_extras`, when present, for
+  each currency including null. It is part of the cost, not an additional fee.
+  The operation is available to local desktop
+  apps and through Callosum to paired desktops with `spend.report` permission,
+  never to phones, flows or peer computers. Clients must not call `spend.overview`
+  unless `capabilities.provides` includes `spend-overview/v1`. See the
+  [Overview samples](../crates/astrocyte-module/test-vectors/spend-overview-v1/README.md).
 
 - `spend.report`, served to local apps and to paired phones and desktop apps
   through Callosum: `totals`, `rows`, `undated`, `ingest_freshness`,
@@ -856,8 +874,7 @@ or `spend.limits.media_check`.
   holding pool calls on any included computer is pending for the fleet.
   Fee days are UTC even when the report buckets use another time zone. Without
   bounds, the fee window spans the included computers' fee windows, including
-  days between them. Fleet plan-fee figures are served only by `spend.report`,
-  not by fleet Runs reads.
+  days between them. Fleet Runs reads do not include plan-fee figures.
 
   An invalid `computers` value (including null) is `malformed`.
   A fleet request can also be refused `fleet_unavailable` or `not_permitted`
@@ -2236,7 +2253,8 @@ detail whose owner doesn't is `computer_unavailable`. Test:
 
 Fleet list and detail omit fee-derived figures and pending-fee markers from rows,
 models and totals, including `fee_share`, `deduced` and `totals.unspread_fees`.
-Fleet plan-fee figures are available only in fleet `spend.report`.
+Use fleet `spend.report` or a supported `spend.overview` read for fee-derived
+figures across computers.
 
 See [usage-runs-v2.2](../crates/astrocyte-module/test-vectors/usage-runs-v2.2/README.md)
 for exact replies with recorded costs, allocated fees and transcript locators,
@@ -2411,6 +2429,7 @@ show the current requirements for `report` and `allowance_usage`.
 |---|---|---|
 | `report` | Public `spend.report` fields except `computers`, plus `now_ms`. `where.origin` is required. Only CortexKit shares accept optional `allowance`. | Report figures before plan fees, exact list-value numerators, the fee span and plan records. Manually entered plans include matching account aliases. Vault plans can include the `person` for the sign-in. The reply gives whole-day and row weights, the days when each plan's valuation is not current, fetch status, and `data_through_ms` and `first_recorded_ms` when known. |
 | `first_recorded` | Required `origin` (`cortexkit` or `unmanaged`). | Both `origin` (echoed) and `first_recorded_ms` (signed integer or null if no dated call) are required. No peer fan-out. The caller excludes a reply with a missing field, invalid type or wrong origin as `error`. |
+| `overview` | `now_ms`, `timezone`, `where` with explicit `origin`, `current` and `previous` windows, `grain`, `split` and `lists`. Optional `compare_grain` and, for CortexKit only, `allowance` as in `report`. | Local figures before plan fee allocation, from one snapshot without peer fan-out. The reply format is internal to Spending Tracker and may change. |
 | `quota` | Public `spend.quota.history` fields except `computers`. | Quota windows, with the optional `person` of [4.5](#45-quota-history-spendquotahistory), their last accepted sample times, optional `same_key` for proved key-only windows, and `earliest_sample_ms` and `data_through_ms` when known. |
 | `runs_list` | V2 list fields except `v`, `computers` and `after`, plus `now_ms`, optional `position`, `first_revision`, `figures_only` and `allowance`. | Page after the optional fleet order tuple `{sort_start_ms, kind, id, computer}`, with revision, retirements and exact totals. `figures_only: true` requests figures but no rows; omission means false. `first_revision` is the baseline from the first reply. |
 | `runs_detail` | V2 detail fields except `v` and `computers`, plus `now_ms` and optional `allowance`. The summary view takes neither page member. | The requested local detail variant; a key owned by another computer is `not_found`. |
@@ -2427,6 +2446,20 @@ that refuses `origin` in a report share with `invalid_grouping` is unavailable
 with reason `error`. There is no unfiltered retry. An unmanaged report does not
 ask for allowance usage, and an unmanaged share with `allowance` is `malformed`
 with the message `share read params: allowance is not allowed with unmanaged origin`.
+
+For `overview`, each window has integer `from_ms`, `to_ms` and `compare_to_ms`.
+The cutoff is inside its own interval (either endpoint is allowed). `grain` and
+`compare_grain` accept `hour` or `day`. `split` accepts `model`, `alfonso`,
+`parent_alfonso`, `workload`, `project_id`, `workspace`, `runner`, `harness`,
+`provider`, `account`, `charge_basis`, `plan` or `project`. `lists` is an ordered
+array of at most four distinct names from `model`, `alfonso`, `workload`,
+`project_id`, `provider` and `harness`, excluding the split. `where.origin` must
+be present as a one-element array containing `cortexkit` or `unmanaged`.
+Missing or null origin is `malformed`; an empty array, `[null]`, an unknown
+origin name or more than one origin is `invalid_filter`. For `unmanaged`, omit
+`allowance`. For either origin, a null allowance is `malformed`.
+The [Overview samples](../crates/astrocyte-module/test-vectors/spend-overview-v1/README.md)
+include the schema for this part's request, but not its private reply.
 
 When the plan records of all computers together name two or more people for one
 account, each person's plan has its own fee. The same person's plans on several

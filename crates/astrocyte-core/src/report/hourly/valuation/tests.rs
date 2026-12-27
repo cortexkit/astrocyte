@@ -1937,6 +1937,8 @@ mod surface_tests;
 #[path = "perf_tests.rs"]
 mod perf_tests;
 
+pub(in crate::report) use perf_tests::captured as capture_report_sql;
+
 #[path = "origin_report_tests.rs"]
 mod origin_report_tests;
 

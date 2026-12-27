@@ -92,6 +92,29 @@ pub(super) struct ParsedReport {
     pub origin: crate::usage_origin::Origin,
 }
 
+/// Apply the ordinary report checks to a request before reading the store.
+/// Range reports select day buckets, and the attribution classifier validates
+/// attribution-only dimensions before the ordinary parser checks the rest.
+pub(super) fn validate(request: &ReportRequest) -> Result<(ParsedReport, bool), ReportError> {
+    let attribution = attribution_request(request)?;
+    if request.grain != "range" && !attribution {
+        return Ok((ParsedReport::new(request)?, attribution));
+    }
+    let mut ordinary = request.clone();
+    if ordinary.grain == "range" {
+        ordinary.grain = "day".into();
+    }
+    if attribution {
+        ordinary
+            .grouping
+            .retain(|name| !is_attribution_dimension(name));
+        ordinary
+            .filters
+            .retain(|name, _| !is_attribution_dimension(name));
+    }
+    Ok((ParsedReport::new(&ordinary)?, attribution))
+}
+
 /// Parses `where.origin`: absent means CortexKit, and the sole allowed form is a
 /// one-element list holding `"cortexkit"` or `"unmanaged"`.
 pub(super) fn origin_filter(
@@ -159,8 +182,12 @@ impl ParsedReport {
                 if span > i128::from(max_days * DAY) {
                     return Err(ReportError::Refused(ReportRefusal::RangeTooLarge));
                 }
-                let from = bounds(from, timezone, grain)?.0;
-                let to = bounds(to - 1, timezone, grain)?.1;
+                // The two endpoint dates can be reversed if the clock moved
+                // back into yesterday. Both selected buckets still count.
+                let first = bounds(from, timezone, grain)?;
+                let last = bounds(to - 1, timezone, grain)?;
+                let from = first.0.min(last.0);
+                let to = first.1.max(last.1);
                 if matches!(grain, Grain::Hour | Grain::Day)
                     && i128::from(to) - i128::from(from) > i128::from(max_days * DAY)
                 {
@@ -207,6 +234,28 @@ impl ParsedReport {
             filters,
             origin,
         })
+    }
+
+    /// Compare the local bucket's label, not the physical time of the slice.
+    /// Yesterday's last minutes can fall after today's first midnight.
+    pub fn includes_bucket(&self, start: i64) -> bool {
+        self.range
+            .is_none_or(|(from, to)| (from..to).contains(&start))
+    }
+
+    /// Include the tail before a second midnight in the scan, even if it
+    /// falls on the next UTC day. The fee period keeps its original bounds.
+    pub fn last_scan_hour(&self, end: i64) -> Result<i64, ReportError> {
+        let last = (end - 1).div_euclid(DAY) * 24 + 23;
+        if self.grain == Grain::Hour || self.timezone == chrono_tz::UTC {
+            return Ok(last);
+        }
+        let midnight = local_date(end, self.timezone)?.and_time(chrono::NaiveTime::MIN);
+        let chrono::LocalResult::Ambiguous(_, later) = self.timezone.from_local_datetime(&midnight)
+        else {
+            return Ok(last);
+        };
+        Ok(last.max((later.timestamp_millis() - 1).div_euclid(HOUR)))
     }
 
     pub fn matches_origin(&self, producer: Option<&str>, runner: Option<&str>) -> bool {
@@ -267,6 +316,54 @@ pub(super) fn bounds(ms: i64, timezone: Tz, grain: Grain) -> Result<(i64, i64), 
         return Ok((start, start.checked_add(HOUR).ok_or(ReportError::Calendar)?));
     }
     bucket_bounds_for_date(local_date(ms, timezone)?, timezone, grain)
+}
+
+/// A report labels a repeated midnight by its first occurrence. That label
+/// isn't necessarily the next boundary: a clock can go back into yesterday
+/// and then pass through midnight again. Slice one UTC hour in time order.
+pub(super) fn slice_end(
+    at: i64,
+    hour_end: i64,
+    bucket_end: i64,
+    timezone: Tz,
+    grain: Grain,
+) -> Result<i64, ReportError> {
+    debug_assert!(at < hour_end && hour_end - at <= HOUR);
+    if grain == Grain::Hour || timezone == chrono_tz::UTC {
+        return Ok(hour_end);
+    }
+    let offset = |ms| {
+        let utc = DateTime::from_timestamp_millis(ms).ok_or(ReportError::Calendar)?;
+        Ok::<_, ReportError>(
+            timezone
+                .offset_from_utc_datetime(&utc.naive_utc())
+                .fix()
+                .local_minus_utc(),
+        )
+    };
+    let first = offset(at)?;
+    let mut until = if bucket_end > at {
+        hour_end.min(bucket_end)
+    } else {
+        // After the rollback the previous bucket's end is already behind
+        // us. With the new offset, the next midnight ends that bucket.
+        let local = (at.rem_euclid(DAY) + i64::from(first) * 1000).rem_euclid(DAY);
+        hour_end.min(at.checked_add(DAY - local).ok_or(ReportError::Calendar)?)
+    };
+    // At most one offset transition occurs in a UTC hour in the time zone
+    // database. Local dates alone can be equal on both sides of that hour.
+    if offset(until - 1)? != first {
+        let mut low = at;
+        while until - low > 1 {
+            let mid = low + (until - low) / 2;
+            if offset(mid)? == first {
+                low = mid;
+            } else {
+                until = mid;
+            }
+        }
+    }
+    Ok(until)
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]

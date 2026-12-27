@@ -18,6 +18,8 @@ mod allowance_vectors;
 #[cfg(test)]
 mod origin;
 #[cfg(test)]
+mod overview;
+#[cfg(test)]
 mod paid_extras_report;
 #[cfg(test)]
 mod runs_summary;
@@ -45,6 +47,8 @@ pub enum Reply {
     Result(Value),
     Refusal(&'static str, &'static str),
     Unavailable(Value),
+    #[cfg(test)]
+    RoutedError(subc_protocol::ErrorBody),
     Invalid,
 }
 
@@ -112,6 +116,8 @@ impl Daemon {
                                             Reply::Result(result) => (FrameType::Response, json!({"result":result})),
                                             Reply::Refusal(code, message) => (FrameType::Error, json!({"code":code,"message":message})),
                                             Reply::Unavailable(detail) => (FrameType::Error, json!({"code":"target_unavailable","message":"unavailable","detail":detail})),
+                                            #[cfg(test)]
+                                            Reply::RoutedError(error) => (FrameType::Error, json!(error)),
                                             Reply::Invalid => (FrameType::Response, json!({"wrong":7})),
                                         }
                                     };

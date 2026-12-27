@@ -1,7 +1,11 @@
-//! Display comparisons from two already computed spend reports.
+//! Select the reports behind Overview and compare their results for display.
 
 mod amounts;
+mod calculation;
 mod paths;
+mod peer;
+mod projection;
+mod selection;
 #[cfg(test)]
 mod tests;
 
@@ -9,9 +13,15 @@ use std::collections::BTreeMap;
 
 use serde::Serialize;
 
-use super::{ReportError, SpendReport};
+use super::{ReportError, SpendReport, SpendRow, SpendTotal};
 use amounts::{main_currency, Amounts};
+pub use calculation::{read_billed_parts, read_local, SlotReport};
 use paths::{BucketGroups, PathChart};
+pub use peer::{check_peer, merge, OverviewPart};
+pub use projection::{project, project_fleet, Overview};
+pub use selection::{
+    ListDimension, OverviewGrain, SelectedReport, Selection, SelectionRequest, Slot, Split,
+};
 
 #[derive(Debug, Serialize)]
 pub struct Comparisons {
@@ -131,9 +141,9 @@ struct ChartAggregates<'a> {
 
 impl<'a> Aggregates<'a> {
     fn collect(
-        report: &'a SpendReport,
+        rows: &'a [SpendRow],
         split: &str,
-        cutoff: i64,
+        cutoff: Option<i64>,
         currency: &str,
         chart: bool,
     ) -> Result<Self, ReportError> {
@@ -141,8 +151,8 @@ impl<'a> Aggregates<'a> {
             chart: chart.then(ChartAggregates::default),
             ..Self::default()
         };
-        for row in &report.rows {
-            let comparable = row.bucket_start_ms < cutoff;
+        for row in rows {
+            let comparable = cutoff.is_some_and(|end| row.bucket_start_ms < end);
             if !comparable && !chart {
                 continue;
             }
@@ -249,7 +259,25 @@ pub fn comparisons(
     current_compare_to_ms: i64,
     previous_compare_to_ms: i64,
 ) -> Result<Comparisons, ReportError> {
-    let currency = main_currency(&current.totals)?;
+    comparisons_with_cutoffs(
+        &current.rows,
+        &current.totals,
+        &previous.rows,
+        split,
+        Some(current_compare_to_ms),
+        Some(previous_compare_to_ms),
+    )
+}
+
+fn comparisons_with_cutoffs(
+    current: &[SpendRow],
+    totals: &[SpendTotal],
+    previous: &[SpendRow],
+    split: &str,
+    current_compare_to_ms: Option<i64>,
+    previous_compare_to_ms: Option<i64>,
+) -> Result<Comparisons, ReportError> {
+    let currency = main_currency(totals)?;
     let current = Aggregates::collect(
         current,
         split,

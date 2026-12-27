@@ -868,7 +868,9 @@ impl ValuationMaintenance {
             requeue_summary(tx, h)?;
             return Ok(false);
         }
-        if pending.main {
+        // A rebuild for a new owner can discover a withdrawn rate before its
+        // replacement arrives. Retire the ordinary weights in the same commit.
+        if pending.main || !pending.fetched {
             let mut rows = Vec::new();
             if pending.fetched {
                 for ((key, member), cell) in pending.cells {
@@ -936,3 +938,6 @@ fn valuation_revision(conn: &Connection, hour: Hour) -> Result<i64, ReportError>
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+pub(in crate::report) use tests::capture_report_sql;
