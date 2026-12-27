@@ -979,6 +979,70 @@ fn assert_cutoff_calls(f: &Fixture, expected: &[&str]) {
 }
 
 #[test]
+fn moved_session_root_claude_first_open_after_return() {
+    use declared_roots::moved_session_vectors::replace_journal;
+
+    let f = Fixture::new();
+    let mut root = f.root(SESSION, false);
+    let path = cutoff_path(&f);
+    fs::write(&path, cutoff_turn("old-live")).unwrap();
+    f.declare(vec![root.clone()]);
+    let imported = cutoff_turn("copied-only");
+    root["imported_through_bytes"] = json!(imported.len());
+    let roots = f.roots.clone();
+    crate::refresher::jsonl_schedule::after_next_stat(move || {
+        replace_journal(&roots, &json!({"version":1,"roots":[root]}).to_string());
+        replace_journal(&path, &(imported + &cutoff_turn("new-live")));
+    });
+    for at in [100, 200] {
+        f.tick(at);
+        assert_eq!(f.state.producer_degraded_reason(SOURCE_KEY), None);
+        assert_cutoff_calls(&f, &["new-live"]);
+    }
+}
+
+#[test]
+fn moved_session_root_claude_defers_an_unconfirmed_first_open() {
+    use declared_roots::moved_session_vectors::replace_journal;
+
+    let f = Fixture::new();
+    let mut root = f.root(SESSION, true);
+    f.declare(vec![root.clone()]);
+    let imported = cutoff_turn("copied-only");
+    fs::write(cutoff_path(&f), format!("{imported}{}", cutoff_turn("local"))).unwrap();
+    let roots = f.roots.clone();
+    crate::refresher::jsonl_schedule::after_next_stat(move || {
+        replace_journal(&roots, r#"{"version":1,"roots":[]}"#);
+    });
+    f.tick(100);
+    assert_cutoff_calls(&f, &[]);
+    assert_eq!(f.acks()["read_through"], json!([]));
+    root["imported_through_bytes"] = json!(imported.len());
+    f.declare(vec![root]);
+    f.tick(200);
+    assert_cutoff_calls(&f, &["local"]);
+    assert_eq!(f.acks()["read_through"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn moved_session_root_claude_directory_change_keeps_request_identity() {
+    let f = Fixture::new();
+    let path = cutoff_path(&f);
+    let imported = cutoff_turn("copied-only");
+    let mut root = f.root(SESSION, false);
+    root["imported_through_bytes"] = json!(imported.len());
+    f.declare(vec![root]);
+    fs::write(&path, format!("{imported}{}", cutoff_turn("local"))).unwrap();
+    f.tick(100);
+    assert_cutoff_calls(&f, &["local"]);
+    let dir = path.parent().unwrap();
+    fs::rename(dir, dir.with_file_name("renamed")).unwrap();
+    f.tick(200);
+    assert_eq!(f.state.producer_degraded_reason(SOURCE_KEY), None);
+    assert_cutoff_calls(&f, &["local"]);
+}
+
+#[test]
 fn moved_session_root_claude_accepts_cutoff_growth_before_replacement() {
     for held in [None, Some(0)] {
         claude_cutoff_replacement(held, false, false);

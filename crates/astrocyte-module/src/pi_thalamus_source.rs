@@ -106,7 +106,8 @@ impl PiThalamusSource {
             .lock()
             .map_err(|_| "Pi session cache lock poisoned".to_string())?;
         let mut problems = Vec::new();
-        let valid = match declared_roots::read::<Root>(&paths.roots, "Pi session roots") {
+        let mut roots_pin = declared_roots::RootsPin::default();
+        let valid = match roots_pin.read_declaration::<Root>(&paths.roots, "Pi session roots") {
             RootsFile::Absent => {
                 cache.payer_wait.discard_deferred_sessions();
                 if !cache.payer_wait.is_empty() {
@@ -313,6 +314,12 @@ impl PiThalamusSource {
                     previous
                         .state
                         .read(&path, at, harness_drain::DrainMode::Full, true, || {
+                            if !cache.files.contains_key(&path)
+                                && valid
+                                && roots_pin.still_current(&paths.roots)
+                            {
+                                return true;
+                            }
                             let current = declared_roots::current_entry::<Root>(
                                 &paths.roots,
                                 "Pi session roots",

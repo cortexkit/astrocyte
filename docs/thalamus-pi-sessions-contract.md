@@ -57,8 +57,10 @@ THALAMUS atomically replaces
   working-directory header), which counts as read but produces neither calls
   nor steps. Astrocyte accepts a newly declared or larger cutoff but sets the
   folder aside if a cutoff held in the current process shrinks or is removed.
-  It rechecks the declaration before reading a replaced journal and defers the
-  folder if it cannot confirm the cutoff.
+  THALAMUS must publish a larger cutoff before it replaces the journal
+  atomically. Astrocyte checks the declaration after opening the journal
+  whenever it reads from the beginning, including the first time. If it
+  cannot confirm the cutoff, it waits to read and acknowledge that folder.
 
 Known fields and their types must decode; unknown top-level and entry fields
 are ignored. An absent roots file means no source row and no health change.

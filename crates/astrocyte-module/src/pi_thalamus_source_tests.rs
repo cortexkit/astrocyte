@@ -224,6 +224,137 @@ fn assert_cutoff_inputs(f: &Fixture, inputs: &[u64]) {
 }
 
 #[test]
+fn moved_session_root_pi_first_open_after_folder_rename() {
+    use declared_roots::moved_session_vectors::replace_journal;
+
+    let f = Fixture::new();
+    let mut root = f.root();
+    root["state"] = json!("active");
+    let path = f.folder.join("session.jsonl");
+    let copied = cutoff_turn("copied-only", 11);
+    let old = cutoff_journal(&copied);
+    let local = cutoff_turn("local", 23);
+    fs::write(&path, format!("{old}{local}")).unwrap();
+    root["imported_through_bytes"] = json!(old.len());
+    f.declare(vec![root.clone()]);
+
+    // The journal is identical after the header. Growth by exactly one
+    // record puts the last copied line at the old first billable byte.
+    let suffix = "/ab".repeat(copied.len() / 3) + &"x".repeat(copied.len() % 3);
+    let new = old.replace("/synthetic/project", &format!("/synthetic/project{suffix}"));
+    assert_eq!(new.len(), old.len() + copied.len());
+    root["imported_through_bytes"] = json!(new.len());
+    let roots = f.roots.clone();
+    crate::refresher::jsonl_schedule::after_next_stat(move || {
+        replace_journal(&roots, &json!({"version":1,"roots":[root]}).to_string());
+        replace_journal(&path, &format!("{new}{local}"));
+    });
+    for at in [100, 200] {
+        assert_eq!(f.tick(at), None);
+        assert_cutoff_inputs(&f, &[23]);
+    }
+}
+
+#[test]
+fn moved_session_root_pi_replacement_recovers_the_first_local_line() {
+    use declared_roots::moved_session_vectors::replace_journal;
+
+    // A read between publishing a larger cutoff and swapping the file sees
+    // the first local reply below that cutoff. It is not lost on replacement.
+    let f = Fixture::new();
+    let path = f.folder.join("session.jsonl");
+    let mut root = f.root();
+    root["state"] = json!("active");
+    let old = cutoff_journal(&cutoff_turn("copied-only", 11));
+    let local = cutoff_turn("local", 23);
+    let new = old.replace("/synthetic/project", "/synthetic/longer-name");
+    assert!(new.len() > old.len());
+    root["imported_through_bytes"] = json!(new.len());
+    f.declare(vec![root]);
+    fs::write(&path, format!("{old}{local}")).unwrap();
+    assert_eq!(f.tick(100), None);
+    assert_cutoff_inputs(&f, &[]);
+    replace_journal(&path, &format!("{new}{local}"));
+    for at in [200, 300] {
+        assert_eq!(f.tick(at), None);
+        assert_cutoff_inputs(&f, &[23]);
+    }
+}
+
+#[test]
+fn moved_session_root_pi_padded_header_changes_only_future_replies() {
+    use declared_roots::moved_session_vectors::replace_journal;
+    use std::io::Write;
+
+    let f = Fixture::new();
+    let path = f.folder.join("session.jsonl");
+    let mut root = f.root();
+    root["state"] = json!("active");
+    let prefix = cutoff_journal(&cutoff_turn("copied-only", 11));
+    root["imported_through_bytes"] = json!(prefix.len());
+    f.declare(vec![root]);
+    // Both files have the same length and the same last 64 KiB. Only the
+    // change of file identity tells the reader to parse the header again.
+    let journal = format!(
+        "{prefix}{}\n{}",
+        " ".repeat(70_000),
+        cutoff_turn("old-local", 23)
+    );
+    fs::write(&path, &journal).unwrap();
+    assert_eq!(f.tick(100), None);
+    let padded = journal.replacen("/synthetic/project\"", "/synthetic/new\"    ", 1);
+    assert_eq!(journal.len(), padded.len());
+    replace_journal(&path, &padded);
+    assert_eq!(f.tick(200), None);
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap()
+        .write_all(cutoff_turn("new-local", 31).as_bytes())
+        .unwrap();
+    assert_eq!(f.tick(300), None);
+    assert_cutoff_inputs(&f, &[23, 31]);
+    f.state
+        .with_conn(|conn| {
+            let mut stmt = conn
+                .prepare("SELECT project_root FROM usage_event ORDER BY event_key")
+                .unwrap();
+            let projects = stmt
+                .query_map([], |row| row.get::<_, String>(0))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            assert_eq!(projects, ["/synthetic/project", "/synthetic/new"]);
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn moved_session_root_pi_defers_an_unconfirmed_first_open() {
+    use declared_roots::moved_session_vectors::replace_journal;
+
+    let f = Fixture::new();
+    let path = f.folder.join("session.jsonl");
+    let mut root = f.root();
+    f.declare(vec![root.clone()]);
+    let imported = cutoff_journal(&cutoff_turn("copied-only", 11));
+    fs::write(path, format!("{imported}{}", cutoff_turn("local", 23))).unwrap();
+    let roots = f.roots.clone();
+    crate::refresher::jsonl_schedule::after_next_stat(move || {
+        replace_journal(&roots, r#"{"version":1,"roots":[]}"#);
+    });
+    assert_eq!(f.tick(2000), None);
+    assert_cutoff_inputs(&f, &[]);
+    assert_eq!(f.acks()["read_through"], json!([]));
+    root["imported_through_bytes"] = json!(imported.len());
+    f.declare(vec![root]);
+    assert_eq!(f.tick(3000), None);
+    assert_cutoff_inputs(&f, &[23]);
+    assert_eq!(f.acks()["read_through"].as_array().unwrap().len(), 1);
+}
+
+#[test]
 fn moved_session_root_pi_accepts_cutoff_growth_before_replacement() {
     for held in [None, Some(0)] {
         pi_cutoff_replacement(held, false, false);

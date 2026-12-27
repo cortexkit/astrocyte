@@ -112,8 +112,9 @@ impl ClaudeThalamusSource {
             .lock()
             .map_err(|_| "Claude Code session cache lock poisoned".to_string())?;
         let mut problems = Vec::new();
+        let mut roots_pin = declared_roots::RootsPin::default();
         let registry_valid =
-            match declared_roots::read::<Root>(&paths.roots, "Claude Code session roots") {
+            match roots_pin.read_declaration::<Root>(&paths.roots, "Claude Code session roots") {
                 RootsFile::Absent => {
                     cache.payer_wait.discard_deferred_sessions();
                     if !cache.payer_wait.is_empty() {
@@ -284,7 +285,16 @@ impl ClaudeThalamusSource {
                 final_tail: root.state == SessionState::Done,
                 imported_through_bytes: cutoff.unwrap_or_default(),
             };
-            let mut refresh = || {
+            let mut refresh = |first_open: bool| {
+                // A finished session cannot change again. Its last good
+                // declaration still covers new paths when roots are malformed,
+                // but never authorizes a deletion or an observed replacement.
+                if first_open
+                    && (registry_valid || root.state == SessionState::Done)
+                    && roots_pin.still_current(&paths.roots)
+                {
+                    return Ok(cutoff.unwrap_or_default());
+                }
                 let current = declared_roots::current_entry::<Root>(
                     &paths.roots,
                     "Claude Code session roots",

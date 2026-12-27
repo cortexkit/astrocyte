@@ -423,7 +423,7 @@ pub(crate) fn read_projects(
     mode: DrainMode,
     options: ClaudeFileOptions,
     unreadable: UnreadableFile,
-    before_restart: Option<&mut dyn FnMut() -> std::io::Result<u64>>,
+    before_restart: Option<&mut dyn FnMut(bool) -> std::io::Result<u64>>,
 ) -> Result<ClaudeCodeRead, SourceDrainError> {
     let files = jsonl_files(root).map_err(|error| projects_root_error(root, &error))?;
     let mut reader = ProjectFiles {
@@ -497,7 +497,7 @@ struct ProjectFiles<'a, 'r> {
     mode: DrainMode,
     options: ClaudeFileOptions,
     unreadable: UnreadableFile,
-    before_restart: Option<&'r mut (dyn FnMut() -> std::io::Result<u64> + 'r)>,
+    before_restart: Option<&'r mut (dyn FnMut(bool) -> std::io::Result<u64> + 'r)>,
     track_checkpoints: bool,
 }
 
@@ -536,7 +536,7 @@ impl ProjectFiles<'_, '_> {
         let mut observed_len = stat.len;
         let mut refresh = self.before_restart.as_mut().map(|refresh| {
             |len| {
-                *cutoff = refresh()?;
+                *cutoff = refresh(point.is_none())?;
                 // The scheduling stat may describe the old journal.
                 observed_len = len;
                 Ok(*cutoff)
