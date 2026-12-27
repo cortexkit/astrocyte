@@ -526,7 +526,11 @@ impl SharedState {
     }
 
     pub(super) fn reload_budget(&self) -> Result<(), String> {
-        let (ledger, counts) = self
+        self.reload_budget_with_clock(now_ms)
+    }
+
+    fn reload_budget_with_clock(&self, clock: impl FnOnce() -> i64) -> Result<(), String> {
+        let (mut ledger, counts) = self
             .with_budget_reader(|conn| {
                 let ledger = BudgetLedger::load(conn).map_err(|error| error.to_string())?;
                 let counts = match_index::read_counts(conn).map_err(|error| error.to_string())?;
@@ -539,6 +543,7 @@ impl SharedState {
             .published
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        ledger.expire_run_questions(clock());
         published.ledger = ledger;
         published.matched.replace_counts(counts);
         Ok(())
@@ -1032,6 +1037,7 @@ impl<'a> BudgetWorker<'a> {
             };
             let new_day = new_day.first_seen(state, now_ms());
             if pending || upkeep.prune || new_day || Instant::now() >= reconcile_at {
+                state.with_budget_ledger(|ledger, _, _| ledger.expire_run_questions(now_ms()));
                 state.reconcile_budget_inner(now_ms(), None, upkeep);
                 reconcile_at = Instant::now() + next_reconcile_delay(state, interval, now_ms());
                 if upkeep.prune {

@@ -322,7 +322,7 @@ fn budget_run_amount_freezes_the_first_covered_join_across_reloads() {
     bill("at-join", join, 4);
     let reload = || {
         state.flush_budget_mirror().unwrap();
-        state.reload_budget().unwrap();
+        state.reload_budget_with_clock(|| NOW).unwrap();
     };
     let participants = || {
         state.with_budget_ledger(|ledger, _, _| {

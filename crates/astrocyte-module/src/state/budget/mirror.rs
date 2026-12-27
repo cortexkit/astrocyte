@@ -9,6 +9,8 @@ use store::{BudgetCard, CardProof, CardTarget, LimitEvent, LimitKey};
 
 use super::{BudgetPeriods, SharedState};
 
+type RunQuestions = BTreeMap<(LimitKey, Option<String>), BTreeSet<String>>;
+
 pub(super) fn limit_key(limit: &SpendLimit, periods: BudgetPeriods) -> LimitKey {
     let start = if limit.period == Period::Day {
         periods.day.start_ms
@@ -32,7 +34,7 @@ pub struct BudgetLedger {
     cards: BTreeMap<String, BudgetCard>,
     active_cards: BTreeMap<String, String>,
     opted_cards: BTreeMap<String, BTreeSet<String>>,
-    run_cards: BTreeMap<RunIdentity, BTreeSet<String>>,
+    run_cards: BTreeMap<RunIdentity, RunQuestions>,
     pub(super) price_cards: BTreeSet<String>,
     pub(super) noted_placements: BTreeSet<astrocyte_core::budget_holds::PlacementId>,
     new_unsent_cards: BTreeSet<String>,
@@ -66,9 +68,8 @@ impl Batch {
 }
 
 fn ordinary_replay_eligible(card: &BudgetCard) -> bool {
-    // Keep run questions and run-marked cards on disk, but do not file or
-    // replay them as ordinary cards. The ordinary path cannot verify the
-    // runner, machine, or original placement.
+    // Do not replay run questions or run-marked cards as ordinary cards.
+    // The ordinary path cannot verify the runner, machine, or original placement.
     card.state != "abandoned"
         && card
             .filing_request
@@ -164,7 +165,8 @@ impl BudgetLedger {
         self.index_opted_card(&card);
         self.index_run_card(&card);
         let eligible = ordinary_replay_eligible(&card);
-        if eligible && card.state == "pending" && card.sent_state == "unsent" {
+        if (eligible || card.names_run()) && card.state == "pending" && card.sent_state == "unsent"
+        {
             // Only a draft created in this process is known not to have reached Cingulate.
             if !self.cards.contains_key(&card.card_id) {
                 self.new_unsent_cards.insert(card.card_id.clone());
@@ -207,13 +209,21 @@ impl BudgetLedger {
         let Some((run, _)) = card.named_run() else {
             return;
         };
+        let scope = (card.limit.clone(), card.credential_id.clone());
         if matches!(card.state.as_str(), "pending" | "approved") {
             self.run_cards
                 .entry(run)
                 .or_default()
+                .entry(scope)
+                .or_default()
                 .insert(card.card_id.clone());
         } else if let Entry::Occupied(mut entry) = self.run_cards.entry(run) {
-            entry.get_mut().remove(&card.card_id);
+            if let Entry::Occupied(mut questions) = entry.get_mut().entry(scope) {
+                questions.get_mut().remove(&card.card_id);
+                if questions.get().is_empty() {
+                    questions.remove();
+                }
+            }
             if entry.get().is_empty() {
                 entry.remove();
             }
@@ -233,7 +243,7 @@ impl BudgetLedger {
         self.run_cards
             .get(run)
             .into_iter()
-            .flatten()
+            .flat_map(|questions| questions.values().flatten())
             .map(|id| &self.cards[id])
     }
 
@@ -248,7 +258,7 @@ impl BudgetLedger {
         let cards: Vec<_> = self
             .run_cards
             .values()
-            .flatten()
+            .flat_map(|questions| questions.values().flatten())
             .map(|id| &self.cards[id])
             .filter(|card| card.named_run().is_some_and(|(_, saved)| saved != computer))
             .cloned()
@@ -265,7 +275,7 @@ impl BudgetLedger {
             .run_cards
             .iter()
             .filter(|(run, _)| run.runner.as_str() == spender)
-            .flat_map(|(_, ids)| ids)
+            .flat_map(|(_, questions)| questions.values().flatten())
             .map(|id| &self.cards[id])
             .filter(|card| card.is_outstanding() && card.hold_id.as_deref() == Some(hold_id))
             .cloned()
@@ -278,6 +288,44 @@ impl BudgetLedger {
     pub(super) fn placement_check_card(&self, request_id: &str) -> Option<&BudgetCard> {
         self.active_card(request_id)
             .or_else(|| self.run_card(request_id))
+    }
+
+    pub(super) fn pending_peer_card(&self, request_id: &str) -> Option<&BudgetCard> {
+        self.placement_check_card(request_id)
+            .filter(|card| card.state == "pending")
+    }
+
+    pub(super) fn expire_run_questions(&mut self, now: i64) {
+        let due: Vec<_> = self
+            .run_cards
+            .values()
+            .flat_map(|questions| questions.values().flatten())
+            .filter_map(|id| self.cards.get(id))
+            .filter(|card| super::cards::expired_run_question(card, now))
+            .cloned()
+            .collect();
+        for card in due {
+            self.expire_run_question(card, now);
+        }
+    }
+
+    pub(super) fn expire_run_request(&mut self, request_id: &str, now: i64) {
+        if let Some(card) = self
+            .run_card(request_id)
+            .filter(|card| super::cards::expired_run_question(card, now))
+            .cloned()
+        {
+            self.expire_run_question(card, now);
+        }
+    }
+
+    pub(super) fn expire_run_question(&mut self, mut card: BudgetCard, now: i64) {
+        if card.state == "pending" {
+            card.state = "timed_out".into();
+            self.stage_card(card, now);
+        } else {
+            self.abandon_card(card, now);
+        }
     }
 
     pub(super) fn is_marked_placement_card(card: &BudgetCard) -> bool {
@@ -376,7 +424,8 @@ impl BudgetLedger {
     }
 
     pub(super) fn durable_pending_cards(&self) -> impl Iterator<Item = &BudgetCard> {
-        self.active_cards.values().filter_map(|id| {
+        let run = self.run_cards.values().flat_map(|q| q.values().flatten());
+        self.active_cards.values().chain(run).filter_map(|id| {
             let card = self.cards.get(id)?;
             (card.state == "pending"
                 && !self.pending.cards.contains_key(id)
@@ -542,9 +591,12 @@ impl BudgetLedger {
             ids.retain(|id| self.cards.contains_key(id));
             !ids.is_empty()
         });
-        self.run_cards.retain(|_, ids| {
-            ids.retain(|id| self.cards.contains_key(id));
-            !ids.is_empty()
+        self.run_cards.retain(|_, questions| {
+            questions.retain(|_, ids| {
+                ids.retain(|id| self.cards.contains_key(id));
+                !ids.is_empty()
+            });
+            !questions.is_empty()
         });
         self.pending
             .cards

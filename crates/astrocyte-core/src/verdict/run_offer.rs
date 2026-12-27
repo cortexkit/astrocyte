@@ -29,16 +29,18 @@ pub enum Offer {
 /// Called only for a priced step that crosses exactly one limit. `projected`
 /// is the admission projection after replacing this hold, not an estimate
 /// added to a total that may already include part of the same request.
-pub fn offer(limit: u64, counted: u64, run_counted: u64, projected: u64, estimate: u64) -> Offer {
+/// `step_quote` is the maximum, or the estimate if no maximum was supplied.
+/// Unused free allowance reduces `projected`, not this quote.
+pub fn offer(limit: u64, counted: u64, run_counted: u64, projected: u64, step_quote: u64) -> Offer {
     let needed = projected.saturating_sub(counted.max(limit));
-    let ten_steps = estimate.saturating_mul(10);
+    let ten_steps = step_quote.saturating_mul(10);
     let extra = [1, 2, 5, 10, 20, 50]
         .into_iter()
         .map(|amount| amount * DOLLAR)
         .find(|&amount| amount >= ten_steps)
         .unwrap_or(50 * DOLLAR)
         .min(limit);
-    if extra == 0 || estimate == 0 || needed > extra || projected <= limit {
+    if extra == 0 || step_quote == 0 || needed > extra || projected <= limit {
         return Offer::Once { extra: needed };
     }
     Offer::Run(RunOffer {

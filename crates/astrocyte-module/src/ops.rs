@@ -1021,7 +1021,7 @@ fn op_verdict(
     clock: impl FnOnce() -> i64,
 ) -> OpResult {
     let outcome = decode::verdict(params)
-        .and_then(|ask| state.budget_verdict(ask, spender_module, clock()))
+        .and_then(|ask| state.budget_verdict_with_clock(ask, spender_module, clock))
         .and_then(|mut verdict| {
             // Older runners discard the entire spending refusal if it gains a
             // field they do not recognize. Keep the reservation in saved cards

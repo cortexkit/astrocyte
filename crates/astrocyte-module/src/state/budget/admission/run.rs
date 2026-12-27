@@ -237,10 +237,8 @@ impl Published {
         {
             return None;
         }
-        let estimate = request
-            .estimate?
-            .max(request.max_cost_nanos.unwrap_or_default());
-        if estimate == 0 {
+        let step_quote = request.max_cost_nanos.unwrap_or(request.estimate?);
+        if step_quote == 0 {
             return None;
         }
         let counted = u64::try_from(card.counted_nanos).ok()?;
@@ -281,7 +279,7 @@ impl Published {
             counted,
             projection.run_nanos,
             crossing.after,
-            estimate,
+            step_quote,
         ) {
             Offer::Once { extra } => (extra, false),
             Offer::Run(terms) => (terms.extra(), true),

@@ -308,7 +308,7 @@ fn budget_run_naming_unknown_machine_and_deferred_claim_spend_nothing() {
             true,
         );
         assert!(state.flush_budget_mirror().unwrap());
-        state.reload_budget().unwrap();
+        state.reload_budget_with_clock(|| NOW + 2).unwrap();
         hello(&state, machine);
         let alone =
             json!({"request_id":"answer", "kind":"model", "est_cost_nanos":0, "card":"never"});
@@ -339,7 +339,7 @@ fn budget_run_naming_unknown_machine_and_deferred_claim_spend_nothing() {
             assert_eq!(ledger.cards().len(), 3);
         });
         assert!(state.flush_budget_mirror().unwrap());
-        state.reload_budget().unwrap();
+        state.reload_budget_with_clock(|| NOW + 3).unwrap();
         hello(&state, Some(HOME));
         // The original runner still cannot claim the answer: matching its
         // saved request does not yet check the approved spending ceilings.
@@ -353,7 +353,7 @@ fn budget_run_naming_unknown_machine_and_deferred_claim_spend_nothing() {
         );
         assert!(!state.flush_budget_mirror().unwrap());
 
-        state.reload_budget().unwrap();
+        state.reload_budget_with_clock(|| NOW + 4).unwrap();
         hello(&state, Some(OTHER));
         assert!(state.flush_budget_mirror().unwrap());
         state.reload_budget().unwrap();
@@ -534,7 +534,7 @@ fn budget_run_naming_release_requires_the_runner_and_the_exact_run_id() {
     });
     assert!(!release(BROCA, "any", "run").unwrap());
     assert!(state.flush_budget_mirror().unwrap());
-    state.reload_budget().unwrap();
+    state.reload_budget_with_clock(|| NOW + 2).unwrap();
     state.with_budget_ledger(|ledger, _, _| {
         assert_eq!(ledger.cards()[&grant.card_id].state, "abandoned");
         assert_eq!(ledger.cards()[&missing.card_id].state, "abandoned");
@@ -562,7 +562,7 @@ fn budget_run_naming_replacement_retires_an_obsolete_denial_before_reload() {
     let second = ask(&state, BROCA, &claim, NOW + 3);
     assert_eq!(card(&state, &second).limit.limit_nanos, 4_000_000_000);
     assert!(state.flush_budget_mirror().unwrap());
-    state.reload_budget().unwrap();
+    state.reload_budget_with_clock(|| NOW + 4).unwrap();
     assert_eq!(ask(&state, BROCA, &claim, NOW + 4), second);
     state.with_budget_ledger(|ledger, _, _| {
         assert_eq!(ledger.cards()[&previous.card_id].state, "abandoned");
@@ -602,7 +602,7 @@ fn budget_run_naming_zero_step_checks_the_existing_reservation_on_a_new_key() {
     assert!(saved.filing_request.as_ref().unwrap().run.is_absent());
     assert!(binding(&state, "step").is_none());
     assert!(state.flush_budget_mirror().unwrap());
-    state.reload_budget().unwrap();
+    state.reload_budget_with_clock(|| NOW + 2).unwrap();
     assert_eq!(ask(&state, BROCA, &claim, NOW + 2), pending);
 }
 

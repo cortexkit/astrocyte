@@ -56,7 +56,7 @@ fn pending_id(reply: &Value) -> &str {
 }
 
 async fn tick(state: &SharedState, peer: &Fake, now: i64) {
-    let cards = state.pending_card_work(now);
+    let cards = state.pending_card_work(|| now);
     let abandoned = state.cards_to_take_back(now);
     state.take_back_cards(peer, abandoned, now).await;
     state
@@ -67,7 +67,7 @@ async fn tick(state: &SharedState, peer: &Fake, now: i64) {
                 no_answer: true,
             },
             cards,
-            now,
+            || now,
         )
         .await;
 }

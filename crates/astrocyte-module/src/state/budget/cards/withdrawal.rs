@@ -33,10 +33,11 @@ impl SharedState {
             state: self,
             route: tokio::sync::OnceCell::new(),
         };
-        self.withdraw_card_using(request_id, spender, &peer, now_ms())
+        self.withdraw_card_using_clock(request_id, spender, &peer, now_ms)
             .await
     }
 
+    #[cfg(test)]
     pub(super) async fn withdraw_card_using(
         &self,
         request_id: &str,
@@ -44,7 +45,18 @@ impl SharedState {
         peer: &impl ConsentPeer,
         now: i64,
     ) -> Result<bool, String> {
-        self.withdraw_card(request_id, spender, peer, now)
+        self.withdraw_card_using_clock(request_id, spender, peer, || now)
+            .await
+    }
+
+    async fn withdraw_card_using_clock(
+        &self,
+        request_id: &str,
+        spender: &str,
+        peer: &impl ConsentPeer,
+        clock: impl Fn() -> i64,
+    ) -> Result<bool, String> {
+        self.withdraw_card(request_id, spender, peer, clock)
             .await
             .map_err(|_| "Spending approval could not be withdrawn.".into())
     }
@@ -54,8 +66,9 @@ impl SharedState {
         request_id: &str,
         spender: &str,
         peer: &impl ConsentPeer,
-        now: i64,
+        clock: impl Fn() -> i64,
     ) -> Result<bool, Unavailable> {
+        let ordinary_now = clock();
         let owned_pending = |card: &&BudgetCard| {
             card.state == "pending"
                 && card
@@ -64,8 +77,9 @@ impl SharedState {
                     .is_some_and(|request| request.spender_module == spender)
         };
         let Some(card_id) = self.with_budget_ledger(|ledger, _, _| {
+            ledger.expire_run_request(request_id, clock());
             ledger
-                .active_card(request_id)
+                .pending_peer_card(request_id)
                 .filter(owned_pending)
                 .map(|card| card.card_id.clone())
         }) else {
@@ -74,8 +88,9 @@ impl SharedState {
         let gate = self.0.budget.card_gates.for_card(&card_id);
         let _guard = gate.lock().await;
         let Some((card, never_sent)) = self.with_budget_ledger(|ledger, _, _| {
+            ledger.expire_run_request(request_id, clock());
             ledger
-                .active_card(request_id)
+                .pending_peer_card(request_id)
                 .filter(owned_pending)
                 .filter(|card| card.card_id == card_id)
                 .map(|card| (card.clone(), ledger.never_attempted_card(&card_id)))
@@ -83,31 +98,34 @@ impl SharedState {
             return Ok(false);
         };
 
-        let mut updated = card.clone();
-        let (outcome, withdrawn) = if let Some(id) = &card.elicitation_id {
+        let (update, withdrawn) = if let Some(id) = &card.elicitation_id {
             withdraw_peer_card(peer, &card, id).await?
         } else if never_sent {
             // The poller shares the gate and has not sent this draft. There is no peer card to cancel.
-            ("abandoned", true)
-        } else if let Some(outcome) = recovered(peer, &card).await? {
-            (outcome, false)
+            (PeerUpdate::outcome("abandoned"), true)
+        } else if let Some(answer) = recovered(peer, &card).await? {
+            (answer, false)
         } else {
             // A crash or lost reply can leave a pending peer record without a saved id.
             // Resending the identical draft returns that id through Cingulate's deduplication.
-            let filed = self.send_card(peer, &card).await?;
+            let Some(filed) = self.send_card(peer, &card, &clock).await? else {
+                return Ok(false);
+            };
             let id = filed.elicitation_id;
             let prior = recovered(peer, &card).await?;
-            let result = withdraw_peer_card(peer, &card, &id).await?;
-            updated.elicitation_id = Some(id);
-            prior.map_or(result, |outcome| (outcome, false))
-        };
-        settle(&mut updated, outcome, now);
-        self.with_budget_ledger(|ledger, _, _| {
-            // A budget settings change or a hold release can abandon the card during the call.
-            if ledger.active_card(request_id) == Some(&card) {
-                ledger.stage_card(updated, now);
+            let result = withdraw_peer_card(peer, &card, &id).await;
+            match prior {
+                Some(answer) if card.names_run() => (answer, false),
+                prior => {
+                    let (update, withdrawn) = result?;
+                    let withdrawn = withdrawn && prior.is_none();
+                    let mut update = prior.unwrap_or(update);
+                    update.note_filed(id);
+                    (update, withdrawn)
+                }
             }
-        });
+        };
+        self.apply_peer_update(&card, update, ordinary_now, &clock, false);
         Ok(withdrawn)
     }
 }
@@ -116,13 +134,15 @@ pub(super) async fn withdraw_peer_card(
     peer: &impl ConsentPeer,
     card: &BudgetCard,
     id: &str,
-) -> Result<(&'static str, bool), Unavailable> {
+) -> Result<(PeerUpdate, bool), Unavailable> {
     match call::<ConsentRecord>(peer, "consent.withdraw", json!({"elicitation_id": id})).await {
-        Ok(record) if record.elicitation_id == id => record
-            .outcome(card)
-            .map(|outcome| (outcome, record.state == "withdrawn"))
-            .ok_or(Unavailable::Peer),
-        Err(Unavailable::MissingCard) => Ok(("timed_out", false)),
+        Ok(record) if record.elicitation_id == id => {
+            let withdrawn = record.state == "withdrawn";
+            PeerUpdate::answer(card, record)
+                .map(|update| (update, withdrawn))
+                .ok_or(Unavailable::Peer)
+        }
+        Err(Unavailable::MissingCard) => Ok((PeerUpdate::outcome("timed_out"), false)),
         Err(error) => Err(error),
         Ok(_) => Err(Unavailable::Peer),
     }

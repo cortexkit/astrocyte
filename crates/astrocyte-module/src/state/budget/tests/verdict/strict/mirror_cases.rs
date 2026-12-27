@@ -172,10 +172,10 @@ fn budget_strict_placement_upkeep_keeps_outstanding_questions_and_their_holds() 
             ledger.stage_card(card, NOW);
         });
         assert!(state.flush_budget_mirror().unwrap());
-        state.reload_budget().unwrap();
+        state.reload_budget_with_clock(|| NOW).unwrap();
         state.reconcile_budget_inner(NOW, Some(zone("UTC")), PRUNE);
         assert!(state.flush_budget_mirror().unwrap());
-        state.reload_budget().unwrap();
+        state.reload_budget_with_clock(|| NOW).unwrap();
         assert_eq!(placed(&state), Some(snapshot.clone()));
         state.with_budget_ledger(|ledger, _, _| {
             let card = &ledger.cards()[id];
@@ -187,7 +187,7 @@ fn budget_strict_placement_upkeep_keeps_outstanding_questions_and_their_holds() 
         // Release ends a question on the expired hold, not a new placement question.
         assert!(state.budget_release(hold(&original), NOW + 1));
         assert_eq!(state.flush_budget_mirror().unwrap(), run_marked);
-        state.reload_budget().unwrap();
+        state.reload_budget_with_clock(|| NOW + 1).unwrap();
         assert_eq!(placed(&state), Some(snapshot));
         state.with_budget_ledger(|ledger, _, _| {
             let expected = match (run_marked, approved) {

@@ -6,6 +6,8 @@ use astrocyte_core::budget_holds::{PlacementId, RunIdentity, RunSpender, SavedFi
 
 const CENT: u64 = ONE_DOLLAR / 100;
 
+mod lifecycle;
+
 /// Build a synthetic saved question. These tests cover the consent exchange,
 /// not the runner's request or the subsequent decision to allow a step.
 fn example(counted: u64, step: u64, extra: u64, reusable: bool) -> BudgetCard {
@@ -99,10 +101,11 @@ fn run_card_shows_the_frozen_limit_and_distinguishes_one_step() {
 #[test]
 fn run_card_accepts_only_its_own_verified_choice() {
     for reusable in [false, true] {
-        let mut card = example(280 * CENT, 400 * CENT, 500 * CENT, true);
-        if !reusable {
-            card.filing_request.as_mut().unwrap().run = SavedField::Absent;
-        }
+        let mut card = if reusable {
+            example(280 * CENT, 400 * CENT, 500 * CENT, true)
+        } else {
+            example(280 * CENT, 800 * CENT, 580 * CENT, false)
+        };
         card.elicitation_id = Some("el_1".into());
         let (right, wrong) = if reusable {
             (ALLOW_RUN, ALLOW)
@@ -125,6 +128,9 @@ fn run_card_accepts_only_its_own_verified_choice() {
         assert_eq!(answer.outcome(&card), None);
         card.elicitation_id = None;
         assert_eq!(answer.outcome(&card), Some("approved"));
+        answer.kind = Some("question".into());
+        assert_eq!(answer.outcome(&card), None);
+        answer.kind = Some("consent".into());
         answer.requester_ref = None;
         assert_eq!(answer.outcome(&card), None);
     }
@@ -250,7 +256,7 @@ fn run_card_saved_first_use_and_participants_round_trip_without_an_active_reques
 }
 
 #[test]
-fn run_card_saved_question_is_not_filed_or_claimed_through_ordinary_replay() {
+fn run_card_saved_question_is_fileable_but_not_claimed_through_ordinary_replay() {
     for marked_only in [false, true] {
         let state = test_state();
         prepare(&state, 5, 100);
@@ -279,8 +285,13 @@ fn run_card_saved_question_is_not_filed_or_claimed_through_ordinary_replay() {
             assert!(ledger.active_card(&saved.request_id).is_none());
         });
         assert!(state.flush_budget_mirror().unwrap());
-        state.reload_budget().unwrap();
-        assert!(state.pending_card_work(FIRST_OF_MONTH + 1).is_empty());
+        state
+            .reload_budget_with_clock(|| FIRST_OF_MONTH + 1)
+            .unwrap();
+        assert_eq!(
+            state.pending_card_work(|| FIRST_OF_MONTH + 1),
+            [saved.clone()]
+        );
         state.with_budget_ledger(|ledger, _, _| assert_eq!(ledger.cards()[&saved.card_id], saved));
 
         saved.state = "approved".into();
@@ -289,7 +300,9 @@ fn run_card_saved_question_is_not_filed_or_claimed_through_ordinary_replay() {
             ledger.stage_card(saved.clone(), FIRST_OF_MONTH + 2)
         });
         assert!(state.flush_budget_mirror().unwrap());
-        state.reload_budget().unwrap();
+        state
+            .reload_budget_with_clock(|| FIRST_OF_MONTH + 3)
+            .unwrap();
 
         let mut retry = request(&saved.request_id, 6, None);
         retry["card"] = json!("never");

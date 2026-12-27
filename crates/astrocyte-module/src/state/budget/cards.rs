@@ -19,8 +19,12 @@ use super::{admission::Ask, mirror::limit_key, now_ms, BudgetPeriods, SharedStat
 use crate::config::AtLimit;
 use crate::peer_exchange::{self, PeerAccess};
 
+mod settlement;
 mod text;
 mod withdrawal;
+
+pub(super) use settlement::expired_run_question;
+use settlement::{same_pending_question, PeerUpdate};
 
 #[derive(Default)]
 pub(super) struct Gates(Mutex<BTreeMap<String, Weak<AsyncMutex<()>>>>);
@@ -684,12 +688,16 @@ async fn call<T: serde::de::DeserializeOwned>(
 async fn recovered(
     peer: &impl ConsentPeer,
     card: &BudgetCard,
-) -> Result<Option<&'static str>, Unavailable> {
+) -> Result<Option<PeerUpdate>, Unavailable> {
     tokio::time::timeout(PEER_TIMEOUT, async {
         let mut since = 0;
         loop {
             let page: Records = call(peer, "consent.answers", json!({"since": since})).await?;
-            if let Some(answer) = page.records.iter().find_map(|record| record.outcome(card)) {
+            if let Some(answer) = page
+                .records
+                .into_iter()
+                .find_map(|record| PeerUpdate::answer(card, record))
+            {
                 return Ok(Some(answer));
             }
             match page.continuation {
@@ -760,7 +768,7 @@ impl SharedState {
         if capabilities.is_none() {
             return Ok(());
         }
-        let cards = self.pending_card_work(now_ms());
+        let cards = self.pending_card_work(now_ms);
         let abandoned = self.cards_to_take_back(now_ms());
         if !cards.is_empty() || !abandoned.is_empty() {
             let handle = open_card_route(subc).await?;
@@ -776,19 +784,21 @@ impl SharedState {
                 handle: &handle,
             };
             self.take_back_cards(&route, abandoned, now_ms()).await;
-            self.poll_budget_cards(&route, capabilities, cards, now_ms())
+            self.poll_budget_cards(&route, capabilities, cards, now_ms)
                 .await;
         }
         Ok(())
     }
 
-    fn pending_card_work(&self, now: i64) -> Vec<BudgetCard> {
+    fn pending_card_work(&self, clock: impl FnOnce() -> i64) -> Vec<BudgetCard> {
         let mut published = self
             .0
             .budget
             .published
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let now = clock();
+        published.ledger.expire_run_questions(now);
         let Some(periods) = BudgetPeriods::at(now, published.zone.zone()) else {
             return Vec::new();
         };
@@ -840,62 +850,31 @@ impl SharedState {
         peer: &impl ConsentPeer,
         capabilities: Capabilities,
         cards: Vec<BudgetCard>,
-        now: i64,
+        clock: impl Fn() -> i64,
     ) {
+        let round_now = clock();
         for card in cards {
             let gate = self.0.budget.card_gates.for_card(&card.card_id);
             let _guard = gate.lock().await;
-            if !self.is_current_card(&card) || !self.card_enabled(&card) {
+            if !self.card_enabled(&card) || !self.is_current_card(&card, &clock) {
                 continue;
             }
-            let mut updated = card.clone();
-            if let Some(id) = &card.elicitation_id {
+            let update = if let Some(id) = &card.elicitation_id {
                 match call::<ConsentRecord>(peer, "consent.get", json!({"elicitation_id": id}))
                     .await
                 {
-                    Ok(record) if record.elicitation_id == *id => {
-                        if let Some(outcome) = record.outcome(&card) {
-                            settle(&mut updated, outcome, now);
-                        } else if record.is_for(&card) && record.state == "pending" {
-                            // Approvals owns the deadline. Once it is known for
-                            // this card, a later poll cannot move it.
-                            updated.card_expires_at_ms =
-                                updated.card_expires_at_ms.or(record.expires_at_ms);
-                        }
-                    }
-                    Err(Unavailable::MissingCard) => settle(&mut updated, "timed_out", now),
-                    _ => {}
+                    Ok(record) => PeerUpdate::poll(&card, record),
+                    Err(Unavailable::MissingCard) => PeerUpdate::outcome("timed_out"),
+                    _ => PeerUpdate::default(),
                 }
             } else if capabilities.can_file(&card) {
-                match self
-                    .file_or_recover_card(peer, &card, &mut updated, now)
+                self.file_or_recover_card(peer, &card, &clock)
                     .await
-                {
-                    Ok(()) => {}
-                    Err(_) => updated.sent_state = "unknown".into(),
-                }
-            }
-
-            self.with_budget_ledger(|ledger, _, _| {
-                // A verdict or release may have abandoned it while the peer was answering.
-                if ledger.active_card(&card.request_id) == Some(&card) {
-                    ledger.stage_card(updated, now);
-                    return;
-                }
-                // Keep the ID of a card that was filed meanwhile, to take it back.
-                let abandoned = ledger
-                    .cards()
-                    .get(&card.card_id)
-                    .filter(|card| card.state == "abandoned" && card.elicitation_id.is_none());
-                if let (Some(abandoned), Some(id)) = (abandoned, updated.elicitation_id) {
-                    let filed = BudgetCard {
-                        elicitation_id: Some(id),
-                        sent_state: "sent".into(),
-                        ..abandoned.clone()
-                    };
-                    ledger.stage_card(filed, now);
-                }
-            });
+                    .unwrap_or_else(|_| PeerUpdate::unknown())
+            } else {
+                PeerUpdate::default()
+            };
+            self.apply_peer_update(&card, update, round_now, &clock, true);
         }
     }
 
@@ -903,45 +882,58 @@ impl SharedState {
         &self,
         peer: &impl ConsentPeer,
         card: &BudgetCard,
-        updated: &mut BudgetCard,
-        now: i64,
-    ) -> Result<(), Unavailable> {
+        clock: &impl Fn() -> i64,
+    ) -> Result<PeerUpdate, Unavailable> {
         // Even a durable "unsent" row may have reached Cingulate before a crash.
-        let prior = recovered(peer, card).await?;
-        if let Some(outcome) = prior {
-            settle(updated, outcome, now);
-            return Ok(());
+        if let Some(answer) = recovered(peer, card).await? {
+            return Ok(answer);
         }
-        if !self.is_current_card(card) || !self.card_enabled(card) {
-            return Ok(());
+        if !self.card_enabled(card) {
+            return Ok(PeerUpdate::default());
         }
-        let filed = self.send_card(peer, card).await?;
+        let Some(filed) = self.send_card(peer, card, clock).await? else {
+            return Ok(PeerUpdate::default());
+        };
         // Cingulate deduplicates pending cards only. A settlement between the lookup
         // and refile can leave a second visible card. Prefer the earlier answer before
         // tracking the new id so that the extra card cannot change the first decision.
-        if let Some(outcome) = recovered(peer, card).await? {
-            settle(updated, outcome, now);
+        if let Some(mut answer) = recovered(peer, card).await? {
+            if !card.names_run() {
+                answer.note_filed(filed.elicitation_id);
+            }
+            return Ok(answer);
         }
-        updated.elicitation_id = Some(filed.elicitation_id);
-        updated.sent_state = "sent".into();
-        Ok(())
+        Ok(PeerUpdate::filed(filed.elicitation_id))
     }
 
     async fn send_card(
         &self,
         peer: &impl ConsentPeer,
         card: &BudgetCard,
-    ) -> Result<Filed, Unavailable> {
+        clock: &impl Fn() -> i64,
+    ) -> Result<Option<Filed>, Unavailable> {
         let params = filing(card).map_err(|error| {
             tracing::error!(card_id = %card.card_id, error, "Could not file saved budget card");
             Unavailable::InvalidCard
         })?;
-        self.with_budget_ledger(|ledger, _, _| ledger.note_card_send_attempt(&card.card_id));
-        call(peer, "consent.request", params).await
-    }
-
-    fn is_current_card(&self, card: &BudgetCard) -> bool {
-        self.with_budget_ledger(|ledger, _, _| ledger.active_card(&card.request_id) == Some(card))
+        let current = self.with_budget_ledger(|ledger, _, _| {
+            if card.names_run() {
+                ledger.expire_run_request(&card.request_id, clock());
+            }
+            if !ledger
+                .pending_peer_card(&card.request_id)
+                .is_some_and(|current| same_pending_question(current, card))
+            {
+                return false;
+            }
+            ledger.note_card_send_attempt(&card.card_id);
+            true
+        });
+        if current {
+            call(peer, "consent.request", params).await.map(Some)
+        } else {
+            Ok(None)
+        }
     }
 }
 

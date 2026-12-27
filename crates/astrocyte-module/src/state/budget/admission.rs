@@ -21,8 +21,11 @@ use super::{
 use crate::config::{AtLimit, PeriodLimits, SpendLimits, WhenUnreachable};
 
 mod media_admission;
+mod projection;
 mod run;
 mod strict;
+
+use projection::{Crossings, LimitCrossing};
 
 type VerdictResult = Result<Verdict, (String, String)>;
 
@@ -109,11 +112,21 @@ impl TryFrom<VerdictAsk> for Ask {
 }
 
 impl SharedState {
+    #[cfg(test)]
     pub(crate) fn budget_verdict(
         &self,
         ask: VerdictAsk,
         spender_module: &str,
         now: i64,
+    ) -> Result<VerdictReply, (String, String)> {
+        self.budget_verdict_with_clock(ask, spender_module, || now)
+    }
+
+    pub(crate) fn budget_verdict_with_clock(
+        &self,
+        ask: VerdictAsk,
+        spender_module: &str,
+        clock: impl FnOnce() -> i64,
     ) -> Result<VerdictReply, (String, String)> {
         let strict = strict::requested(&ask, spender_module)?;
         let strict_ask = strict.then(|| ask.clone());
@@ -125,14 +138,19 @@ impl SharedState {
                 Some(strict::original_terms(&request, spender_module, strict));
         }
         let mut terms = media::request_terms(&request);
-        if let Some(terms) = terms
+        let mut clock = Some(clock);
+        let media_now = if let Some(terms) = terms
             .as_mut()
             .filter(|terms| terms.alfonso_kind().is_some())
         {
+            let now = clock.take().expect("clock not yet read")();
             terms.workspace_id = self
                 .media_workspace(request.project_id.as_deref(), now)
                 .map_err(internal)?;
-        }
+            Some(now)
+        } else {
+            None
+        };
         let desired = self
             .0
             .desired
@@ -144,6 +162,7 @@ impl SharedState {
             .published
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let now = media_now.unwrap_or_else(|| clock.expect("clock not yet read")());
         // A competing request must see the grant as soon as its limit check finishes.
         let settings = &desired.config.spend_limits;
         if request
@@ -162,8 +181,13 @@ impl SharedState {
             {
                 return Ok(VerdictReply::new(verdict));
             }
-        } else if let Some(verdict) = published.replay_run_card(settings, &request, now)? {
-            return Ok(published.with_card_reply(verdict));
+        } else {
+            published
+                .ledger
+                .expire_run_request(&request.request_id, now);
+            if let Some(verdict) = published.replay_run_card(settings, &request, now)? {
+                return Ok(published.with_card_reply(verdict));
+            }
         }
         // A spender that gave its hold back without spending asks again when its
         // plan changed, perhaps for another sign-in. The old hold is over, so
@@ -536,7 +560,7 @@ impl Published {
 
         let periods = totals.periods;
         let projection = self.crossings(totals, &limits, existing, &old_sign_ins, &request, now);
-        if let Ok(projection) = &projection {
+        if let Some(projection) = projection.as_ref().ok().filter(|p| !p.unfileable()) {
             let first = first.wire(Some(periods), projection.first_counted);
             request.binding = self.new_run_binding(&request, existing, &first, periods)?;
         }
@@ -556,14 +580,23 @@ impl Published {
             Ok(reply)
         };
         let Crossings {
-            limits: crossed,
+            limits: crossings,
             balance,
             first_projection,
             ..
         } = match projection {
+            Ok(crossings) if crossings.unfileable() => {
+                // Without a usable run permission, keep the ordinary overflow refusal.
+                let limit = first.wire(Some(periods), crossings.first_counted);
+                return record(&mut self.ledger, Verdict::Refuse { limit });
+            }
             Ok(crossings) => crossings,
             Err(limit) => return record(&mut self.ledger, Verdict::Refuse { limit: *limit }),
         };
+        let crossed: Vec<_> = crossings
+            .into_iter()
+            .map(|crossing| crossing.limit)
+            .collect();
         if let Some(verdict) = self.defer_run_grant(
             &request,
             &owner,
@@ -888,10 +921,14 @@ impl Published {
             let remote_counted = remote.counted();
             let fleet_amount = |local| add(local, remote_counted);
             let spent_wire = projection.before_nanos.and_then(fleet_amount);
-            let first_spent = *first_spent.get_or_insert(spent_wire.unwrap_or(MAX_NANOS));
+            first_spent.get_or_insert(spent_wire.unwrap_or(MAX_NANOS));
             let after = projection.after_nanos.and_then(fleet_amount);
             let (Some(spent), Some(after)) = (spent_wire, after) else {
-                return Err(Box::new(first.wire(periods, first_spent)));
+                crossed.limits.push(LimitCrossing {
+                    limit: limit.wire(periods, spent_wire.unwrap_or(MAX_NANOS)),
+                    unrepresentable: true,
+                });
+                continue;
             };
             // An unpriced step adds no estimate, but it can reopen an expired
             // hold. Its restored reservation must still fit in the limit.
@@ -917,9 +954,10 @@ impl Published {
                         increase,
                     );
                 }
-                crossed
-                    .limits
-                    .push(limit.wire_with_held(periods, spent, held));
+                crossed.limits.push(LimitCrossing {
+                    limit: limit.wire_with_held(periods, spent, held),
+                    unrepresentable: false,
+                });
             }
         }
         crossed.first_counted = first_spent.unwrap_or_default();
@@ -962,16 +1000,6 @@ impl Published {
             }
         }
     }
-}
-
-/// The limits that a request crosses, and what the first one's counted total is made
-/// of. A card shows that split for the first limit only.
-#[derive(Default)]
-struct Crossings {
-    limits: Vec<SpendLimit>,
-    balance: Option<CardBalance>,
-    first_projection: Option<run::FirstProjection>,
-    first_counted: u64,
 }
 
 fn card_balance(
