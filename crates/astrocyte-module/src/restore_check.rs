@@ -15,7 +15,7 @@ pub enum Refusal {
 impl Refusal {
     pub fn code(self) -> &'static str {
         match self {
-            Self::SpendingHistoryHere => "spending_history_here",
+            Self::SpendingHistoryHere => crate::causes::Problem::SpendingHistoryHere.code(),
             Self::HereUnreadable => "here_unreadable",
         }
     }

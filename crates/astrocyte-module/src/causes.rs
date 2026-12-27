@@ -10,8 +10,12 @@ macro_rules! definitions {
         pub(crate) enum Problem { $($name,)* }
 
         impl Problem {
+            pub(crate) const fn code(self) -> &'static str {
+                match self { $(Self::$name => $code,)* }
+            }
+
             pub(crate) fn cause(self) -> Cause {
-                match self { $(Self::$name => Cause::new($code, Group::$group),)* }
+                Cause::new(self.code(), match self { $(Self::$name => Group::$group,)* })
             }
         }
 
@@ -49,6 +53,7 @@ definitions! {
     Harness: "history_not_supported", UPDATE, "This version cannot show cache history for that program.";
     Fleet: "combined_read_unavailable", CONNECTION, "Spending Tracker could not start a report across computers. Read one computer instead.";
     Position: "step_position_expired", WAIT, "This position is no longer in the live history. Reload the steps.";
+    SpendingHistoryHere: "spending_history_here", INPUT, "This computer already has spending records. A restore cannot replace or combine them.";
 }
 
 fn source_fields() -> [ValueSpec; 2] {

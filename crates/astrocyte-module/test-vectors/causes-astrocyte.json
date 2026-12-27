@@ -150,6 +150,11 @@
       "about": "A computer sent unreadable spending totals. The offline rule stops paid work under a limit."
     },
     {
+      "code": "spending_history_here",
+      "group": "input",
+      "about": "This computer already has spending records. A restore cannot replace or combine them."
+    },
+    {
       "code": "step_position_expired",
       "group": "wait",
       "about": "This position is no longer in the live history. Reload the steps."
