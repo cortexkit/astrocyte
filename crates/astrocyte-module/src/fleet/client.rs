@@ -138,7 +138,16 @@ impl FleetClient {
     }
 
     pub(crate) async fn discover(&self, access: &PeerAccess) -> Discovery {
+        self.discover_before(access, None).await
+    }
+
+    pub(super) async fn discover_before(
+        &self,
+        access: &PeerAccess,
+        overall_deadline: Option<Instant>,
+    ) -> Discovery {
         let deadline = Instant::now() + DISCOVERY_TIMEOUT;
+        let deadline = overall_deadline.map_or(deadline, |overall| overall.min(deadline));
         tokio::time::timeout_at(deadline, async {
             // Only discovery is coalesced. No cache guard survives into a
             // share call, local snapshot, or merge.
@@ -233,10 +242,19 @@ pub(crate) async fn fetch_with_budget<T: DeserializeOwned>(
     jobs: BTreeMap<String, Vec<Value>>,
     budget: Duration,
 ) -> BTreeMap<String, Result<Vec<T>, Failure>> {
-    let deadline = Instant::now() + budget;
+    fetch_with_deadline(access, roster, jobs, Instant::now() + budget).await
+}
+
+pub(crate) async fn fetch_with_deadline<T: DeserializeOwned>(
+    access: &PeerAccess,
+    roster: &Roster,
+    jobs: BTreeMap<String, Vec<Value>>,
+    deadline: Instant,
+) -> BTreeMap<String, Result<Vec<T>, Failure>> {
     join_all(jobs.into_iter().map(|(id, parts)| async move {
         let reply = match roster.unavailable(&id) {
             Some(unavailable) => Err(Failure::Roster(unavailable.reason)),
+            None if Instant::now() >= deadline => Err(Failure::Timeout),
             None => {
                 let target = format!("fed:{}:astrocyte", roster.computers[&id].fingerprint);
                 exchange(

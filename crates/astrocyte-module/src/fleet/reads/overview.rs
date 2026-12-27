@@ -1,12 +1,18 @@
+use std::time::Duration;
+
 use astrocyte_core::report::overview::{self, OverviewPart};
+use tokio::time::Instant;
 
 use super::{
     json, map_report_error, share_read, value, BTreeMap, Billing, BillingRead, Failure, OpResult,
     Origin, Reply, Selection, Session, SharePart, SharedState,
 };
 
+const OVERVIEW_PEER_BUDGET: Duration = Duration::from_secs(15);
+
 pub(crate) fn read_overview(state: &SharedState, selection: &Selection, now: i64) -> OpResult {
-    let session = Session::discover(state)?;
+    let deadline = Instant::now() + OVERVIEW_PEER_BUDGET;
+    let session = Session::discover_with_deadline(state, Some(deadline))?;
     let (billing, rejected) = match selection.origin() {
         Origin::CortexKit => session.billing(state, now, BillingRead::Overview(selection))?,
         Origin::Unmanaged => (Billing::default(), BTreeMap::new()),
