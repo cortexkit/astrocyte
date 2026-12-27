@@ -59,7 +59,12 @@ async fn overview_is_served_on_desktop_routes_but_not_phones_flows_or_computers(
     let reply = route.call(9, ops::OP_SHARE_READ, &share).await;
     assert_eq!(reply.header.ty, FrameType::Response);
     let body: Value = serde_json::from_slice(&reply.body).unwrap();
-    assert_eq!(body["result"]["now_ms"], 500);
-    assert_eq!(body["result"]["reports"].as_array().unwrap().len(), 3);
+    let encoded = body["result"]["overview_v1"]
+        .as_str()
+        .expect("overview share result must contain an overview_v1 string");
+    assert_eq!(body, json!({"result":{"overview_v1":encoded}}));
+    let part = astrocyte_core::report::overview::OverviewPart::decode_compact(encoded).unwrap();
+    assert_eq!(part.now_ms, 500);
+    assert_eq!(part.reports.len(), 3);
     route.finish().await;
 }

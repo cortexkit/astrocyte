@@ -1,4 +1,4 @@
-//! The private Overview transport trial. The caller still checks the decoded
+//! The private Overview transport. The caller still checks the decoded
 //! part against the original request, clock and computer with `check_peer`.
 
 mod dictionary;
@@ -34,13 +34,36 @@ fn weight_budget() -> Budget {
 }
 
 impl OverviewPart {
-    pub(crate) fn encode_compact(&self) -> Result<String, ReportError> {
+    /// Encode the pre-fee report parts for the private Overview share.
+    pub fn encode_compact(&self) -> Result<String, ReportError> {
         wire::compress(&pack(self)?)
     }
 
-    pub(crate) fn decode_compact(encoded: &str) -> Result<Self, ReportError> {
+    /// Decode an Overview share before validating it against the original request.
+    pub fn decode_compact(encoded: &str) -> Result<Self, ReportError> {
         unpack(&wire::decompress(encoded)?)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn compact_overview_encoder_refuses_a_body_over_its_limit() {
+    // Repeated bytes would compress below the limit and would not exercise the guard.
+    let mut state = 0x1234_5678_9abc_def0_u64;
+    let payload: Vec<u8> = (0..wire::MAX_BODY / 8)
+        .flat_map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state.to_le_bytes()
+        })
+        .collect();
+    assert!(matches!(
+        wire::compress(&payload),
+        Err(ReportError::Integrity(
+            "compact Overview base64 body exceeds limit"
+        ))
+    ));
 }
 
 fn pack(part: &OverviewPart) -> Result<Vec<u8>, ReportError> {

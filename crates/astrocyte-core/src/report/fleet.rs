@@ -12,8 +12,6 @@ use crate::report::valuation::surface::{self, ListValue, RowValuation};
 use crate::report::valuation::{PlanMember, PlanRecord, PlanRecordId};
 use crate::runs::Quantity;
 
-// The compact peer format is a trial; the served operation still uses ordinary serde.
-#[allow(dead_code)]
 mod compact;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

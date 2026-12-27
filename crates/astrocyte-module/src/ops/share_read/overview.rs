@@ -5,7 +5,8 @@ use astrocyte_core::report::overview::{
 
 use super::{
     billing, closed_object, decode_members, json, malformed, map_report_error,
-    operation_params_schema, valuation_clock, Billing, Map, Origin, Refusal, SharedState, Value,
+    operation_params_schema, valuation_clock, Billing, Map, OpResult, Origin, Refusal, SharedState,
+    Value,
 };
 
 pub(super) struct Request {
@@ -36,16 +37,18 @@ impl Request {
         })
     }
 
-    pub(super) fn read(self, state: &SharedState) -> Result<OverviewPart, Refusal> {
+    pub(super) fn read(self, state: &SharedState) -> OpResult {
         let reports = state.with_read_op(|conn| {
             read_billed_parts(conn, &self.selection, self.now_ms, &self.billing)
                 .map_err(map_report_error)
         })?;
-        Ok(OverviewPart {
+        let part = OverviewPart {
             selection: self.selection.request().clone(),
             now_ms: self.now_ms,
             reports,
-        })
+        };
+        let encoded = part.encode_compact().map_err(map_report_error)?;
+        Ok(json!({"overview_v1":encoded}))
     }
 }
 
