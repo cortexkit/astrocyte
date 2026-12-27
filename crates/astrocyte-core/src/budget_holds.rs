@@ -207,6 +207,10 @@ impl Hold {
             .collect()
     }
 
+    pub fn increment_credential(&self, request_id: &str) -> Option<&str> {
+        self.increments.get(request_id)?.credential_id.as_deref()
+    }
+
     pub fn deadline_ms(&self) -> i64 {
         let idle = self.last_granted_at_ms.saturating_add(IDLE_MS);
         self.released_at_ms.map_or(idle, |release| {

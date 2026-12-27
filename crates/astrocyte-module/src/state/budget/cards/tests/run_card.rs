@@ -6,6 +6,7 @@ use astrocyte_core::budget_holds::{PlacementId, RunIdentity, RunSpender, SavedFi
 
 const CENT: u64 = ONE_DOLLAR / 100;
 
+mod claim;
 mod lifecycle;
 mod restored;
 

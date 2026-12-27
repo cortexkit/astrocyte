@@ -13,10 +13,17 @@ pub(super) struct Crossings {
     pub(super) balance: Option<CardBalance>,
     pub(super) first_projection: Option<run::FirstProjection>,
     pub(super) first_counted: u64,
+    pub(super) run_limits: Vec<RunLimitProjection>,
+}
+
+pub(super) struct RunLimitProjection {
+    pub(super) key: LimitKey,
+    pub(super) limit: SpendLimit,
+    pub(super) after: Option<i128>,
+    pub(super) target_reserved: i128,
 }
 
 #[derive(Debug)]
-#[allow(dead_code, reason = "claim and reuse are not enabled yet")]
 pub(super) enum FrozenFit<'a> {
     DoesNotFit,
     Fits,
@@ -36,7 +43,6 @@ impl Crossings {
     /// including estimates that ordinary accounting has already removed.
     /// No state is changed: an unfitting permission is retired by its caller,
     /// while one blocked only by another limit can be kept unused.
-    #[allow(dead_code, reason = "claim and reuse are not enabled yet")]
     pub(super) fn frozen_fit(
         &self,
         card: &BudgetCard,
