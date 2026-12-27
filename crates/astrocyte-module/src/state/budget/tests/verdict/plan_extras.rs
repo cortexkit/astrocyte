@@ -163,6 +163,56 @@ fn admit(state: &SharedState, step: i64, credential: &str, estimate: i64) -> Val
     .unwrap()
 }
 
+/// Separate the five steps in time. A count of three would still pass if we
+/// dropped a call the provider says the plan covered and kept one that routing
+/// expects to cost extra.
+fn assert_plan_inputs(state: &SharedState, kind: SignInKind) {
+    use astrocyte_core::multiplier::fleet::{read_multiplier_hours, MultiplierHoursRequest};
+
+    let request = MultiplierHoursRequest {
+        provider: if kind.provider == "openai" {
+            "codex"
+        } else {
+            "claude"
+        }
+        .into(),
+        interval_start_ms: NOW,
+        interval_end_ms: NOW + 60,
+        snapshot_at_ms: NOW + 60,
+        cuts_ms: vec![NOW + 15, NOW + 25, NOW + 35, NOW + 45],
+    };
+    state
+        .with_conn(|db| {
+            let tx = db.unchecked_transaction().unwrap();
+            let reply = read_multiplier_hours(&tx, &request, NOW + 60).unwrap();
+            let mut kept = Vec::new();
+            for slice in reply.slices {
+                for input in [&slice.usage, &slice.fee] {
+                    assert_eq!(
+                        input
+                            .by_producer
+                            .values()
+                            .map(|line| line.events)
+                            .sum::<u64>(),
+                        1
+                    );
+                }
+                kept.push((slice.start_ms - NOW, slice.account.unwrap()));
+            }
+            kept.sort();
+            assert_eq!(
+                kept,
+                [
+                    (0, "fixture-first".into()),
+                    (25, "fixture-first".into()),
+                    (35, "fixture-second".into())
+                ]
+            );
+            Ok(())
+        })
+        .unwrap();
+}
+
 fn assert_plan_allocation(state: &SharedState, kind: SignInKind) {
     use astrocyte_core::rate_era::{fetched, publish};
     use astrocyte_core::report::{valuation::ValuationMaintenance, SummaryMaintenance};
@@ -327,6 +377,7 @@ fn counted_extras(kind: SignInKind, cap_before_paid: bool) {
 
     if cap_before_paid {
         assert_plan_allocation(&state, kind);
+        assert_plan_inputs(&state, kind);
     }
 
     let before = [read_charge(&state, 2), read_charge(&state, 5)];
@@ -347,6 +398,9 @@ fn counted_extras(kind: SignInKind, cap_before_paid: bool) {
     assert_eq!(drained.quarantined_redeliveries, 0);
     run_pricing_pass(&state, NOW + 55, &AtomicBool::new(false)).unwrap();
     assert_eq!([read_charge(&state, 2), read_charge(&state, 5)], before);
+    if cap_before_paid {
+        assert_plan_inputs(&state, kind);
+    }
     let status = budget_status(&state, NOW + 55);
     assert_spend(&status["overall"], 6_000_000_000, 0);
     assert_spend(&status["sign_in"][&first], CHARGE, 0);
