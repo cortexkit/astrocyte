@@ -14,6 +14,23 @@ pub(super) fn clean_marker(state: &SharedState) -> i64 {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn budget_clean_close_uncertain_or_failed_drain_is_not_proof() {
+    for (outcome, end) in [
+        (Ok(LoopEnd::Sigterm), None),
+        (
+            Err(ModuleError::Message("drain failed".into())),
+            Some(ConnectionEnd::Closed),
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let state = state::leased_test_state(&dir);
+        close_budget(&state, &outcome, end);
+        assert_eq!(clean_marker(&state), 0);
+        assert!(state.begin_budget_handler().is_none());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn budget_clean_close_reset_vetoes_successful_sigterm_shutdown() {
     let dir = tempfile::tempdir().unwrap();
     let state = state::leased_test_state(&dir);

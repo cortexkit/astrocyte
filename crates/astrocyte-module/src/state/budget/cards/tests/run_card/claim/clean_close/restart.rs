@@ -159,6 +159,15 @@ async fn budget_clean_close_restores_live_questions_but_not_ended_expired_or_res
     // it after close, but the next boot can recover it using the saved ID.
     let (_, pending, _) = &fixtures[0];
     peer.answer(pending, "answered", Some(ALLOW_RUN), true);
+    let sent = saved(&state, pending);
+    state.apply_peer_update(
+        &sent,
+        PeerUpdate::outcome("approved"),
+        now + 7,
+        &|| now + 7,
+        false,
+    );
+    assert_eq!(saved(&state, pending), sent);
     tick(&state, &peer, now + 7).await;
     assert_eq!(saved(&state, pending).state, "pending");
 
