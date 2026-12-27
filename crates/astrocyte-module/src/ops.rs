@@ -685,7 +685,7 @@ pub(crate) fn dispatch_with_clock(
     clock: impl FnOnce() -> i64,
 ) -> OpResult {
     match method {
-        OP_VERDICT => op_verdict(state, &params, "unknown", clock),
+        OP_VERDICT => op_verdict(state, &params, "unknown", false, clock),
         OP_BUDGET_RELEASE => op_budget_release(state, params, clock),
         OP_BUDGET_WITHDRAW => {
             decode::budget_withdraw(params)?;
@@ -1000,34 +1000,43 @@ fn op_subscription_close(state: &SharedState, params: Value) -> OpResult {
 }
 
 /// Dispatch a verdict using the module identity the daemon supplied when it bound the route.
-pub fn budget_verdict_for_module(state: &SharedState, params: &Value, module_id: &str) -> OpResult {
-    budget_verdict_for_module_with_clock(state, params, module_id, now_ms)
+pub fn budget_verdict_for_module(
+    state: &SharedState,
+    params: &Value,
+    module_id: &str,
+    open_spend_limit: bool,
+) -> OpResult {
+    op_verdict(state, params, module_id, open_spend_limit, now_ms)
 }
 
+#[cfg(test)]
 pub(crate) fn budget_verdict_for_module_with_clock(
     state: &SharedState,
     params: &Value,
     module_id: &str,
     clock: impl FnOnce() -> i64,
 ) -> OpResult {
-    op_verdict(state, params, module_id, clock)
+    op_verdict(state, params, module_id, false, clock)
 }
 
-fn op_verdict(
+pub(crate) fn op_verdict(
     state: &SharedState,
     params: &Value,
     spender_module: &str,
+    open_spend_limit: bool,
     clock: impl FnOnce() -> i64,
 ) -> OpResult {
     let outcome = decode::verdict(params)
         .and_then(|ask| state.budget_verdict(ask, spender_module, clock()))
         .and_then(|mut verdict| {
-            // Older runners discard the entire spending refusal if it gains a
-            // field they do not recognize. Keep the reservation in saved cards
-            // but omit it from verdicts until the readers have shipped.
-            if let Verdict::Refuse { limit } | Verdict::Pending { limit, .. } = &mut verdict.verdict
-            {
-                limit.held_nanos = None;
+            // Older runners drop the entire limit on an unknown field. Filter
+            // the reply, never the saved decision: a retry can use another route.
+            if !open_spend_limit {
+                if let Verdict::Refuse { limit } | Verdict::Pending { limit, .. } =
+                    &mut verdict.verdict
+                {
+                    limit.held_nanos = None;
+                }
             }
             serde_json::to_value(verdict).map_err(|error| ("internal".into(), error.to_string()))
         });

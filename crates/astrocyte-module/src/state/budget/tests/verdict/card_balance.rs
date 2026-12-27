@@ -96,6 +96,29 @@ fn partly_used() -> SharedState {
     state
 }
 
+#[test]
+fn budget_reserved_amount_on_a_pending_card_uses_the_saved_split() {
+    let state = partly_used();
+    let params = asked("switch-route", 4 * DOLLAR);
+    let ask = |open, at| crate::ops::op_verdict(&state, &params, SPENDER, open, || at).unwrap();
+    let original = ask(false, NOW);
+    assert_eq!(original["decision"], "pending");
+    assert!(original["limit"].get("held_nanos").is_none());
+    assert_eq!(original["limit"]["spent_nanos"], 280 * CENT);
+    let extra = verdict(&state, asked("another", CENT), NOW + 1);
+    assert_eq!(extra["decision"], "allow");
+    let mut with_split = ask(true, NOW + 2);
+    assert_eq!(
+        with_split["limit"]
+            .as_object_mut()
+            .unwrap()
+            .remove("held_nanos"),
+        Some(json!(180 * CENT))
+    );
+    assert_eq!(with_split, original);
+    assert_eq!(ask(false, NOW + 3), original);
+}
+
 async fn remaining_and_used() -> [(&'static str, Value); 4] {
     let remaining = sample(&partly_used(), &asked("example-request", 4 * DOLLAR), NOW).await;
     assert_eq!(

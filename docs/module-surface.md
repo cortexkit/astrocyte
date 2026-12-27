@@ -2237,8 +2237,10 @@ its first step sends its own estimate with the returned `hold_id`.
   `overall`), `id` (omitted for overall), `period` (`day` or `month`),
   `limit_nanos`, the amount already counted in `spent_nanos`, and `resets_at_ms`.
   `spent_nanos` includes open reservations and estimates for unresolved calls.
-  This version omits `held_nanos` from verdicts. For the current breakdown,
-  read `spend.limits.status`.
+  Only on a route declaring `open-spend-limit/v1` in `consumer_capabilities`,
+  a `refuse` or `pending` limit can include `held_nanos`, the reserved part of
+  `spent_nanos`. Absence means the split is unavailable, not zero. A pending
+  reply keeps the original split. For current amounts, read `spend.limits.status`.
   Limits are checked in that scope order (sign-ins in credential ID order),
   day before month within each scope.
 - `{"decision":"pending","limit":…, "card_id":…}` means do not spend yet.
@@ -2538,8 +2540,8 @@ The scope is display data; it does not grant permission. The `prompt` and
   These amounts are saved with the card when its request is checked and don't change
   afterwards. A card that replaces another one shows its own check. A card saved
   before the Spending Tracker kept the split has the title `Spending limit reached`
-  and its earlier text, also when it is sent again. The verdict's `limit` is
-  unchanged and has no `held_nanos`. See the
+  and its earlier text, also when it is sent again. A pending verdict for such
+  a card omits `held_nanos` even on a route that accepts it. See the
   [served examples](../crates/astrocyte-module/test-vectors/spend-card-balance-v1/README.md).
   Tests: `budget_card_names_every_limit_that_the_request_passes`,
   `budget_card_sends_the_same_body_after_a_restart_and_more_spending`.

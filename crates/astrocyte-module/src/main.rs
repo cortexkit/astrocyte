@@ -12,7 +12,6 @@ use astrocyte_module::{
 };
 
 use std::{
-    collections::HashMap,
     error::Error,
     ffi::OsString,
     fmt,
@@ -53,6 +52,8 @@ use config::DEFAULT_MODULE_ID;
 
 mod doctor;
 mod fleet_admission;
+mod route_binds;
+use route_binds::{RouteBind, RouteBinds};
 
 fn main() -> Result<std::process::ExitCode, Box<dyn Error>> {
     let mut args = std::env::args_os().skip(1);
@@ -813,7 +814,12 @@ impl AstrocyteHandler {
             (method, route.principal.as_ref())
         {
             let outcome = tokio::task::block_in_place(|| {
-                ops::budget_verdict_for_module(&self.state, &params, module_id)
+                ops::budget_verdict_for_module(
+                    &self.state,
+                    &params,
+                    module_id,
+                    route.open_spend_limit,
+                )
             });
             route_reply::from_dispatch(method, outcome)
         } else if let (ops::OP_BUDGET_WITHDRAW, Some(Principal::Reserved { module_id })) =
@@ -1009,6 +1015,10 @@ impl ModuleHandler for AstrocyteHandler {
             RouteBind {
                 flow,
                 may_read_feed,
+                open_spend_limit: request.consumer_capabilities.as_ref().is_some_and(|caps| {
+                    caps.iter()
+                        .any(|cap| cap == cortexkit_role_budget::OPEN_SPEND_LIMIT_CONSUMER)
+                }),
                 principal: request.principal.clone(),
                 is_computer_peer: fleet_admission::is_computer_peer(request),
                 is_from_computer: fleet_admission::is_from_computer(request),
@@ -1043,67 +1053,6 @@ impl ModuleHandler for AstrocyteHandler {
             let outcome = shutdown.finish(&self.state).await;
             finish_connection_end(end, &outcome);
         }
-    }
-}
-
-/// What a route's bind decided, for this connection only.
-#[derive(Clone, Debug, Default)]
-struct RouteBind {
-    /// The flow the route was opened under. Only `ops::FLOW_OPERATION_NAMES`
-    /// may be called on such a route, subject to the usual principal checks.
-    flow: Option<String>,
-    /// Whether the bind's principal may use the live step feed (see
-    /// `step_feed::may_read_feed`).
-    may_read_feed: bool,
-    /// The caller the daemon attested at bind. `watermark.get` answers for
-    /// this principal only (see `ops::watermark_get`).
-    principal: Option<Principal>,
-    /// Callosum relays this route from a paired computer with matching
-    /// harness and scope facts, so it may read the spending-figures share.
-    is_computer_peer: bool,
-    /// The harness or the scope names another computer. Such a route is
-    /// served nothing but the spending-figures share (see
-    /// `fleet_admission::refuse_computer_route`).
-    is_from_computer: bool,
-}
-
-/// Each bound route's `RouteBind`, keyed by the full route handle, so a
-/// channel reused under a new epoch never inherits an old flow or an old
-/// principal's access. A route with no recorded bind gets the default: no
-/// flow, no feed access and no principal.
-#[derive(Default)]
-struct RouteBinds(Mutex<HashMap<RouteHandle, RouteBind>>);
-
-impl RouteBinds {
-    /// Every bind replaces what the route held before.
-    fn record_bind(&self, route: RouteHandle, bind: RouteBind) {
-        self.0
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .insert(route, bind);
-    }
-
-    fn forget(&self, route: RouteHandle) {
-        self.0
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .remove(&route);
-    }
-
-    fn clear(&self) {
-        self.0
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .clear();
-    }
-
-    fn of(&self, route: RouteHandle) -> RouteBind {
-        self.0
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .get(&route)
-            .cloned()
-            .unwrap_or_default()
     }
 }
 
@@ -2002,6 +1951,8 @@ mod runs_v2_vector_check;
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+    mod open_spend_limit;
     use super::*;
     mod ledger_confirmation;
     #[cfg(unix)]
