@@ -172,7 +172,7 @@ fn assert_words(name: &str, card: &BudgetCard, params: &Value, want: Value) {
 
 fn remaining(scope: &str, period: &str, cap: i64, left: i64) -> Value {
     p(
-        "room_left",
+        "limit_remaining",
         json!({"scope":scope,"period":period,"limit":usd(cap),"left":usd(left)}),
     )
 }

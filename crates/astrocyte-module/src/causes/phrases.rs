@@ -28,6 +28,13 @@ pub(super) fn definitions() -> Vec<PhraseDefinition> {
     let money = |name| ValueSpec::new(name, ValueType::Money);
     vec![
         PhraseDefinition::new(
+            "add_with_reservation",
+            As::SENTENCE,
+            "Including the earlier reservation, this would add {amount} to the total.",
+        )
+        .with_values([money("amount")])
+        .retired(),
+        PhraseDefinition::new(
             "allow_from_total",
             As::BUTTON,
             "Allow up to {extra} above {total}",
@@ -40,6 +47,11 @@ pub(super) fn definitions() -> Vec<PhraseDefinition> {
             "Allow up to {extra} over the limit",
         )
         .with_values([money("extra")]),
+        PhraseDefinition::new("allow_run", As::BUTTON, "Allow up to {extra} extra")
+            .with_values([money("extra")])
+            .retired(),
+        PhraseDefinition::new("allow_search", As::SENTENCE, "Allow once runs this search.")
+            .retired(),
         PhraseDefinition::new(
             "already_counted",
             As::SENTENCE,
@@ -51,11 +63,36 @@ pub(super) fn definitions() -> Vec<PhraseDefinition> {
             .with_values([period()]),
         PhraseDefinition::new("ask_once", As::SENTENCE, "Allow it once?"),
         PhraseDefinition::new(
+            "blocked_at",
+            As::SENTENCE,
+            "The spend stays blocked while the limit is reached.",
+        )
+        .retired(),
+        PhraseDefinition::new(
+            "blocked_media",
+            As::SENTENCE,
+            "The media request stays blocked without approval.",
+        )
+        .retired(),
+        PhraseDefinition::new(
+            "blocked_over",
+            As::SENTENCE,
+            "The spend stays blocked while it exceeds the limit.",
+        )
+        .retired(),
+        PhraseDefinition::new(
             "blocked_request",
             As::SENTENCE,
             "The request stays blocked without approval.",
         ),
+        PhraseDefinition::new(
+            "blocked_step",
+            As::SENTENCE,
+            "The step stays blocked without approval.",
+        )
+        .retired(),
         PhraseDefinition::new("cost", As::LABEL, "Cost"),
+        PhraseDefinition::new("daily_limit", As::LABEL, "Daily limit").retired(),
         PhraseDefinition::new("deny", As::BUTTON, "Don't allow"),
         PhraseDefinition::new("estimated_request", As::LABEL, "Estimated request cost"),
         PhraseDefinition::new("estimated_step", As::LABEL, "Estimated step cost"),
@@ -83,6 +120,12 @@ pub(super) fn definitions() -> Vec<PhraseDefinition> {
             "{limit} limit, {counted} counted, {left} left",
         )
         .with_values([money("counted"), money("left"), money("limit")]),
+        PhraseDefinition::new(
+            "limit_remaining",
+            As::SENTENCE,
+            "{scope} {limit} {period} limit has {left} left, counting reservations.",
+        )
+        .with_values([money("left"), money("limit"), period(), scope()]),
         PhraseDefinition::new(
             "limit_used",
             As::SENTENCE,
@@ -117,6 +160,7 @@ pub(super) fn definitions() -> Vec<PhraseDefinition> {
         .with_values([money("estimate"), money("reserve")]),
         PhraseDefinition::new("media_title", As::TITLE, "Allow spending for media?"),
         PhraseDefinition::new("model", As::LABEL, "Model"),
+        PhraseDefinition::new("monthly_limit", As::LABEL, "Monthly limit").retired(),
         PhraseDefinition::new("need_approval", As::LABEL, "Why approval is needed"),
         PhraseDefinition::new("no_allowance", As::SENTENCE, "No allowance set."),
         PhraseDefinition::new("not_known", As::VALUE, "Not known"),
@@ -152,12 +196,26 @@ pub(super) fn definitions() -> Vec<PhraseDefinition> {
         )
         .with_values([money("amount")]),
         PhraseDefinition::new(
-            "room_left",
+            "resume_search",
             As::SENTENCE,
-            "{scope} {limit} {period} limit has {left} left, counting reservations.",
+            "If the agent has stopped waiting, it runs when the agent resumes it.",
         )
-        .with_values([money("left"), money("limit"), period(), scope()]),
+        .retired(),
         PhraseDefinition::new("rule_asks", As::SENTENCE, "A media rule requires approval."),
+        PhraseDefinition::new(
+            "run_above_limit",
+            As::SENTENCE,
+            "Allow this run to go up to {extra} over the limit {period}?",
+        )
+        .with_values([money("extra"), period()])
+        .retired(),
+        PhraseDefinition::new(
+            "run_above_total",
+            As::SENTENCE,
+            "Allow this run to go up to {extra} above the current total of {total} {period}?",
+        )
+        .with_values([money("extra"), period(), money("total")])
+        .retired(),
         PhraseDefinition::new(
             "run_from_total",
             As::TITLE,
@@ -171,6 +229,13 @@ pub(super) fn definitions() -> Vec<PhraseDefinition> {
         )
         .with_values([money("extra")]),
         PhraseDefinition::new(
+            "run_title",
+            As::TITLE,
+            "Allow up to {extra} extra for this run?",
+        )
+        .with_values([money("extra")])
+        .retired(),
+        PhraseDefinition::new(
             "search_resume",
             As::SENTENCE,
             "Otherwise, the agent must resume the same search.",
@@ -180,6 +245,21 @@ pub(super) fn definitions() -> Vec<PhraseDefinition> {
             As::SENTENCE,
             "“Allow once” runs this search if the agent is still waiting.",
         ),
+        PhraseDefinition::new("spending_limit", As::TITLE, "Spending limit").retired(),
+        PhraseDefinition::new(
+            "step_above_limit",
+            As::SENTENCE,
+            "Allow only this step, {extra} over the limit {period}?",
+        )
+        .with_values([money("extra"), period()])
+        .retired(),
+        PhraseDefinition::new(
+            "step_above_total",
+            As::SENTENCE,
+            "Allow only this step, {extra} above the current total of {total} {period}?",
+        )
+        .with_values([money("extra"), period(), money("total")])
+        .retired(),
         PhraseDefinition::new(
             "step_cost",
             As::SENTENCE,
@@ -198,6 +278,13 @@ pub(super) fn definitions() -> Vec<PhraseDefinition> {
             "Allow this step up to {extra} over the limit?",
         )
         .with_values([money("extra")]),
+        PhraseDefinition::new(
+            "step_title",
+            As::TITLE,
+            "Allow {extra} extra for this step?",
+        )
+        .with_values([money("extra")])
+        .retired(),
         PhraseDefinition::new("tracker", As::LABEL, "Spending Tracker"),
     ]
 }

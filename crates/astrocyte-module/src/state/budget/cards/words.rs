@@ -171,7 +171,7 @@ impl OrdinaryLimit {
         ];
         match self.comparison {
             std::cmp::Ordering::Less => out.push(phrase(
-                "room_left",
+                "limit_remaining",
                 base.into_iter().chain([("left", self.left.clone())]),
             )),
             std::cmp::Ordering::Equal => out.push(phrase("limit_used", base)),
