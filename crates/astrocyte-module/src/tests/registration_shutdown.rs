@@ -53,12 +53,16 @@ async fn registration_end(name: &str, end: End, refresher_fails: bool) {
     if let Some(path) = std::env::var_os(CHILD_PATH) {
         let log = init_logging().unwrap();
         println!("{LOG_PATH_PREFIX}{}", log.path().display());
+        let path = PathBuf::from(path);
+        let store = path.with_file_name("budget.db");
+        let state = open_state_at_store(store.to_str().unwrap()).unwrap();
+        assert_eq!(budget_clean_close::clean_marker(&state), 0);
         let outcome = serve_module(
             &ModuleConfig {
-                connection_file_path: path.into(),
+                connection_file_path: path,
                 module_id: DEFAULT_MODULE_ID.into(),
             },
-            Arc::new(test_state()),
+            state,
             move |_, stop| {
                 Ok(std::thread::spawn(move || {
                     while !stop.load(std::sync::atomic::Ordering::Relaxed) {
@@ -211,6 +215,18 @@ async fn registration_end(name: &str, end: End, refresher_fails: bool) {
         log,
         bodies,
     };
+    let conn = rusqlite::Connection::open(directory.path().join("budget.db")).unwrap();
+    assert_eq!(
+        conn.query_row(
+            "SELECT clean FROM budget_clean_close WHERE id=1",
+            [],
+            |row| row.get::<_, i64>(0)
+        )
+        .unwrap(),
+        i64::from(!refresher_fails && !matches!(end, End::Reset)),
+        "{}",
+        observed.output
+    );
     let cause = match end {
         End::Goodbye => "goodbye",
         End::Eof => "eof",
@@ -258,7 +274,7 @@ fn control_frame(ty: FrameType) -> Frame {
 // the peer. macOS delivers a plain EOF in that case, which the EOF test below
 // already covers with the same nonzero exit.
 #[cfg(target_os = "linux")]
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn registration_reset_exits_nonzero_after_joining_refresher() {
     registration_end(
         "registration_reset_exits_nonzero_after_joining_refresher",
@@ -268,7 +284,7 @@ async fn registration_reset_exits_nonzero_after_joining_refresher() {
     .await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn registration_goodbye_exits_zero_after_joining_refresher() {
     registration_end(
         "registration_goodbye_exits_zero_after_joining_refresher",
@@ -278,7 +294,7 @@ async fn registration_goodbye_exits_zero_after_joining_refresher() {
     .await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn registration_eof_exits_nonzero_after_joining_refresher() {
     registration_end(
         "registration_eof_exits_nonzero_after_joining_refresher",
@@ -288,7 +304,7 @@ async fn registration_eof_exits_nonzero_after_joining_refresher() {
     .await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn registration_goodbye_preserves_refresher_error_and_logs_it() {
     registration_end(
         "registration_goodbye_preserves_refresher_error_and_logs_it",
@@ -298,7 +314,7 @@ async fn registration_goodbye_preserves_refresher_error_and_logs_it() {
     .await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn registration_eof_logs_refresher_error_before_sdk_exit() {
     registration_end(
         "registration_eof_logs_refresher_error_before_sdk_exit",
@@ -308,7 +324,7 @@ async fn registration_eof_logs_refresher_error_before_sdk_exit() {
     .await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn registration_sigterm_closes_locally_then_dies_by_signal() {
     registration_end(
         "registration_sigterm_closes_locally_then_dies_by_signal",

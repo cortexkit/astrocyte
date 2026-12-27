@@ -746,6 +746,9 @@ impl SharedState {
             .published
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if published.ledger.is_closed() {
+            return;
+        }
         published.card_capabilities = capabilities;
         if capabilities.is_some() {
             published.card_unavailable = false;
@@ -802,6 +805,9 @@ impl SharedState {
             .published
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if published.ledger.is_closed() {
+            return Vec::new();
+        }
         let now = clock();
         published.retire_obsolete_run_cards(&desired.config.spend_limits, now);
         published.ledger.expire_run_questions(now);
@@ -815,7 +821,7 @@ impl SharedState {
     /// A card is put aside here when its limit was raised, its day ended or its run
     /// was stopped. Approvals doesn't know that and would show it for up to a day.
     fn cards_to_take_back(&self, now: i64) -> Vec<BudgetCard> {
-        self.with_budget_ledger(|ledger, _, _| {
+        self.with_open_budget_ledger(|ledger| {
             ledger
                 .unanswered_abandoned_cards()
                 .filter(|card| card.elicitation_id.is_some())
@@ -823,6 +829,7 @@ impl SharedState {
                 .cloned()
                 .collect()
         })
+        .unwrap_or_default()
     }
 
     /// Withdraw each card, or try again at the next check. An answer that came first
@@ -843,7 +850,7 @@ impl SharedState {
             }
             let mut done = card.clone();
             settle(&mut done, "abandoned", now);
-            self.with_budget_ledger(|ledger, _, _| {
+            self.with_open_budget_ledger(|ledger| {
                 if ledger.cards().get(&card.card_id) == Some(&card) {
                     ledger.stage_card(done, now);
                 }
@@ -922,7 +929,7 @@ impl SharedState {
             tracing::error!(card_id = %card.card_id, error, "Could not file saved budget card");
             Unavailable::InvalidCard
         })?;
-        let current = self.with_budget_ledger(|ledger, _, _| {
+        let current = self.with_open_budget_ledger(|ledger| {
             if card.names_run() {
                 ledger.expire_run_request(&card.request_id, clock());
             }
@@ -935,7 +942,7 @@ impl SharedState {
             ledger.note_card_send_attempt(&card.card_id);
             true
         });
-        if current {
+        if current == Some(true) {
             call(peer, "consent.request", params).await.map(Some)
         } else {
             Ok(None)

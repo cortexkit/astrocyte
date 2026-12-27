@@ -309,7 +309,10 @@ pub(crate) fn commit_desired(
     desired: config::DesiredContent,
 ) -> Result<(), String> {
     let now_ms = current_time_ms();
-    let generation = state.ordered_write(|tx| publish_desired_transaction(tx, &desired, now_ms))?;
+    let generation = state.ordered_write(|tx| {
+        state.begin_budget_settings_write()?;
+        publish_desired_transaction(tx, &desired, now_ms)
+    })?;
     state.publish_desired(
         desired.config,
         generation.unwrap_or_else(|| state.desired_generation()),

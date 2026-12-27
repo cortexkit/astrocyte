@@ -17,6 +17,7 @@ use serde_json::{json, Value};
 use crate::config::{self, AstrocyteConfig};
 
 mod budget;
+pub use budget::BudgetHandlerGuard;
 mod charge_basis;
 mod health_summary;
 pub use budget::BudgetLedger;
@@ -423,7 +424,11 @@ impl SharedState {
         let mut hydrated = None;
         store
             .with_conn(|conn| {
-                hydrated = Some(initialize_and_hydrate(conn));
+                hydrated = Some(initialize_and_hydrate(conn).and_then(|settings| {
+                    budget::consume_close_proof(conn)
+                        .map_err(|error| format!("mark budget running: {error}"))?;
+                    Ok(settings)
+                }));
                 Ok(())
             })
             .map_err(|error| format!("hydrate state: {error}"))?;

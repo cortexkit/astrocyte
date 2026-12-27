@@ -7,7 +7,7 @@ use astrocyte_core::budget_holds::{
 use cortexkit_role_budget::{Period, SpendLimit, Verdict};
 use store::{BudgetCard, CardProof, CardTarget, LimitEvent, LimitKey};
 
-use super::{BudgetPeriods, SharedState};
+use super::{close::CloseState, BudgetPeriods, SharedState};
 
 type RunQuestions = BTreeMap<(LimitKey, Option<String>), BTreeSet<String>>;
 
@@ -43,6 +43,7 @@ pub struct BudgetLedger {
     newest_committed_cursor: i64,
     pending: Batch,
     flushing: Option<Arc<Batch>>,
+    pub(super) close: CloseState,
 }
 
 #[derive(Default)]
@@ -97,6 +98,33 @@ fn tracks_placement(card: &BudgetCard) -> bool {
 }
 
 impl BudgetLedger {
+    pub(super) fn is_closed(&self) -> bool {
+        matches!(self.close, CloseState::Closed)
+    }
+
+    pub(super) fn start_closing(&mut self) -> bool {
+        if !matches!(self.close, CloseState::Open) {
+            return false;
+        }
+        self.close = CloseState::Closing { changed: false };
+        true
+    }
+
+    pub(super) fn note_change(&mut self) {
+        self.close.note_change();
+    }
+
+    pub(super) fn ready_to_close_cleanly(&self) -> bool {
+        matches!(self.close, CloseState::Closing { changed: false })
+            && self.flushing.is_none()
+            && self.pending.oldest_ms.is_none()
+            && self.pending.prune.is_none()
+    }
+
+    pub(super) fn close(&mut self) {
+        self.close = CloseState::Closed;
+    }
+
     pub(super) fn stage_grant(&mut self, placement: &str, request: &str, now: i64) {
         let hold = self.holds.by_request(placement).expect("just granted");
         self.pending.grants.note(hold, request);
@@ -119,6 +147,7 @@ impl BudgetLedger {
                 .taken_hold_ids
                 .insert(hold.hold_id().into(), hold.incarnation());
             self.pending.note_acknowledgement(now);
+            self.close.note_change();
         }
         Ok(hold)
     }
@@ -133,6 +162,7 @@ impl BudgetLedger {
             .holds
             .insert(request_id.to_owned(), hold.clone());
         self.pending.note_acknowledgement(now);
+        self.note_change();
         true
     }
 
@@ -186,6 +216,7 @@ impl BudgetLedger {
         self.cards.insert(card.card_id.clone(), card.clone());
         self.pending.cards.insert(card.card_id.clone(), card);
         self.pending.note_acknowledgement(now);
+        self.note_change();
     }
 
     pub(super) fn active_card(&self, request_id: &str) -> Option<&BudgetCard> {
@@ -381,7 +412,9 @@ impl BudgetLedger {
     }
 
     pub(super) fn note_card_send_attempt(&mut self, card_id: &str) {
-        self.new_unsent_cards.remove(card_id);
+        if self.new_unsent_cards.remove(card_id) {
+            self.note_change();
+        }
     }
 
     pub(super) fn abandon_card(&mut self, mut card: BudgetCard, now: i64) {
@@ -518,6 +551,7 @@ impl BudgetLedger {
         slot.insert(event.clone());
         self.pending.events.push(event);
         self.pending.note_acknowledgement(now);
+        self.note_change();
         true
     }
 
@@ -648,9 +682,13 @@ impl BudgetLedger {
         prune.request_ids.extend(requests);
         prune.links_before_ms = prune.links_before_ms.max(links_before_ms);
         prune.events_before_ms = prune.events_before_ms.max(events_before_ms);
+        self.note_change();
     }
 
     fn start_flush(&mut self) -> Option<Arc<Batch>> {
+        if self.is_closed() {
+            return None;
+        }
         if self.flushing.is_none()
             && (self.pending.oldest_ms.is_some() || self.pending.prune.is_some())
         {
@@ -661,8 +699,8 @@ impl BudgetLedger {
 }
 
 impl SharedState {
-    // Only the budget worker flushes. Keep the failed batch in flight and let new
-    // acknowledgements accumulate separately, so a retry cannot overwrite newer work.
+    // The budget worker flushes until it joins, then the sealer does the final drain.
+    // Keep a failed batch separate so its retry cannot overwrite newer work.
     pub(super) fn flush_budget_mirror(&self) -> Result<bool, String> {
         let Some(batch) = self.with_budget_ledger(|ledger, _, _| ledger.start_flush()) else {
             return Ok(false);

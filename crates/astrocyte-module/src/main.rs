@@ -523,7 +523,8 @@ impl Shutdown {
         }
     }
 
-    /// Called after the SDK has finished or cancelled all accepted requests.
+    /// Join the refresher; the owner or the exit hook checks whether the
+    /// connection and its handlers finished cleanly before sealing the budget.
     async fn finish(&self, state: &SharedState) -> Result<LoopEnd, ModuleError> {
         let refresher_result = self.refresher_join.clone().await;
         self.finished
@@ -533,8 +534,8 @@ impl Shutdown {
                     .lock()
                     .unwrap_or_else(|poison| poison.into_inner());
                 let (stopping_at, ended) = started.as_ref().expect("shutdown began before joining");
-                // The refresher joins its bus/quota reader before returning. No
-                // request handler or background writer can write after this line.
+                // The refresher has joined its intake; the budget sealer
+                // checks separately for handlers still finishing their work.
                 tracing::info!(target: "astrocyte",
                 stop_ms = u64::try_from(stopping_at.elapsed().as_millis()).unwrap_or(u64::MAX),
                 "refresher stopped, nothing further will be written");
@@ -547,12 +548,29 @@ impl Shutdown {
     }
 }
 
+fn close_budget(
+    state: &SharedState,
+    outcome: &Result<LoopEnd, ModuleError>,
+    end: Option<ConnectionEnd>,
+) {
+    let eligible = outcome.is_ok() && end.is_some_and(|end| end != ConnectionEnd::Reset);
+    // Keep the sealer inside the serving future. While it writes, that future
+    // cannot poll the card task or exit and leave a detached sealer behind.
+    if let Err(error) = tokio::task::block_in_place(|| state.close_budget_ledger(eligible)) {
+        tracing::warn!(target: "astrocyte", %error, "could not close the budget cleanly");
+    }
+}
+
+fn hook_exits_process(end: ConnectionEnd) -> bool {
+    end != ConnectionEnd::Closed && subc_os::registration_channel::supervised()
+}
+
 fn finish_connection_end(end: ConnectionEnd, outcome: &Result<LoopEnd, ModuleError>) {
     // Local Closed and TCP connections return to our owner, which logs errors
     // and preserves SIGTERM. The registration SDK exits after this hook and
     // knows only the transport end, not a failed refresher join or a recorded
     // internal crash.
-    if end == ConnectionEnd::Closed || !subc_os::registration_channel::supervised() {
+    if !hook_exits_process(end) {
         return;
     }
     match outcome {
@@ -649,7 +667,7 @@ where
     let cards = state.run_budget_cards();
     tokio::pin!(cards);
 
-    let mut served = false;
+    let mut serving_result = None;
     let ended = tokio::select! {
         biased;
         cause = state.crashed() => Err(ModuleError::Message(format!("internal crash: {cause}"))),
@@ -662,8 +680,9 @@ where
         }
         () = &mut stop_signal => Ok(LoopEnd::Sigterm),
         result = &mut serving => {
-            served = true;
-            how_serving_ended(result, &connection_end)
+            let ended = how_serving_ended(result.as_ref().copied(), &connection_end);
+            serving_result = Some(result);
+            ended
         }
         () = &mut cards => Err(ModuleError::Message("budget card task stopped".into())),
     };
@@ -671,8 +690,8 @@ where
     // When astrocyte stops on its own account, the helper finishes the
     // requests it accepted, sends GOODBYE and flushes, within
     // SERVE_DRAIN_BUDGET per stage. The refresher is joined at the same time.
-    let stopped_serving = if served {
-        Ok(())
+    let stopped_serving = if let Some(result) = serving_result {
+        result
     } else {
         stop_handle.stop();
         serving.await
@@ -682,6 +701,10 @@ where
             .map(|()| end)
             .map_err(|error| serve_error(&error))
     });
+    let connection_ended = *connection_end
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    close_budget(&state, &ended, connection_ended);
     match state.crash_cause() {
         Some(cause) => Err(ModuleError::Message(format!("internal crash: {cause}"))),
         None => ended,
@@ -694,10 +717,10 @@ where
 /// restarts the module. Windows can report a killed daemon as a reset where
 /// Unix reports EOF; neither is a deliberate registration-channel stop.
 fn how_serving_ended(
-    result: Result<(), SubcModuleError>,
+    result: Result<(), &SubcModuleError>,
     connection_end: &Mutex<Option<ConnectionEnd>>,
 ) -> Result<LoopEnd, ModuleError> {
-    result.map_err(|error| serve_error(&error))?;
+    result.map_err(serve_error)?;
     let end = *connection_end
         .lock()
         .unwrap_or_else(|poison| poison.into_inner());
@@ -840,6 +863,9 @@ impl AstrocyteHandler {
 #[async_trait]
 impl ModuleHandler for AstrocyteHandler {
     async fn on_hello_ack(&self, ack: &subc_protocol::ModuleHelloAckBody) {
+        let Some(_guard) = self.state.begin_budget_handler() else {
+            return;
+        };
         self.state
             .identify_budget_computer_from_hello(ack.machine_id.as_deref());
         self.state.acknowledge_module_hello();
@@ -854,12 +880,18 @@ impl ModuleHandler for AstrocyteHandler {
     }
 
     async fn config_apply(&self, view: ConfigView) -> Result<(), Vec<String>> {
+        let Some(_guard) = self.state.begin_budget_handler() else {
+            return Err(vec!["the budget ledger is closed".into()]);
+        };
         // Keep the write inside the SDK's delivery task so connection teardown
         // cannot cancel the task while a detached worker is still publishing.
         tokio::task::block_in_place(|| managed_settings::apply(&self.state, view.effective))
     }
 
     async fn on_config_state(&self, status: ConfigState) {
+        let Some(_guard) = self.state.begin_budget_handler() else {
+            return;
+        };
         // On initial delivery the SDK may successfully restore the active
         // view after a settings rejection. Keep the refusal visible after recovery.
         let ConfigState::Failed { reasons, .. } = status else {
@@ -873,6 +905,9 @@ impl ModuleHandler for AstrocyteHandler {
     }
 
     async fn handle(&self, ctx: RequestCtx, body: Vec<u8>) -> HandlerOutcome {
+        let Some(_guard) = self.state.begin_budget_handler() else {
+            return refusal("internal", "the budget ledger is closed".into());
+        };
         let request = match decode_route_request(&body) {
             Ok(request) => request,
             Err(refusal) => return refusal,
@@ -1048,6 +1083,9 @@ impl ModuleHandler for AstrocyteHandler {
                 &self.subscriptions_stopping,
             );
             let outcome = shutdown.finish(&self.state).await;
+            if hook_exits_process(end) {
+                close_budget(&self.state, &outcome, Some(end));
+            }
             finish_connection_end(end, &outcome);
         }
     }
@@ -2011,6 +2049,7 @@ mod runs_v2_vector_check;
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod budget_clean_close;
     mod ledger_confirmation;
     #[cfg(unix)]
     mod registration_shutdown;

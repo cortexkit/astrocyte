@@ -158,9 +158,8 @@ impl SharedState {
         spender_module: &str,
         clock: impl FnOnce() -> i64,
     ) -> Result<VerdictReply, (String, String)> {
-        // A request from the daemon can find a saved approval even without
-        // run_id. Keep it unusable until startup can tell whether a crash lost
-        // a verdict that had already consumed the approval.
+        // The served run-approval feature is not enabled yet. Even a request
+        // without run_id could otherwise take up a saved run approval.
         self.admit_budget_verdict(ask, spender_module, clock, false)
     }
 
@@ -206,6 +205,9 @@ impl SharedState {
             .published
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if published.ledger.is_closed() {
+            return Err(internal("the budget ledger is closed".into()));
+        }
         let now = media_now.unwrap_or_else(|| clock.expect("clock not yet read")());
         // A competing request must see the grant as soon as its limit check finishes.
         let settings = &desired.config.spend_limits;
@@ -266,7 +268,12 @@ impl SharedState {
             && !published.matched.contains_key(&request.request_id)
             && !published.keeps_released_placement(&request.request_id)
         {
-            published.ledger.holds.forget_released(&request.request_id);
+            let holds = &mut published.ledger.holds;
+            let was_held = holds.by_request(&request.request_id).is_some();
+            holds.forget_released(&request.request_id);
+            if was_held && holds.by_request(&request.request_id).is_none() {
+                published.ledger.note_change();
+            }
         }
         let replacement = request
             .run_retry
@@ -309,7 +316,7 @@ impl SharedState {
             .validate()
             .map_err(|error| (error.code.to_owned(), error.field))?;
         let hold_id = &request.hold_id;
-        Ok(self.with_budget_ledger(|ledger, _, _| {
+        self.with_open_budget_ledger(|ledger| {
             if let Some(run) = request
                 .ended_run_id
                 .and_then(|id| run::identity(spender_module, id))
@@ -327,7 +334,8 @@ impl SharedState {
             }
             ledger.abandon_open_cards(&request_id, hold_id, now);
             true
-        }))
+        })
+        .ok_or_else(|| internal("the budget ledger is closed".into()))
     }
 }
 

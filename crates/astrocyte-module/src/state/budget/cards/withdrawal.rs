@@ -76,7 +76,7 @@ impl SharedState {
                     .as_ref()
                     .is_some_and(|request| request.spender_module == spender)
         };
-        let Some(card_id) = self.with_budget_ledger(|ledger, _, _| {
+        let Some(Some(card_id)) = self.with_open_budget_ledger(|ledger| {
             ledger.expire_run_request(request_id, clock());
             ledger
                 .pending_peer_card(request_id)
@@ -87,7 +87,7 @@ impl SharedState {
         };
         let gate = self.0.budget.card_gates.for_card(&card_id);
         let _guard = gate.lock().await;
-        let Some((card, never_sent)) = self.with_budget_ledger(|ledger, _, _| {
+        let Some(Some((card, never_sent))) = self.with_open_budget_ledger(|ledger| {
             ledger.expire_run_request(request_id, clock());
             ledger
                 .pending_peer_card(request_id)

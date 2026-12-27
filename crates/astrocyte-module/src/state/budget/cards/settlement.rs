@@ -77,7 +77,7 @@ pub(super) fn same_pending_question(current: &BudgetCard, sent: &BudgetCard) -> 
 
 impl SharedState {
     pub(super) fn is_current_card(&self, card: &BudgetCard, clock: &impl Fn() -> i64) -> bool {
-        self.with_budget_ledger(|ledger, _, _| {
+        self.with_open_budget_ledger(|ledger| {
             if card.names_run() {
                 ledger.expire_run_request(&card.request_id, clock());
             }
@@ -85,6 +85,7 @@ impl SharedState {
                 .pending_peer_card(&card.request_id)
                 .is_some_and(|current| same_pending_question(current, card))
         })
+        .unwrap_or(false)
     }
 
     pub(super) fn apply_peer_update(
@@ -95,7 +96,7 @@ impl SharedState {
         clock: &impl Fn() -> i64,
         take_back: bool,
     ) {
-        self.with_budget_ledger(|ledger, _, _| {
+        self.with_open_budget_ledger(|ledger| {
             let now = if sent.names_run() {
                 clock()
             } else {

@@ -20,6 +20,7 @@ use super::{now_ms, SharedState, StateStore, StoreFailure};
 mod admission;
 mod allowance;
 mod cards;
+mod close;
 mod fleet;
 mod match_index;
 mod media;
@@ -27,6 +28,9 @@ mod mirror;
 mod run_amount;
 mod status;
 mod unknown_payer;
+
+pub(super) use close::consume_close_proof;
+pub use close::BudgetHandlerGuard;
 use match_index::{LinkDelta, MatchIndex};
 pub use mirror::BudgetLedger;
 
@@ -185,6 +189,8 @@ impl Drop for BudgetWrite<'_> {
 }
 
 struct Published {
+    running_handlers: usize,
+    handler_panicked: bool,
     ledger: BudgetLedger,
     fleet: fleet::FleetTotals,
     matched: MatchIndex,
@@ -211,6 +217,8 @@ impl Published {
 
     fn new(zone: BudgetTimezone) -> Self {
         Self {
+            running_handlers: 0,
+            handler_panicked: false,
             ledger: BudgetLedger::default(),
             fleet: fleet::FleetTotals::default(),
             matched: MatchIndex::default(),
@@ -336,8 +344,12 @@ impl BudgetState {
             .published
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if published.ledger.is_closed() {
+            return;
+        }
         published.zone = zone;
         published.detail = zone.health_detail().map(str::to_owned);
+        published.ledger.note_change();
         self.wake();
     }
 
@@ -414,6 +426,9 @@ impl SharedState {
             .published
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if published.ledger.is_closed() {
+            return;
+        }
         let disabled = settings.at_limit == crate::config::AtLimit::Refuse;
         let obsolete: Vec<_> = published
             .ledger
@@ -515,6 +530,13 @@ impl SharedState {
         operation(ledger, totals.as_deref(), matched)
     }
 
+    fn with_open_budget_ledger<T>(
+        &self,
+        operation: impl FnOnce(&mut BudgetLedger) -> T,
+    ) -> Option<T> {
+        self.with_budget_ledger(|ledger, _, _| (!ledger.is_closed()).then(|| operation(ledger)))
+    }
+
     fn with_budget_reader<T>(
         &self,
         read: impl FnOnce(&Connection) -> Result<T, String>,
@@ -586,6 +608,9 @@ impl SharedState {
             .published
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if published.ledger.is_closed() {
+            return;
+        }
         let now = now_ms();
         for run in runs {
             published.ledger.abandon_run(&run, now);

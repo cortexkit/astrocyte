@@ -732,6 +732,9 @@ impl SharedState {
                 .published
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if published.ledger.is_closed() {
+                return;
+            }
             let retired = computer
                 .as_ref()
                 .is_some_and(|id| published.ledger.abandon_other_computers(id.as_str(), now));

@@ -269,6 +269,7 @@ impl BudgetState {
                 Err(AmountProof::AwaitsPass) => {
                     awaiting = true;
                     if published.ledger.noted_placements.insert(id) {
+                        published.ledger.close.note_change();
                         self.wake();
                     }
                     continue;
