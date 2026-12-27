@@ -22,6 +22,8 @@ pub struct WireSpendSegmentFact {
     pub fact_id: String,
     #[serde(default)]
     pub usage_in_attempts: bool,
+    #[serde(default)]
+    pub warm: bool,
     pub run_id: String,
     /// The request ID that placed the call's spending hold. Model Runner writes it
     /// only when it isn't the run ID.
@@ -323,7 +325,7 @@ pub(crate) fn map_marked_segment(
     let measurements = usage_measurements(&wire.usage, reasoning_is_inside_output(&wire))?;
     let ended_at = wire.occurred_at_ms.map(stored_occurred_at).transpose()?;
     Ok(astrocyte_core::broca::MarkedSegment {
-        end: ended_at.zip(wire.terminal_reason),
+        end: ended_at.filter(|_| !wire.warm).zip(wire.terminal_reason),
         fact_id: wire.fact_id,
         run_id: wire.run_id,
         measurements,

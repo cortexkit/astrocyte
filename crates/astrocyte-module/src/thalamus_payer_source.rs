@@ -10,10 +10,12 @@ use std::time::{Duration, SystemTime};
 
 use astrocyte_core::{
     attempt_usage::{decode_attempt_usage, decode_stopped_attempt_usage, StoppedAttemptUsage},
+    budget_holds::{RunIdentity, RunSpender},
     claude_part,
     fact::{event_id, ChargeBasis},
     ingest::{EventRecordRequest, StepDetail},
     opencode_provider,
+    run_event::budget_ends,
 };
 use rusqlite::{params, OptionalExtension, Transaction};
 
@@ -181,13 +183,14 @@ impl ThalamusPayerSource {
                     || cursor.through != page.through
                     || cursor.link_through != page.link_through
             });
-            let (newly_seen, newly_read) = mode.write(state, SOURCE_KEY, |tx| {
+            let (newly_seen, newly_read, ended) = mode.write(state, SOURCE_KEY, |tx| {
                 harness_drain::ensure_runtime_row_in_tx(tx,SOURCE_KEY).map_err(sql)?;
                 for session in &page.sessions {
                     tx.execute("INSERT OR IGNORE INTO thalamus_payer_session(harness,session,owner_principal,declared_at_ms) VALUES (?1,?2,?3,?4)",params![session.harness,session.session,session.owner,session.declared_at]).map_err(sql)?;
                 }
                 let mut evidence = page.evidence.clone();
                 let mut newly_read = 0;
+                let mut ended = std::collections::BTreeSet::new();
                 for record in &page.evidence {
                     count_coverage(tx,"set_aside",&record.locator)?;
                 }
@@ -200,7 +203,7 @@ impl ThalamusPayerSource {
                             newly_read += 1;
                         }
                     }
-                    record_run_link(tx, record)?;
+                    ended.extend(record_run_link(tx, record)?);
                 }
                 let newly_seen = harness_drain::record_set_aside_in_tx(tx,SOURCE_KEY,&evidence,at)?;
                 if moved {
@@ -212,8 +215,9 @@ impl ThalamusPayerSource {
                 if complete {
                     store_watermark_in_tx(tx,at)?;
                 }
-                Ok(((newly_seen,newly_read),None))
+                Ok(((newly_seen,newly_read,ended),None))
             })?;
+            state.retire_ended_runs(ended);
             // Most payer rows only say who paid for a call that a transcript
             // reader records. Compare unreadable rows with the rows that were
             // read, since a healthy source can go an hour without a call.
@@ -553,9 +557,9 @@ fn mirror(tx: &Transaction<'_>, incarnation: &str, record: &Record) -> Result<bo
     Ok(true)
 }
 
-fn record_run_link(tx: &Transaction<'_>, record: &Record) -> Result<(), String> {
+fn record_run_link(tx: &Transaction<'_>, record: &Record) -> Result<Option<RunIdentity>, String> {
     let Some(link) = &record.run_link else {
-        return Ok(());
+        return Ok(None);
     };
     // A replacement payer store can replay an attempt. Derive event identities
     // from the immutable mirror, not from potentially different replay fields.
@@ -579,7 +583,7 @@ fn record_run_link(tx: &Transaction<'_>, record: &Record) -> Result<(), String> 
         .optional()
         .map_err(sql)?;
     let Some((harness, session, kind, step, usage, model)) = payer else {
-        return Ok(());
+        return Ok(None);
     };
 
     let mut calls = call_references(
@@ -620,7 +624,15 @@ fn record_run_link(tx: &Transaction<'_>, record: &Record) -> Result<(), String> 
         &record.attempt_id,
     )
     .map_err(sql)?;
-    Ok(())
+    if let Some(run_id) = &link.run_id {
+        if budget_ends::thalamus_turn_ended(tx, &link.turn_id).map_err(sql)? {
+            return Ok(Some(RunIdentity {
+                runner: RunSpender::ThalamusHarness,
+                run_id: run_id.clone(),
+            }));
+        }
+    }
+    Ok(None)
 }
 
 /// Producer, lineage and reference of the calls that a payer row stands for: the
@@ -1121,7 +1133,7 @@ mod schema_tests;
 
 #[cfg(test)]
 #[path = "thalamus_payer_run_link_tests.rs"]
-mod run_link_tests;
+pub(crate) mod run_link_tests;
 
 #[cfg(test)]
 #[path = "tests/payer_refusal_fallback_218.rs"]

@@ -1,5 +1,6 @@
 use super::*;
 
+mod end_evidence;
 mod one_question;
 mod pause;
 mod proof;

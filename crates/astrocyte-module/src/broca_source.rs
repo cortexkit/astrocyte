@@ -418,7 +418,7 @@ fn read_snapshot(
     reason = "avoid allocations for the common legacy event"
 )]
 pub(crate) enum BrocaFact {
-    Event(EventRecordRequest, CallKind, ScopeStamp),
+    Event(EventRecordRequest, CallKind, ScopeStamp, bool),
     MarkedSegment(MarkedSegment, ScopeStamp),
     Attempt(Attempt, ScopeStamp),
 }
@@ -426,7 +426,7 @@ pub(crate) enum BrocaFact {
 impl BrocaFact {
     pub(super) fn scope(&self) -> (&str, CallKind, &ScopeStamp) {
         match self {
-            Self::Event(event, kind, stamp) => (&event.producer_ref, *kind, stamp),
+            Self::Event(event, kind, stamp, _) => (&event.producer_ref, *kind, stamp),
             Self::MarkedSegment(segment, stamp) => (&segment.fact_id, CallKind::Segment, stamp),
             Self::Attempt(attempt, stamp) => (&attempt.fact_id, CallKind::ModelAttempt, stamp),
         }
@@ -437,7 +437,7 @@ impl BrocaFact {
 /// pages test producers serve.
 #[cfg(test)]
 pub(crate) fn sequenced_call(export_seq: i64, event: EventRecordRequest) -> (i64, BrocaFact) {
-    let fact = BrocaFact::Event(event, CallKind::Segment, ScopeStamp::default());
+    let fact = BrocaFact::Event(event, CallKind::Segment, ScopeStamp::default(), false);
     (export_seq, fact)
 }
 
@@ -503,7 +503,8 @@ fn decode_session_segment(
     if wire.usage_in_attempts {
         return map_marked_segment(wire).map(|segment| BrocaFact::MarkedSegment(segment, stamp));
     }
-    map_fact(wire).map(|event| BrocaFact::Event(event, CallKind::Segment, stamp))
+    let warm = wire.warm;
+    map_fact(wire).map(|event| BrocaFact::Event(event, CallKind::Segment, stamp, warm))
 }
 
 fn decode_system_one_segment(
@@ -519,7 +520,8 @@ fn decode_system_one_segment(
         agent_run_id: wire.run_id.clone(),
         flow_id: wire.flow_id.clone(),
     };
-    map_system_one_fact(wire).map(|event| BrocaFact::Event(event, CallKind::SystemOne, stamp))
+    map_system_one_fact(wire)
+        .map(|event| BrocaFact::Event(event, CallKind::SystemOne, stamp, false))
 }
 
 /// The column and the segment name the fact the same way whenever BROCA
@@ -949,7 +951,7 @@ pub(crate) mod tests {
 
         let pulled = map_fact(serde_json::from_value(wire_fixture()).unwrap()).unwrap();
         assert!(
-            matches!(&page.broca_facts[..], [(_, BrocaFact::Event(event, _, stamp))] if event == &pulled && stamp == &ScopeStamp::default())
+            matches!(&page.broca_facts[..], [(_, BrocaFact::Event(event, _, stamp, _))] if event == &pulled && stamp == &ScopeStamp::default())
         );
         assert_eq!(
             page.cursor,
@@ -2334,7 +2336,7 @@ pub(crate) mod tests {
         create_store(&path, "instance-a", 1);
         let id = "batch-flow";
         let state = test_state();
-        let BrocaFact::Event(original, _, _) =
+        let BrocaFact::Event(original, ..) =
             decode_store_row(1, id, &flow_segment(id, "flow-a")).unwrap()
         else {
             panic!("fixture must decode to a System One event");

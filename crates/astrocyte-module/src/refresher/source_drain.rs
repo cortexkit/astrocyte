@@ -3,6 +3,7 @@
 use super::*;
 use astrocyte_core::{
     broca::{self, CallKind},
+    budget_holds::{RunIdentity, RunSpender},
     ingest::{DeliveryPath, RecordDisposition},
     run_event::learn_run_end,
 };
@@ -68,7 +69,7 @@ pub(super) fn drain_once_in_lane(
         .as_ref()
         .filter(|read| broca_source::is_behind(&page.newest(), read));
     let source_key = source_key.to_owned();
-    let (outcome, newly_seen, newly_recorded) = mode
+    let (outcome, newly_seen, newly_recorded, ended) = mode
         .write(state, &source_key, |tx| {
             // The row is removed while the producer's store is absent or the
             // producer is excluded, so the first drain after either recreates
@@ -141,11 +142,13 @@ pub(super) fn drain_once_in_lane(
                     },
                     newly_seen,
                     recorded.new_calls,
+                    recorded.ended,
                 ),
                 mark,
             ))
         })
         .map_err(PullError::Store)?;
+    state.retire_ended_runs(ended);
     // The cursor in that store is saved now, so this is said once.
     if let Some(read) = left_behind {
         tracing::warn!(
@@ -167,6 +170,25 @@ pub(crate) struct RecordedFacts {
     /// Calls recorded for the first time.
     pub(crate) new_calls: usize,
     pub(crate) quarantined: usize,
+    pub(crate) ended: std::collections::BTreeSet<RunIdentity>,
+}
+
+impl RecordedFacts {
+    fn learn_end(
+        &mut self,
+        tx: &Transaction<'_>,
+        run_id: &str,
+        at: i64,
+        terminal: &str,
+    ) -> Result<(), String> {
+        learn_run_end(tx, run_id, at, terminal)
+            .map_err(|error| format!("keep the end of a run: {error}"))?;
+        self.ended.insert(RunIdentity {
+            runner: RunSpender::Broca,
+            run_id: run_id.to_owned(),
+        });
+        Ok(())
+    }
 }
 
 /// Record decoded facts of Model Runner, with their scope stamps and budget
@@ -225,12 +247,11 @@ pub(crate) fn record_broca_facts(
                     });
                 }
                 if let Some((at_ms, terminal)) = segment.end.as_ref().filter(|_| accepted) {
-                    learn_run_end(tx, &segment.run_id, *at_ms, terminal)
-                        .map_err(|error| format!("keep the end of a run: {error}"))?;
+                    recorded.learn_end(tx, &segment.run_id, *at_ms, terminal)?;
                 }
                 accepted
             }
-            broca_source::BrocaFact::Event(event, kind, _) => {
+            broca_source::BrocaFact::Event(event, kind, _, warm) => {
                 if broca::segment_has_attempts(tx, &event.producer_ref)
                     .map_err(|error| format!("look up BROCA segment's shares: {error}"))?
                 {
@@ -246,15 +267,22 @@ pub(crate) fn record_broca_facts(
                     recorded.new_calls += usize::from(disposition == RecordDisposition::Recorded);
                     recorded.quarantined += usize::from(quarantined);
                     recorded.events += 1;
-                    if let (CallKind::Segment, false, Some(run), Some(at_ms), Some(terminal)) = (
+                    if let (
+                        CallKind::Segment,
+                        false,
+                        false,
+                        Some(run),
+                        Some(at_ms),
+                        Some(terminal),
+                    ) = (
                         kind,
                         quarantined,
+                        warm,
                         &event.run_ref,
                         event.occurred_at_ms,
                         &event.terminal_status,
                     ) {
-                        learn_run_end(tx, run, at_ms, terminal)
-                            .map_err(|error| format!("keep the end of a run: {error}"))?;
+                        recorded.learn_end(tx, run, at_ms, terminal)?;
                     }
                     !quarantined
                 }

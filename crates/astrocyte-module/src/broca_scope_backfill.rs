@@ -68,7 +68,7 @@ impl BrocaSource {
                     // The export cursor includes rejected deliveries too. A
                     // fact ID alone does not prove its scope belongs to the call.
                     let agrees = match fact {
-                        BrocaFact::Event(event, _, _) => ingest::restates_recorded_event(tx, event),
+                        BrocaFact::Event(event, ..) => ingest::restates_recorded_event(tx, event),
                         BrocaFact::Attempt(attempt, _) => {
                             broca::restates_recorded_attempt(tx, attempt)
                         }

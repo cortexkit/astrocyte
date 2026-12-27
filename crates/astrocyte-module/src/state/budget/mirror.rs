@@ -270,6 +270,10 @@ impl BudgetLedger {
             .map(|id| &self.cards[id])
     }
 
+    pub(super) fn live_runs(&self) -> impl Iterator<Item = &RunIdentity> {
+        self.run_cards.keys()
+    }
+
     pub(super) fn run_cards_targeting(&self, hold: &Hold) -> impl Iterator<Item = &BudgetCard> {
         self.run_targets
             .get(&hold.placement_id())

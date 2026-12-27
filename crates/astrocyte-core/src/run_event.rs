@@ -3,6 +3,8 @@
 
 use rusqlite::{params, OptionalExtension, Transaction};
 
+pub mod budget_ends;
+
 use crate::store::sql_integer;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,6 +60,16 @@ pub fn record_run_event(
     event: &RunEvent<'_>,
     locator: &str,
     observed_at_ms: i64,
+) -> rusqlite::Result<RecordOutcome> {
+    record(tx, event, locator, observed_at_ms, None)
+}
+
+fn record(
+    tx: &Transaction<'_>,
+    event: &RunEvent<'_>,
+    locator: &str,
+    observed_at_ms: i64,
+    budget_run_id: Option<&str>,
 ) -> rusqlite::Result<RecordOutcome> {
     let (runner, run_id, turn_id, session, harness, ended_at_ms) = match event.runner {
         Runner::Broca { run_id, session } => ("broca", Some(run_id), None, session, None, None),
@@ -115,10 +127,15 @@ pub fn record_run_event(
         None => {
             tx.prepare_cached(
                 "INSERT INTO run_event (event_key, runner, kind, run_id, turn_id, session_ref,
-                    session, harness, epoch, seq, at_ms, terminal, error_class, body)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                    session, harness, epoch, seq, at_ms, terminal, error_class, body, budget_run_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
             )?
-            .execute(values)?;
+            .execute(rusqlite::params_from_iter(
+                values
+                    .iter()
+                    .copied()
+                    .chain([&budget_run_id as &dyn rusqlite::ToSql]),
+            ))?;
             let refresh = |id: &str| {
                 crate::execution::event(tx, runner, id).map_err(|error| {
                     rusqlite::Error::ToSqlConversionFailure(std::io::Error::other(error).into())
@@ -168,6 +185,7 @@ fn open_turn_before(tx: &Transaction<'_>, turn_id: &str) -> rusqlite::Result<Opt
 
 /// Keep how a Model Runner run ended, as the last segment of its usage says it. This is
 /// for a run whose end event never arrives; [`record_run_event`] drops it otherwise.
+/// The caller checks that the segment is not a warm-up.
 pub fn learn_run_end(
     tx: &Transaction<'_>,
     run_id: &str,
@@ -176,11 +194,13 @@ pub fn learn_run_end(
 ) -> rusqlite::Result<()> {
     let learned = tx
         .prepare_cached(
-            "INSERT INTO run_end_learned(run_id,at_ms,terminal)
-             SELECT ?1,?2,?3 WHERE NOT EXISTS (
+            "INSERT INTO run_end_learned(run_id,at_ms,terminal,warm_checked)
+             SELECT ?1,?2,?3,1 WHERE NOT EXISTS (
                  SELECT 1 FROM run_event WHERE runner='broca' AND kind='ended' AND run_id=?1)
-             ON CONFLICT(run_id) DO UPDATE SET at_ms=excluded.at_ms,terminal=excluded.terminal
-             WHERE excluded.at_ms>at_ms",
+             ON CONFLICT(run_id) DO UPDATE SET warm_checked=1,
+                 at_ms=MAX(at_ms,excluded.at_ms),
+                 terminal=CASE WHEN excluded.at_ms>at_ms THEN excluded.terminal ELSE terminal END
+             WHERE warm_checked<>1 OR excluded.at_ms>at_ms",
         )?
         .execute(params![run_id, at_ms, terminal])?;
     if learned != 0 {

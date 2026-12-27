@@ -131,7 +131,7 @@ impl BrocaSource {
                 });
                 known?;
                 if facts.is_empty() {
-                    return Ok(((0, Vec::new()), false));
+                    return Ok(((source_drain::RecordedFacts::default(), Vec::new()), false));
                 }
                 let mut set_aside = Vec::new();
                 let recorded = source_drain::record_broca_facts(
@@ -148,9 +148,11 @@ impl BrocaSource {
                     &set_aside,
                     now_ms,
                 )?;
-                Ok(((recorded.events, newly_seen), true))
+                Ok(((recorded, newly_seen), true))
             })
             .map_err(PullError::Store)?;
+        state.retire_ended_runs(recorded.ended);
+        let recorded = recorded.events;
         // Health compares new records only. These are old, and thousands of them
         // could hide that the new ones can't be read either.
         harness_drain::warn_set_aside(BROCA_SOURCE_KEY, &newly_seen);

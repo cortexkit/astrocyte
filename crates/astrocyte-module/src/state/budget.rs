@@ -4,7 +4,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use astrocyte_core::allowance::{read_usage, Billing, DayFractions};
-use astrocyte_core::budget_holds::{store, MatchedByRequest, ReservationMatches};
+use astrocyte_core::budget_holds::{store, MatchedByRequest, ReservationMatches, RunIdentity};
 use astrocyte_core::budget_hours::run_prices::RunPrices;
 use astrocyte_core::budget_hours::{install_hour_marks, take_hour_marks, Hour, HourlySpend};
 use astrocyte_core::budget_periods::{previous_month_start_ms, BudgetPeriods, BudgetTimezone};
@@ -12,6 +12,7 @@ use astrocyte_core::budget_totals::{read_billed, read_priced, BudgetTotals};
 use astrocyte_core::ingest::{
     DeliveryPath, EventRecordOutcome, EventRecordRequest, IngestError, RecordDisposition,
 };
+use astrocyte_core::run_event::budget_ends;
 use rusqlite::{Connection, Transaction};
 
 use super::{now_ms, SharedState, StateStore, StoreFailure};
@@ -537,11 +538,17 @@ impl SharedState {
     }
 
     fn reload_budget_with_clock(&self, clock: impl FnOnce() -> i64) -> Result<(), String> {
-        let (ledger, counts) = self
+        let (ledger, counts, ended) = self
             .with_budget_reader(|conn| {
                 let ledger = BudgetLedger::load(conn).map_err(|error| error.to_string())?;
                 let counts = match_index::read_counts(conn).map_err(|error| error.to_string())?;
-                Ok((ledger, counts))
+                let mut ended = Vec::new();
+                for run in ledger.live_runs() {
+                    if budget_ends::has_ended(conn, run).map_err(|error| error.to_string())? {
+                        ended.push(run.clone());
+                    }
+                }
+                Ok((ledger, counts, ended))
             })
             .map_err(|error| format!("reload budget ledger: {error}"))?;
         let desired = self
@@ -557,10 +564,32 @@ impl SharedState {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let now = clock();
         published.ledger = ledger;
+        for run in ended {
+            published.ledger.abandon_run(&run, now);
+        }
         published.retire_obsolete_run_cards(&desired.config.spend_limits, now);
         published.ledger.expire_run_questions(now);
         published.matched.replace_counts(counts);
         Ok(())
+    }
+
+    /// Called only after the writer has accepted the evidence. This retires
+    /// current approvals, not future requests or holds for the same run.
+    pub(crate) fn retire_ended_runs(&self, runs: impl IntoIterator<Item = RunIdentity>) {
+        let mut runs = runs.into_iter().peekable();
+        if runs.peek().is_none() {
+            return;
+        }
+        let mut published = self
+            .0
+            .budget
+            .published
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let now = now_ms();
+        for run in runs {
+            published.ledger.abandon_run(&run, now);
+        }
     }
 
     fn upkeep_run_cards(&self, clock: impl FnOnce() -> i64) {

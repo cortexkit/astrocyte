@@ -3,7 +3,7 @@
 use std::sync::{Mutex, Once};
 use std::time::Duration;
 
-use astrocyte_core::run_event::{record_run_event, set_aside_run_event, Kind, RunEvent, Runner};
+use astrocyte_core::run_event::{budget_ends, set_aside_run_event, Kind, RunEvent, Runner};
 use async_nats::jetstream::{self, consumer::PullConsumer, AckKind};
 use cortexkit_bus_naming::AccountNames;
 use cortexkit_bus_nats::NatsConnection;
@@ -418,10 +418,12 @@ async fn process(
 
     match result {
         Ok(fetched) => {
-            let event = fetched.event();
-            write(state, |tx| {
-                record_run_event(tx, &event, &locator, now_ms()).map(|_| ())
-            })?;
+            write_event(
+                state,
+                &fetched.event(),
+                &locator,
+                fetched.budget_run_header(),
+            )?;
         }
         Err(reason) if delivery.delivered >= LAST_DELIVERY => {
             write(state, |tx| {
@@ -452,6 +454,13 @@ enum Fetched<'a> {
 }
 
 impl Fetched<'_> {
+    fn budget_run_header(&self) -> Option<&str> {
+        match self {
+            Self::Broca { .. } => None,
+            Self::Thalamus(turn) => turn.budget_run_header(),
+        }
+    }
+
     fn event(&self) -> RunEvent<'_> {
         match self {
             Self::Broca {
@@ -498,15 +507,28 @@ async fn fetch_broca<'a>(
     })
 }
 
-fn write(
+pub(crate) fn write_event(
     state: &SharedState,
-    store: impl FnOnce(&rusqlite::Transaction<'_>) -> rusqlite::Result<()>,
+    event: &RunEvent<'_>,
+    locator: &str,
+    budget_run_header: Option<&str>,
 ) -> Result<(), &'static str> {
+    let (_, ended) = write(state, |tx| {
+        budget_ends::record_with_budget_ends(tx, event, locator, now_ms(), budget_run_header)
+    })?;
+    state.retire_ended_runs(ended);
+    Ok(())
+}
+
+fn write<T>(
+    state: &SharedState,
+    store: impl FnOnce(&rusqlite::Transaction<'_>) -> rusqlite::Result<T>,
+) -> Result<T, &'static str> {
     state
         .ordered_tail_write(|tx| {
             let before = tx.total_changes();
-            store(tx).map_err(|err| err.to_string())?;
-            Ok(((), tx.total_changes() != before))
+            let value = store(tx).map_err(|err| err.to_string())?;
+            Ok((value, tx.total_changes() != before))
         })
         .map_err(|_| "runs store transaction failed")
 }

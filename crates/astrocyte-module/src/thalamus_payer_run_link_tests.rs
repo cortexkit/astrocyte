@@ -77,6 +77,23 @@ fn set_link(store: &Connection, row: &Value) {
         .unwrap();
 }
 
+pub(crate) fn seed_frozen_end_examples(home: &Path) -> (Connection, Value) {
+    let store = open_store(home);
+    let sample = sample();
+    schema_two(&store);
+    add_link_columns(&store);
+    seed(&store, &sample);
+    for row in sample["payer_record"].as_array().unwrap() {
+        set_link(&store, row);
+    }
+    (store, sample)
+}
+
+pub(crate) fn append_run_link(store: &Connection, row: &Value) {
+    insert_recorded_row(store, row);
+    set_link(store, row);
+}
+
 fn transcript_call(state: &SharedState, row: &Value, owner_session: &str, at: i64) {
     let harness = row["harness"].as_str().unwrap();
     let call = WaitingCall {

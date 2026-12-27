@@ -72,7 +72,7 @@ fn stored_turns(state: &SharedState) -> Vec<(String, Vec<u8>)> {
             let mut stmt = conn
                 .prepare(
                     "SELECT json_array(event_key,kind,turn_id,session_ref,harness,epoch,seq,at_ms,
-                        terminal,run_id,session),body FROM run_event WHERE runner='thalamus' ORDER BY seq",
+                        terminal,run_id,session,budget_run_id),body FROM run_event WHERE runner='thalamus' ORDER BY seq",
                 )
                 .unwrap();
             Ok(stmt
@@ -166,8 +166,9 @@ async fn thalamus_turn_notices_record_exact_bodies_and_share_the_runs_durable() 
         let key = assert_turn_lifecycle(&state, "running");
 
         bus.publish(&samples[0].claim_check).await;
-        bus.publish(&turn_claim(&bus.subjects.turn_ended, END_KEY, END_DIGEST))
-            .await;
+        let mut ended = turn_claim(&bus.subjects.turn_ended, END_KEY, END_DIGEST);
+        ended.headers.insert("run_id".into(), "budget-run".into());
+        bus.publish(&ended).await;
         assert_eq!(tick().await.unwrap(), Duration::ZERO);
         assert_eq!(tick().await.unwrap(), Duration::ZERO);
         assert_eq!(assert_turn_lifecycle(&state, "succeeded"), key);
@@ -188,7 +189,9 @@ async fn thalamus_turn_notices_record_exact_bodies_and_share_the_runs_durable() 
         assert_eq!(stored.len(), 2);
         for ((columns, bytes), (expected, reply, digest)) in stored.iter().zip([
             (
-                json!([START_KEY, "started", TURN, SESSION, "pi", "1", 1, 1000, null, null, null]),
+                json!([
+                    START_KEY, "started", TURN, SESSION, "pi", "1", 1, 1000, null, null, null, null
+                ]),
                 STARTED,
                 START_DIGEST,
             ),
@@ -204,7 +207,8 @@ async fn thalamus_turn_notices_record_exact_bodies_and_share_the_runs_durable() 
                     1500,
                     "completed",
                     null,
-                    null
+                    null,
+                    "budget-run"
                 ]),
                 ENDED,
                 END_DIGEST,

@@ -49,6 +49,7 @@ struct TurnClaim<'a> {
     digest: ContentDigest,
     session_ref: &'a str,
     seq: u64,
+    budget_run_header: Option<&'a str>,
 }
 
 impl<'a> TurnClaim<'a> {
@@ -75,6 +76,7 @@ impl<'a> TurnClaim<'a> {
                 .map_err(|_| INVALID)?,
             session_ref,
             seq,
+            budget_run_header: header(headers, "run_id"),
         })
     }
 }
@@ -148,6 +150,10 @@ pub(super) struct Turn<'a> {
 }
 
 impl Turn<'_> {
+    pub(super) fn budget_run_header(&self) -> Option<&str> {
+        self.claim.budget_run_header
+    }
+
     pub(super) fn event(&self) -> RunEvent<'_> {
         RunEvent {
             event_key: self.claim.key,
@@ -190,6 +196,7 @@ mod tests {
                     digest: notice_digest.parse().unwrap(),
                     session_ref: "session",
                     seq: 1,
+                    budget_run_header: None,
                 },
                 Kind::Started,
             )
@@ -233,10 +240,12 @@ mod tests {
                 digest,
                 session_ref: "bind",
                 seq: 2,
+                budget_run_header: Some("budget/run"),
             },
             Kind::Ended,
         )
         .unwrap();
         assert_eq!(turn.event().body, BODY.as_bytes());
+        assert_eq!(turn.budget_run_header(), Some("budget/run"));
     }
 }
