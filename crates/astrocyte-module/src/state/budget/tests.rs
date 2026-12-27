@@ -42,12 +42,16 @@ fn health_says_what_is_wrong_with_the_limits_in_one_sentence() {
     };
     publish(|published| {
         published.zone = BudgetTimezone::UtcFallback;
-        published.detail = published.zone.health_detail().map(str::to_owned);
+        published.problem = published.zone.health_detail().map(LimitProblem::TimeZone);
     });
     says("The time zone of this computer is unknown");
     publish(|published| published.card_unavailable = true);
     says("You can't be asked at a spending limit");
-    publish(|published| published.detail = Some("Spend limit reconciliation failed: disk".into()));
+    publish(|published| {
+        published.problem = Some(LimitProblem::Reconciliation(
+            "Spend limit reconciliation failed: disk".into(),
+        ));
+    });
     says("Spending limits could not be brought up to date");
 }
 

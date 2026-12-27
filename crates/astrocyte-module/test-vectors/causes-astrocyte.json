@@ -1,0 +1,163 @@
+{
+  "schema": "cortexkit.causes/v1",
+  "owner": "astrocyte",
+  "causes": [
+    {
+      "code": "approvals_unavailable",
+      "group": "connection",
+      "about": "A spending request needed approval, but Approvals was unavailable. Requests needing approval cannot go ahead."
+    },
+    {
+      "code": "breakdown_unavailable",
+      "group": "input",
+      "about": "Spending cannot be shown by the selected category. Choose another category."
+    },
+    {
+      "code": "breakdowns_incompatible",
+      "group": "input",
+      "about": "The chosen spending categories cannot be used together. Choose a different combination."
+    },
+    {
+      "code": "call_not_found",
+      "group": "not_found",
+      "about": "No call matches the requested spending record."
+    },
+    {
+      "code": "combined_read_unavailable",
+      "group": "connection",
+      "about": "Spending Tracker could not start a report across computers. Read one computer instead."
+    },
+    {
+      "code": "filter_empty",
+      "group": "input",
+      "about": "A spending filter has no selected value. Choose a value or remove the filter."
+    },
+    {
+      "code": "freshness_unknown",
+      "group": "defect",
+      "about": "Spending Tracker could not check how current its records are. This alone does not mean data was lost."
+    },
+    {
+      "code": "history_not_supported",
+      "group": "update",
+      "about": "This version cannot show cache history for that program."
+    },
+    {
+      "code": "hour_offset_unsupported",
+      "group": "input",
+      "about": "An hourly report cannot use a time zone with a fractional hour offset in the selected period. Choose daily figures or UTC."
+    },
+    {
+      "code": "invalid_date_range",
+      "group": "input",
+      "about": "The report needs a start date before the end date."
+    },
+    {
+      "code": "limits_not_updated",
+      "group": "other",
+      "about": "Spending Tracker could not refresh the totals used for spending limits. Earlier figures may still apply."
+    },
+    {
+      "code": "limits_use_utc",
+      "group": "settings",
+      "about": "The local time zone is unknown. Spending limits use UTC until the time zone is available."
+    },
+    {
+      "code": "period_too_long",
+      "group": "limit",
+      "about": "The period exceeds the maximum for this report. Choose a shorter period."
+    },
+    {
+      "code": "recording_failed",
+      "group": "other",
+      "about": "A read or recording failed, or a call came back with different details. Some spending may be missing.",
+      "values": [
+        {
+          "name": "module",
+          "type": "thing",
+          "of": "module",
+          "optional": true
+        },
+        {
+          "name": "program",
+          "type": "thing",
+          "of": "program",
+          "optional": true
+        }
+      ]
+    },
+    {
+      "code": "records_late",
+      "group": "wait",
+      "about": "There has been no recent successful read of this source. Spending Tracker will try again.",
+      "values": [
+        {
+          "name": "module",
+          "type": "thing",
+          "of": "module",
+          "optional": true
+        },
+        {
+          "name": "program",
+          "type": "thing",
+          "of": "program",
+          "optional": true
+        }
+      ]
+    },
+    {
+      "code": "records_skipped",
+      "group": "other",
+      "about": "Most new records from this source in the past hour could not be used. Spending may be missing.",
+      "values": [
+        {
+          "name": "module",
+          "type": "thing",
+          "of": "module",
+          "optional": true
+        },
+        {
+          "name": "program",
+          "type": "thing",
+          "of": "program",
+          "optional": true
+        }
+      ]
+    },
+    {
+      "code": "reply_too_large",
+      "group": "limit",
+      "about": "The result is too large to send. Ask for less at a time."
+    },
+    {
+      "code": "run_not_found",
+      "group": "not_found",
+      "about": "The requested run was not found or its computer is no longer listed."
+    },
+    {
+      "code": "settings_not_applied",
+      "group": "settings",
+      "about": "The new settings could not be applied. Earlier settings still apply."
+    },
+    {
+      "code": "shared_totals_unavailable",
+      "group": "connection",
+      "about": "Spending totals have not been exchanged recently. The offline rule stops paid work under a limit."
+    },
+    {
+      "code": "shared_totals_unreadable",
+      "group": "update",
+      "about": "A computer sent unreadable spending totals. The offline rule stops paid work under a limit."
+    },
+    {
+      "code": "step_position_expired",
+      "group": "wait",
+      "about": "This position is no longer in the live history. Reload the steps."
+    },
+    {
+      "code": "unknown_time_zone",
+      "group": "input",
+      "about": "This time zone name is not recognized. Choose another time zone."
+    }
+  ]
+}

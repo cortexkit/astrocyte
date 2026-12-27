@@ -118,6 +118,20 @@ pub(super) fn take_writer_marker(conn: &Connection) -> Writes {
     })
 }
 
+enum LimitProblem {
+    TimeZone(&'static str),
+    Reconciliation(String),
+}
+
+impl LimitProblem {
+    fn detail(&self) -> &str {
+        match self {
+            Self::TimeZone(message) => message,
+            Self::Reconciliation(message) => message,
+        }
+    }
+}
+
 struct Published {
     ledger: BudgetLedger,
     fleet: fleet::FleetTotals,
@@ -126,7 +140,7 @@ struct Published {
     media_prices: media::Prices,
     totals: Option<Arc<BudgetTotals>>,
     zone: BudgetTimezone,
-    detail: Option<String>,
+    problem: Option<LimitProblem>,
     card_capabilities: Option<cards::Capabilities>,
     card_unavailable: bool,
     unresolved_unmatched_metered_calls: i64,
@@ -143,7 +157,7 @@ impl Published {
             media_prices: media::Prices::default(),
             totals: None,
             zone,
-            detail: None,
+            problem: None,
             card_capabilities: None,
             card_unavailable: false,
             unresolved_unmatched_metered_calls: 0,
@@ -233,7 +247,7 @@ impl BudgetState {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         published.zone = zone;
-        published.detail = zone.health_detail().map(str::to_owned);
+        published.problem = zone.health_detail().map(LimitProblem::TimeZone);
         self.wake();
     }
 
@@ -251,19 +265,15 @@ impl BudgetState {
             .published
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let detail = published.problem.as_ref().map(LimitProblem::detail);
         if !published.card_unavailable {
-            return published.detail.clone();
+            return detail.map(str::to_owned);
         }
         let card = format!(
             "Spend limit cards require a serving Cingulate with {}",
             cards::REQUESTER
         );
-        Some(
-            published
-                .detail
-                .as_ref()
-                .map_or_else(|| card.clone(), |detail| format!("{detail}; {card}")),
-        )
+        Some(detail.map_or_else(|| card.clone(), |detail| format!("{detail}; {card}")))
     }
 
     /// Which of its problems the budget part of health has, for the sentence
@@ -274,10 +284,8 @@ impl BudgetState {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         reasons.approvals_missing = published.card_unavailable;
-        // The time zone's note is the only detail that isn't a failed attempt.
-        reasons.time_zone_unknown = published.detail.is_some()
-            && published.detail.as_deref() == published.zone.health_detail();
-        reasons.limits_failed = published.detail.is_some() && !reasons.time_zone_unknown;
+        reasons.time_zone_unknown = matches!(published.problem, Some(LimitProblem::TimeZone(_)));
+        reasons.limits_failed = matches!(published.problem, Some(LimitProblem::Reconciliation(_)));
     }
 
     fn wait(&self, deadline: Instant) -> Option<bool> {
@@ -633,10 +641,12 @@ impl SharedState {
                 published.media_prices = prices;
                 published.zone = zone;
                 published.unresolved_unmatched_metered_calls = spend.unresolved_unmatched;
-                published.detail = zone.health_detail().map(str::to_owned);
+                published.problem = zone.health_detail().map(LimitProblem::TimeZone);
             }
             Err(error) => {
-                published.detail = Some(format!("Spend limit reconciliation failed: {error}"))
+                published.problem = Some(LimitProblem::Reconciliation(format!(
+                    "Spend limit reconciliation failed: {error}"
+                )))
             }
         }
     }

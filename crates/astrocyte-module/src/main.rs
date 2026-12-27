@@ -59,6 +59,13 @@ fn main() -> Result<std::process::ExitCode, Box<dyn Error>> {
     if args.next().is_some_and(|arg| arg == "doctor") {
         return Ok(doctor::run(&args.collect::<Vec<_>>()));
     }
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--causes")
+    {
+        print!("{}", astrocyte_module::causes::list().to_json());
+        return Ok(std::process::ExitCode::SUCCESS);
+    }
     let process_started_at_ms = now_ms();
     // `--version` answers before logging, the launch nonce or any config is
     // touched. SubC's placement script runs it to warm a freshly placed binary,
@@ -2015,6 +2022,7 @@ mod tests {
             status: SpendHealth::Ok,
             degraded_reason: None,
             summary: None,
+            causes: None,
             capacity_runtime: Value::Null,
             spend_last_attempt_ms: Some(1),
             multiplier_plan_refusal: Some("plan.prices refused".into()),
@@ -2038,6 +2046,7 @@ mod tests {
             status: SpendHealth::Degraded,
             degraded_reason: Some("ingest_freshness_unavailable".into()),
             summary: None,
+            causes: None,
             capacity_runtime: Value::Null,
             spend_last_attempt_ms: None,
             multiplier_plan_refusal: None,
