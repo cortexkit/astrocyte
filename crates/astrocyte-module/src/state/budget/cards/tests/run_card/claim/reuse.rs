@@ -1,6 +1,109 @@
 use super::*;
 
 #[tokio::test]
+async fn run_card_served_offer_freezes_the_amount_and_files_the_choice() {
+    for (cap, counted, estimate, max, extra, choice) in [
+        (5, 280 * CENT, 400 * CENT, None, 500 * CENT, ALLOW_RUN),
+        (5, 280 * CENT, 800 * CENT, None, 580 * CENT, ALLOW),
+        (
+            100,
+            100 * ONE_DOLLAR,
+            8 * CENT,
+            Some(60 * CENT),
+            10 * ONE_DOLLAR,
+            ALLOW_RUN,
+        ),
+    ] {
+        let state = test_state();
+        // The monthly limit must leave the daily limit as the only crossing.
+        ready(&state, cap);
+        limits(&state, cap, 200);
+        let mut existing = request("existing", 0, None);
+        existing["est_cost_nanos"] = json!(counted);
+        assert_eq!(approve_again(&state, &existing, AT)["decision"], "allow");
+        let mut ask = step("step", estimate, None);
+        if let Some(max) = max {
+            ask["max_cost_nanos"] = json!(max);
+        }
+        let pending = approve_again(&state, &ask, AT + 1);
+        let id = approve(&state, &pending, choice, None).await;
+        reload_at(&state, AT + 4);
+        let answer = saved(&state, &id);
+        let offer = run_question(&answer).unwrap();
+        let quote = max.unwrap_or(estimate);
+        assert_eq!(u64::try_from(answer.counted_nanos).unwrap(), counted);
+        assert_eq!(u64::try_from(answer.estimated_nanos).unwrap(), quote);
+        assert_eq!(offer.projected_nanos, counted + quote);
+        assert_eq!(offer.extra_nanos, extra);
+        assert_eq!(offer.reusable, choice == ALLOW_RUN);
+        assert_eq!(approve_again(&state, &ask, AT + 4)["decision"], "allow");
+        reload_at(&state, AT + 5);
+        assert_eq!(
+            holds(&state, "step").unwrap().original_estimate("step"),
+            Some(quote)
+        );
+        assert_eq!(
+            saved(&state, &id).first_use().is_some(),
+            choice == ALLOW_RUN
+        );
+    }
+}
+
+#[tokio::test]
+async fn run_card_grant_keeps_both_frozen_bounds_after_another_job_releases() {
+    for (released, added, fits) in [
+        (1, ONE_DOLLAR, true),
+        (1, ONE_DOLLAR + 1, false),
+        (3, 2 * ONE_DOLLAR, true),
+        (3, 2 * ONE_DOLLAR + 1, false),
+        (4, 250 * CENT, true),
+    ] {
+        let state = test_state();
+        ready(&state, 8);
+        let other = approve_again(&state, &request("release", released, None), AT);
+        assert_eq!(other["decision"], "allow");
+        assert_eq!(
+            approve_again(&state, &request("keep", 7 - released, None), AT)["decision"],
+            "allow"
+        );
+        limits(&state, 5, 100);
+        let first = step("first", 8 * CENT, None);
+        let pending = approve_again(&state, &first, AT + 1);
+        let id = approve(&state, &pending, ALLOW_RUN, None).await;
+        let answer = saved(&state, &id);
+        let question = run_question(&answer).unwrap();
+        assert_eq!(answer.counted_nanos, 7_000_000_000);
+        assert_eq!(question.extra_nanos, ONE_DOLLAR);
+        assert_eq!(question.run_counted_nanos, 0);
+        assert_eq!(question.projected_nanos, 7_080_000_000);
+        let taken = approve_again(&state, &first, AT + 4);
+        assert_eq!(taken["decision"], "allow");
+        let hold = taken["hold_id"].as_str().unwrap();
+
+        assert!(state.budget_release(other["hold_id"].as_str().unwrap(), AT + 5));
+        let now = AT + 120_006;
+        reload_at(&state, now);
+        let mut next = step("next", added - 8 * CENT, Some(hold));
+        next["card"] = json!("never");
+        let reply = approve_again(&state, &next, now);
+        assert_eq!(
+            reply["decision"],
+            if fits { "allow" } else { "refuse" },
+            "released {released} dollars, run added {added} nanodollars: {reply}"
+        );
+        reload_at(&state, now + 1);
+        let settled = saved(&state, &id);
+        assert_eq!(run_question(&settled).unwrap(), question);
+        assert_eq!(settled.counted_nanos, answer.counted_nanos);
+        assert_eq!(settled.state, if fits { "approved" } else { "abandoned" });
+        assert_eq!(
+            holds(&state, "next").and_then(|hold| hold.original_estimate("next")),
+            fits.then_some(added - 8 * CENT)
+        );
+    }
+}
+
+#[tokio::test]
 async fn run_card_grant_never_follows_a_different_owner_or_runner() {
     let state = test_state();
     ready(&state, 5);

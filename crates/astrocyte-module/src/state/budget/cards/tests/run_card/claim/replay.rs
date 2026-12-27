@@ -28,9 +28,10 @@ fn media_hold(state: &SharedState) -> Value {
 fn assert_media_rejected(state: &SharedState, id: &str, media: &Value, now: i64) {
     let mut ask = step(id, 1, media.as_str());
     ask["run_id"] = json!("conflicting-run");
-    let ask = cortexkit_role_budget::decode_verdict_ask(&ask).unwrap();
-    assert!(matches!(state.budget_verdict(ask, "broca", now),
-        Err((reason, field)) if reason == "malformed" && field == "hold_id"));
+    assert!(
+        matches!(crate::ops::budget_verdict_for_module_with_clock(state, &ask, "broca", || now),
+        Err((reason, field)) if reason == "malformed" && field == "hold_id")
+    );
 }
 
 fn refusal(limit: &Value, counted: u64) -> Value {
@@ -352,6 +353,108 @@ fn run_card_replay_fresh_placement_uses_new_terms_and_keeps_the_old_target_until
                 .run_id,
             "changed-run"
         );
+    }
+}
+
+#[tokio::test]
+async fn run_card_replay_reopened_placement_retires_the_other_keys_question() {
+    for released in [false, true] {
+        for approved in [false, true] {
+            let state = test_state();
+            ready(&state, 5);
+            let original = step("placement", ONE_DOLLAR, None);
+            let granted = approve_again(&state, &original, AT);
+            let hold = granted["hold_id"].as_str().unwrap();
+            if released {
+                assert!(state.budget_release(hold, AT + 1));
+            }
+            let now = AT + FORTY_MINUTES;
+            reload_at(&state, now);
+            let old = holds(&state, "placement").unwrap();
+
+            let mut other_key = step("placement", 6 * ONE_DOLLAR, None);
+            other_key["credential_id"] = json!("other-key");
+            let pending = approve_again(&state, &other_key, now);
+            let id = pending_id(&pending);
+            assert_eq!(
+                saved(&state, id).credential_id.as_deref(),
+                Some("other-key")
+            );
+            let conflict = refusal(&pending["limit"], 0);
+            if approved {
+                approve(&state, &pending, ALLOW_RUN, None).await;
+            }
+            reload_at(&state, now + 3);
+            let question = saved(&state, id);
+            let before = if released { now + 3 } else { AT + 3 };
+            assert_eq!(approve_again(&state, &original, before), conflict);
+            assert_eq!(holds(&state, "placement").unwrap(), old);
+            assert_eq!(saved(&state, id), question);
+            assert!(!state.flush_budget_mirror().unwrap());
+
+            let reopened = approve_again(&state, &step("reopen", 1, Some(hold)), now + 4);
+            assert_eq!(reopened["hold_id"], hold);
+            reload_at(&state, now + 5);
+            assert_eq!(saved(&state, id).state, "abandoned");
+            assert!(saved(&state, id).first_use().is_none());
+            let restored = holds(&state, "placement").unwrap();
+            assert_eq!(restored.placement_id(), old.placement_id());
+            assert_eq!(restored.original_estimate("placement"), Some(ONE_DOLLAR));
+            assert_eq!(restored.original_estimate("reopen"), Some(1));
+            assert_replayed(&approve_again(&state, &original, now + 5), &restored);
+            assert_eq!(approve_again(&state, &other_key, now + 5), conflict);
+            assert!(!state.flush_budget_mirror().unwrap());
+        }
+    }
+}
+
+#[tokio::test]
+async fn run_card_replay_refused_replacement_decides_even_after_the_original_bill() {
+    for timed_out in [false, true] {
+        let state = test_state();
+        ready(&state, 5);
+        let original = step("placement", ONE_DOLLAR, None);
+        assert_eq!(approve_again(&state, &original, AT)["decision"], "allow");
+        let now = AT + FORTY_MINUTES;
+        reload_at(&state, now);
+        let held = holds(&state, "placement").unwrap();
+        let mut next = step("placement", 6 * ONE_DOLLAR, None);
+        next["credential_id"] = json!("other-key");
+        let pending = approve_again(&state, &next, now);
+        let id = pending_id(&pending);
+        let peer = Fake::default();
+        flush_and_file(&state, &peer, now + 1).await;
+        if timed_out {
+            peer.answer(id, "expired", None, false);
+        } else {
+            peer.answer(id, "answered", Some(DENY), true);
+        }
+        tick(&state, &peer, now + 2).await;
+        linked_call(&state, &held);
+        reload_at(&state, now + 3);
+        let settled = saved(&state, id);
+        assert_eq!(
+            settled.state,
+            if timed_out { "timed_out" } else { "denied" }
+        );
+        let refused = approve_again(&state, &next, now + 3);
+        assert_eq!(refused["decision"], "refuse");
+        assert_eq!(approve_again(&state, &original, now + 3), refused);
+        assert_eq!(holds(&state, "placement").unwrap(), held);
+        assert_eq!(saved(&state, id), settled);
+        assert!(!state.flush_budget_mirror().unwrap());
+
+        if !timed_out {
+            limits(&state, 8, 100);
+            assert_replayed(&approve_again(&state, &original, now + 4), &held);
+            assert_eq!(
+                approve_again(&state, &next, now + 4),
+                refusal(&pending["limit"], 0)
+            );
+            reload_at(&state, now + 5);
+            assert_eq!(saved(&state, id).state, "abandoned");
+            assert_eq!(holds(&state, "placement").unwrap(), held);
+        }
     }
 }
 

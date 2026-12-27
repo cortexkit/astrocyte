@@ -48,7 +48,7 @@ impl Published {
         periods: BudgetPeriods,
         now: i64,
     ) -> Result<Permission, String> {
-        let Some(run) = request.run.as_ref().filter(|_| request.run_permissions) else {
+        let Some(run) = &request.run else {
             return Ok(Permission::Fresh);
         };
         let step_nanos = i128::from(self.billed_estimate(request, now).0);

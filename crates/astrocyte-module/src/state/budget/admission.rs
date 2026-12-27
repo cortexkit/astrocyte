@@ -62,7 +62,6 @@ pub(super) struct Ask {
     pub(super) est_covers: Option<EstCovers>,
     run: Option<RunIdentity>,
     stated_run: Option<String>,
-    run_permissions: bool,
     run_retry: Option<Box<run_permission::Retry>>,
     run_recheck: run_replay::Recheck,
     activate_run: bool,
@@ -96,7 +95,6 @@ impl TryFrom<VerdictAsk> for Ask {
                 est_covers: request.est_covers,
                 run: None,
                 stated_run: request.run_id,
-                run_permissions: false,
                 run_retry: None,
                 run_recheck: run_replay::Recheck::No,
                 activate_run: false,
@@ -118,7 +116,6 @@ impl TryFrom<VerdictAsk> for Ask {
                 est_covers: None,
                 run: None,
                 stated_run: request.run_id,
-                run_permissions: false,
                 run_retry: None,
                 run_recheck: run_replay::Recheck::No,
                 activate_run: false,
@@ -139,17 +136,7 @@ impl SharedState {
         spender_module: &str,
         now: i64,
     ) -> Result<VerdictReply, (String, String)> {
-        self.budget_verdict_for_test(ask, spender_module, || now)
-    }
-
-    #[cfg(test)]
-    pub(in crate::state) fn budget_verdict_for_test(
-        &self,
-        ask: VerdictAsk,
-        spender_module: &str,
-        clock: impl FnOnce() -> i64,
-    ) -> Result<VerdictReply, (String, String)> {
-        self.admit_budget_verdict(ask, spender_module, clock, true)
+        self.budget_verdict_with_clock(ask, spender_module, || now)
     }
 
     pub(crate) fn budget_verdict_with_clock(
@@ -158,24 +145,11 @@ impl SharedState {
         spender_module: &str,
         clock: impl FnOnce() -> i64,
     ) -> Result<VerdictReply, (String, String)> {
-        // The served run-approval feature is not enabled yet. Even a request
-        // without run_id could otherwise take up a saved run approval.
-        self.admit_budget_verdict(ask, spender_module, clock, false)
-    }
-
-    fn admit_budget_verdict(
-        &self,
-        ask: VerdictAsk,
-        spender_module: &str,
-        clock: impl FnOnce() -> i64,
-        run_permissions: bool,
-    ) -> Result<VerdictReply, (String, String)> {
         let strict = strict::requested(&ask, spender_module)?;
         let strict_ask = strict.then(|| ask.clone());
         let run = run::requested(&ask, spender_module);
         let mut request = Ask::try_from(ask)?;
         request.run = run;
-        request.run_permissions = run_permissions;
         if request.kind == Kind::Model {
             request.placement_terms =
                 Some(strict::original_terms(&request, spender_module, strict));
@@ -245,7 +219,7 @@ impl SharedState {
                         return Ok(published.with_card_reply(verdict));
                     }
                     PauseLookup::CheckPlacementCard => check_placement_card = true,
-                    PauseLookup::NotPaused if run_permissions => {
+                    PauseLookup::NotPaused => {
                         if let Some(verdict) = published
                             .replay_bound_increment(settings, &mut request, spender_module, now)
                             .map_err(internal)?
@@ -253,7 +227,6 @@ impl SharedState {
                             return Ok(VerdictReply::new(verdict));
                         }
                     }
-                    PauseLookup::NotPaused => {}
                 }
             }
         }
@@ -530,7 +503,7 @@ impl Published {
             None
         };
         let spender_module = saved_spender.as_deref().unwrap_or(spender_module);
-        if let Some(run) = request.run.as_ref().filter(|_| request.run_permissions) {
+        if let Some(run) = &request.run {
             let periods = BudgetPeriods::at(now, self.zone.zone());
             self.ledger.retire_stale_grants(run, settings, periods, now);
         }
@@ -1090,7 +1063,7 @@ impl Published {
             let after_wide = projection
                 .after_nanos
                 .and_then(|local| local.checked_add(remote_counted));
-            if request.run_permissions && request.run.is_some() {
+            if request.run.is_some() {
                 let wire = limit.wire(periods, spent_wire.unwrap_or(MAX_NANOS));
                 crossed.run_limits.push(RunLimitProjection {
                     key: limit_key(&wire, totals.periods),

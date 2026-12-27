@@ -49,40 +49,49 @@ fn typed_as<T: DeserializeOwned>(params: Value, code: &str, label: &str) -> Resu
 }
 
 pub(super) fn verdict(params: &Value) -> Result<VerdictAsk, Refusal> {
-    // The served operation does not accept run IDs. If both fields are present, name the
-    // strict flag: a strict placement cannot also name a run.
-    if params.get("run_id").is_some() {
-        let field = if params.get("strict_placement").is_some() {
-            "strict_placement"
-        } else {
-            "run_id"
-        };
-        return Err((MALFORMED.into(), field.into()));
+    // The role decoder accepts the pair, but only routing can opt into strict
+    // placement, and only the direct runners can name a run.
+    if params.get("strict_placement").is_some() && params.get("run_id").is_some() {
+        return Err((MALFORMED.into(), "strict_placement".into()));
     }
     decode_verdict_ask(params).map_err(|error| (error.code.to_owned(), error.field))
 }
 
 pub(super) fn budget_release(params: Value) -> Result<ReleaseRequest, Refusal> {
-    // The served operation accepts only hold_id until the HELLO manifest
-    // advertises budget-run-approval/v1.
-    budget_handle(params, "hold_id")
-}
-
-pub(super) fn budget_withdraw(params: Value) -> Result<WithdrawRequest, Refusal> {
-    let request: WithdrawRequest = budget_handle(params, "request_id")?;
+    let request: ReleaseRequest = budget_handle(params, "hold_id", Some("ended_run_id"))?;
     request
         .validate()
         .map_err(|error| (error.code.to_owned(), error.field))?;
     Ok(request)
 }
 
-/// Decodes a budget request with `member` alone. A budget refusal's message is
-/// the name of the member at fault.
-fn budget_handle<T: DeserializeOwned>(params: Value, member: &str) -> Result<T, Refusal> {
+pub(super) fn budget_withdraw(params: Value) -> Result<WithdrawRequest, Refusal> {
+    let request: WithdrawRequest = budget_handle(params, "request_id", None)?;
+    request
+        .validate()
+        .map_err(|error| (error.code.to_owned(), error.field))?;
+    Ok(request)
+}
+
+/// Decodes a budget request with a required handle and an optional string. A
+/// budget refusal's message is the name of the member at fault.
+fn budget_handle<T: DeserializeOwned>(
+    params: Value,
+    member: &str,
+    optional: Option<&str>,
+) -> Result<T, Refusal> {
     let malformed = |field: &str| (MALFORMED.into(), field.to_owned());
     let members = params.as_object().ok_or_else(|| malformed("params"))?;
-    if let Some(field) = members.keys().find(|field| *field != member) {
+    if let Some(field) = members
+        .keys()
+        .find(|field| *field != member && Some(field.as_str()) != optional)
+    {
         return Err(malformed(field));
+    }
+    if let Some(field) = optional {
+        if members.get(field).is_some_and(|value| !value.is_string()) {
+            return Err(malformed(field));
+        }
     }
     serde_json::from_value(params).map_err(|_| malformed(member))
 }

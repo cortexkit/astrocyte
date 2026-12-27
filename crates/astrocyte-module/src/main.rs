@@ -1746,6 +1746,7 @@ fn manifest(module_id: &str) -> ModuleManifest {
                 cortexkit_role_budget::BUDGET_UNPRICED_EXTEND_CAPABILITY.to_string(),
                 cortexkit_role_budget::BUDGET_RUN_ESTIMATE_CAPABILITY.to_string(),
                 cortexkit_role_budget::BUDGET_STRICT_PLACEMENT_CAPABILITY.to_string(),
+                cortexkit_role_budget::BUDGET_RUN_APPROVAL_CAPABILITY.to_string(),
                 subc_protocol::scope::BIND_NO_PROJECT_CAPABILITY.to_string(),
                 subc_protocol::scope::FLOW_SCOPES_CAPABILITY.to_string(),
                 subc_protocol::scope::SCOPE_FEDERATED_CAPABILITY.to_string(),
@@ -2050,6 +2051,7 @@ mod runs_v2_vector_check;
 mod tests {
     use super::*;
     mod budget_clean_close;
+    mod budget_run_approval;
     mod ledger_confirmation;
     #[cfg(unix)]
     mod registration_shutdown;
@@ -3716,7 +3718,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn budget_strict_placement_serves_only_routing_and_keeps_run_fields_closed() {
+    async fn budget_strict_placement_serves_only_routing_and_validates_run_fields() {
         let state = Arc::new(test_state());
         let mut desired = config::default_desired().config;
         desired.spend_limits = serde_json::from_value(json!({"overall":{"day_usd":1}})).unwrap();
@@ -3828,14 +3830,14 @@ mod tests {
                 6,
                 ops::OP_VERDICT,
                 json!({"request_id":"step", "kind":"model", "est_cost_nanos":1,
-                    "credential_id":"key", "hold_id":hold_id, "run_id":"run"}),
+                    "credential_id":"key", "hold_id":hold_id, "run_id":""}),
                 "run_id",
             ),
             (
                 14,
                 6,
                 ops::OP_VERDICT,
-                json!({"request_id":"step", "kind":"model", "credential_id":"key",
+                json!({"request_id":"step", "kind":"model",
                     "hold_id":hold_id, "run_id":"run"}),
                 "run_id",
             ),
@@ -3843,7 +3845,7 @@ mod tests {
                 15,
                 6,
                 ops::OP_BUDGET_RELEASE,
-                json!({"hold_id":hold_id, "ended_run_id":"run"}),
+                json!({"hold_id":hold_id, "ended_run_id":"run\n"}),
                 "ended_run_id",
             ),
             (
@@ -4363,6 +4365,7 @@ mod tests {
                 "budget-unpriced-extend/v1",
                 "budget-run-estimate/v1",
                 "budget-strict-placement/v1",
+                "budget-run-approval/v1",
                 "bind-no-project/v1",
                 "flow-scopes/v1",
                 "scope-federated/v1"
