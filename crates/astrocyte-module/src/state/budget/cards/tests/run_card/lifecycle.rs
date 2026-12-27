@@ -68,6 +68,48 @@ async fn run_card_pending_withdrawal_before_and_after_filing() {
 }
 
 #[tokio::test]
+async fn run_card_first_answer_sets_a_deadline_even_without_a_pending_poll() {
+    for advance in [0, 1] {
+        let state = test_state();
+        let card = pending_run(&state, true);
+        let peer = Fake::default();
+        flush_and_file(&state, &peer, AT + 1).await;
+        assert_eq!(saved(&state, &card.card_id).card_expires_at_ms, None);
+
+        // The first reply that carries an expiry can be the answer itself.
+        let end = AT + 10;
+        peer.0
+            .lock()
+            .unwrap()
+            .records
+            .get_mut(&card.card_id)
+            .unwrap()["expires_at_ms"] = json!(end);
+        peer.answer(&card.card_id, "answered", Some(ALLOW_RUN), true);
+        let now = end - 1 + advance;
+        tick(&state, &peer, now).await;
+        let current = saved(&state, &card.card_id);
+        assert_eq!(
+            current.card_expires_at_ms,
+            Some(u64::try_from(end).unwrap())
+        );
+        assert_eq!(
+            current.state,
+            if now < end { "approved" } else { "timed_out" }
+        );
+        assert!(state.flush_budget_mirror().unwrap());
+        state.reload_budget_with_clock(|| end).unwrap();
+        let retired = saved(&state, &card.card_id);
+        assert_eq!(
+            retired.state,
+            if now < end { "abandoned" } else { "timed_out" }
+        );
+        assert_eq!(state.flush_budget_mirror().unwrap(), now < end);
+        state.reload_budget_with_clock(|| end - 1).unwrap();
+        assert_eq!(saved(&state, &card.card_id), retired);
+    }
+}
+
+#[tokio::test]
 async fn run_card_peer_deadline_freezes_and_reply_cannot_cross_it() {
     let state = test_state();
     let card = pending_run(&state, true);
