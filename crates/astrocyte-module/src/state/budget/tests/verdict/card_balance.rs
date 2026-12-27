@@ -154,8 +154,8 @@ async fn remaining_and_used() -> [(&'static str, Value); 4] {
     assert_eq!(
         prompt(&search),
         "Your $5.00 daily limit has $2.20 left, counting reservations. \
-         This request could cost $4.00. “Allow once” runs this search if the agent is still waiting. \
-         Otherwise, the agent must resume the same search."
+         This request could cost $4.00. “Allow once” runs this search if the program that requested it is still waiting. \
+         Otherwise, that program must resume the same search."
     );
 
     let full = asking(json!({"overall": {"day_usd": 5}}));

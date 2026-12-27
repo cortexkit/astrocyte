@@ -2328,7 +2328,7 @@ step's card. An interrupted shutdown retires outstanding run approvals.
   `budget_card_approval_does_not_pass_a_limit_that_it_did_not_name`.
 
 Search cards explain that approval runs only the reviewed request,
-including when the agent has stopped waiting and later resumes it. Other cards,
+including when the program stops waiting and later resumes it. Other cards,
 connector calls included, ask the plain question, because those spenders don't
 wait on a card. A retry while
 the card is open does not file it again or change its content.
@@ -2625,8 +2625,8 @@ English alone. The Tracker omits `no_answer` for services that do not support it
     request isn't known." When a step brings back the reservation of an ended hold,
     or first names a sign-in, it can add more than its own estimate. Then the card
     adds "Counting the earlier reservation for this work, the total would rise
-    by $8.00." Approving a search runs it only if the agent is still waiting or
-    resumes that search.
+    by $8.00." Approving a search runs it only if the program that requested it
+    is still waiting or resumes that search.
   - Each further limit adds a sentence of the first form.
   - The facts are the limit, `Paid today` or `Paid this month`, `Reserved` (open
     holds), `Estimated, price pending` (ended holds whose reported call has no

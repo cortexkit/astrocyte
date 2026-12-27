@@ -45,7 +45,7 @@
           "label": "Don't allow"
         }
       ],
-      "prompt": "Your $5.00 daily limit has $2.20 left, counting reservations. This request could cost $4.00. “Allow once” runs this search if the agent is still waiting. Otherwise, the agent must resume the same search.",
+      "prompt": "Your $5.00 daily limit has $2.20 left, counting reservations. This request could cost $4.00. “Allow once” runs this search if the program that requested it is still waiting. Otherwise, that program must resume the same search.",
       "requester_ref": "example-card",
       "require_presence": true,
       "scope": {

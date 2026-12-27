@@ -287,7 +287,7 @@ pub(super) fn filing(card: &BudgetCard) -> Result<Value, &'static str> {
     }
     let question = match card.filing_request.as_ref().and_then(|request| request.wording) {
         Some(CardWaitWording::SearchV1) if original(card) => "Allow once runs this search. If the agent has stopped waiting, it runs when the agent resumes it.",
-        Some(CardWaitWording::SearchV1) => "“Allow once” runs this search if the agent is still waiting. Otherwise, the agent must resume the same search.",
+        Some(CardWaitWording::SearchV1) => "“Allow once” runs this search if the program that requested it is still waiting. Otherwise, that program must resume the same search.",
         None => "Allow it once?",
     };
     let mut params = json!({

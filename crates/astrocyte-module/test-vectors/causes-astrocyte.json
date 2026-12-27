@@ -806,12 +806,12 @@
     {
       "code": "search_resume",
       "as": "sentence",
-      "about": "Otherwise, the agent must resume the same search."
+      "about": "Otherwise, that program must resume the same search."
     },
     {
       "code": "search_waiting",
       "as": "sentence",
-      "about": "“Allow once” runs this search if the agent is still waiting."
+      "about": "“Allow once” runs this search if the program that requested it is still waiting."
     },
     {
       "code": "spending_limit",

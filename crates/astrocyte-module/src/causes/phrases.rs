@@ -238,12 +238,12 @@ pub(super) fn definitions() -> Vec<PhraseDefinition> {
         PhraseDefinition::new(
             "search_resume",
             As::SENTENCE,
-            "Otherwise, the agent must resume the same search.",
+            "Otherwise, that program must resume the same search.",
         ),
         PhraseDefinition::new(
             "search_waiting",
             As::SENTENCE,
-            "“Allow once” runs this search if the agent is still waiting.",
+            "“Allow once” runs this search if the program that requested it is still waiting.",
         ),
         PhraseDefinition::new("spending_limit", As::TITLE, "Spending limit").retired(),
         PhraseDefinition::new(

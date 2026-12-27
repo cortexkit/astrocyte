@@ -64,7 +64,23 @@ async fn budget_card_wait_reasks_keep_the_open_card_without_writes_or_peer_calls
     let rows = peer.0.lock().unwrap();
     assert_eq!(rows.calls, before);
     assert_eq!(rows.filings.len(), 1);
-    assert_eq!(rows.filings[0]["prompt"], "Your $1.00 daily limit has $1.00 left, counting reservations. This request could cost $2.00. “Allow once” runs this search if the agent is still waiting. Otherwise, the agent must resume the same search.");
+    assert_eq!(rows.filings[0]["prompt"], "Your $1.00 daily limit has $1.00 left, counting reservations. This request could cost $2.00. “Allow once” runs this search if the program that requested it is still waiting. Otherwise, that program must resume the same search.");
+}
+
+#[tokio::test]
+async fn budget_card_wait_search_without_a_fonso_names_the_requesting_program() {
+    let state = test_state();
+    prepare(&state, 1, 10);
+    let peer = Fake::default();
+    let mut params = search("example-script");
+    params.as_object_mut().unwrap().remove("agent_id");
+    assert_eq!(ask(&state, &params, NOW)["decision"], "pending");
+    file(&state, &peer).await;
+    let rows = peer.0.lock().unwrap();
+    assert_eq!(rows.filings.len(), 1);
+    let card = &rows.filings[0];
+    assert!(card["scope"].get("agent_id").is_none());
+    assert_eq!(card["prompt"], "Your $1.00 daily limit has $1.00 left, counting reservations. This request could cost $2.00. “Allow once” runs this search if the program that requested it is still waiting. Otherwise, that program must resume the same search.");
 }
 
 #[tokio::test]
@@ -197,7 +213,7 @@ async fn budget_card_wait_search_wording_is_pinned_before_filing() {
     assert_eq!(ask(&state, &params, NOW + 2_000), pending);
     tick(&state, &peer, NOW + 2_000).await;
     let rows = peer.0.lock().unwrap();
-    assert_eq!(rows.filings[0]["prompt"], "Your $1.00 daily limit has $1.00 left, counting reservations. This request could cost $2.00. “Allow once” runs this search if the agent is still waiting. Otherwise, the agent must resume the same search.");
+    assert_eq!(rows.filings[0]["prompt"], "Your $1.00 daily limit has $1.00 left, counting reservations. This request could cost $2.00. “Allow once” runs this search if the program that requested it is still waiting. Otherwise, that program must resume the same search.");
 }
 
 /// No connector spender waits on its card, so a connector card makes no
