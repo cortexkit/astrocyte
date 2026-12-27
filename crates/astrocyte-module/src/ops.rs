@@ -272,6 +272,7 @@ fn operation_params_schema(name: &str) -> Value {
                 })),
                 "card": {"enum": ["never"]},
                 "est_covers": {"enum": ["run"]},
+                "strict_placement": {"enum": [true]},
             }),
         ),
         OP_BUDGET_RELEASE => closed_object(&["hold_id"], json!({"hold_id": string})),
@@ -686,7 +687,7 @@ pub(crate) fn dispatch_with_clock(
 ) -> OpResult {
     match method {
         OP_VERDICT => op_verdict(state, &params, "unknown", false, clock),
-        OP_BUDGET_RELEASE => op_budget_release(state, params, clock),
+        OP_BUDGET_RELEASE => op_budget_release(state, params, "unknown", clock),
         OP_BUDGET_WITHDRAW => {
             decode::budget_withdraw(params)?;
             Err((
@@ -1027,7 +1028,7 @@ pub(crate) fn op_verdict(
     clock: impl FnOnce() -> i64,
 ) -> OpResult {
     let outcome = decode::verdict(params)
-        .and_then(|ask| state.budget_verdict(ask, spender_module, clock()))
+        .and_then(|ask| state.budget_verdict_with_clock(ask, spender_module, clock))
         .and_then(|mut verdict| {
             // Older runners drop the entire limit on an unknown field. Filter
             // the reply, never the saved decision: a retry can use another route.
@@ -1056,11 +1057,26 @@ pub(crate) fn op_verdict(
     outcome
 }
 
-fn op_budget_release(state: &SharedState, params: Value, clock: impl FnOnce() -> i64) -> OpResult {
+pub fn budget_release_for_module(
+    state: &SharedState,
+    params: Value,
+    spender_module: &str,
+) -> OpResult {
+    op_budget_release(state, params, spender_module, crate::state::now_ms)
+}
+
+fn op_budget_release(
+    state: &SharedState,
+    params: Value,
+    spender_module: &str,
+    clock: impl FnOnce() -> i64,
+) -> OpResult {
     let request = decode::budget_release(params)?;
-    Ok(json!(ReleaseReply::new(
-        state.budget_release(&request.hold_id, clock())
-    )))
+    Ok(json!(ReleaseReply::new(state.budget_release_for_module(
+        request,
+        spender_module,
+        clock()
+    )?)))
 }
 
 pub async fn budget_withdraw_for_module(
@@ -2166,6 +2182,7 @@ mod tests {
                 OP_VERDICT,
                 vec![
                     json!({"request_id":"minimal", "kind":"model"}),
+                    json!({"request_id":"strict", "kind":"model", "strict_placement":true}),
                     json!({"request_id":"whole-task", "kind":"model", "est_cost_nanos":3000000, "est_covers":"run"}),
                     json!({"request_id":"zero", "kind":"model", "est_cost_nanos":0}),
                     json!({"request_id":"no-card", "kind":"embedding", "est_cost_nanos":1, "card":"never"}),

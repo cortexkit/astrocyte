@@ -268,6 +268,17 @@ pub fn load_holds(tx: &Connection) -> rusqlite::Result<HoldIndex> {
 }
 
 /// A link survives a lost hold row; its owner fields must not depend on reloading the hold.
+/// A link can commit while the hold that supplied its owner is only in memory.
+/// The newest linked incarnation is sufficient evidence, regardless of charge basis.
+pub fn linked_incarnations(tx: &Connection) -> rusqlite::Result<BTreeMap<String, i64>> {
+    tx.prepare(
+        "SELECT request_id,max(incarnation) FROM budget_event_link
+         WHERE incarnation IS NOT NULL GROUP BY request_id",
+    )?
+    .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+    .collect()
+}
+
 pub fn save_link(
     tx: &Transaction<'_>,
     event_key: i64,

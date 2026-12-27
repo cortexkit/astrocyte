@@ -349,11 +349,18 @@ impl Published {
         };
         let current = totals.periods;
         let limit = match self.crossings(totals, limits, None, &BTreeSet::new(), request, now) {
+            Ok(crossed) if crossed.unfileable() => first.wire(Some(current), crossed.first_counted),
             Ok(crossed) if settings.at_limit == AtLimit::Card => {
-                return ControlFlow::Continue(crossed.limits);
+                return ControlFlow::Continue(
+                    crossed
+                        .limits
+                        .into_iter()
+                        .map(|entry| entry.limit)
+                        .collect(),
+                );
             }
             Ok(crossed) => match crossed.limits.into_iter().next() {
-                Some(limit) => limit,
+                Some(entry) => entry.limit,
                 None => return ControlFlow::Continue(Vec::new()),
             },
             Err(limit) => *limit,

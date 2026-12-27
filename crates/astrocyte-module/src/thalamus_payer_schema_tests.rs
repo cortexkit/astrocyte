@@ -315,6 +315,66 @@ fn thalamus_payer_schema_two_held_rowless_call_settles_reservation() {
 }
 
 #[test]
+fn thalamus_payer_late_bill_uses_the_sign_in_of_the_call_not_the_next_step() {
+    let home = tempfile::tempdir().unwrap();
+    let (store, source) = payer_store(home.path());
+    let (_db, history) = transcript(home.path());
+    let state = test_state();
+    let mut config = state.desired_config();
+    let first = "apikey:anthropic:earlier";
+    let second = "apikey:anthropic:later";
+    config.spend_limits = serde_json::from_value(json!({
+        "time_zone":"UTC", "overall":{"day_usd":10}, "at_limit":"refuse",
+        "sign_in":{(first):{"day_usd":1},(second):{"day_usd":1}}
+    }))
+    .unwrap();
+    state.publish_desired(config, 1);
+    state.reconcile_budget_in_utc_for_test(AT - 1);
+    let ask = |id: &str, key: &str, hold: Option<&Value>, nanos: i64, at: i64| {
+        let mut body =
+            json!({"request_id":id,"kind":"model","credential_id":key,"est_cost_nanos":nanos});
+        if let Some(hold) = hold {
+            body["hold_id"] = hold.clone();
+        }
+        budget_verdict_for_module_with_clock(&state, &body, "thalamus-harness", || at).unwrap()
+    };
+    let placed = ask(ADMISSION, first, None, ESTIMATE, AT - 1);
+    assert!(placed["hold_id"].is_string(), "{placed}");
+    // The next step was admitted on a different sign-in before the first bill arrived.
+    let next = ask(
+        "second-step",
+        second,
+        Some(&placed["hold_id"]),
+        ESTIMATE,
+        AT + 1,
+    );
+    assert_eq!(next["hold_id"], placed["hold_id"], "{next}");
+    let mut row = held_row();
+    row["auth_selection"] = json!(first);
+    insert_schema_two_row(&store, &row);
+    source.drain_for_health(&state, AT + 2, &STOP).unwrap();
+    assert_eq!(read(&history, &state, AT + 2).recorded, 1);
+    let call = recorded_call(&state);
+    assert_eq!(call.credential, first);
+    assert_eq!(call.link.as_deref(), Some(ADMISSION));
+    assert_eq!(call.link_credential.as_deref(), Some(second));
+    price_call(&state);
+    state.reconcile_budget_in_utc_for_test(AT + 3);
+    let reply = dispatch_with_clock(&state, OP_LIMITS_STATUS, json!({}), || AT + 3).unwrap();
+    for period in ["day", "month"] {
+        assert_eq!(reply["overall"][period]["priced_nanos"], PRICE);
+        assert_eq!(reply["sign_in"][first][period]["priced_nanos"], PRICE);
+        assert_eq!(reply["sign_in"][second][period]["priced_nanos"], 0);
+    }
+    let earlier = &reply["sign_in"][first]["day"];
+    let ask_nanos = 1_000_000_000 - PRICE - earlier["held_nanos"].as_i64().unwrap() + 1;
+    let probe = ask("one-over", first, None, ask_nanos, AT + 4);
+    assert_eq!(probe["decision"], "refuse", "{probe}");
+    let fits = ask("exactly", first, None, ask_nanos - 1, AT + 5);
+    assert_eq!(fits["decision"], "allow", "{fits}");
+}
+
+#[test]
 fn thalamus_payer_schema_two_held_transcript_call_settles_reservation() {
     let home = tempfile::tempdir().unwrap();
     let (store, source) = payer_store(home.path());

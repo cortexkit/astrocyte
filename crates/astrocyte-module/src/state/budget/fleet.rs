@@ -711,6 +711,14 @@ impl SharedState {
         self.identify_budget_computer_at(computer, crate::state::now_ms());
     }
 
+    pub fn identify_budget_computer_from_hello(&self, computer: Option<&str>) {
+        self.identify_budget_computer_from_hello_at(computer, crate::state::now_ms());
+    }
+
+    pub(super) fn identify_budget_computer_from_hello_at(&self, computer: Option<&str>, now: i64) {
+        self.identify_budget_computer_at(computer.and_then(|id| id.parse().ok()), now);
+    }
+
     pub(super) fn identify_budget_computer_at(&self, computer: Option<MachineId>, now: i64) {
         let changed = {
             let desired = self
@@ -718,13 +726,19 @@ impl SharedState {
                 .desired
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            self.0
+            let mut published = self
+                .0
                 .budget
                 .published
                 .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let retired = computer
+                .as_ref()
+                .is_some_and(|id| published.ledger.abandon_other_computers(id.as_str(), now));
+            let identified = published
                 .fleet
-                .identify(computer, now, &desired.config.spend_limits)
+                .identify(computer, now, &desired.config.spend_limits);
+            retired || identified
         };
         if changed {
             self.0.budget.wake();

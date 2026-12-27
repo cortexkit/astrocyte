@@ -835,6 +835,34 @@ async fn media_rules_decline_replays_and_an_ordinary_card_stays_pending_when_med
 }
 
 #[test]
+fn budget_strict_placement_model_step_cannot_extend_a_fonso_media_hold() {
+    let state = prepared();
+    settings(
+        &state,
+        json!({"media":[rule("allow",json!({"overall":true}),"all",once(20,NOW))]}),
+    );
+    let reply = verdict(&state, request("media", "alfonso", DOLLAR), NOW);
+    assert!(reply["hold_id"].is_string());
+    assert!(state.flush_budget_mirror().unwrap());
+    for reload in [false, true] {
+        if reload {
+            state.reload_budget().unwrap();
+        }
+        for id in ["media", "next-model-step"] {
+            let step = json!({"request_id":id,"kind":"model","credential_id":"a",
+                "hold_id":reply["hold_id"],"est_cost_nanos":1});
+            assert_eq!(
+                crate::ops::budget_verdict_for_module_with_clock(&state, &step, "broca", || NOW
+                    + 1),
+                Err(("malformed".into(), "hold_id".into()))
+            );
+            assert_eq!(status(&state, NOW)["media"][0]["held_nanos"], DOLLAR);
+            assert!(!state.flush_budget_mirror().unwrap());
+        }
+    }
+}
+
+#[test]
 fn media_rules_ordinary_card_retry_refuses_changed_media_without_replacing_the_card() {
     let state = prepared();
     settings(&state, json!({"overall":{"day_usd":0},"at_limit":"card"}));

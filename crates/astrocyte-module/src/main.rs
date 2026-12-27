@@ -822,6 +822,13 @@ impl AstrocyteHandler {
                 )
             });
             route_reply::from_dispatch(method, outcome)
+        } else if let (ops::OP_BUDGET_RELEASE, Some(Principal::Reserved { module_id })) =
+            (method, route.principal.as_ref())
+        {
+            let outcome = tokio::task::block_in_place(|| {
+                ops::budget_release_for_module(&self.state, params, module_id)
+            });
+            route_reply::from_dispatch(method, outcome)
         } else if let (ops::OP_BUDGET_WITHDRAW, Some(Principal::Reserved { module_id })) =
             (method, route.principal.as_ref())
         {
@@ -840,7 +847,7 @@ impl AstrocyteHandler {
 impl ModuleHandler for AstrocyteHandler {
     async fn on_hello_ack(&self, ack: &subc_protocol::ModuleHelloAckBody) {
         self.state
-            .identify_budget_computer(ack.machine_id.as_deref().and_then(|id| id.parse().ok()));
+            .identify_budget_computer_from_hello(ack.machine_id.as_deref());
         self.state.acknowledge_module_hello();
     }
 
@@ -1649,6 +1656,7 @@ fn manifest(module_id: &str) -> ModuleManifest {
                 cortexkit_role_budget::BUDGET_UNPRICED_CAPABILITY.to_string(),
                 cortexkit_role_budget::BUDGET_UNPRICED_EXTEND_CAPABILITY.to_string(),
                 cortexkit_role_budget::BUDGET_RUN_ESTIMATE_CAPABILITY.to_string(),
+                cortexkit_role_budget::BUDGET_STRICT_PLACEMENT_CAPABILITY.to_string(),
                 subc_protocol::scope::BIND_NO_PROJECT_CAPABILITY.to_string(),
                 subc_protocol::scope::FLOW_SCOPES_CAPABILITY.to_string(),
                 subc_protocol::scope::SCOPE_FEDERATED_CAPABILITY.to_string(),
@@ -3620,7 +3628,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn budget_operations_reject_unadvertised_placement_and_run_fields() {
+    async fn budget_strict_placement_serves_only_routing_and_keeps_run_fields_closed() {
         let state = Arc::new(test_state());
         let mut desired = config::default_desired().config;
         desired.spend_limits = serde_json::from_value(json!({"overall":{"day_usd":1}})).unwrap();
@@ -3641,30 +3649,90 @@ mod tests {
             "routing",
         )
         .await;
-        bind_as(&mut stream, 6, 2, thalamus_harness(), "harness").await;
+        bind_as(&mut stream, 6, 2, thalamus_harness(), "striatum").await;
+        bind_as(
+            &mut stream,
+            7,
+            3,
+            Principal::Reserved {
+                module_id: "ai-model-routing".into(),
+            },
+            "striatum",
+        )
+        .await;
+        bind_as(&mut stream, 8, 4, Principal::Direct, "striatum").await;
 
-        let placement = json!({"request_id":"placement", "kind":"model", "est_cost_nanos":1});
+        let placement = json!({"request_id":"placement", "kind":"model", "est_cost_nanos":1,
+            "credential_id":"a", "strict_placement":true, "est_covers":"run"});
         send(
             &mut stream,
             request_frame(5, 10, ops::OP_VERDICT, placement.clone()),
         )
         .await;
         let placed = answer_of(&frame_for(&mut stream, 5, 10).await);
+        assert_eq!(placed["decision"], "allow");
         let hold_id = placed["hold_id"].as_str().unwrap();
+        let unpriced = json!({"request_id":"unpriced", "kind":"model", "strict_placement":true});
+        send(&mut stream, request_frame(5, 9, ops::OP_VERDICT, unpriced)).await;
+        assert_eq!(
+            answer_of(&frame_for(&mut stream, 5, 9).await)["decision"],
+            "allow"
+        );
+        send(
+            &mut stream,
+            request_frame(8, 8, ops::OP_VERDICT, placement.clone()),
+        )
+        .await;
+        assert_eq!(
+            refusal_code_of(&frame_for(&mut stream, 8, 8).await),
+            "not_permitted"
+        );
 
         for (corr, channel, method, params, field) in [
             (
                 11,
-                5,
+                6,
                 ops::OP_VERDICT,
-                json!({"request_id":"placement", "kind":"model", "est_cost_nanos":1, "strict_placement":true}),
+                placement.clone(),
                 "strict_placement",
             ),
             (
                 12,
+                7,
+                ops::OP_VERDICT,
+                placement.clone(),
+                "strict_placement",
+            ),
+            (
+                21,
                 5,
                 ops::OP_VERDICT,
-                json!({"request_id":"placement", "kind":"model", "strict_placement":true}),
+                json!({"request_id":"step", "kind":"model", "est_cost_nanos":1,
+                    "hold_id":hold_id, "strict_placement":true}),
+                "strict_placement",
+            ),
+            (
+                22,
+                5,
+                ops::OP_VERDICT,
+                json!({"request_id":"placement", "kind":"model", "est_cost_nanos":1,
+                    "credential_id":"a", "run_id":"run", "strict_placement":true}),
+                "strict_placement",
+            ),
+            (
+                23,
+                5,
+                ops::OP_VERDICT,
+                json!({"request_id":"placement", "kind":"search", "est_cost_nanos":1,
+                    "strict_placement":true}),
+                "strict_placement",
+            ),
+            (
+                24,
+                5,
+                ops::OP_VERDICT,
+                json!({"request_id":"placement", "kind":"model", "est_cost_nanos":1,
+                    "strict_placement":false}),
                 "strict_placement",
             ),
             (
@@ -3690,6 +3758,13 @@ mod tests {
                 json!({"hold_id":hold_id, "ended_run_id":"run"}),
                 "ended_run_id",
             ),
+            (
+                25,
+                6,
+                ops::OP_BUDGET_RELEASE,
+                json!({"hold_id":hold_id, "spender_module":"broca"}),
+                "spender_module",
+            ),
         ] {
             send(&mut stream, request_frame(channel, corr, method, params)).await;
             let reply = frame_for(&mut stream, channel, corr).await;
@@ -3699,12 +3774,25 @@ mod tests {
             assert_eq!(refusal.detail, Some(json!({"field":field})));
         }
 
+        let mut changed = placement;
+        changed["credential_id"] = json!("b");
+        send(&mut stream, request_frame(5, 16, ops::OP_VERDICT, changed)).await;
+        assert_eq!(
+            answer_of(&frame_for(&mut stream, 5, 16).await),
+            json!({"decision":"placement_mismatch"})
+        );
         send(
             &mut stream,
-            request_frame(5, 16, ops::OP_VERDICT, placement),
+            request_frame(
+                6,
+                18,
+                ops::OP_VERDICT,
+                json!({"request_id":"placement",
+                "kind":"model", "est_cost_nanos":0, "card":"never"}),
+            ),
         )
         .await;
-        assert_eq!(answer_of(&frame_for(&mut stream, 5, 16).await), placed);
+        assert_eq!(answer_of(&frame_for(&mut stream, 6, 18).await), placed);
         send(
             &mut stream,
             request_frame(6, 17, ops::OP_BUDGET_RELEASE, json!({"hold_id":hold_id})),
@@ -4186,6 +4274,7 @@ mod tests {
                 "budget-unpriced/v1",
                 "budget-unpriced-extend/v1",
                 "budget-run-estimate/v1",
+                "budget-strict-placement/v1",
                 "bind-no-project/v1",
                 "flow-scopes/v1",
                 "scope-federated/v1"

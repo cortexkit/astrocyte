@@ -295,8 +295,8 @@ async fn budget_card_wait_withdraw_retires_a_filing_accepted_while_it_waits() {
                 presence: true,
                 no_answer: true,
             },
-            state.pending_card_work(NOW),
-            NOW,
+            state.pending_card_work(|| NOW),
+            || NOW,
         );
         let cancel = async {
             peer.accepted.notified().await;
@@ -367,12 +367,12 @@ async fn budget_card_wait_withdraw_replays_cingulate_recorded_replies() {
     // Withdrawn while pending: this withdraw settled the card.
     let peer = Recorded(read("withdraw-pending-withdraw-reply.json"));
     let withdrawn = super::super::withdrawal::withdraw_peer_card(&peer, &card, "el_1").await;
-    assert!(matches!(withdrawn, Ok(("abandoned", true))));
+    assert!(matches!(withdrawn, Ok((update, true)) if update.outcome == Some("abandoned")));
 
     // The phone answered first: the answer stands and nothing was withdrawn.
     let peer = Recorded(read("answered-then-withdraw-withdraw-reply.json"));
     let answered = super::super::withdrawal::withdraw_peer_card(&peer, &card, "el_1").await;
-    assert!(matches!(answered, Ok(("approved", false))));
+    assert!(matches!(answered, Ok((update, false)) if update.outcome == Some("approved")));
 
     // A second withdraw returns the same withdrawn record. The Tracker never
     // sends it: a card it already holds as withdrawn answers `false` locally

@@ -164,14 +164,27 @@ fn budget_match_index_plan_link_does_not_wake_the_spending_pass() {
 
 #[test]
 fn budget_match_index_another_bill_and_rollback_keep_the_committed_match() {
+    use super::verdict::strict::{ask_at_limit, quote, routing};
+
     let directory = tempfile::tempdir().unwrap();
     let state = leased_test_state(&directory);
     without_daily_check(&state);
     let first = ingest(&state, "first", NOW, "metered_api");
     let second = ingest(&state, "second", NOW, "metered_api");
-    expired_placement(&state);
+    let earlier = NOW - 31 * 60_000;
+    ask_at_limit(&state, earlier);
+    let original = routing(&state, &quote(100), earlier);
+    assert!(original["hold_id"].is_string());
+    assert!(state.flush_budget_mirror().unwrap());
     sql_write(&state, |tx| link(tx, &first, "placement", NOW));
     state.reconcile_budget_at(NOW, zone("UTC"));
+    let replay = || {
+        assert_eq!(routing(&state, &quote(100), NOW), original);
+        assert_eq!(
+            routing(&state, &quote(101), NOW),
+            json!({"decision":"placement_mismatch"})
+        );
+    };
     let outcome = EventRecordOutcome {
         event_id: second,
         disposition: RecordDisposition::Recorded,
@@ -184,21 +197,36 @@ fn budget_match_index_another_bill_and_rollback_keep_the_committed_match() {
             .link_budget_event(tx, &outcome, Some("placement"), NOW)
             .unwrap();
         assert_eq!(evidence(&state, "placement").0, Matched);
+        replay();
         state.reconcile_budget_at(NOW, zone("UTC"));
         assert_eq!(evidence(&state, "placement").0, Matched);
+        replay();
         Err("cancel write".into())
     });
     assert_eq!(result, Err("cancel write".into()));
     assert_eq!(evidence(&state, "placement").0, Matched);
+    replay();
+    assert!(!state.flush_budget_mirror().unwrap());
+    state.reload_budget().unwrap();
+    replay();
     correct_basis(&state, &first, "subscription_included");
     assert_eq!(evidence(&state, "placement").0, Unrecorded);
 }
 
 #[test]
 fn budget_match_index_announces_each_removal_until_the_writer_settles() {
+    use super::verdict::strict::{ask_at_limit, quote, routing};
+
     for pruning in [false, true] {
         let state = test_state();
-        expired_placement(&state);
+        let earlier = NOW - 31 * 60_000;
+        ask_at_limit(&state, earlier);
+        let original = routing(&state, &quote(100), earlier);
+        assert!(original["hold_id"].is_string());
+        assert!(state.flush_budget_mirror().unwrap());
+        let snapshot = state.with_budget_ledger(|ledger, _, _| {
+            ledger.holds.by_request("placement").unwrap().clone()
+        });
         let first = ingest(&state, "first", NOW, "metered_api");
         let second = ingest(&state, "second", NOW, "metered_api");
         let transient = ingest(&state, "transient", NOW, "metered_api");
@@ -220,9 +248,28 @@ fn budget_match_index_announces_each_removal_until_the_writer_settles() {
         };
         let observe = |expected, after_commit: bool| {
             let observer = state.clone();
+            let original = original.clone();
+            let snapshot = snapshot.clone();
             state.0.budget.mark_settlement_pause.lock().unwrap()[usize::from(after_commit)] =
                 Some(Box::new(move || {
-                    assert_eq!(evidence(&observer, "placement").0, expected)
+                    assert_eq!(evidence(&observer, "placement").0, expected);
+                    let covered = routing(&observer, &quote(100), NOW);
+                    if expected == Matched {
+                        assert_eq!(covered, original);
+                    } else {
+                        assert_eq!(covered["decision"], "refuse");
+                        assert_eq!(covered["limit"]["scope"], "overall");
+                        assert!(covered.get("hold_id").is_none());
+                    }
+                    assert_eq!(
+                        routing(&observer, &quote(101), NOW),
+                        json!({"decision":"placement_mismatch"})
+                    );
+                    observer.with_budget_ledger(|ledger, _, _| {
+                        assert_eq!(ledger.holds.by_request("placement"), Some(&snapshot));
+                        assert!(ledger.cards().is_empty());
+                        assert!(ledger.events().is_empty());
+                    });
                 }));
         };
         observe(Matched, false);
@@ -247,6 +294,7 @@ fn budget_match_index_announces_each_removal_until_the_writer_settles() {
         });
         assert!(rollback.unwrap_err().contains("FOREIGN KEY"));
         assert_eq!(evidence(&state, "placement").0, Matched);
+        assert_eq!(routing(&state, &quote(100), NOW), original);
 
         observe(Unknown, false);
         observe(Unknown, true);
@@ -259,7 +307,12 @@ fn budget_match_index_announces_each_removal_until_the_writer_settles() {
         if !pruning {
             correct_basis(&state, &second, "metered_api");
             assert_eq!(evidence(&state, "placement").0, Matched);
+            assert_eq!(routing(&state, &quote(100), NOW), original);
+            correct_basis(&state, &second, "subscription_included");
         }
+        let replaced = routing(&state, &quote(101), NOW);
+        assert!(replaced["hold_id"].is_string());
+        assert_ne!(replaced["hold_id"], original["hold_id"]);
     }
 }
 

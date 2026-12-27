@@ -1,8 +1,8 @@
 //! Spending evidence for a run. Admission must check the original question
 //! and the retry's identity; this module cannot authorize a step.
 
-use super::{BudgetLedger, BudgetState};
-use astrocyte_core::budget_holds::store::{BudgetCard, CardParticipant, LimitKey};
+use super::{BudgetLedger, BudgetState, Published};
+use astrocyte_core::budget_holds::store::{BudgetCard, CardParticipant, LimitKey, ParticipantJoin};
 use astrocyte_core::budget_holds::{Hold, MatchedSpend, PlacementId, RunIdentity};
 use astrocyte_core::budget_hours::run_prices::{
     AmountProof, PriceCandidates, PricePeriod, RunPrices,
@@ -119,6 +119,54 @@ impl BudgetLedger {
     }
 }
 
+impl Published {
+    /// Only a granted increment joins a placement. Freeze a routing deduction
+    /// separately for each question because its spending scope can differ.
+    pub(super) fn note_run_join(
+        &mut self,
+        run: &RunIdentity,
+        id: &PlacementId,
+        routing: bool,
+        now: i64,
+    ) {
+        let changed: Vec<_> = self
+            .ledger
+            .cards_for_run(run)
+            .filter_map(|card| {
+                let (scope, period) = price_scope(&card.limit)?;
+                let mut changed = card.clone();
+                let participants = changed.proof.as_mut()?.participants.as_mut()?;
+                if participants.iter().any(|entry| entry.placement == *id) {
+                    return None;
+                }
+                let deduction_nanos = if routing {
+                    self.run_prices
+                        .placement(id)
+                        .and_then(|priced| {
+                            priced
+                                .map_or(Ok(0), |price| price.joining_deduction(&scope, period, now))
+                        })
+                        .ok()
+                } else {
+                    Some(0)
+                };
+                participants.push(CardParticipant {
+                    placement: id.clone(),
+                    last_ordinal: 0,
+                    join: Some(ParticipantJoin {
+                        joined_at_ms: now,
+                        deduction_nanos,
+                    }),
+                });
+                Some(changed)
+            })
+            .collect();
+        for card in changed {
+            self.ledger.stage_card(card, now);
+        }
+    }
+}
+
 fn participants(card: &BudgetCard) -> impl Iterator<Item = &CardParticipant> {
     card.proof
         .as_ref()
@@ -145,7 +193,6 @@ fn price_scope(key: &LimitKey) -> Option<(Scope, PricePeriod)> {
 
 /// A precomputed ordinary projection at one limit. Admission supplies the
 /// projected reservation for its target, including reopen and sign-in effects.
-#[allow(dead_code)] // The request decoder cannot yet name a run.
 pub(super) struct RunCheck<'a> {
     pub run: &'a RunIdentity,
     pub limit: &'a LimitKey,
@@ -158,14 +205,12 @@ pub(super) struct RunCheck<'a> {
 }
 
 #[derive(Debug, Eq, PartialEq)]
-#[allow(dead_code)]
 pub(super) struct RunProjection {
     pub run_nanos: u64,
     pub adjusted_total: i128,
 }
 
 impl BudgetState {
-    #[allow(dead_code)] // The request decoder cannot yet name a run.
     pub(super) fn project_run(
         &self,
         published: &mut super::Published,

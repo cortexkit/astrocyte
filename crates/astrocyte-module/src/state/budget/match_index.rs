@@ -117,7 +117,6 @@ impl MatchIndex {
 
     /// Evidence of a committed metered call. Unrecorded does not prove that
     /// no call was sent, only that no link to one has been recorded yet.
-    #[allow(dead_code)]
     pub(super) fn state(&self, id: &str) -> MatchState {
         let removal = self.pending.get(id);
         if self.repair_needed() {
@@ -137,7 +136,6 @@ impl MatchIndex {
 
     /// A known or announced link, regardless of charge basis. An announced
     /// link may still roll back, or need a repair read to establish its state.
-    #[allow(dead_code)]
     pub(super) fn known_link(&self, id: &str) -> bool {
         self.pending.contains_key(id)
             || self

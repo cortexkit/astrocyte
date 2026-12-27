@@ -1,4 +1,4 @@
-use super::super::{placement::CheckSaved, valid_run_id, SavedField};
+use super::super::{placement::CheckSaved, valid_run_id, RunIdentity, RunSpender, SavedField};
 use super::{decode, encode, CardProof, RequestTerms};
 use rusqlite::{params, Connection, Row, Transaction};
 use serde::{Deserialize, Serialize};
@@ -78,6 +78,48 @@ impl BudgetCard {
 
     pub fn first_use(&self) -> Option<&super::FirstUse> {
         self.proof.as_ref()?.first_use.as_ref()
+    }
+
+    pub fn names_run(&self) -> bool {
+        self.filing_request
+            .as_ref()
+            .is_some_and(|request| request.run.as_ref().is_some())
+            || self
+                .proof
+                .as_ref()
+                .is_some_and(|proof| proof.run_mark.as_ref().is_some())
+    }
+
+    pub fn named_run(&self) -> Option<(RunIdentity, &str)> {
+        if let Some(mark) = self
+            .proof
+            .as_ref()
+            .and_then(|proof| proof.run_mark.as_ref())
+        {
+            return Some((mark.run.clone(), &mark.computer));
+        }
+        let filing = self.filing_request.as_ref()?;
+        let question = filing.run.as_ref()?;
+        Some((
+            RunIdentity {
+                runner: RunSpender::from_module(&filing.spender_module)?,
+                run_id: question.run_id.clone(),
+            },
+            &question.computer,
+        ))
+    }
+
+    pub fn original_placement_terms(&self) -> Option<&RequestTerms> {
+        self.proof.as_ref()?.request_terms.as_ref()
+    }
+
+    pub fn is_strict_placement(&self) -> bool {
+        self.original_placement_terms()
+            .is_some_and(RequestTerms::is_strict_placement)
+    }
+
+    pub fn is_outstanding(&self) -> bool {
+        matches!(self.state.as_str(), "pending" | "approved") && self.first_use().is_none()
     }
 
     /// Once and reusable questions have the same frozen money test. The answer

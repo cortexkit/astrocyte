@@ -31,7 +31,12 @@ fn date(day: u32) -> i64 {
         .timestamp_millis()
 }
 
-fn answer(amount: &str, unit: &str, provider: &str, first_seen_at_ms: i64) -> VaultAnswer {
+pub(super) fn answer(
+    amount: &str,
+    unit: &str,
+    provider: &str,
+    first_seen_at_ms: i64,
+) -> VaultAnswer {
     VaultAnswer {
         decision: VaultBasis {
             basis: ChargeBasis::MeteredApi,
@@ -52,7 +57,7 @@ fn answer(amount: &str, unit: &str, provider: &str, first_seen_at_ms: i64) -> Va
     }
 }
 
-fn seed_call(state: &SharedState, key: &str, at: i64, units: i64, nanos: i64) {
+pub(super) fn seed_call(state: &SharedState, key: &str, at: i64, units: i64, nanos: i64) {
     let mut event: astrocyte_core::ingest::EventRecordRequest = serde_json::from_value(json!({
             "producer":"allowance-fixture", "producer_ref":format!("{key}-{at}-{units}"),
             "provider":"tavily", "model":"search", "occurred_at_ms":at, "auth_selection":key,
