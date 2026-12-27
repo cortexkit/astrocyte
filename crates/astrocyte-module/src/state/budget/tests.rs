@@ -25,6 +25,7 @@ mod allowances;
 mod first_price;
 mod kept_hours;
 mod long_prompts;
+mod match_index;
 mod media_rules;
 mod mirror;
 mod unknown_payer;

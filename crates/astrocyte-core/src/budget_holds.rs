@@ -759,7 +759,7 @@ impl HoldIndex {
     /// spender said it didn't spend.
     pub fn unknown_cost_requests(
         &self,
-        matched: &MatchedByRequest,
+        matched: &dyn ReservationMatches,
         month: PeriodBounds,
         now: i64,
     ) -> usize {
@@ -788,7 +788,7 @@ impl HoldIndex {
 
     pub fn prunable(
         &self,
-        matched: &MatchedByRequest,
+        matched: &dyn ReservationMatches,
         periods: BudgetPeriods,
         now: i64,
         previous_month_start_ms: i64,
@@ -818,7 +818,7 @@ impl HoldIndex {
 
     pub fn reservations(
         &self,
-        matched: &MatchedByRequest,
+        matched: &dyn ReservationMatches,
         periods: BudgetPeriods,
         now: i64,
     ) -> Result<BTreeMap<Scope, ReservedSpend>, String> {
@@ -864,6 +864,17 @@ impl MatchedSpend {
 }
 
 pub type MatchedByRequest = BTreeMap<String, MatchedSpend>;
+
+/// Reservation inputs only. A link can exist without an amount in this view.
+pub trait ReservationMatches {
+    fn get(&self, request_id: &str) -> Option<&MatchedSpend>;
+}
+
+impl ReservationMatches for MatchedByRequest {
+    fn get(&self, request_id: &str) -> Option<&MatchedSpend> {
+        BTreeMap::get(self, request_id)
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ReservationAmounts {

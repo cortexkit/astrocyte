@@ -190,7 +190,6 @@ struct Committed<T> {
     value: T,
     /// Whether the operation reported a change that served state must follow.
     changed: bool,
-    budget: budget::Writes,
     /// `None` if the live step feed had nothing to do.
     feed: Option<FeedWrites>,
 }
@@ -238,10 +237,13 @@ fn run_ordered_transaction<T, E>(
     skip_unchanged: bool,
     registered: bool,
     feed: &crate::step_feed::FeedHub,
+    budget: &budget::BudgetState,
 ) -> Result<Committed<T>, StoreFailure<E>> {
     #[cfg(test)]
     TRANSACTION_ATTEMPTS.with(|count| count.set(count.get() + 1));
-    let tx = conn.unchecked_transaction().map_err(sqlite_write_failure)?;
+    let budget_write = budget::BudgetWrite::new(budget);
+    let mut tx = conn.unchecked_transaction().map_err(sqlite_write_failure)?;
+    let discarded = budget::BudgetWrite::discard_leftovers(&tx);
     let before = tx.total_changes();
     let (value, changed) = operation(&tx).map_err(StoreFailure::Operation)?;
     if tx.total_changes() != before
@@ -257,21 +259,24 @@ fn run_ordered_transaction<T, E>(
         return Ok(Committed {
             value,
             changed: false,
-            budget: budget::Writes::default(),
             feed: None,
         });
     }
     // In this transaction rather than after it: a commit of its own for the feed
     // cost as much as the ledger's, also when it had nothing to add.
     let feed = (changed || feed.owes_append()).then(|| append_step_feed(&tx, feed, registered));
-    let budget = budget::take_writer_marker(&tx);
+    let prepared = budget_write.prepare(&mut tx, discarded);
+    #[cfg(test)]
+    budget.pause_mark_settlement_for_test(false);
     tx.commit().map_err(sqlite_write_failure)?;
+    #[cfg(test)]
+    budget.pause_mark_settlement_for_test(true);
+    budget_write.committed(prepared);
     #[cfg(test)]
     TRANSACTION_COMMITS.with(|count| count.set(count.get() + 1));
     Ok(Committed {
         value,
         changed,
-        budget,
         feed,
     })
 }
@@ -736,6 +741,7 @@ impl SharedState {
                             skip_unchanged,
                             registered,
                             feed,
+                            &self.0.budget,
                         );
                         if committed.is_ok() {
                             self.0.runs_feed.committed(conn);
@@ -758,8 +764,14 @@ impl SharedState {
                 let guard = connection
                     .lock()
                     .map_err(|_| StoreFailure::Store("store mutex poisoned".into()))?;
-                let committed =
-                    run_ordered_transaction(&guard, operation, skip_unchanged, registered, feed)?;
+                let committed = run_ordered_transaction(
+                    &guard,
+                    operation,
+                    skip_unchanged,
+                    registered,
+                    feed,
+                    &self.0.budget,
+                )?;
                 self.0.runs_feed.committed(&guard);
                 if committed.changed {
                     crate::bus_publications::publish_watermark_on_connection(self, &guard);
@@ -767,7 +779,6 @@ impl SharedState {
                 committed
             }
         };
-        self.0.budget.committed(committed.budget);
         if committed.changed {
             self.refresh_projection_or_mark_stale();
         }

@@ -4,7 +4,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use astrocyte_core::allowance::{read_usage, Billing, DayFractions};
-use astrocyte_core::budget_holds::{store, MatchedByRequest};
+use astrocyte_core::budget_holds::{store, MatchedByRequest, ReservationMatches};
 use astrocyte_core::budget_hours::{install_hour_marks, take_hour_marks, Hour, HourlySpend};
 use astrocyte_core::budget_periods::{previous_month_start_ms, BudgetPeriods, BudgetTimezone};
 use astrocyte_core::budget_totals::{read_billed, read_priced, BudgetTotals};
@@ -19,10 +19,12 @@ mod admission;
 mod allowance;
 mod cards;
 mod fleet;
+mod match_index;
 mod media;
 mod mirror;
 mod status;
 mod unknown_payer;
+use match_index::{LinkDelta, MatchIndex};
 pub use mirror::BudgetLedger;
 
 const RECONCILE_INTERVAL: Duration = Duration::from_secs(30);
@@ -73,10 +75,6 @@ pub(super) fn install_writer_marker(conn: &Connection) -> rusqlite::Result<()> {
          ) BEGIN
              INSERT OR IGNORE INTO budget_dirty VALUES (1);
          END;
-         CREATE TEMP TRIGGER budget_dirty_link AFTER INSERT ON main.budget_event_link
-         WHEN EXISTS (SELECT 1 FROM usage_event e WHERE e.event_key=NEW.event_id AND e.charge_basis='metered_api') BEGIN
-             INSERT OR IGNORE INTO budget_dirty VALUES (1);
-         END;
          CREATE TEMP TRIGGER budget_dirty_broca_owner AFTER INSERT ON main.broca_scope_stamp
          WHEN EXISTS (SELECT 1 FROM usage_event e WHERE e.event_key=NEW.event_key AND e.charge_basis='metered_api') BEGIN
              INSERT OR IGNORE INTO budget_dirty VALUES (1);
@@ -86,42 +84,106 @@ pub(super) fn install_writer_marker(conn: &Connection) -> rusqlite::Result<()> {
              INSERT OR IGNORE INTO budget_dirty VALUES (1);
          END;",
     )?;
+    match_index::install_link_marks(conn)?;
     install_hour_marks(conn)
 }
 
 /// What one write transaction means for the budget, read before it commits and
 /// applied by [`BudgetState::committed`] after.
-#[derive(Default)]
-pub(super) struct Writes {
+struct Writes {
     reconcile: bool,
     /// Hours to read again although their revisions did not move.
     hours: Vec<Hour>,
+    links: Vec<LinkDelta>,
 }
 
-pub(super) fn take_writer_marker(conn: &Connection) -> Writes {
-    let take = || -> rusqlite::Result<Writes> {
-        let changes = conn
-            .prepare_cached("DELETE FROM temp.budget_dirty")?
-            .execute([])?;
-        Ok(Writes {
-            reconcile: changes != 0,
-            hours: take_hour_marks(conn)?,
-        })
-    };
-    take().unwrap_or_else(|error| {
-        // The marks stay in the table, so the next write takes them.
-        tracing::warn!(%error, "could not clear the budget reconciliation marker");
-        Writes {
-            reconcile: true,
-            hours: Vec::new(),
+/// Owns the announcements of one ordered writer, including those made while
+/// reading a hold. Drop clears them on every rollback path.
+pub(super) struct BudgetWrite<'a>(Option<&'a BudgetState>);
+
+impl<'a> BudgetWrite<'a> {
+    pub(super) fn new(budget: &'a BudgetState) -> Self {
+        Self(Some(budget))
+    }
+
+    pub(super) fn discard_leftovers(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+        match_index::clear_link_marks(tx)
+    }
+
+    pub(super) fn prepare(
+        &self,
+        tx: &mut Transaction<'_>,
+        discarded: rusqlite::Result<()>,
+    ) -> PreparedWrite {
+        let budget = self.0.expect("budget write is open");
+        let take = || -> rusqlite::Result<Writes> {
+            discarded?;
+            // If any read fails, leave all the marks in their tables. In particular,
+            // the next write must discard, not apply, these link deltas.
+            let marks = tx.savepoint()?;
+            let changes = marks
+                .prepare_cached("DELETE FROM temp.budget_dirty")?
+                .execute([])?;
+            let hours = take_hour_marks(&marks)?;
+            #[cfg(test)]
+            if budget
+                .fail_next_mark_read
+                .swap(false, std::sync::atomic::Ordering::Relaxed)
+            {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            let links = match_index::take_link_marks(&marks)?;
+            marks.commit()?;
+            Ok(Writes {
+                reconcile: changes != 0 || !hours.is_empty() || !links.is_empty(),
+                hours,
+                links,
+            })
+        };
+        let writes = take().inspect_err(|error| {
+            tracing::warn!(%error, "could not read budget reconciliation marks");
+        });
+        {
+            let mut published = budget
+                .published
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match &writes {
+                Ok(writes) => {
+                    published
+                        .matched
+                        .announce_marks(&writes.links, false, !writes.hours.is_empty())
+                }
+                Err(_) => published.matched.announce_marks(&[], true, false),
+            }
         }
-    })
+        PreparedWrite(writes)
+    }
+
+    pub(super) fn committed(mut self, prepared: PreparedWrite) {
+        self.0
+            .take()
+            .expect("budget write is open")
+            .settle_write(Some(prepared));
+    }
+}
+
+pub(super) struct PreparedWrite(rusqlite::Result<Writes>);
+
+impl Drop for BudgetWrite<'_> {
+    fn drop(&mut self) {
+        if let Some(budget) = self.0.take() {
+            budget.settle_write(None);
+        }
+    }
 }
 
 struct Published {
     ledger: BudgetLedger,
     fleet: fleet::FleetTotals,
-    matched: MatchedByRequest,
+    matched: MatchIndex,
+    /// Hours committed writes marked since the last pass took them.
+    marked_hours: BTreeSet<Hour>,
     allowances: allowance::Snapshot,
     media_prices: media::Prices,
     totals: Option<Arc<BudgetTotals>>,
@@ -138,7 +200,8 @@ impl Published {
         Self {
             ledger: BudgetLedger::default(),
             fleet: fleet::FleetTotals::default(),
-            matched: MatchedByRequest::default(),
+            matched: MatchIndex::default(),
+            marked_hours: BTreeSet::new(),
             allowances: allowance::Snapshot::default(),
             media_prices: media::Prices::default(),
             totals: None,
@@ -182,15 +245,20 @@ pub(super) struct BudgetState {
     /// lock. A pass holds it from before its read snapshot opens until the results
     /// are ready, and a save takes the writer lock while holding it.
     hours: Mutex<HourlySpend>,
-    /// Hours committed writes marked since the last pass took them.
-    marked_hours: Mutex<BTreeSet<Hour>>,
     /// Tests compare every pass with the whole ledger and fail on a difference.
     /// Turn it off to run the passes as the service does.
     #[cfg(test)]
     check_every_pass: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     checks: std::sync::atomic::AtomicU64,
+    #[cfg(test)]
+    fail_next_mark_read: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    mark_settlement_pause: Mutex<MarkSettlementPause>,
 }
+
+#[cfg(test)]
+type MarkSettlementPause = [Option<Box<dyn FnOnce() + Send>>; 2];
 
 impl BudgetState {
     pub(super) fn new(configured: Option<BudgetTimezone>) -> Self {
@@ -206,23 +274,45 @@ impl BudgetState {
             signal: Mutex::default(),
             ready: Condvar::new(),
             hours: Mutex::default(),
-            marked_hours: Mutex::default(),
             #[cfg(test)]
             check_every_pass: true.into(),
             #[cfg(test)]
             checks: 0.into(),
+            #[cfg(test)]
+            fail_next_mark_read: false.into(),
+            #[cfg(test)]
+            mark_settlement_pause: Mutex::default(),
         }
     }
 
-    pub(super) fn committed(&self, writes: Writes) {
-        if !writes.hours.is_empty() {
-            self.marked_hours
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .extend(writes.hours);
+    fn settle_write(&self, prepared: Option<PreparedWrite>) {
+        let mut published = self
+            .published
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (deltas, reconcile) = match prepared.map(|value| value.0) {
+            Some(Ok(writes)) => {
+                published.marked_hours.extend(writes.hours);
+                (Some(writes.links), writes.reconcile)
+            }
+            Some(Err(_)) => (Some(Vec::new()), true),
+            None => (None, false),
+        };
+        let (retry, inconsistent) = published.matched.settle(deltas);
+        drop(published);
+        if let Some(request_id) = inconsistent {
+            tracing::warn!(%request_id, "inconsistent committed budget link counts");
         }
-        if writes.reconcile {
+        if retry || reconcile {
             self.wake();
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn pause_mark_settlement_for_test(&self, after_commit: bool) {
+        let pause = self.mark_settlement_pause.lock().unwrap()[usize::from(after_commit)].take();
+        if let Some(pause) = pause {
+            pause();
         }
     }
 
@@ -353,22 +443,25 @@ impl SharedState {
         else {
             return Ok(());
         };
-        let hold = self
-            .0
-            .budget
-            .published
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .ledger
-            .holds
-            .by_request(request_id)
-            .map(|hold| {
+        let hold = {
+            let mut published = self
+                .0
+                .budget
+                .published
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let hold = published.ledger.holds.by_request(request_id).map(|hold| {
                 (
                     hold.link_owner(),
                     hold.placement_terms().cloned(),
                     hold.incarnation(),
                 )
             });
+            if hold.is_some() {
+                published.matched.announce_link(request_id);
+            }
+            hold
+        };
         if let Some((owner, terms, incarnation)) = hold {
             let event_key = tx
                 .prepare_cached("SELECT event_key FROM usage_event WHERE event_id=?1")?
@@ -390,7 +483,7 @@ impl SharedState {
     /// not perform I/O or call back into shared state while the budget lock is held.
     pub fn with_budget_ledger<T>(
         &self,
-        operation: impl FnOnce(&mut BudgetLedger, Option<&BudgetTotals>, &MatchedByRequest) -> T,
+        operation: impl FnOnce(&mut BudgetLedger, Option<&BudgetTotals>, &dyn ReservationMatches) -> T,
     ) -> T {
         let mut published = self
             .0
@@ -426,10 +519,21 @@ impl SharedState {
     }
 
     pub(super) fn reload_budget(&self) -> Result<(), String> {
-        let loaded = self
-            .with_budget_reader(|conn| BudgetLedger::load(conn).map_err(|error| error.to_string()))
+        let (ledger, counts) = self
+            .with_budget_reader(|conn| {
+                let ledger = BudgetLedger::load(conn).map_err(|error| error.to_string())?;
+                let counts = match_index::read_counts(conn).map_err(|error| error.to_string())?;
+                Ok((ledger, counts))
+            })
             .map_err(|error| format!("reload budget ledger: {error}"))?;
-        self.with_budget_ledger(|ledger, _, _| *ledger = loaded);
+        let mut published = self
+            .0
+            .budget
+            .published
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        published.ledger = ledger;
+        published.matched.replace_counts(counts);
         Ok(())
     }
 
@@ -502,14 +606,27 @@ impl SharedState {
             // A write commits and leaves its marks under the lock that this
             // transaction holds, so `marked` misses none that is committed.
             let saved = self.ordered_tail_write(|tx| {
-                let marked = budget
-                    .marked_hours
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let marked = {
+                    let published = budget
+                        .published
+                        .read()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if published.matched.repair_needed() {
+                        return Ok((None, false));
+                    }
+                    batch
+                        .iter()
+                        .copied()
+                        .filter(|hour| published.marked_hours.contains(hour))
+                        .collect()
+                };
                 // `false`: saving changes nothing that is served, so it must neither
                 // refresh the health copy nor wake this thread for another pass.
-                hours.save(tx, batch, &marked).map(|saved| (saved, false))
+                hours
+                    .save(tx, batch, &marked)
+                    .map(|saved| (Some(saved), false))
             })?;
+            let Some(saved) = saved else { break };
             hours.mark_saved(&saved);
             if !stopping {
                 break;
@@ -575,24 +692,45 @@ impl SharedState {
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 // Take the marks before the snapshot opens, so it holds every write
                 // they stand for.
-                let marked = std::mem::take(
-                    &mut *budget
-                        .marked_hours
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner),
-                );
+                let (match_read, marked) = {
+                    let mut published = budget
+                        .published
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let read = published.matched.begin_read(upkeep.prune || upkeep.check);
+                    let marked = std::mem::take(&mut published.marked_hours);
+                    (read, marked)
+                };
                 for hour in marked {
                     hours.forget(hour);
                 }
                 self.with_budget_reader(|conn| {
-                    let (spend, allowances) =
-                        self.read_ledger_spend(conn, &mut hours, periods, zone, now, upkeep.check)?;
+                    let counts = match_read
+                        .refresh
+                        .then(|| match_index::read_counts(conn))
+                        .transpose()
+                        .map_err(|error| error.to_string())?;
+                    let (spend, allowances) = self.read_ledger_spend(
+                        conn,
+                        &mut hours,
+                        periods,
+                        zone,
+                        now,
+                        (upkeep.check, match_read.rebuild_hours),
+                    )?;
                     let keys = allowances.fractions();
                     let billing = billing(&keys, periods, zone);
                     let charges = store::read_billed_media_charges(conn, billing.as_ref())?;
                     let run_matches =
                         hours.run_match_overrides(conn, billing.as_ref(), &placement_times)?;
-                    Ok((spend, allowances, media::Prices::from(charges), run_matches))
+                    Ok((
+                        spend,
+                        allowances,
+                        media::Prices::from(charges),
+                        run_matches,
+                        match_read,
+                        counts,
+                    ))
                 })
             });
         // A live edit can arrive during the store read. Do not publish periods from the old setting.
@@ -601,61 +739,67 @@ impl SharedState {
             .desired
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if configured != desired.config.spend_limits.configured_timezone() {
-            return;
-        }
         let mut published = self
             .0
             .budget
             .published
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let result = result.and_then(|(mut spend, allowances, prices, mut run_matches)| {
-            let LedgerSpend {
-                totals, matched, ..
-            } = &mut spend;
-            for hold in published.ledger.holds.run_placements() {
-                let id = hold.request_id();
-                if run_placements
-                    .get(id)
-                    .is_none_or(|(placement, _)| *placement != hold.placement_id())
-                {
-                    // This placement was not part of the read. Do not spend its
-                    // reservation on old calls while waiting for the next snapshot.
-                    matched.remove(id);
-                } else if let Some(window) = run_matches.remove(id) {
-                    if let Some(window) = window {
-                        matched.insert(id.to_owned(), window);
-                    } else {
+        if configured != desired.config.spend_limits.configured_timezone() {
+            published.matched.pass_failed(upkeep.prune || upkeep.check);
+            return;
+        }
+        let result = result.and_then(
+            |(mut spend, allowances, prices, mut run_matches, read, counts)| {
+                let LedgerSpend {
+                    totals, matched, ..
+                } = &mut spend;
+                for hold in published.ledger.holds.run_placements() {
+                    let id = hold.request_id();
+                    if run_placements
+                        .get(id)
+                        .is_none_or(|(placement, _)| *placement != hold.placement_id())
+                    {
+                        // This placement was not part of the read. Do not spend its
+                        // reservation on old calls while waiting for the next snapshot.
                         matched.remove(id);
+                    } else if let Some(window) = run_matches.remove(id) {
+                        if let Some(window) = window {
+                            matched.insert(id.to_owned(), window);
+                        } else {
+                            matched.remove(id);
+                        }
                     }
                 }
-            }
-            totals.reservations =
-                published
-                    .ledger
-                    .holds
-                    .reservations(matched, totals.periods, now)?;
-            if upkeep.prune {
-                let cutoff = previous_month_start_ms(now, zone.zone())
-                    .ok_or("could not resolve the budget retention cutoff")?;
-                let requests =
+                totals.reservations =
                     published
                         .ledger
                         .holds
-                        .prunable(matched, totals.periods, now, cutoff)?;
-                published.ledger.stage_prune(
-                    requests,
-                    cutoff,
-                    now.saturating_sub(EVENT_RETENTION_MS),
-                );
-            }
-            Ok((spend, allowances, prices))
-        });
+                        .reservations(matched, totals.periods, now)?;
+                if upkeep.prune {
+                    let cutoff = previous_month_start_ms(now, zone.zone())
+                        .ok_or("could not resolve the budget retention cutoff")?;
+                    let requests =
+                        published
+                            .ledger
+                            .holds
+                            .prunable(matched, totals.periods, now, cutoff)?;
+                    published.ledger.stage_prune(
+                        requests,
+                        cutoff,
+                        now.saturating_sub(EVENT_RETENTION_MS),
+                    );
+                }
+                Ok((spend, allowances, prices, read, counts))
+            },
+        );
         match result {
-            Ok((spend, allowances, prices)) => {
+            Ok((spend, allowances, prices, read, counts)) => {
+                if published.matched.publish_read(read, counts) {
+                    self.0.budget.wake();
+                }
                 published.totals = Some(Arc::new(spend.totals));
-                published.matched = spend.matched;
+                published.matched.replace_amounts(spend.matched);
                 published.allowances = allowances;
                 published.media_prices = prices;
                 published.zone = zone;
@@ -663,6 +807,7 @@ impl SharedState {
                 published.detail = zone.health_detail().map(str::to_owned);
             }
             Err(error) => {
+                published.matched.pass_failed(upkeep.prune || upkeep.check);
                 published.detail = Some(format!("Spend limit reconciliation failed: {error}"))
             }
         }
@@ -678,7 +823,7 @@ impl SharedState {
         periods: BudgetPeriods,
         zone: BudgetTimezone,
         now: i64,
-        check: bool,
+        (check, repair): (bool, bool),
     ) -> Result<(LedgerSpend, allowance::Snapshot), String> {
         #[cfg(test)]
         let every_pass = self
@@ -691,6 +836,9 @@ impl SharedState {
         let mut differs = false;
         let allowances = self.read_allowances(periods, zone, now, None, |units| {
             hours.refresh(conn, periods, zone.zone(), now, units)?;
+            if repair {
+                hours.rebuild(conn, periods, now)?;
+            }
             let kept = hours.usage(periods, now)?;
             if !check {
                 return Ok(kept);

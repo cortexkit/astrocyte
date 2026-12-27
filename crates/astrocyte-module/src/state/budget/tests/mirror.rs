@@ -106,7 +106,7 @@ fn budget_matching_orphan_link_survives_and_is_adopted_after_restart() {
     state.with_budget_ledger(|ledger, _, matched| {
         assert!(ledger.holds.by_request(RUN).is_none());
         // The orphan is available to an admission before placing the hold again.
-        assert_eq!(matched[RUN].priced_nanos, priced);
+        assert_eq!(matched.get(RUN).unwrap().priced_nanos, priced);
     });
     for scope in [
         Scope::Overall,
