@@ -164,7 +164,7 @@ fn reduce_both(
     use crate::rate_era::{catalog_identity, ModelTimeline};
     use crate::valuation::MeasuredRole;
     let ledger = if visit.is_some() || runs.is_some() {
-        load_scoped_ledger_bound(conn, &DIMENSIONS, Some(filter), &[], true)?
+        load_scoped_ledger_bound(conn, &DIMENSIONS, Some(filter), &[], true, None)?
     } else {
         load_scoped_ledger(conn, &DIMENSIONS, Some(filter))?
     };

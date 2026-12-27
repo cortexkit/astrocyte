@@ -398,6 +398,17 @@ fn thalamus_payer_credit_reread_keeps_the_authoritative_marks() {
                 .unwrap(),
                 1
             );
+            assert_eq!(
+                conn.query_row(
+                    "SELECT runner FROM usage_event JOIN plan_credit USING(event_key)
+                     WHERE producer_ref='warm'",
+                    [],
+                    |row| row.get::<_, Option<String>>(0),
+                )
+                .unwrap()
+                .as_deref(),
+                Some("thalamus")
+            );
             Ok(())
         })
         .unwrap();

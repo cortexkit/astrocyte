@@ -930,6 +930,56 @@ mod tests {
     }
 
     #[test]
+    fn paid_extras_transcript_join_sets_runner_when_payer_has_credit_evidence() {
+        let state = test_state();
+        manage(&state);
+        state
+            .ordered_write(|tx| {
+                tx.execute(
+                    "INSERT INTO thalamus_payer_record(attempt_id,seq,incarnation,harness,session,
+                        request_kind,step_ref,recorded_at_ms,provider,model,charge_basis,auth_selection,
+                        provider_paid_credits)
+                     VALUES ('attempt',1,'first','pi','session-a','main','joined',0,'anthropic',
+                             'model-a','metered_api','oauth:anthropic',1)",
+                    [],
+                )
+                .map_err(|e| e.to_string())?;
+                assert!(matches!(
+                    payer_match(tx, "pi", "session-a", "joined")?,
+                    PayerMatch::Found { plan_credit: Some(_), .. }
+                ));
+                Ok(((), true))
+            })
+            .unwrap();
+        assert_eq!(
+            pass(
+                &state,
+                &mut WaitQueue::default(),
+                &[call("joined", Some(100))],
+                101
+            )
+            .0,
+            1
+        );
+        state
+            .with_conn(|conn| {
+                let recorded = conn
+                    .query_row(
+                        "SELECT runner,auth_selection FROM usage_event WHERE producer_ref='joined'",
+                        [],
+                        |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, String>(1)?)),
+                    )
+                    .map_err(|e| e.to_string())?;
+                assert_eq!(
+                    recorded,
+                    (Some("thalamus".into()), "oauth:anthropic".into())
+                );
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
     fn payer_wait_queue_matched_facts_are_stated_not_inferred_and_never_rewrite() {
         let state = test_state();
         manage(&state);

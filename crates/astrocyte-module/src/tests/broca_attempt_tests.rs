@@ -2437,6 +2437,7 @@ fn broca_plan_credit_bills_only_eligible_shares_and_keeps_hold_ownership() {
         astrocyte_core::plan_credit::PlanCredit::new(true, Some(false))
     );
     assert_eq!(decoded.calls[1].event.plan_credit, None);
+    assert_eq!(decoded.calls[0].event.runner.as_deref(), Some("broca"));
 
     let mut refresh = credit_segment("refresh");
     refresh["warm"] = json!(true);
@@ -2471,6 +2472,19 @@ fn broca_plan_credit_bills_only_eligible_shares_and_keeps_hold_ownership() {
     }
     assert_eq!(drain(&state, &path).events_recorded, 4);
     assert!(set_aside_rows(&state).is_empty());
+    assert_eq!(
+        read_rows(
+            &state,
+            "SELECT e.producer_ref,e.runner FROM usage_event e JOIN plan_credit USING(event_key)
+             ORDER BY e.producer_ref",
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
+        ),
+        [
+            ("model_attempt:mixed:0".into(), Some("broca".into())),
+            ("refresh".into(), Some("broca".into())),
+            ("side-answer".into(), Some("broca".into())),
+        ]
+    );
     let ledger = read_rows(&state,
         "SELECT json_array(e.producer_ref,e.provider,e.charge_basis,m.quantity_units,
                            p.paid_credits,p.provider_paid_credits,l.request_id,l.credential_id)

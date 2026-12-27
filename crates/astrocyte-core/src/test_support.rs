@@ -68,6 +68,21 @@ pub(crate) fn add_pricing_schema_for_historical_report(conn: &Connection) {
     .unwrap();
     crate::store::add_requested_mode_schema(conn).unwrap();
     add_media_purpose_schema(conn);
+    add_plan_credit_schema_for_historical_report(conn);
+}
+
+/// Historical report readers need the same evidence table as a current store,
+/// without changes to the write schema for `thalamus_payer_record`.
+pub(crate) fn add_plan_credit_schema_for_historical_report(conn: &Connection) {
+    let migration = MIGRATIONS
+        .iter()
+        .find(|step| step.statements.contains("CREATE TABLE plan_credit ("))
+        .expect("plan credit schema belongs to a migration");
+    let (ledger, _) = migration
+        .statements
+        .split_once("ALTER TABLE thalamus_payer_record")
+        .expect("plan credit schema comes before payer mirror changes");
+    conn.execute_batch(ledger).unwrap();
 }
 
 pub(crate) fn measurement(role: &str, units: Option<i64>) -> MeasurementInput {

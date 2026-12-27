@@ -15,6 +15,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 
 pub mod allowances;
 mod analytics;
+mod credit;
 pub mod fleet;
 pub(crate) mod hourly;
 use analytics::{ParsedReport, Quantities};
@@ -882,7 +883,7 @@ fn load_scoped_ledger(
     dimensions: &[Grouping],
     filter: Option<&str>,
 ) -> Result<Ledger, ReportError> {
-    load_scoped_ledger_bound(conn, dimensions, filter, &[], false)
+    load_scoped_ledger_bound(conn, dimensions, filter, &[], false, None)
 }
 
 /// SQL counterpart of `pricing::effective_output` for bulk report reductions.
@@ -904,12 +905,15 @@ pub(crate) fn reported_quantity_sql() -> String {
     )
 }
 
+/// A caller that reports paid credit supplies an empty `credits` map for this
+/// load. Evidence faults remain keyed by event until the caller selects it.
 fn load_scoped_ledger_bound(
     conn: &Connection,
     dimensions: &[Grouping],
     filter: Option<&str>,
     parameters: &[rusqlite::types::Value],
     quantities: bool,
+    credits: Option<&mut credit::LedgerCredits>,
 ) -> Result<Ledger, ReportError> {
     let mut values = Interner::default();
     let mut reasons = Interner::default();
@@ -1211,6 +1215,10 @@ fn load_scoped_ledger_bound(
         return Err(ReportError::Arithmetic);
     }
 
+    if let Some(credits) = credits {
+        credit::load(conn, filter, parameters, &index, &events, credits)?;
+    }
+
     Ok(Ledger {
         events,
         values,
@@ -1349,8 +1357,14 @@ fn spend_report_base(
 ) -> Result<SpendReport, ReportError> {
     let parsed = ParsedReport::new(request)?;
     let (filter, parameters) = parsed.sql(filter);
-    let ledger =
-        load_scoped_ledger_bound(conn, &parsed.grouping, Some(&filter), &parameters, true)?;
+    let ledger = load_scoped_ledger_bound(
+        conn,
+        &parsed.grouping,
+        Some(&filter),
+        &parameters,
+        true,
+        None,
+    )?;
     spend_report_from_ledger(
         conn,
         &ledger,
@@ -3312,7 +3326,13 @@ mod tests {
         .unwrap();
     }
 
-    fn measurement(conn: &Connection, event_id: &str, role: &str, unit: &str, quantity: i64) {
+    pub(super) fn measurement(
+        conn: &Connection,
+        event_id: &str,
+        role: &str,
+        unit: &str,
+        quantity: i64,
+    ) {
         conn.execute(
             "INSERT INTO measurement
                 (event_key,role,unit,kind,source,quantity_units,quantity_exponent)
@@ -3485,7 +3505,13 @@ mod tests {
     /// learned one. The head takes the EVENT'S OWN charge basis, as a real
     /// pass does, so this works on a subscription event as well as a metered
     /// one -- pricing declines under either basis.
-    fn unpriced_head(conn: &Connection, event_id: &str, role: &str, unit: &str, reason: &str) {
+    pub(super) fn unpriced_head(
+        conn: &Connection,
+        event_id: &str,
+        role: &str,
+        unit: &str,
+        reason: &str,
+    ) {
         conn.execute(
             "UPDATE usage_event SET pricing_generation=1 WHERE event_id=?1",
             [event_id],

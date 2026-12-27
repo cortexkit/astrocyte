@@ -161,7 +161,7 @@ pub(super) fn base_calls(
         conn, &DIMENSIONS,
         Some("charge_basis='metered_api' AND occurred_at_ms>=?1 AND occurred_at_ms<?2
               AND COALESCE(resolved_credential,auth_selection) IN (SELECT value FROM json_each(?3))"),
-        &[from.into(), to.into(), ids.into()], false,
+        &[from.into(), to.into(), ids.into()], false, None,
     )?;
     for event in &ledger.events {
         if event.priced_nanos == 0 || event.currency.map(|id| ledger.values.name(id)) != Some("USD")
