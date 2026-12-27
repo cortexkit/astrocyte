@@ -10,14 +10,17 @@ use crate::broca::ScopeStamp;
 use crate::budget_holds::ReservedSpend;
 use crate::budget_periods::BudgetPeriods;
 
+// For Thalamus, auth_selection comes from the attempt's payer record. The
+// hold can already name the next step's sign-in when the bill arrives.
+// Elsewhere the selection can be a route, not a credential that paid.
+pub(crate) const SIGN_IN_SQL: &str = "COALESCE(e.resolved_credential,
+    CASE WHEN e.runner='thalamus' THEN NULLIF(e.auth_selection,'') END,
+    l.credential_id,NULLIF(e.auth_selection,''))";
+
 // Keep the date branches separate so each uses its partial index. Drive the
 // head lookups from those calls, not the charge history.
-//
-// The sign-in is the credential that paid, as the producer recorded it, else
-// the one that its spending check named, else the one the call was sent with.
-// The last covers a call that was reported without a check: it cost money on
-// that sign-in all the same.
-const HEADS_SQL: &str = "WITH metered(event_key,budget_date) AS (
+fn heads_sql() -> String {
+    format!("WITH metered(event_key,budget_date) AS (
     SELECT event_key,occurred_at_ms FROM usage_event INDEXED BY usage_event_budget_occurred
     WHERE charge_basis='metered_api' AND occurred_at_ms>=?1 AND occurred_at_ms<?2
     UNION ALL
@@ -26,7 +29,7 @@ const HEADS_SQL: &str = "WITH metered(event_key,budget_date) AS (
 )
 SELECT m.budget_date,c.charge_nanos,
        COALESCE(l.agent_id,s.agent_id,b.agent_id,v.agent_id),COALESCE(l.project_id,s.project_id),
-       COALESCE(e.resolved_credential,l.credential_id,NULLIF(e.auth_selection,'')),
+       {SIGN_IN_SQL},
        e.runner,e.session,e.run_ref,e.flow_ref,b.agent_id,b.agent_run_id,b.flow_id,b.call_kind,
        e.resolved_credential,e.auth_selection
 FROM metered m
@@ -37,7 +40,8 @@ LEFT JOIN budget_event_stamp s ON s.event_id=m.event_key
 LEFT JOIN broca_scope_stamp b ON b.event_key=m.event_key
 LEFT JOIN media_caller v ON v.event_key=m.event_key
 WHERE c.charge_basis='metered_api' AND c.currency='USD' AND c.charge_nanos IS NOT NULL
-  AND NOT EXISTS (SELECT 1 FROM priced_charge next WHERE next.supersedes=c.charge_key)";
+  AND NOT EXISTS (SELECT 1 FROM priced_charge next WHERE next.supersedes=c.charge_key)")
+}
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum Scope {
@@ -99,7 +103,7 @@ fn scan_billed(
         reservations: BTreeMap::new(),
     };
     let mut resolver = Resolver::default();
-    let mut statement = sql(conn.prepare(HEADS_SQL))?;
+    let mut statement = sql(conn.prepare(&heads_sql()))?;
     let mut rows =
         sql(statement.query(params![periods.month.start_ms, periods.month.resets_at_ms]))?;
     let mut returned = 0;

@@ -419,7 +419,7 @@ fn budget_saved_hour_of_fixed_calls_matches_its_format() {
     );
     assert_eq!(
         (FORMAT, body.as_str()),
-        (1, expected.as_str()),
+        (3, expected.as_str()),
         "the same calls now give an hour other contents: raise FORMAT in budget_hours/saved.rs, \
          or a start counts the hours that the earlier version saved, and then update both here"
     );
