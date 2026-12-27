@@ -7,6 +7,8 @@ use astrocyte_core::plan_credit::PlanCredit;
 use cortexkit_role_budget::MAX_NANOS;
 use serde_json::Value;
 
+mod fleet;
+
 const SIGN_IN: &str = "oauth:anthropic:fixture";
 const OWN: &str = "00000000000000000000000000000001";
 const USD: i64 = 1_000_000_000;
@@ -113,35 +115,7 @@ fn budget_paid_extras_keeps_the_recorded_amount_before_allowances_on_each_scope(
         "project":{"fixture-project":{"day_usd":5}},"sign_in":{(SIGN_IN):{"day_usd":5}}}),
     );
     state.identify_budget_computer_at(Some(OWN.parse().unwrap()), NOW);
-    // The local budget reader can represent this synthetic OAuth allowance.
-    state.replace_vault_answers(BTreeMap::from([(
-        SIGN_IN.into(),
-        VaultAnswer {
-            decision: VaultBasis {
-                basis: ChargeBasis::MeteredApi,
-                source: None,
-            },
-            allowance: Some(VaultAllowance {
-                setting: Setting {
-                    amount: "1".into(),
-                    unit: "usd".into(),
-                },
-                provider: Some("anthropic".into()),
-                first_seen_month: "2026-01".into(),
-            }),
-            retired: false,
-        },
-    )]));
-    state
-        .ordered_write(|tx| {
-            tx.execute(
-                "INSERT INTO vault_allowance_history VALUES(?1,'2026-01','1','usd',?2)",
-                (SIGN_IN, NOW),
-            )
-            .unwrap();
-            Ok(((), false))
-        })
-        .unwrap();
+    one_dollar_allowance(&state, NOW);
     let paid = call(
         &state,
         "billed",
@@ -179,6 +153,38 @@ fn budget_paid_extras_keeps_the_recorded_amount_before_allowances_on_each_scope(
     );
     assert_eq!(media["ordinary_limits"].as_array().unwrap().len(), 3);
     assert!(!media.to_string().contains("paid_extras"));
+}
+
+fn one_dollar_allowance(state: &SharedState, at: i64) {
+    // The local budget reader can represent this synthetic OAuth allowance.
+    state.replace_vault_answers(BTreeMap::from([(
+        SIGN_IN.into(),
+        VaultAnswer {
+            decision: VaultBasis {
+                basis: ChargeBasis::MeteredApi,
+                source: None,
+            },
+            allowance: Some(VaultAllowance {
+                setting: Setting {
+                    amount: "1".into(),
+                    unit: "usd".into(),
+                },
+                provider: Some("anthropic".into()),
+                first_seen_month: "2026-01".into(),
+            }),
+            retired: false,
+        },
+    )]));
+    state
+        .ordered_write(|tx| {
+            tx.execute(
+                "INSERT INTO vault_allowance_history VALUES(?1,'2026-01','1','usd',?2)",
+                (SIGN_IN, at),
+            )
+            .unwrap();
+            Ok(((), false))
+        })
+        .unwrap();
 }
 
 #[test]

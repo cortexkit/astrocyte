@@ -5,6 +5,7 @@ use astrocyte_core::allowance::Days;
 use astrocyte_core::budget_fleet::{LedgerComputer, UnreadableRecord};
 use astrocyte_core::budget_holds::ReservedSpend;
 use astrocyte_core::budget_totals::{BudgetTotals, Scope};
+use astrocyte_core::paid_extras::PaidExtras;
 use cortexkit_role_budget::{Period, MAX_NANOS};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -219,6 +220,16 @@ impl FleetTotals {
         }) {
             return None;
         }
+        // A replay of the retained record, including one restored from disk,
+        // must not log the same bad display member again.
+        if prior.is_none_or(|prior| prior.text != received.text) && record.has_invalid_paid_extras()
+        {
+            tracing::warn!(
+                computer = %record.computer,
+                written_at_ms = record.written_at_ms,
+                "Ignored invalid paid extras in fleet spend totals"
+            );
+        }
         let replacements_changed = prior.map_or(!record.replaces.is_empty(), |prior| {
             prior.record.replaces != record.replaces
         });
@@ -405,7 +416,7 @@ impl FleetTotals {
         })
     }
 
-    /// Each other computer's spend in the current period. It counts when its
+    /// Each other computer's spend and display subtotal in the current period. They count when its
     /// period started at the same moment as ours, whatever its zone is called.
     pub(super) fn contributions<'a>(
         &'a self,
@@ -413,20 +424,26 @@ impl FleetTotals {
         period: &'a Period,
         periods: BudgetPeriods,
         now: i64,
-    ) -> impl Iterator<Item = (&'a MachineId, Spend)> {
+    ) -> impl Iterator<Item = (&'a MachineId, Spend, Option<PaidExtras>)> {
         self.counted_remotes()
             .filter_map(move |(computer, record)| {
                 let scope = record.scopes.get(key);
-                let spend = match period {
-                    Period::Day if record.day_start_ms == periods.day.start_ms => {
-                        scope.and_then(|scope| scope.day)
-                    }
-                    Period::Month if record.month_start_ms == periods.month.start_ms => {
-                        scope.and_then(|scope| scope.month)
-                    }
+                let (spend, paid_extras) = match period {
+                    Period::Day if record.day_start_ms == periods.day.start_ms => (
+                        scope.and_then(|scope| scope.day),
+                        scope.and_then(|scope| scope.day_paid_extras),
+                    ),
+                    Period::Month if record.month_start_ms == periods.month.start_ms => (
+                        scope.and_then(|scope| scope.month),
+                        scope.and_then(|scope| scope.month_paid_extras),
+                    ),
                     _ => return None,
                 };
-                Some((computer, record.still_held(spend.unwrap_or_default(), now)))
+                Some((
+                    computer,
+                    record.still_held(spend.unwrap_or_default(), now),
+                    paid_extras,
+                ))
             })
     }
 
@@ -449,7 +466,7 @@ impl FleetTotals {
     ) -> (i128, i128) {
         self.contributions(key, &period, periods, now).fold(
             (0, 0),
-            |(counted, held), (_, spend)| {
+            |(counted, held), (_, spend, _)| {
                 (
                     counted + spend.counted(),
                     held + i128::from(spend.held_nanos),
@@ -803,7 +820,7 @@ impl SharedState {
         name: Option<String>,
         publish_allowances: bool,
     ) -> Result<Option<Record>, String> {
-        let (settings, totals, reservations, zone, computer, replaces, media, usage) = {
+        let (settings, totals, reservations, zone, computer, replaces, media, usage, paid_extras) = {
             let desired = self
                 .0
                 .desired
@@ -858,6 +875,7 @@ impl SharedState {
                 } else {
                     BTreeMap::new()
                 },
+                published.paid_extras.clone(),
             )
         };
         let local = LocalSpend {
@@ -870,6 +888,7 @@ impl SharedState {
             record.allowance_usage = usage;
             record.replaces = replaces;
             let left_out = record.add_unlimited_scopes(&local)?;
+            record.add_paid_extras(&paid_extras, local.periods)?;
             Ok((record, left_out))
         };
         let (record, left_out) = build().map_err(|error| match error {

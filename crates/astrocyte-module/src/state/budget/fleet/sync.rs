@@ -224,10 +224,8 @@ impl Publisher {
             }
         };
         let at = time();
-        if self
-            .last_attempt
-            .is_some_and(|last| at.duration_since(last) < PUT_SPACING)
-            || self.last_record.as_ref().is_some_and(|(last, prior)| {
+        let unchanged = |record: &Record, last_record: &Option<(Instant, Record)>| {
+            last_record.as_ref().is_some_and(|(last, prior)| {
                 // The timer stands still while the computer sleeps, but the age
                 // of the record doesn't. Without the second look, this computer
                 // would count as cut off for most of a minute after waking up.
@@ -235,6 +233,11 @@ impl Publisher {
                     && now().saturating_sub(prior.written_at_ms) < HEARTBEAT_MS
                     && record.same_totals(prior)
             })
+        };
+        if self
+            .last_attempt
+            .is_some_and(|last| at.duration_since(last) < PUT_SPACING)
+            || unchanged(&record, &self.last_record)
         {
             return Ok(());
         }
@@ -270,6 +273,11 @@ impl Publisher {
             .last_name_read
             .as_ref()
             .and_then(|(_, name)| name.clone());
+        // The actual name or the monotonic timestamp can use more room than
+        // the spend-only record reserved when it chose the scope rows.
+        if record.fit_paid_extras().is_err() || unchanged(&record, &self.last_record) {
+            return Ok(());
+        }
         let Ok(Some(bytes)) = state.encode_fleet_totals(&record) else {
             return Ok(());
         };

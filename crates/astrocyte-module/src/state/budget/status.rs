@@ -3,7 +3,7 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use astrocyte_core::budget_totals::Scope;
-use astrocyte_core::paid_extras::PaidExtras;
+use astrocyte_core::paid_extras::{PaidExtras, PaidExtrasSum};
 use cortexkit_role_budget::{Period, Scope as WireScope, SpendLimit, MAX_NANOS};
 use serde::Serialize;
 use serde_json::Value;
@@ -11,7 +11,7 @@ use subc_protocol::MachineId;
 use tokio::sync::watch;
 
 use super::fleet::{configured_scopes, ComputerStatus, FleetTotals, LocalSpend, Spend, WideSpend};
-use super::paid_extras::LocalPaidExtras;
+use super::paid_extras::{LocalExtra, LocalPaidExtras};
 use super::unknown_payer::{MonthPayers, UnknownPayer};
 use super::{admission::wire_amount, now_ms, BudgetLedger, BudgetPeriods, Published, SharedState};
 use crate::config::{AtLimit, PeriodLimits, SpendLimits, WhenUnreachable};
@@ -23,6 +23,8 @@ pub(crate) struct BudgetNotice {
 }
 
 pub(super) struct StatusWatch(watch::Sender<BudgetNotice>);
+
+pub(super) type PaidExtrasOverflows = BTreeSet<(Scope, &'static str, i64)>;
 
 impl Default for StatusWatch {
     fn default() -> Self {
@@ -191,7 +193,7 @@ impl SharedState {
             reservations: &reservations,
             periods,
         };
-        let rows = RowSpend {
+        let mut rows = RowSpend {
             local: &local,
             paid_extras: None,
             ledger: &published.ledger,
@@ -330,7 +332,7 @@ impl SharedState {
 
 impl Published {
     fn status(
-        &self,
+        &mut self,
         settings: &SpendLimits,
         unknown_payers: Option<MonthPayers>,
         now: i64,
@@ -357,12 +359,16 @@ impl Published {
             .collect();
         configured_scopes(settings, &mut scopes);
 
-        let row = |key: &Scope, caps: Option<&PeriodLimits>, default| {
+        let mut overflows = PaidExtrasOverflows::new();
+        let mut row = |key: &Scope, caps: Option<&PeriodLimits>, default| {
             let caps = caps.map(EffectiveLimits::from).unwrap_or_default();
             RowSpend {
                 ledger: &self.ledger,
                 local: &local,
-                paid_extras: Some(&self.paid_extras),
+                paid_extras: Some(StatusPaidExtras {
+                    local: &self.paid_extras,
+                    overflows: &mut overflows,
+                }),
                 fleet: &self.fleet,
                 now,
             }
@@ -432,6 +438,14 @@ impl Published {
                 }
             }
         }
+        for (scope, period, _) in overflows.difference(&self.merged_paid_extras_overflows) {
+            tracing::warn!(
+                ?scope,
+                period,
+                "Fleet paid extras exceed the spend limit display range"
+            );
+        }
+        self.merged_paid_extras_overflows = overflows;
         Ok(status)
     }
 }
@@ -439,14 +453,19 @@ impl Published {
 struct RowSpend<'a> {
     ledger: &'a BudgetLedger,
     local: &'a LocalSpend<'a>,
-    paid_extras: Option<&'a LocalPaidExtras>,
+    paid_extras: Option<StatusPaidExtras<'a>>,
     fleet: &'a FleetTotals,
     now: i64,
 }
 
+struct StatusPaidExtras<'a> {
+    local: &'a LocalPaidExtras,
+    overflows: &'a mut PaidExtrasOverflows,
+}
+
 impl RowSpend<'_> {
     fn row(
-        &self,
+        &mut self,
         key: &Scope,
         caps: EffectiveLimits,
         default: Option<EffectiveLimits>,
@@ -458,11 +477,16 @@ impl RowSpend<'_> {
             Scope::SignIn(id) => (WireScope::SignIn, Some(id)),
         };
         let periods = self.local.periods;
-        let period_status = |(kind, resets_at_ms), local: WideSpend, cap, fallback| {
+        let mut period_status = |(kind, resets_at_ms), local: WideSpend, cap, fallback| {
             let mut totals = local.as_status();
-            let paid_extras = self
+            let local_extra = self
                 .paid_extras
-                .and_then(|extras| extras.get(key, &kind, periods).reported());
+                .as_ref()
+                .map(|extras| extras.local.get(key, &kind, periods));
+            let paid_extras = local_extra.and_then(LocalExtra::reported);
+            let merge = local_extra.is_some_and(|extra| extra != LocalExtra::OutOfRange);
+            let mut merged =
+                merge.then(|| paid_extras.map_or_else(PaidExtrasSum::default, Into::into));
             let mut by_computer = BTreeMap::new();
             if let Some(own) = self.fleet.own() {
                 by_computer.insert(
@@ -473,16 +497,35 @@ impl RowSpend<'_> {
                     },
                 );
             }
-            for (computer, spend) in self.fleet.contributions(key, &kind, periods, self.now) {
+            for (computer, spend, peer_extra) in
+                self.fleet.contributions(key, &kind, periods, self.now)
+            {
                 totals = totals.add(spend);
-                by_computer.insert(
-                    computer.clone(),
-                    ComputerSpend {
-                        spend,
-                        paid_extras: None,
-                    },
-                );
+                let paid_extras = peer_extra.filter(|_| self.paid_extras.is_some());
+                if let Some(extras) = paid_extras {
+                    merged = merged
+                        .and_then(|mut sum| sum.checked_add(extras.into()).ok().map(|()| sum));
+                }
+                by_computer.insert(computer.clone(), ComputerSpend { spend, paid_extras });
             }
+            let paid_extras = match merged
+                .filter(|sum| wire_amount(sum.nanos).is_some())
+                .and_then(|sum| sum.finish().ok())
+            {
+                Some(reported) => reported,
+                None if merge => {
+                    if let Some(extras) = &mut self.paid_extras {
+                        let (period, start) = match kind {
+                            Period::Day => ("day", periods.day.start_ms),
+                            Period::Month => ("month", periods.month.start_ms),
+                            _ => unreachable!("status renders only day and month"),
+                        };
+                        extras.overflows.insert((key.clone(), period, start));
+                    }
+                    None
+                }
+                None => None,
+            };
             let source = default.map(|_| match (cap, fallback) {
                 (Some(_), _) => LimitSource::Override,
                 (None, Some(_)) => LimitSource::Default,

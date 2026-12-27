@@ -1,15 +1,18 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 
+use astrocyte_core::paid_extras::PaidExtras;
 use astrocyte_core::{allowance, budget_holds::IDLE_MS, budget_totals::Scope};
-use cortexkit_role_budget::MAX_NANOS;
+use cortexkit_role_budget::{Period, MAX_NANOS};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::value::RawValue;
 use subc_protocol::MachineId;
 
 use super::{LocalSpend, Spend};
 use crate::config::{ComparedLimits, SpendLimits};
-use crate::state::budget::{BudgetPeriods, BudgetTimezone};
+use crate::state::budget::{
+    admission::wire_amount, paid_extras::LocalPaidExtras, BudgetPeriods, BudgetTimezone,
+};
 
 const VERSION: u8 = 1;
 const SIZE_LIMIT: usize = 64 * 1024;
@@ -143,6 +146,12 @@ pub(super) struct PeriodSpend {
     pub(super) day: Option<Spend>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) month: Option<Spend>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) day_paid_extras: Option<PaidExtras>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) month_paid_extras: Option<PaidExtras>,
+    #[serde(skip)]
+    invalid_paid_extras: bool,
 }
 
 fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
@@ -154,6 +163,7 @@ fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
 
 mod scope_rows {
     use super::*;
+    use serde::de::{Error, IgnoredAny, MapAccess, SeqAccess, Visitor};
 
     #[derive(Serialize)]
     struct Row<'a> {
@@ -164,17 +174,124 @@ mod scope_rows {
         amounts: &'a PeriodSpend,
     }
 
-    // Deserialize the combined object without flattening so that duplicate
-    // members cannot be silently consumed by either half of the row.
-    #[derive(Deserialize)]
+    #[derive(Default)]
     struct InputRow {
-        scope: ScopeName,
-        #[serde(default, deserialize_with = "present")]
+        scope: Option<ScopeName>,
         id: Option<String>,
-        #[serde(default, deserialize_with = "present")]
         day: Option<Spend>,
-        #[serde(default, deserialize_with = "present")]
         month: Option<Spend>,
+        day_paid_extras: ExtraInput,
+        month_paid_extras: ExtraInput,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(field_identifier, rename_all = "snake_case")]
+    enum Field {
+        Scope,
+        Id,
+        Day,
+        Month,
+        DayPaidExtras,
+        MonthPaidExtras,
+        #[serde(other)]
+        Unknown,
+    }
+
+    impl<'de> Deserialize<'de> for InputRow {
+        fn deserialize<D: Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
+            struct RowVisitor;
+
+            impl<'de> Visitor<'de> for RowVisitor {
+                type Value = InputRow;
+
+                fn expecting(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    out.write_str("a fleet spend scope object")
+                }
+
+                fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<InputRow, A::Error> {
+                    // The original decoder also accepted the spend-only fields in order.
+                    Ok(InputRow {
+                        scope: Some(
+                            seq.next_element()?
+                                .ok_or_else(|| A::Error::invalid_length(0, &self))?,
+                        ),
+                        id: seq.next_element()?,
+                        day: seq.next_element()?,
+                        month: seq.next_element()?,
+                        ..InputRow::default()
+                    })
+                }
+
+                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<InputRow, A::Error> {
+                    fn required_value<'de, A: MapAccess<'de>, T: Deserialize<'de>>(
+                        map: &mut A,
+                        target: &mut Option<T>,
+                        name: &'static str,
+                    ) -> Result<(), A::Error> {
+                        if target.is_some() {
+                            return Err(A::Error::duplicate_field(name));
+                        }
+                        *target = Some(map.next_value()?);
+                        Ok(())
+                    }
+
+                    let mut row = InputRow::default();
+                    while let Some(field) = map.next_key()? {
+                        match field {
+                            Field::Scope => required_value(&mut map, &mut row.scope, "scope")?,
+                            Field::Id => required_value(&mut map, &mut row.id, "id")?,
+                            Field::Day => required_value(&mut map, &mut row.day, "day")?,
+                            Field::Month => required_value(&mut map, &mut row.month, "month")?,
+                            Field::DayPaidExtras => row.day_paid_extras.read(map.next_value()?),
+                            Field::MonthPaidExtras => row.month_paid_extras.read(map.next_value()?),
+                            Field::Unknown => {
+                                map.next_value::<IgnoredAny>()?;
+                            }
+                        }
+                    }
+                    Ok(row)
+                }
+            }
+
+            decoder.deserialize_struct("InputRow", &["scope", "id", "day", "month"], RowVisitor)
+        }
+    }
+
+    #[derive(Default)]
+    enum ExtraInput {
+        #[default]
+        Absent,
+        Valid(PaidExtras),
+        Invalid,
+    }
+
+    impl ExtraInput {
+        fn read(&mut self, raw: &RawValue) {
+            // These display fields must not make the amounts on the row unreadable.
+            *self = match self {
+                Self::Absent if raw.get().starts_with('{') => {
+                    serde_json::from_str::<PaidExtras>(raw.get())
+                        .ok()
+                        .filter(|value| {
+                            wire_amount(i128::from(value.nanos)).is_some()
+                                && (0..=value.nanos).contains(&value.estimated_nanos)
+                                && value.calls > 0
+                                && value.estimated_calls <= value.calls
+                                && value.unpriced_calls <= value.calls
+                                && (value.estimated_nanos == 0 || value.estimated_calls > 0)
+                        })
+                        .map_or(Self::Invalid, Self::Valid)
+                }
+                _ => Self::Invalid,
+            };
+        }
+
+        fn reported(self) -> Option<PaidExtras> {
+            match self {
+                Self::Valid(value) => Some(value),
+                _ => None,
+            }
+        }
     }
 
     #[derive(Deserialize, Serialize)]
@@ -215,11 +332,12 @@ mod scope_rows {
     pub(super) fn deserialize<'de, D: Deserializer<'de>>(
         decoder: D,
     ) -> Result<BTreeMap<Scope, PeriodSpend>, D::Error> {
-        use serde::de::Error;
-
         let mut scopes = BTreeMap::new();
         for row in Vec::<InputRow>::deserialize(decoder)? {
-            let scope = match (row.scope, row.id) {
+            let scope = match (
+                row.scope.ok_or_else(|| D::Error::missing_field("scope"))?,
+                row.id,
+            ) {
                 (ScopeName::Overall, None) => Scope::Overall,
                 (ScopeName::Alfonso, Some(id)) => Scope::Alfonso(id),
                 (ScopeName::Project, Some(id)) => Scope::Project(id),
@@ -230,6 +348,10 @@ mod scope_rows {
             let amounts = PeriodSpend {
                 day: row.day,
                 month: row.month,
+                invalid_paid_extras: matches!(row.day_paid_extras, ExtraInput::Invalid)
+                    || matches!(row.month_paid_extras, ExtraInput::Invalid),
+                day_paid_extras: row.day_paid_extras.reported(),
+                month_paid_extras: row.month_paid_extras.reported(),
             };
             for spend in [amounts.day, amounts.month].into_iter().flatten() {
                 if spend == Spend::default() || !spend.within_wire_range() {
@@ -260,7 +382,14 @@ fn encoded(value: &impl Serialize) -> Result<Vec<u8>, EncodeError> {
 fn record_spend(spend: &LocalSpend<'_>, scope: Scope) -> Result<(Scope, PeriodSpend), EncodeError> {
     let day = spend.day(&scope).as_record_spend()?;
     let month = spend.month(&scope).as_record_spend()?;
-    Ok((scope, PeriodSpend { day, month }))
+    Ok((
+        scope,
+        PeriodSpend {
+            day,
+            month,
+            ..PeriodSpend::default()
+        },
+    ))
 }
 
 impl Record {
@@ -359,6 +488,45 @@ impl Record {
             && self.media == other.media
             && self.allowance_usage == other.allowance_usage
             && self.replaces == other.replaces
+    }
+
+    pub(super) fn add_paid_extras(
+        &mut self,
+        local: &LocalPaidExtras,
+        periods: BudgetPeriods,
+    ) -> Result<(), EncodeError> {
+        // The spend-only record has already chosen its scopes. Extras either
+        // fit on all of those rows or stay out of the entire record.
+        for (scope, row) in &mut self.scopes {
+            row.day_paid_extras = local.get(scope, &Period::Day, periods).reported();
+            row.month_paid_extras = local.get(scope, &Period::Month, periods).reported();
+        }
+        self.fit_paid_extras()
+    }
+
+    pub(super) fn fit_paid_extras(&mut self) -> Result<(), EncodeError> {
+        if !self
+            .scopes
+            .values()
+            .any(|row| row.day_paid_extras.is_some() || row.month_paid_extras.is_some())
+        {
+            return Ok(());
+        }
+        let name_size = match &self.name {
+            Some(name) => encoded(name)?.len() + b",\"name\":".len(),
+            None => 0,
+        };
+        if encoded(self)?.len() + NAME_ROOM.saturating_sub(name_size) >= SIZE_LIMIT {
+            for row in self.scopes.values_mut() {
+                row.day_paid_extras = None;
+                row.month_paid_extras = None;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn has_invalid_paid_extras(&self) -> bool {
+        self.scopes.values().any(|row| row.invalid_paid_extras)
     }
 
     pub(super) fn encode(&self) -> Result<Vec<u8>, EncodeError> {
@@ -469,4 +637,31 @@ fn budget_fleet_v1_record_without_media_round_trips_byte_identically() {
     let record = Record::decode(bytes).unwrap();
     assert!(record.media.is_empty());
     assert_eq!(&record.encode().unwrap(), bytes);
+}
+
+#[cfg(test)]
+#[test]
+fn budget_fleet_paid_extras_change_publication_without_changing_spend() {
+    let bytes = include_bytes!("../../../../test-vectors/budget-fleet-v1.1/totals-record.json");
+    let old = Record::decode(bytes).unwrap();
+    let mut new = Record::decode(bytes).unwrap();
+    new.written_at_ms += 1;
+    assert!(old.same_totals(&new));
+
+    let row = new.scopes.get_mut(&Scope::Overall).unwrap();
+    row.day_paid_extras = Some(PaidExtras {
+        nanos: 0,
+        estimated_nanos: 0,
+        calls: 1,
+        estimated_calls: 1,
+        unpriced_calls: 0,
+    });
+    assert!(!old.same_totals(&new));
+    let replayed = Record::decode(&new.encode().unwrap()).unwrap();
+    assert!(new.same_totals(&replayed));
+    assert_eq!(new.limits_fingerprint, old.limits_fingerprint);
+    assert_eq!(
+        new.scopes[&Scope::Overall].day,
+        old.scopes[&Scope::Overall].day
+    );
 }

@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use astrocyte_core::budget_hours::PaidExtrasByScope;
 use astrocyte_core::budget_periods::BudgetPeriods;
@@ -26,10 +27,10 @@ impl LocalExtra {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct LocalPaidExtras {
     periods: Option<BudgetPeriods>,
-    scopes: BTreeMap<Scope, [LocalExtra; 2]>,
+    scopes: Arc<BTreeMap<Scope, [LocalExtra; 2]>>,
 }
 
 impl LocalPaidExtras {
@@ -74,6 +75,6 @@ impl LocalPaidExtras {
             })
             .collect();
         self.periods = Some(periods);
-        self.scopes = scopes;
+        self.scopes = Arc::new(scopes);
     }
 }
