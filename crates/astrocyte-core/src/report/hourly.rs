@@ -1312,6 +1312,7 @@ struct Frame<'c> {
     cells: Vec<(i64, Hour, Key, Cell)>,
     clean: BTreeSet<Hour>,
     dirty: String,
+    dirty_hours: Vec<Hour>,
     live: Data,
     values: Values<'c>,
 }
@@ -1497,7 +1498,7 @@ fn scoped_frame<'c>(
         "0".into()
     } else {
         let parts = dirty_hours
-            .into_iter()
+            .iter()
             .map(|hour| format!("({})", hour.filter()))
             .collect::<Vec<_>>();
         disjunction(&parts)
@@ -1523,6 +1524,7 @@ fn scoped_frame<'c>(
         cells,
         clean,
         dirty,
+        dirty_hours,
         live,
         values,
     }))
@@ -2125,12 +2127,30 @@ fn split_login_events_sql(logins: usize) -> String {
     )))
 }
 
-fn load_split_login_events(
+fn read_subscription_hours(
     conn: &Connection,
+    plans: &SubscriptionMatches<'_>,
+    dirty: &[Hour],
     split: &SplitLogins,
-    events: &mut Vec<SubscriptionEvent>,
-) -> Result<(), ReportError> {
+) -> Result<SubscriptionTotals, ReportError> {
     use rusqlite::types::Value;
+    let mut totals = SubscriptionTotals::default();
+    // A disjunction of hours can make SQLite sort the entire joined result
+    // in memory. A single time range streams directly from the time index.
+    if !dirty.is_empty() {
+        let sql = subscription_events_sql(Some("e.occurred_at_ms BETWEEN ?1 AND ?2"));
+        let mut dated = conn.prepare(&sql)?;
+        for &hour in dirty {
+            if hour.kind == 1 {
+                let mut undated =
+                    conn.prepare(&subscription_events_sql(Some("e.occurred_at_ms IS NULL")))?;
+                totals.read(undated.query([])?, plans)?;
+            } else {
+                let (start, end) = interval(hour)?;
+                totals.read(dated.query([start, end])?, plans)?;
+            }
+        }
+    }
     let text = |value: &Option<String>| value.clone().map_or(Value::Null, Value::Text);
     for (hour, logins) in split {
         let (start, end) = interval(*hour)?;
@@ -2140,12 +2160,12 @@ fn load_split_login_events(
         }
         // Most hours split the same few logins, so the statement repeats.
         let mut statement = conn.prepare_cached(&split_login_events_sql(logins.len()))?;
-        append_subscription_events(
+        totals.read(
             statement.query(rusqlite::params_from_iter(parameters))?,
-            events,
+            plans,
         )?;
     }
-    Ok(())
+    Ok(totals)
 }
 
 pub(super) fn subscription(
@@ -2158,54 +2178,11 @@ pub(super) fn subscription(
     let Some((mut frame, split)) = subscription_frame(conn, &plans)? else {
         return Ok(None);
     };
-    let mut events = load_subscription_events(conn, Some(&frame.dirty))?;
-    load_split_login_events(conn, &split, &mut events)?;
-    let base = reduce_subscription_events(conn, &events)?;
-    let mut coverage = base.coverage;
-    let mut rows: BTreeMap<SubscriptionBucketKey, SubscriptionAccumulator> = BTreeMap::new();
-    let mut credential_rows = BTreeMap::new();
-    let base_credential_rows = base
-        .credential_rows
-        .into_iter()
-        .map(|row| SubscriptionRow {
-            provider: row.provider,
-            account_ref: row.credential_ref,
-            period_start_ms: row.period_start_ms,
-            period_end_ms: row.period_end_ms,
-            plan_cost_nanos: row.plan_cost_nanos,
-            covered_events: row.covered_events,
-            covered_measurements: row.covered_measurements,
-            quantities: row.quantities,
-        })
-        .collect::<Vec<_>>();
-    for (bucket_rows, base_rows) in [
-        (&mut rows, base.rows),
-        (&mut credential_rows, base_credential_rows),
-    ] {
-        for row in base_rows {
-            let accumulator = bucket_rows
-                .entry(SubscriptionBucketKey {
-                    provider: row.provider,
-                    plan_ref: row.account_ref,
-                    start_ms: row.period_start_ms,
-                    end_ms: row.period_end_ms,
-                    plan_cost_nanos: row.plan_cost_nanos,
-                })
-                .or_default();
-            add_count(&mut accumulator.covered_events, row.covered_events)?;
-            add_count(
-                &mut accumulator.covered_measurements,
-                row.covered_measurements,
-            )?;
-            for quantity in row.quantities {
-                accumulator
-                    .quantities
-                    .entry((quantity.unit, quantity.role))
-                    .or_default()
-                    .add(quantity.quantity_units, quantity.quantity_exponent)?;
-            }
-        }
-    }
+    let SubscriptionTotals {
+        mut coverage,
+        mut rows,
+        mut credential_rows,
+    } = read_subscription_hours(conn, &plans, &frame.dirty_hours, &split)?;
     // Ordered by cell id so quantities are added in the same order a scan of
     // summary_quantity's primary key would visit them.
     let mut attribution = BTreeMap::new();
@@ -2295,15 +2272,13 @@ pub(super) fn subscription(
                 .add(units, quantity.get(2)?)?;
         }
     }
-    Ok(Some(SubscriptionReport {
-        rows: subscription_rows(rows)?,
-        credential_rows: subscription_rows(credential_rows)?
-            .into_iter()
-            .map(credential_row)
-            .collect(),
+    SubscriptionTotals {
+        rows,
+        credential_rows,
         coverage,
-        ingest_freshness: base.ingest_freshness,
-    }))
+    }
+    .finish(conn)
+    .map(Some)
 }
 
 #[cfg(test)]
