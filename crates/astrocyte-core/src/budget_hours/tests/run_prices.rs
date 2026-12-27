@@ -62,6 +62,54 @@ fn save_hours(tx: &Transaction<'_>, hours: &mut HourlySpend) {
 }
 
 #[test]
+fn budget_run_prices_keep_a_link_even_if_the_call_has_no_measurements() {
+    let conn = crate::test_support::conn();
+    install_hour_marks(&conn).unwrap();
+    let tx = conn.unchecked_transaction().unwrap();
+    let now = at("2026-03-20T12:30:00Z");
+    let id = placement("unmeasured", 1);
+    let call = Call {
+        measurements: Vec::new(),
+        ..plain_call("run")
+    };
+    let event = record(&tx, "empty", &call, Some(now), now);
+    store::save_link(&tx, event, &id.request_id, &HoldOwner::default(), now).unwrap();
+    for restart in [false, true] {
+        let mut hours = HourlySpend::default();
+        let (prices, totals) = published(&tx, now, None, &PriceCandidates::new(), &mut hours);
+        assert!(matches!(
+            prices.placement(&id),
+            Err(AmountProof::AwaitsPass)
+        ));
+        assert_eq!(
+            totals
+                .scopes
+                .get(&Scope::Overall)
+                .copied()
+                .unwrap_or_default(),
+            PricedSpend::default()
+        );
+        let candidates = [(id.clone(), BTreeSet::new())].into();
+        let covered = hours
+            .run_prices(&tx, totals.periods, None, Some(&candidates))
+            .unwrap();
+        assert_eq!(
+            covered
+                .placement(&id)
+                .unwrap()
+                .unwrap()
+                .whole(&Scope::Overall, PricePeriod::Day),
+            0
+        );
+        if restart {
+            assert_eq!(hours.reads().saved, 1);
+        } else {
+            save_hours(&tx, &mut hours);
+        }
+    }
+}
+
+#[test]
 fn budget_run_prices_distinguish_sign_in_scope_from_allowance_key_after_reload() {
     for resolved in [None, Some("K2")] {
         let conn = crate::test_support::conn();

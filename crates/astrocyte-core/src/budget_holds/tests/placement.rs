@@ -83,6 +83,12 @@ fn budget_run_reservation_adds_only_the_part_missing_from_the_ordinary_reserve()
         assert_eq!(hold.reservation(matched), Ok(ordinary));
         assert_eq!(hold.run_reservation_extra(matched, 0, 2), Ok(extra));
         assert_eq!(hold.run_reservation_extra(matched, 0, 3), Ok(0));
+        // A price in the grant's own millisecond cannot settle it, even
+        // without an earlier price on this placement.
+        let mut no_prior_price = index.clone();
+        no_prior_price.set_terms("step", terms(binding(&run, 3)));
+        let fresh = no_prior_price.by_request("placement").unwrap();
+        assert_eq!(fresh.run_reservation_extra(matched, 0, 2), Ok(extra));
         assert_eq!(
             hold.run_reservation_extra(
                 MatchedSpend {

@@ -257,6 +257,106 @@ fn budget_run_amount_withholds_proof_while_a_write_has_not_settled_or_marks_need
 }
 
 #[test]
+fn budget_run_amount_freezes_the_first_covered_join_across_reloads() {
+    use astrocyte_core::budget_holds::store::{
+        CardProof, CardTarget, ParticipantJoin, RunQuestion,
+    };
+
+    let state = test_state();
+    state.0.desired.write().unwrap().config.spend_limits =
+        serde_json::from_value(json!({"overall":{"day_usd":5},"at_limit":"card"})).unwrap();
+    state.reconcile_budget_at(NOW - 10, zone("UTC"));
+    state.publish_card_capabilities(Some(cards::tests::full_capabilities()));
+    let reply = crate::ops::budget_verdict_for_module_with_clock(
+        &state,
+        &json!({"request_id":"first", "kind":"model", "est_cost_nanos":6_000_000_000_u64,
+            "credential_id":"example-key"}),
+        "broca",
+        || NOW - 10,
+    )
+    .unwrap();
+    let card_id = reply["card_id"].as_str().unwrap();
+    let id = placement(&state, "joined", NOW - 5, None);
+    let join = NOW - 2;
+    // At the join the price read was unavailable. The first pass after
+    // restart must use the original join time, not the time of that pass.
+    state.with_budget_ledger(|ledger, _, _| {
+        let mut card = ledger.cards()[card_id].clone();
+        card.filing_request.as_mut().unwrap().run = SavedField::Valid(RunQuestion {
+            run_id: run().run_id,
+            computer: "00000000000000000000000000000001".into(),
+            resets_at_ms: BudgetPeriods::at(NOW, zone("UTC").zone())
+                .unwrap()
+                .day
+                .resets_at_ms,
+            run_counted_nanos: 0,
+            projected_nanos: 6_000_000_000,
+            extra_nanos: 5_000_000_000,
+            reusable: true,
+        });
+        card.proof = SavedField::Valid(CardProof {
+            target: SavedField::Valid(CardTarget::New {
+                highest_issued_incarnation: 0,
+            }),
+            participants: SavedField::Valid(vec![CardParticipant {
+                placement: id.clone(),
+                last_ordinal: 0,
+                join: Some(ParticipantJoin {
+                    joined_at_ms: join,
+                    deduction_nanos: None,
+                }),
+            }]),
+            ..CardProof::default()
+        });
+        assert!(!cards::damaged_saved_authority(&card));
+        assert!(card.frozen_run_covers(10_000_000_000, 10_000_000_000));
+        assert!(!card.frozen_run_covers(10_000_000_001, 10_000_000_001));
+        ledger.stage_card(card, join);
+    });
+    let bill = |name, at, amount| {
+        let event = ingest(&state, name, at, "metered_api");
+        link(&state, &event, &id.request_id);
+        price_amount(&state, &event, amount);
+    };
+    bill("before", join - 1, 6);
+    bill("at-join", join, 4);
+    let reload = || {
+        state.flush_budget_mirror().unwrap();
+        state.reload_budget().unwrap();
+    };
+    let participants = || {
+        state.with_budget_ledger(|ledger, _, _| {
+            let card = &ledger.cards()[card_id];
+            assert_eq!(card.state, "pending");
+            card.proof
+                .as_ref()
+                .unwrap()
+                .participants
+                .as_ref()
+                .unwrap()
+                .clone()
+        })
+    };
+    reload();
+    state.reconcile_budget_at(NOW, zone("UTC"));
+    let frozen = participants();
+    assert_eq!(frozen[0].join.as_ref().unwrap().deduction_nanos, Some(6));
+    assert_eq!(
+        project(&state, None, Some(&frozen), 10).unwrap().run_nanos,
+        4
+    );
+    reload();
+    assert_eq!(participants(), frozen);
+    bill("late", join - 1, 2);
+    state.reconcile_budget_at(NOW, zone("UTC"));
+    assert_eq!(participants(), frozen);
+    assert_eq!(
+        project(&state, None, Some(&frozen), 12).unwrap().run_nanos,
+        6
+    );
+}
+
+#[test]
 fn budget_run_amount_loses_proof_for_a_disappeared_or_shared_placement() {
     let state = test_state();
     let old = placement(&state, "old", NOW, Some(run()));
