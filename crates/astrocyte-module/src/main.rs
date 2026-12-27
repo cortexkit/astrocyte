@@ -57,8 +57,17 @@ mod fleet_admission;
 
 fn main() -> Result<std::process::ExitCode, Box<dyn Error>> {
     let mut args = std::env::args_os().skip(1);
-    if args.next().is_some_and(|arg| arg == "doctor") {
-        return Ok(doctor::run(&args.collect::<Vec<_>>()));
+    match args.next().as_deref().and_then(|arg| arg.to_str()) {
+        Some("doctor") => return Ok(doctor::run(&args.collect::<Vec<_>>())),
+        Some("restore") => {
+            return Ok(astrocyte_module::restore_check::command(
+                args,
+                restore_run,
+                &mut std::io::stdout().lock(),
+                &mut std::io::stderr().lock(),
+            )?);
+        }
+        _ => {}
     }
     if std::env::args_os()
         .nth(1)
@@ -146,6 +155,25 @@ fn main() -> Result<std::process::ExitCode, Box<dyn Error>> {
     // so the store is closed before `finish_process` can end the process.
     drop(runtime);
     Ok(finish_process(outcome))
+}
+
+/// A stopped module has no serving connection. Ask the local service only
+/// after parsing a valid `restore --here --run` request.
+fn restore_run(id: &str) -> Option<Value> {
+    use subc_client_rs::{ConsumerOptions, SubcConsumer};
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .ok()?;
+    runtime.block_on(async {
+        let options = ConsumerOptions::default();
+        let timeout = options.call_timeout;
+        let client = SubcConsumer::connect_default_local(options).await.ok()?;
+        let reply = client.restore_run(id, timeout).await;
+        client.close().await;
+        reply.ok()
+    })
 }
 
 /// Turn how serving ended into how the process ends.

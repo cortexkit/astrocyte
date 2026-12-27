@@ -162,6 +162,12 @@ If the store cannot be checked, the code is `here_unreadable`. Both stop the
 restore. An empty answer is not permission to replace a store: the restore
 command must check again with the modules stopped, before anything changes.
 
+With the Tracker stopped, `restore --here` checks the local store read-only.
+When `ck` supplies `--run <id>`, the program asks the local service for the
+confirmed destination. It refuses an unconfirmed step (`run_unknown`) or a
+missing destination (`no_destination`) rather than checking a different store.
+Only `ck` places or undoes a copy. The Tracker accepts no folder argument.
+
 Times are Unix milliseconds. Money is signed integer nanounits of the named
 currency (`*_nanos`); `*_minor` amounts are minor units scaled by
 `amount_exponent` (0 to 9).
