@@ -818,7 +818,7 @@ impl AstrocyteHandler {
                     &self.state,
                     &params,
                     module_id,
-                    route.open_spend_limit,
+                    route.verdict_format,
                 )
             });
             route_reply::from_dispatch(method, outcome)
@@ -868,14 +868,22 @@ impl ModuleHandler for AstrocyteHandler {
     async fn on_config_state(&self, status: ConfigState) {
         // On initial delivery the SDK may successfully restore the active
         // view after a settings rejection. Keep the refusal visible after recovery.
-        let ConfigState::Failed { reasons, .. } = status else {
-            return;
-        };
-        if let Some(reason) = reasons.into_iter().next() {
-            tokio::task::block_in_place(|| {
-                managed_settings::record_apply_failure(&self.state, reason)
-            });
+        if let ConfigState::Failed { reasons, .. } = &status {
+            if let Some(reason) = reasons.first() {
+                tokio::task::block_in_place(|| {
+                    managed_settings::record_apply_failure(&self.state, reason.clone())
+                });
+            }
         }
+        self.state.confirm_limit_settings(matches!(
+            status,
+            ConfigState::Unstamped(_) | ConfigState::Active(_) | ConfigState::Pending(_)
+        ));
+    }
+
+    async fn on_config_error(&self, error: subc_client_rs::config::ConfigError) {
+        self.state.confirm_limit_settings(false);
+        tracing::warn!(%error, "module configuration request failed");
     }
 
     async fn handle(&self, ctx: RequestCtx, body: Vec<u8>) -> HandlerOutcome {
@@ -1022,10 +1030,15 @@ impl ModuleHandler for AstrocyteHandler {
             RouteBind {
                 flow,
                 may_read_feed,
-                open_spend_limit: request.consumer_capabilities.as_ref().is_some_and(|caps| {
-                    caps.iter()
-                        .any(|cap| cap == cortexkit_role_budget::OPEN_SPEND_LIMIT_CONSUMER)
-                }),
+                verdict_format: request.consumer_capabilities.as_ref().map_or_else(
+                    ops::VerdictFormat::default,
+                    |caps| ops::VerdictFormat {
+                        open_spend_limit: caps
+                            .iter()
+                            .any(|cap| cap == cortexkit_role_budget::OPEN_SPEND_LIMIT_CONSUMER),
+                        limits_known: caps.iter().any(|cap| cap == "limits-known/v1"),
+                    },
+                ),
                 principal: request.principal.clone(),
                 is_computer_peer: fleet_admission::is_computer_peer(request),
                 is_from_computer: fleet_admission::is_from_computer(request),

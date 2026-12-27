@@ -100,9 +100,16 @@ fn partly_used() -> SharedState {
 fn budget_reserved_amount_on_a_pending_card_uses_the_saved_split() {
     let state = partly_used();
     let params = asked("switch-route", 4 * DOLLAR);
-    let ask = |open, at| crate::ops::op_verdict(&state, &params, SPENDER, open, || at).unwrap();
+    let ask = |open_spend_limit, at| {
+        let format = crate::ops::VerdictFormat {
+            open_spend_limit,
+            limits_known: true,
+        };
+        crate::ops::op_verdict(&state, &params, SPENDER, format, || at).unwrap()
+    };
     let original = ask(false, NOW);
     assert_eq!(original["decision"], "pending");
+    assert!(original.get("limits").is_none());
     assert!(original["limit"].get("held_nanos").is_none());
     assert_eq!(original["limit"]["spent_nanos"], 280 * CENT);
     let extra = verdict(&state, asked("another", CENT), NOW + 1);

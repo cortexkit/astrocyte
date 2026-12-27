@@ -12,8 +12,7 @@ pub(super) struct RouteBind {
     /// Whether the bind's principal may use the live step feed (see
     /// `step_feed::may_read_feed`).
     pub(super) may_read_feed: bool,
-    /// A reply format choice, not permission to ask for a verdict.
-    pub(super) open_spend_limit: bool,
+    pub(super) verdict_format: crate::ops::VerdictFormat,
     /// The caller the daemon attested at bind. `watermark.get` answers for
     /// this principal only (see `ops::watermark_get`).
     pub(super) principal: Option<Principal>,

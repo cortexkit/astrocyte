@@ -340,6 +340,124 @@ async fn managed_config_apply_commits_and_updates_live_exclusion() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn budget_limits_known_requires_a_complete_view_on_each_connection() {
+    let handler = handler();
+    let check = |expected: &str| {
+        let reply = ops::budget_verdict_for_module(
+            &handler.state,
+            &json!({"kind":"search","request_id":"probe","est_cost_nanos":1}),
+            "plexus",
+            ops::VerdictFormat {
+                limits_known: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(reply, json!({"decision":"allow","limits":expected}));
+    };
+    check("set");
+    let active = view(json!({}));
+    for complete in [
+        ConfigState::Unstamped(active.clone()),
+        ConfigState::Pending(active.clone()),
+        ConfigState::Active(active.clone()),
+    ] {
+        handler.config_apply(active.clone()).await.unwrap();
+        check("set");
+        handler.on_config_state(complete).await;
+        check("none");
+        let ack = serde_json::from_slice(&crate::tests::hello_ack().body).unwrap();
+        handler.on_hello_ack(&ack).await;
+        check("set");
+    }
+    handler.config_apply(active.clone()).await.unwrap();
+    handler
+        .on_config_state(ConfigState::Active(active.clone()))
+        .await;
+    check("none");
+    let reasons = handler
+        .config_apply(view(json!({"invalid":true})))
+        .await
+        .unwrap_err();
+    check("set");
+    handler.config_apply(active.clone()).await.unwrap();
+    // Another request can run between the fallback and the final failure.
+    handler
+        .on_config_state(ConfigState::Active(active.clone()))
+        .await;
+    check("set");
+    handler
+        .on_config_state(ConfigState::Failed {
+            view: ConfigAvailability::LastView(active.clone()),
+            reasons,
+        })
+        .await;
+    check("set");
+    handler.config_apply(active.clone()).await.unwrap();
+    handler.on_config_state(ConfigState::Active(active)).await;
+    check("none");
+    handler
+        .on_config_error(subc_client_rs::config::ConfigError::Protocol(
+            "no view".into(),
+        ))
+        .await;
+    check("set");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn budget_limits_known_reports_all_scopes_for_the_kind_not_just_this_request() {
+    let handler = handler();
+    for (limits, ordinary, media) in [
+        (json!({}), "none", "none"),
+        (
+            json!({"time_zone":"Europe/Madrid","at_limit":"card","when_unreachable":"stop"}),
+            "none",
+            "none",
+        ),
+        (
+            json!({"sign_in":{"empty":{}},"project":{"other":{}},"alfonso":{"unlimited":{}}}),
+            "none",
+            "none",
+        ),
+        (json!({"sign_in":{"other":{"day_usd":0}}}), "set", "set"),
+        (json!({"alfonso_default":{"month_usd":1}}), "set", "set"),
+        (json!({"alfonso":{"other":{"day_usd":2}}}), "set", "set"),
+        (json!({"project":{"other":{"month_usd":3}}}), "set", "set"),
+        (json!({"overall":{"day_usd":4}}), "set", "set"),
+        (
+            json!({"media":[{"id":"ask","kind":"video","scope":{"overall":true},"mode":"ask"}]}),
+            "none",
+            "set",
+        ),
+        (
+            json!({"media":[{"id":"zero","kind":"all","scope":{"project":"other"},"mode":{"period":"month","limit":0}}]}),
+            "none",
+            "set",
+        ),
+    ] {
+        let next = view(json!({"spend_limits":limits}));
+        handler.config_apply(next.clone()).await.unwrap();
+        handler.on_config_state(ConfigState::Active(next)).await;
+        astrocyte_module::hydrate_startup(&handler.state);
+        for kind in ["model", "search", "connector", "embedding", "media"] {
+            let expected = if kind == "media" { media } else { ordinary };
+            let reply = ops::budget_verdict_for_module(
+                &handler.state,
+                &json!({"kind":kind,"request_id":format!("probe-{kind}"),"est_cost_nanos":0}),
+                "fixture",
+                ops::VerdictFormat {
+                    limits_known: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(reply["decision"], "allow", "{kind}: {limits}: {reply}");
+            assert_eq!(reply["limits"], expected, "{kind}: {limits}: {reply}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn managed_config_apply_nacks_bad_views_without_replacing_the_generation() {
     let handler = handler();
     let good = view(json!({"harness_ingest": {"enabled": true, "exclude": ["codex"]}}));

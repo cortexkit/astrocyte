@@ -18,6 +18,7 @@ fn run_verdict(state: &SharedState, clock: impl FnOnce() -> i64) -> VerdictReply
     state
         .budget_verdict_with_clock(ask, "broca", clock)
         .unwrap()
+        .0
 }
 
 fn pending_run(state: &SharedState, presence: bool) -> BudgetCard {

@@ -2101,7 +2101,7 @@ fn media_budget_usage_links_only_the_explicit_request_id() {
             &json!({"request_id":request_id,"kind":"media","est_cost_nanos":1_000_000_000,
                 "agent_id":"example-agent","project_id":"example-project"}),
             SOURCE_KEY,
-            false,
+            crate::ops::VerdictFormat::default(),
         )
         .unwrap();
         assert!(reply["hold_id"].is_string(), "{reply}");
