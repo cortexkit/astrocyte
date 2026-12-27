@@ -2,6 +2,7 @@ use super::*;
 use subc_client_rs::config::{
     ApplyKind, ConfigAvailability, ConfigLayer, ConfigLayerSnapshot, Layer, RecordedValue,
 };
+use subc_client_rs::HealthStatus;
 
 fn handler() -> AstrocyteHandler {
     AstrocyteHandler {
@@ -407,6 +408,18 @@ async fn managed_config_initial_nack_stays_degraded_after_active_view_recovery()
         .ingests("codex"));
     let health = handler.health().await;
     assert_eq!(health.status, HealthStatus::Degraded);
+    let answer = handler.health_answer().await;
+    assert_eq!(answer.report(), &health);
+    assert_eq!(
+        answer.causes().unwrap().first().code,
+        "settings_not_applied"
+    );
+    let wire = serde_json::to_value(answer).unwrap();
+    assert_eq!(wire["op"], "health.check");
+    assert_eq!(wire["causes"][0]["code"], "settings_not_applied");
+    assert!(wire["summary"].is_string());
+    assert_eq!(wire["metrics"]["degradedReason"], wire["detail"]);
+    assert!(!wire["causes"].to_string().contains("poll_interval_secs"));
     assert!(health.detail.unwrap().contains("poll_interval_secs"));
 }
 
