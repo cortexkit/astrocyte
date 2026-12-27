@@ -300,11 +300,12 @@ read. Tests: `a_time_in_the_future_is_due`,
 `vault_plans_are_compared_again_after_the_clock_was_set_back`,
 `a_success_dated_after_now_is_late_like_an_old_one`.
 
-## 8. After an update was taken back
+## 8. Going back from 0.1.1 to 0.1.0
 
-`ck upgrade --undo`, and an update that takes itself back, put the store back as it
-was when the update began. The sources are read again from there. What only the
-newer store knew is gone:
+Version 0.1.0 cannot open a store newer than 109. Version 0.1.1 upgrades it to
+113, so `ck upgrade --undo` restores the copy made before the update. The same
+applies if the update rolls back automatically. The Tracker reads each source
+again from its saved position. It cannot recover:
 
 - calls of chats whose files were deleted in between. Third-Party Harnesses deletes
   the files of a finished job after about an hour, once the Spending Tracker has read
@@ -315,3 +316,9 @@ newer store knew is gone:
 
 Spending limits don't count what is missing, here and on the person's other
 computers. So more can be spent this day and month than the limit says.
+
+The copy also restores the reservations and approval cards that the Tracker
+knew about before the update. It can check those cards again. A card first
+filed after the update can still be in Approvals even though the Tracker no
+longer knows about it. If the same request comes in again, the Tracker may
+ask again. Check whether the job already ran before approving a repeat.
