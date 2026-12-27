@@ -33,6 +33,29 @@ mod run_amount;
 mod unknown_payer;
 mod verdict;
 
+pub(super) fn waiting_reader(
+    state: &SharedState,
+    request: &serde_json::Value,
+    spender: &str,
+    now: i64,
+) -> serde_json::Value {
+    let format = crate::ops::VerdictFormat {
+        spending_unsettled: true,
+        ..Default::default()
+    };
+    crate::ops::op_verdict(state, request, spender, format, || now).unwrap()
+}
+
+pub(super) fn assert_unsettled(
+    state: &SharedState,
+    request: &serde_json::Value,
+    spender: &str,
+    now: i64,
+) {
+    let answer = waiting_reader(state, request, spender, now);
+    assert_eq!(answer, json!({"decision":"wait", "retry_after_ms":1000}));
+}
+
 #[test]
 fn health_says_what_is_wrong_with_the_limits_in_one_sentence() {
     let state = test_state();

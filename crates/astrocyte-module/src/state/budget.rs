@@ -266,6 +266,7 @@ struct Signal {
     pending: bool,
     stopping: bool,
     running: bool,
+    last_catch_up: Option<Instant>,
 }
 
 pub(super) struct BudgetState {
@@ -372,6 +373,24 @@ impl BudgetState {
             .signal
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        signal.pending = true;
+        self.ready.notify_one();
+    }
+
+    // Simultaneous retries must not start one read per spender when the store
+    // is slow. Real spending changes still wake the worker immediately.
+    fn request_catch_up(&self, now: Instant) {
+        let mut signal = self
+            .signal
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if signal
+            .last_catch_up
+            .is_some_and(|last| now.saturating_duration_since(last) < Duration::from_secs(1))
+        {
+            return;
+        }
+        signal.last_catch_up = Some(now);
         signal.pending = true;
         self.ready.notify_one();
     }

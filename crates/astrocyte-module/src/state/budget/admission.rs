@@ -68,9 +68,19 @@ pub(super) struct Ask {
     binding: Option<RunBinding>,
     placement_terms: Option<RequestTerms>,
     replaces_lapsed: bool,
+    // This belongs to the calling route, never to saved terms or an earlier retry.
+    can_wait: bool,
 }
 
 impl Ask {
+    fn unsettled(&self, legacy: SpendLimit) -> Verdict {
+        if self.can_wait {
+            wait_for_spending()
+        } else {
+            Verdict::Refuse { limit: legacy }
+        }
+    }
+
     fn covers_run(&self) -> bool {
         self.est_covers == Some(EstCovers::Run)
     }
@@ -101,6 +111,7 @@ impl TryFrom<VerdictAsk> for Ask {
                 binding: None,
                 placement_terms: None,
                 replaces_lapsed: false,
+                can_wait: false,
             },
             VerdictAsk::Unpriced(request) => Self {
                 request_id: request.request_id,
@@ -122,6 +133,7 @@ impl TryFrom<VerdictAsk> for Ask {
                 binding: None,
                 placement_terms: None,
                 replaces_lapsed: false,
+                can_wait: false,
             },
             _ => return Err(malformed("params")),
         })
@@ -136,7 +148,7 @@ impl SharedState {
         spender_module: &str,
         now: i64,
     ) -> Result<VerdictReply, (String, String)> {
-        self.budget_verdict_with_clock(ask, spender_module, || now)
+        self.budget_verdict_with_clock(ask, spender_module, false, || now)
             .map(|(reply, _)| reply)
     }
 
@@ -144,12 +156,30 @@ impl SharedState {
         &self,
         ask: VerdictAsk,
         spender_module: &str,
+        can_wait: bool,
+        clock: impl FnOnce() -> i64,
+    ) -> Result<(VerdictReply, bool), (String, String)> {
+        let result = self.check_spending(ask, spender_module, can_wait, clock)?;
+        if matches!(result.0.verdict, Verdict::Wait { .. }) {
+            // The next regular pass can be a full 30 seconds away. Ask for a
+            // refresh without holding the ledger lock or waiting on the store.
+            self.0.budget.request_catch_up(std::time::Instant::now());
+        }
+        Ok(result)
+    }
+
+    fn check_spending(
+        &self,
+        ask: VerdictAsk,
+        spender_module: &str,
+        can_wait: bool,
         clock: impl FnOnce() -> i64,
     ) -> Result<(VerdictReply, bool), (String, String)> {
         let strict = strict::requested(&ask, spender_module)?;
         let strict_ask = strict.then(|| ask.clone());
         let run = run::requested(&ask, spender_module);
         let mut request = Ask::try_from(ask)?;
+        request.can_wait = can_wait;
         request.run = run;
         if request.kind == Kind::Model {
             request.placement_terms =
@@ -623,14 +653,12 @@ impl Published {
 
         let Some(totals) = self.current_totals(now) else {
             let periods = BudgetPeriods::at(now, self.zone.zone());
-            return Ok(Verdict::Refuse {
-                limit: first.wire(periods, 0),
-            });
+            return Ok(request.unsettled(first.wire(periods, 0)));
         };
 
         if let Some(retry) = request.run_retry.as_ref().filter(|retry| retry.approved) {
             if self.run_proof_temporarily_unavailable() {
-                return self.deferred_run_refusal(&retry.card, now);
+                return self.deferred_run_refusal(&request, &retry.card, now);
             }
         }
 
@@ -1184,6 +1212,10 @@ fn refuse_totals_unsynced(limit: SpendLimit) -> Verdict {
     Verdict::Refuse {
         limit: limit.with_reason(cortexkit_role_budget::RefuseReason::TotalsUnsynced),
     }
+}
+
+fn wait_for_spending() -> Verdict {
+    Verdict::wait(cortexkit_role_budget::SPENDING_UNSETTLED_DEFAULT_RETRY_MS)
 }
 
 pub(super) fn wire_amount(amount: i128) -> Option<u64> {

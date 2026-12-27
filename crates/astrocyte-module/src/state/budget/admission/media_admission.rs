@@ -64,9 +64,14 @@ impl Published {
             .into_iter()
             .filter(|rule| matches!(rule.mode, MediaRuleMode::Limit(_)))
         {
-            let periods = totals
-                .ok_or_else(|| internal("Media spending totals are not current.".into()))?
-                .periods;
+            let Some(totals) = totals else {
+                return if request.can_wait {
+                    Ok(wait_for_spending())
+                } else {
+                    Err(internal("Media spending totals are not current.".into()))
+                };
+            };
+            let periods = totals.periods;
             let row = self.media_row(rule, periods, now).map_err(internal)?;
             if row.crosses(reservation) {
                 crossed_media.push(row);
@@ -343,9 +348,7 @@ impl Published {
             return ControlFlow::Break(refuse_totals_unsynced(first.wire(periods, spent)));
         }
         let Some(totals) = self.current_totals(now) else {
-            return ControlFlow::Break(Verdict::Refuse {
-                limit: first.wire(periods, 0),
-            });
+            return ControlFlow::Break(request.unsettled(first.wire(periods, 0)));
         };
         let current = totals.periods;
         let limit = match self.crossings(totals, limits, None, &BTreeSet::new(), request, now) {

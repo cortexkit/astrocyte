@@ -348,7 +348,7 @@ async fn run_card_retirement_serializes_fitting_and_excess_steps_in_either_order
             let a = scope.spawn(move || {
                 let ask = cortexkit_role_budget::decode_verdict_ask(first).unwrap();
                 let (reply, limited) = state
-                    .budget_verdict_with_clock(ask, "broca", || {
+                    .budget_verdict_with_clock(ask, "broca", false, || {
                         entered.send(()).unwrap();
                         can_finish.recv_timeout(timeout).unwrap();
                         AT + 4

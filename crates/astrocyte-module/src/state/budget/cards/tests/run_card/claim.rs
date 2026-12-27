@@ -470,6 +470,11 @@ async fn run_card_claim_failed_pass_keeps_the_answer_and_an_oversized_grant() {
         let refused = approve_again(&state, &ask, AT + 3);
         assert_eq!(refused["decision"], "refuse");
         assert_eq!(refused["limit"]["scope"], "overall");
+        let prior = saved(&state, &id);
+        for at in [AT + 3, AT + 4] {
+            crate::state::budget::tests::assert_unsettled(&state, &ask, "broca", at);
+            assert_eq!(saved(&state, &id), prior);
+        }
         assert!(holds(&state, "permission").is_none());
         assert_eq!(before, events());
         assert_eq!(saved(&state, &id).state, "approved");
@@ -482,11 +487,17 @@ async fn run_card_claim_failed_pass_keeps_the_answer_and_an_oversized_grant() {
             large["card"] = json!("never");
             fail(&state);
             assert_eq!(approve_again(&state, &large, AT + 5)["decision"], "refuse");
+            crate::state::budget::tests::assert_unsettled(&state, &large, "broca", AT + 5);
             assert_eq!(saved(&state, &id).state, "approved");
             assert_eq!(before, events());
             assert!(holds(&state, "large").is_none());
             recover();
             assert_eq!(approve_again(&state, &large, AT + 6)["decision"], "refuse");
+            assert_eq!(
+                crate::state::budget::tests::waiting_reader(&state, &large, "broca", AT + 6)
+                    ["decision"],
+                "refuse"
+            );
             assert_eq!(saved(&state, &id).state, "abandoned");
         }
     }

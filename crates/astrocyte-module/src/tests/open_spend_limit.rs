@@ -1,6 +1,77 @@
 use super::*;
 
 #[tokio::test(flavor = "multi_thread")]
+async fn budget_unsettled_requires_this_routes_exact_declaration() {
+    let state = Arc::new(test_state());
+    let mut desired = config::default_desired().config;
+    desired.spend_limits = serde_json::from_value(json!({"overall":{"day_usd":5}})).unwrap();
+    state.publish_desired(desired, 1);
+    let daemon = FakeDaemon::start().await;
+    let refresher = IdleRefresher::new();
+    let serving = serve_idle(&daemon, state.clone(), &refresher);
+    let mut stream = daemon.accept_and_ack().await;
+    for (channel, caps) in [
+        (5, json!(["limits-known/v1", "open-spend-limit/v1"])),
+        (6, json!(["spending-unsettled/v1"])),
+        (7, json!(["spending-unsettled/v10"])),
+        (
+            8,
+            json!([
+                "spending-unsettled/v1",
+                "limits-known/v1",
+                "open-spend-limit/v1"
+            ]),
+        ),
+    ] {
+        let body = bind_body_as(channel, 1, None, thalamus_harness(), "fixture-transport");
+        let mut bind: Value = serde_json::from_slice(&body).unwrap();
+        bind["consumer_capabilities"] = caps;
+        let corr = u64::from(channel);
+        send(
+            &mut stream,
+            control_request(corr, serde_json::to_vec(&bind).unwrap()),
+        )
+        .await;
+        assert_eq!(
+            frame_for(&mut stream, 0, corr).await.header.ty,
+            FrameType::Response
+        );
+    }
+    let ask = json!({"kind":"model","request_id":"waiting","est_cost_nanos":1_000_000_000});
+    for (channel, corr) in [(6, 20), (5, 21), (8, 22), (7, 23), (6, 24)] {
+        send(
+            &mut stream,
+            request_frame(channel, corr, ops::OP_VERDICT, ask.clone()),
+        )
+        .await;
+        let reply = answer_of(&frame_for(&mut stream, channel, corr).await);
+        if matches!(channel, 6 | 8) {
+            assert_eq!(reply, json!({"decision":"wait","retry_after_ms":1000}));
+        } else {
+            assert_eq!(reply["decision"], "refuse");
+            assert!(reply.get("retry_after_ms").is_none());
+        }
+    }
+    astrocyte_module::hydrate_startup(&state);
+    let mut previous = None;
+    for (channel, corr) in [(8, 25), (5, 26), (6, 27)] {
+        send(
+            &mut stream,
+            request_frame(channel, corr, ops::OP_VERDICT, ask.clone()),
+        )
+        .await;
+        let reply = answer_of(&frame_for(&mut stream, channel, corr).await);
+        assert_eq!(reply["decision"], "allow");
+        let id = reply["hold_id"].as_str().unwrap().to_owned();
+        if let Some(first) = previous.replace(id.clone()) {
+            assert_eq!(id, first);
+        }
+    }
+    drop(stream);
+    let _ = served(serving, "serving did not end at EOF").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn budget_reserved_amount_depends_only_on_the_asking_route() {
     let state = Arc::new(test_state());
     let mut desired = config::default_desired().config;

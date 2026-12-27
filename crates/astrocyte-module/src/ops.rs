@@ -1014,11 +1014,12 @@ fn op_subscription_close(state: &SharedState, params: Value) -> OpResult {
     })
 }
 
-/// Independent reply fields the caller can read. Neither gives permission to spend.
+/// What this route's caller can read. None of these declarations grants permission.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct VerdictFormat {
     pub open_spend_limit: bool,
     pub limits_known: bool,
+    pub spending_unsettled: bool,
 }
 
 /// Dispatch a verdict using the module identity the daemon supplied when it bound the route.
@@ -1049,7 +1050,9 @@ pub(crate) fn op_verdict(
     clock: impl FnOnce() -> i64,
 ) -> OpResult {
     let outcome = decode::verdict(params)
-        .and_then(|ask| state.budget_verdict_with_clock(ask, spender_module, clock))
+        .and_then(|ask| {
+            state.budget_verdict_with_clock(ask, spender_module, format.spending_unsettled, clock)
+        })
         .and_then(|(mut verdict, limited)| {
             // Older runners drop the entire limit on an unknown field. Filter
             // the reply, never the saved decision: a retry can use another route.

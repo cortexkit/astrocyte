@@ -280,6 +280,10 @@ fn budget_verdict_returns_a_grant_before_considering_failed_reconciliation() {
         .unwrap()
         .contains("reconciliation failed"));
     assert_eq!(verdict(&state, request("run", 7), NOW + 1), granted);
+    assert_eq!(
+        waiting_reader(&state, &request("run", 7), "broca", NOW + 1),
+        granted
+    );
     assert!(!state.flush_budget_mirror().unwrap());
 }
 
@@ -680,6 +684,100 @@ fn budget_verdict_reads_a_day_that_began_during_sleep_at_once() {
     state.reconcile_budget_at(next_day, zone("UTC"));
     assert!(!new_day.first_seen(&state, next_day + 2_000));
     assert!(new_day.first_seen(&state, next_day + 86_400_000));
+}
+
+#[test]
+fn budget_unsettled_does_not_replace_an_open_question_or_a_free_request() {
+    let state = test_state();
+    let q = request("charged", 1);
+    assert_eq!(
+        waiting_reader(&state, &q, "broca", NOW),
+        json!({"decision":"allow"})
+    );
+    limits(&state, json!({"overall":{"day_usd":5},"at_limit":"card"}));
+    let free = request("free", 0);
+    hold(&waiting_reader(&state, &free, "broca", NOW));
+    state.publish_card_capabilities(Some(cards::Capabilities::default()));
+    state.reconcile_budget_at(NOW, zone("UTC"));
+    let over = request("over", 6);
+    let pending = verdict(&state, over.clone(), NOW);
+    assert_eq!(pending["decision"], "pending");
+    let tomorrow = state.budget_totals().unwrap().periods.day.resets_at_ms;
+    assert_eq!(waiting_reader(&state, &over, "broca", tomorrow), pending);
+    state.with_budget_ledger(|ledger, _, _| assert_eq!(ledger.cards().len(), 1));
+}
+
+#[test]
+fn budget_unsettled_checks_unknown_prices_without_weakening_a_zero_limit() {
+    let state = test_state();
+    let params = json!({"kind":"model","request_id":"no-quote"});
+    limits(&state, json!({"overall":{"day_usd":0}}));
+    assert_unsettled(&state, &params, "broca", NOW);
+    assert_no_acknowledgement(&state, "no-quote");
+    state.reconcile_budget_at(NOW, zone("UTC"));
+    let refused = waiting_reader(&state, &params, "broca", NOW + 1_000);
+    assert_eq!(refused["decision"], "refuse");
+    assert_eq!(refused["limit"]["limit_nanos"], 0);
+    assert_eq!(refused["limit"]["spent_nanos"], 0);
+}
+
+#[test]
+fn budget_unsettled_retries_wake_one_pass_without_delaying_a_real_charge() {
+    let state = test_state();
+    limits(&state, json!({"overall":{"day_usd":5}}));
+    let budget = &state.0.budget;
+    let ask = request("first", 1);
+    assert_eq!(verdict(&state, ask.clone(), NOW)["decision"], "refuse");
+    assert_eq!(budget.wait(Instant::now()), Some(false));
+    assert_unsettled(&state, &ask, "broca", NOW);
+    assert_eq!(budget.wait(Instant::now()), Some(true));
+    // Exercise both sides of the refresh interval without depending on test speed.
+    let first = budget.signal.lock().unwrap().last_catch_up.unwrap();
+    budget.request_catch_up(first + Duration::from_millis(999));
+    assert_eq!(budget.wait(Instant::now()), Some(false));
+    ingest(&state, "charged", NOW, "metered_api");
+    assert_eq!(budget.wait(Instant::now()), Some(true));
+    budget.request_catch_up(first + Duration::from_secs(1));
+    assert_eq!(budget.wait(Instant::now()), Some(true));
+}
+
+#[test]
+fn budget_unsettled_waits_for_current_totals_and_reserves_only_after_the_retry() {
+    for kind in ["model", "embedding", "connector", "search", "media"] {
+        for cold in [false, true] {
+            let state = test_state();
+            limits(&state, json!({"overall":{"day_usd":5},"at_limit":"card"}));
+            state.publish_card_capabilities(Some(cards::Capabilities::default()));
+            let now = if cold {
+                NOW
+            } else {
+                state.reconcile_budget_at(NOW, zone("UTC"));
+                state.budget_totals().unwrap().periods.day.resets_at_ms
+            };
+            let mut params = request("initial", 5);
+            params["kind"] = json!(kind);
+            let legacy = verdict(&state, params.clone(), now);
+            assert_eq!(legacy["decision"], "refuse");
+            assert!(legacy["limit"].get("reason").is_none());
+            for delay in [0, 1_000, 29_999] {
+                assert_unsettled(&state, &params, "broca", now + delay);
+                assert_no_acknowledgement(&state, "initial");
+            }
+            state.reconcile_budget_at(now + 29_999, zone("UTC"));
+            let grant = waiting_reader(&state, &params, "broca", now + 29_999);
+            hold(&grant);
+            assert_eq!(
+                waiting_reader(&state, &params, "broca", now + 29_999),
+                grant
+            );
+            assert_eq!(spent_today(&state, now + 29_999), [0, 5, 0]);
+            params["request_id"] = json!("extra");
+            limits(&state, json!({"overall":{"day_usd":5},"at_limit":"refuse"}));
+            let real_limit = waiting_reader(&state, &params, "broca", now + 29_999);
+            assert_eq!(real_limit["decision"], "refuse");
+            assert_eq!(real_limit["limit"]["spent_nanos"], 5_000_000_000_u64);
+        }
+    }
 }
 
 #[test]

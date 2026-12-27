@@ -757,6 +757,7 @@ async fn media_rules_approved_card_waits_for_current_and_synced_totals() {
     let refused = verdict(&state, body.clone(), tomorrow);
     assert_eq!(refused["decision"], "refuse", "{refused}");
     assert_eq!(refused["limit"]["spent_nanos"], 0);
+    assert_unsettled(&state, &body, "colliculus", tomorrow);
     assert_still_approved(&state, "new-day", &card);
     state.reconcile_budget_at(tomorrow, zone("UTC"));
     assert_eq!(verdict(&state, body, tomorrow)["decision"], "allow");
@@ -777,10 +778,42 @@ async fn media_rules_approved_card_waits_for_current_and_synced_totals() {
     let refused = verdict(&state, body.clone(), later);
     assert_eq!(refused["decision"], "refuse", "{refused}");
     assert_eq!(refused["limit"]["reason"], "totals_unsynced");
+    assert_eq!(waiting_reader(&state, &body, "colliculus", later), refused);
     assert_still_approved(&state, "unsynced", &card);
     state.with_budget_ledger(|ledger, _, _| assert!(ledger.events().is_empty()));
     sync(later);
     assert_eq!(verdict(&state, body, later)["decision"], "allow");
+}
+
+#[test]
+fn budget_unsettled_media_allowance_without_ordinary_limit_has_no_invented_balance() {
+    let state = prepared();
+    settings(
+        &state,
+        json!({"media":[rule("video",json!({"overall":true}),"video",json!({"limit":1,"period":"day"}))]}),
+    );
+    let question = request("only-media", "alfonso", DOLLAR);
+    let tomorrow = NOW + 86_400_000;
+    assert_eq!(
+        dispatch_with_clock(&state, OP_VERDICT, question.clone(), || tomorrow)
+            .unwrap_err()
+            .0,
+        "internal"
+    );
+    assert_unsettled(&state, &question, "colliculus", tomorrow);
+    state.with_budget_ledger(|ledger, _, _| {
+        assert!(ledger.holds.by_increment("only-media").is_none());
+        assert!(ledger.events().is_empty());
+        assert!(ledger.cards().is_empty());
+    });
+    state.reconcile_budget_at(tomorrow, zone("UTC"));
+    let grant = waiting_reader(&state, &question, "colliculus", tomorrow);
+    assert_eq!(grant["decision"], "allow");
+    assert!(grant["hold_id"].is_string());
+    assert_eq!(
+        waiting_reader(&state, &question, "colliculus", tomorrow),
+        grant
+    );
 }
 
 #[tokio::test]

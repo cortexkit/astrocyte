@@ -16,7 +16,7 @@ fn run_verdict(state: &SharedState, clock: impl FnOnce() -> i64) -> VerdictReply
     params["run_id"] = json!("example-run");
     let ask = cortexkit_role_budget::decode_verdict_ask(&params).unwrap();
     state
-        .budget_verdict_with_clock(ask, "broca", clock)
+        .budget_verdict_with_clock(ask, "broca", false, clock)
         .unwrap()
         .0
 }

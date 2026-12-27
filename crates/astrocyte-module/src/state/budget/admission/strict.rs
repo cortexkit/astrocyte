@@ -195,11 +195,8 @@ impl Published {
             return Ok(Some(granted(hold)));
         }
 
-        Ok(Some(self.unknown_lapsed_replay(
-            settings,
-            request.credential_id.as_deref(),
-            hold,
-            now,
-        )))
+        Ok(Some(
+            self.unknown_lapsed_replay(settings, request, hold, now),
+        ))
     }
 }

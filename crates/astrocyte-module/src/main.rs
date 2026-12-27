@@ -1140,6 +1140,9 @@ impl ModuleHandler for AstrocyteHandler {
                         limits_known: caps
                             .iter()
                             .any(|cap| cap == cortexkit_role_budget::LIMITS_KNOWN_CONSUMER),
+                        spending_unsettled: caps
+                            .iter()
+                            .any(|cap| cap == cortexkit_role_budget::SPENDING_UNSETTLED_CONSUMER),
                     },
                 ),
                 principal: request.principal.clone(),

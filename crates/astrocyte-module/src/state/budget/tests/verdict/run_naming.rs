@@ -323,6 +323,7 @@ fn budget_run_naming_unknown_machine_defers_claim_and_use_until_identified() {
         for claim in [over("answer"), alone, over("next")] {
             let reply = ask(&state, BROCA, &claim, NOW + 2);
             assert_eq!(reply["decision"], "refuse");
+            assert_eq!(waiting_reader(&state, &claim, BROCA, NOW + 2), reply);
             assert_eq!(reply["limit"]["scope"], "overall");
             assert_eq!(reply["limit"]["spent_nanos"], 4 * DOLLAR);
             assert!(!state.flush_budget_mirror().unwrap());

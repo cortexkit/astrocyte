@@ -2286,6 +2286,16 @@ step's card. An interrupted shutdown retires outstanding run approvals.
 
 - `{"decision":"allow"}` permits spend without a reservation. When a hold
   is placed or extended, the reply includes `hold_id` and `hold_expires_at_ms`.
+- `{"decision":"wait","retry_after_ms":1000}` means earlier local spending
+  cannot yet be checked. Only a route that names `spending-unsettled/v1` gets
+  this answer. It places no hold, records no limit event and neither files
+  nor uses an approval. A retry checks the request again, not a stored `wait`.
+  The caller keeps the same request ID, key, model, quote and run. It waits
+  at most 30 seconds from the first `wait`, less if its own deadline comes
+  first. No reply or restart extends that deadline or grants permission.
+  Only `allow` permits spending. An unanswered approval, a denial, a placement
+  mismatch and `totals_unsynced` remain distinct. Test:
+  `budget_unsettled_requires_this_routes_exact_declaration`.
 - `{"decision":"placement_mismatch"}` means do not spend. Only a strict request
   can get this reply. It means the request ID belongs to an extension or Fonso
   media request, or the Tracker could not prove that the relevant saved terms
@@ -2343,7 +2353,7 @@ zero:
   its value. An earlier crossing event alone does not make it reached. A reached
   limit answers as for a request with an estimate: `refuse`, or `pending` with a
   card when `at_limit` is `card` and the request doesn't set `card: "never"`. The
-  refusals before the first totals and for `totals_unsynced` also apply.
+  rules before the first totals and for `totals_unsynced` also apply.
 - Otherwise it answers `allow`. A new hold reserves nothing. With `hold_id`,
   the step adds nothing to the reservation or free allowance units and refreshes
   the hold's expiry as for any other granted extension. Priced and unpriced
@@ -2448,9 +2458,12 @@ that the card named, with the same amount and for the same day or month, and the
 allowances that it named, with the same rule ID, amount and day, month or one-off
 start. It also answers a rule that asks each time, whichever rule that is. If
 another limit that asks or another allowance is crossed, the request is asked
-about again: `ask` or `pending` with a new `card_id`, whose card names it and asks
-for the device check. A limit that refuses, `totals_unsynced` under `stop`, and
-totals that don't cover the current period yet return `refuse` without a hold.
+about again: `ask` or `pending` with a new `card_id`. The new card names the
+limit and asks the person to verify their identity on their device when
+Approvals supports `require_presence`. A limit that refuses and `totals_unsynced` under `stop`
+return `refuse` without a hold. Missing current totals return `wait` on a
+route that supports it. Other routes still get `refuse` for an ordinary limit
+or `internal` when only a media allowance needs the totals.
 The card then stays approved, and the same request ID is allowed once there is
 room. An open hold that was already granted is replayed without a check. Tests:
 `media_rules_an_allowance_used_up_after_the_approval_is_asked_about`,
@@ -2465,9 +2478,9 @@ without matched usage, the request is [checked again](#requests-without-an-estim
 allow without a hold is checked again on retry. A pending retry uses the same
 card while it remains open. A denial, dismissal or expiry refuses repeat
 requests while the terminal card remains active. A cheaper proposal can use a
-new request ID. Before the first totals for the current
-period are available, a limited request with a positive estimate refuses
-without recording a card or event.
+new request ID. Before the first totals for the current period are available,
+a limited request that needs those totals gets `wait` on a route that supports
+it, otherwise `refuse`, without recording a card or event.
 
 Under `keep_going`, stale records still count when their period starts match,
 including the monthly allowance usage they report. What a record says is held stops

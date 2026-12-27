@@ -58,6 +58,30 @@ fn media_stack_late_key_never_files_a_card_when_only_the_key_has_a_limit() {
 }
 
 #[test]
+fn budget_unsettled_late_media_key_keeps_its_one_reservation_until_rechecked() {
+    let state = limited_keys("card");
+    let job = request("late-key", "stack", DOLLAR);
+    let tomorrow = state.budget_totals().unwrap().periods.day.resets_at_ms;
+    let initial = verdict(&state, job.clone(), tomorrow - 1);
+    assert!(initial["hold_id"].is_string());
+    let named = with_key(job, FIRST_KEY);
+    state.flush_budget_mirror().unwrap();
+    assert_unsettled(&state, &named, "colliculus", tomorrow);
+    assert!(!state.flush_budget_mirror().unwrap());
+    state.reconcile_budget_at(tomorrow, zone("UTC"));
+    for _ in 0..2 {
+        assert_eq!(
+            waiting_reader(&state, &named, "colliculus", tomorrow),
+            initial
+        );
+    }
+    state.with_budget_ledger(|ledger, _, _| {
+        assert!(ledger.cards().is_empty());
+        assert!(ledger.events().is_empty());
+    });
+}
+
+#[test]
 fn media_key_named_after_the_first_question_is_held_to_its_limits() {
     for at_limit in ["refuse", "card"] {
         for usage in ["alfonso", "stack"] {

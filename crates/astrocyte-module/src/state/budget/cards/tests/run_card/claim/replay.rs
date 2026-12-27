@@ -227,12 +227,17 @@ fn run_card_replay_bound_extension_open_matched_or_unknown_uses_the_old_target()
                     assert_eq!(regular["decision"], "refuse");
                     assert_eq!(regular["limit"]["scope"], "overall");
                     assert!(regular["limit"].get("held_nanos").is_none());
+                    crate::state::budget::tests::assert_unsettled(&state, &retry, "broca", now);
                 } else {
                     assert_eq!(regular, json!({"decision":"allow"}));
                 }
                 let mut conflict = retry;
                 conflict["run_id"] = json!("other-run");
                 assert_eq!(approve_again(&state, &conflict, now), expected);
+                assert_eq!(
+                    crate::state::budget::tests::waiting_reader(&state, &conflict, "broca", now),
+                    expected
+                );
                 assert_eq!(holds(&state, "extension").unwrap(), before);
                 assert!(!state.flush_budget_mirror().unwrap());
             }

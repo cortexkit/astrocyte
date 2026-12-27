@@ -104,6 +104,7 @@ fn budget_reserved_amount_on_a_pending_card_uses_the_saved_split() {
         let format = crate::ops::VerdictFormat {
             open_spend_limit,
             limits_known: true,
+            ..Default::default()
         };
         crate::ops::op_verdict(&state, &params, SPENDER, format, || at).unwrap()
     };

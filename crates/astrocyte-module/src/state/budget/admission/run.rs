@@ -80,6 +80,7 @@ impl Published {
 
     pub(super) fn deferred_run_refusal(
         &self,
+        request: &Ask,
         card: &BudgetCard,
         now: i64,
     ) -> Result<Verdict, String> {
@@ -96,7 +97,12 @@ impl Published {
         {
             limit.resets_at_ms = reset;
         }
-        Ok(Verdict::Refuse { limit })
+        // A missing computer identity is not a missing bill. Do not promise
+        // that adding up the charges could prove ownership of this approval.
+        if self.fleet.own().is_none() {
+            return Ok(Verdict::Refuse { limit });
+        }
+        Ok(request.unsettled(limit))
     }
 
     pub(super) fn attach_run_draft(

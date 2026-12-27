@@ -28,6 +28,7 @@ fn check_late_bill_beside_refusal(refusal: &str) {
     for retry in [&original, &quote(2_000_000_001)] {
         let reply = routing(&state, retry, NOW + 1);
         assert_eq!(reply["decision"], "refuse");
+        assert_eq!(waiting_reader(&state, retry, "striatum", NOW + 1), reply);
         assert_eq!(reply["limit"]["scope"], "overall");
     }
     assert!(!state.flush_budget_mirror().unwrap());
@@ -55,6 +56,27 @@ fn check_late_bill_beside_refusal(refusal: &str) {
         assert_mismatch(&state, &quote(101), NOW + 3);
     }
     assert!(!state.flush_budget_mirror().unwrap());
+}
+
+#[test]
+fn budget_unsettled_strict_retry_cannot_override_the_fleet_stop_rule() {
+    let state = test_state();
+    ask_at_limit(&state, OLD);
+    let q = quote(100);
+    hold(&routing(&state, &q, OLD));
+    let before = placed(&state);
+    limits(
+        &state,
+        json!({"overall":{"day_usd":1},"when_unreachable":"stop"}),
+    );
+    state.reconcile_budget_at(i64::MAX, zone("UTC"));
+    let reply = waiting_reader(&state, &q, "striatum", NOW);
+    assert_eq!(reply["decision"], "refuse");
+    assert_eq!(reply["limit"]["reason"], "totals_unsynced");
+    let legacy = routing(&state, &q, NOW);
+    assert_eq!(legacy["decision"], "refuse");
+    assert!(legacy["limit"].get("reason").is_none());
+    assert_eq!(placed(&state), before);
 }
 
 #[test]

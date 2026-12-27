@@ -688,6 +688,12 @@ fn budget_strict_placement_failed_first_or_later_pass_cannot_revive_a_lapsed_hol
         assert_eq!(blocked["limit"]["scope"], "sign_in");
         assert_eq!(blocked["limit"]["id"], "a");
         assert!(blocked.get("hold_id").is_none());
+        assert_unsettled(&state, &proposal, "striatum", NOW);
+        assert_eq!(
+            waiting_reader(&state, &changed, "striatum", NOW),
+            json!({"decision":"placement_mismatch"})
+        );
+        assert_eq!(saved(&state), before);
         limits(&state, json!({}));
         let allowance = || {
             dispatch_with_clock(

@@ -309,8 +309,9 @@ impl Published {
             return Ok(Some(granted(hold)));
         }
         if state == MatchState::Unknown {
-            let key = request.credential_id.as_deref().filter(|id| !id.is_empty());
-            return Ok(Some(self.unknown_lapsed_replay(settings, key, hold, now)));
+            return Ok(Some(
+                self.unknown_lapsed_replay(settings, request, hold, now),
+            ));
         }
         if placement && request.hold_id.is_some() {
             request.agent_id = request
@@ -331,19 +332,24 @@ impl Published {
     pub(super) fn unknown_lapsed_replay(
         &self,
         settings: &SpendLimits,
-        key: Option<&str>,
+        request: &Ask,
         hold: &Hold,
         now: i64,
     ) -> Verdict {
         let mut sign_ins = hold.sign_ins();
-        sign_ins.extend(key);
+        sign_ins.extend(request.credential_id.as_deref().filter(|id| !id.is_empty()));
         let limits = configured_limits(settings, hold.owner(), sign_ins);
         limits.first().map_or_else(Verdict::allow, |limit| {
             let periods = BudgetPeriods::at(now, self.zone.zone());
             let spent = periods.map_or(0, |p| self.counted_for_unsynced_refusal(limit, p, now));
-            Verdict::Refuse {
-                limit: limit.wire(periods, spent),
+            let limit = limit.wire(periods, spent);
+            if request.can_wait
+                && settings.when_unreachable == WhenUnreachable::Stop
+                && !self.fleet.synced(now)
+            {
+                return refuse_totals_unsynced(limit);
             }
+            request.unsettled(limit)
         })
     }
 }
