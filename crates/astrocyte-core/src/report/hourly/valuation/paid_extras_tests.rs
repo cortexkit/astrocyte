@@ -784,11 +784,27 @@ fn spend_report_paid_extras_valuation_fault_is_fenced_at_publication() {
         valuation_fault_snapshot(&already_queued, 0),
         (revision, true)
     );
-    valuation.read_chunk(&already_queued, now).unwrap();
-    assert!(
-        valuation.pending.is_none(),
-        "valuation retried an hour already queued for summary rebuild"
-    );
+    // Dropping the pending build is not sufficient. If the picker keeps
+    // selecting the queued hour, the next run's figures never become ready.
+    paid_valuation_call(&mut already_queued, "next-run", HOUR_MS + 1, 23);
+    prepare(&mut already_queued);
+    for _ in 0..8 {
+        let ready = valuation.read_chunk(&already_queued, now).unwrap();
+        assert!(
+            valuation.pending.is_none(),
+            "valuation retried an hour already queued for summary rebuild"
+        );
+        if ready {
+            let tx = already_queued.transaction().unwrap();
+            valuation.publish(&tx).unwrap();
+            tx.commit().unwrap();
+        }
+    }
+    assert!(execution::Valuer::new(&already_queued, now)
+        .unwrap()
+        .ready_hours(HOUR_MS, 2 * HOUR_MS)
+        .unwrap()
+        .contains(&1));
 
     let mut valuation = ValuationMaintenance::default();
     assert!(valuation.read_chunk(&conn, now).unwrap());
