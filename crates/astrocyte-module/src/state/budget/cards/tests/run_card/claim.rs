@@ -71,6 +71,65 @@ fn approve_again(state: &SharedState, params: &Value, now: i64) -> Value {
 }
 
 #[tokio::test]
+async fn copy_restore_limit_change_before_identification_withdraws_only_at_home() {
+    let away = "00000000000000000000000000000002";
+    for owner in [MACHINE, away] {
+        let dir = tempfile::tempdir().unwrap();
+        let state = leased_test_state(&dir);
+        ready(&state, 5);
+        let placed = approve_again(&state, &step("run", ONE_DOLLAR, None), AT);
+        let hold = placed["hold_id"].as_str().unwrap();
+        let question = approve_again(&state, &step("extra", 5 * ONE_DOLLAR, Some(hold)), AT + 1);
+        let id = pending_id(&question);
+        let peer = Fake::default();
+        flush_and_file(&state, &peer, AT + 2).await;
+        let filed = saved(&state, id);
+        assert!(filed.elicitation_id.is_some());
+        peer.0.lock().unwrap().calls.clear();
+        drop(state);
+
+        // The new settings can retire the question before the service names
+        // this computer. Only the original computer may withdraw the filing.
+        let state = leased_test_state(&dir);
+        prepare(&state, 10, 100);
+        state.reload_budget_with_clock(|| AT + 3).unwrap();
+        let stale = saved(&state, id);
+        assert_eq!(stale.state, "abandoned");
+        assert_eq!(stale.elicitation_id, filed.elicitation_id);
+        state.with_budget_ledger(|ledger, _, _| {
+            let h = ledger.holds.by_increment("run").unwrap();
+            assert!(ledger.run_cards_targeting(h).next().is_none());
+            assert!(ledger.live_run_cards().next().is_none());
+        });
+        let batch = state.cards_to_take_back(AT + 3);
+        assert_eq!(batch, [stale]);
+        tick(&state, &peer, AT + 4).await;
+        assert!(peer.0.lock().unwrap().calls.is_empty());
+        state.identify_budget_computer_from_hello_at(Some(owner), AT + 5);
+        state.take_back_cards(&peer, batch, AT + 6).await;
+        tick(&state, &peer, AT + 7).await;
+        {
+            let seen = peer.0.lock().unwrap();
+            assert_eq!(seen.calls.len(), usize::from(owner == MACHINE));
+            assert_eq!(
+                seen.records[id]["state"],
+                if owner == MACHINE {
+                    "withdrawn"
+                } else {
+                    "pending"
+                }
+            );
+        }
+        assert!(state.cards_to_take_back(AT + 7).is_empty());
+        reload_at(&state, AT + 8);
+        let restored = saved(&state, id);
+        assert_eq!(restored.state, "abandoned");
+        assert_eq!(restored.elicitation_id.is_some(), owner == MACHINE);
+        assert!(state.cards_to_take_back(AT + 8).is_empty());
+    }
+}
+
+#[tokio::test]
 async fn copy_restore_rechecks_a_claimed_grant_before_another_step() {
     let away = "00000000000000000000000000000002";
     for history in [true, false] {
@@ -99,8 +158,8 @@ async fn copy_restore_rechecks_a_claimed_grant_before_another_step() {
             drop(state);
 
             let state = leased_test_state(&dir);
-            state.reload_budget_with_clock(|| AT + 4).unwrap();
             prepare(&state, 5, 100);
+            state.reload_budget_with_clock(|| AT + 4).unwrap();
             assert_eq!(approve_again(&state, &next, AT + 4)["decision"], "refuse");
             assert!(holds(&state, "next").is_none());
             assert_eq!(saved(&state, &id), used);

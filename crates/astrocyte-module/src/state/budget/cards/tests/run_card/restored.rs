@@ -5,10 +5,11 @@ const AWAY: &str = "00000000000000000000000000000002";
 
 fn restart(dir: &tempfile::TempDir) -> SharedState {
     let state = leased_test_state(dir);
+    // Reload checks the saved question against the active limit and calendar.
+    prepare(&state, 5, 100);
     state
         .reload_budget_with_clock(|| FIRST_OF_MONTH + 10)
         .unwrap();
-    prepare(&state, 5, 100);
     state
 }
 

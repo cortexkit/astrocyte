@@ -184,11 +184,29 @@ fn copy_restore_on_this_computer_retires_even_an_already_used_run_approval() {
         },
         SavedField,
     };
+    use astrocyte_core::budget_periods::BudgetPeriods;
 
     let home = tempfile::tempdir().unwrap();
     let path = home.path().join("store.db");
     let state = start_source(&path);
     let now = now_ms();
+    // The real startup clock must see a current limit on every opening. Pick
+    // a zone away from midnight so the restore, not a daily reset, retires it.
+    let (zone, day) = ["UTC", "Asia/Tokyo"]
+        .into_iter()
+        .map(|name| {
+            (
+                name,
+                BudgetPeriods::at(now, name.parse().unwrap()).unwrap().day,
+            )
+        })
+        .find(|(_, day)| now - day.start_ms > 3_600_000 && day.resets_at_ms - now > 3_600_000)
+        .unwrap();
+    managed_settings::apply(
+        &state,
+        json!({"spend_limits":{"overall":{"day_usd":5},"at_limit":"card","time_zone":zone}}),
+    )
+    .unwrap();
     state
         .with_conn(|conn| {
             let mut card = store::load_cards(conn)
@@ -199,6 +217,9 @@ fn copy_restore_on_this_computer_retires_even_an_already_used_run_approval() {
             card.card_id = "run-approval".into();
             card.request_id = "step".into();
             card.hold_request_id = card.request_id.clone();
+            card.limit.period_start_ms = day.start_ms;
+            card.limit.limit_nanos = 5_000_000_000;
+            card.estimated_nanos = 6_000_000_000;
             card.require_presence = true;
             card.credential_id = Some("example-key".into());
             card.elicitation_id = Some("el_run".into());
@@ -216,10 +237,10 @@ fn copy_restore_on_this_computer_retires_even_an_already_used_run_approval() {
                 run: SavedField::Valid(RunQuestion {
                     run_id: "example-run".into(),
                     computer: OLD_COMPUTER.into(),
-                    resets_at_ms: now + 86_400_000,
+                    resets_at_ms: day.resets_at_ms,
                     run_counted_nanos: 0,
-                    projected_nanos: 21,
-                    extra_nanos: 20,
+                    projected_nanos: 6_000_000_000,
+                    extra_nanos: 5_000_000_000,
                     reusable: true,
                 }),
             });
