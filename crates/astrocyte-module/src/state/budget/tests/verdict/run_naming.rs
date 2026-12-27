@@ -295,16 +295,24 @@ fn budget_run_naming_unknown_machine_defers_claim_and_use_until_identified() {
         );
         let hold_id = hold(&placed);
         let over = |id| step(id, "run", "key", 2 * DOLLAR, Some(hold_id));
-        let pending_reply = ask(&state, BROCA, &over("pending"), NOW + 1);
+        let mut pending_ask = over("pending");
+        pending_ask["run_id"] = json!("pending-run");
+        let pending_reply = ask(&state, BROCA, &pending_ask, NOW + 1);
         let pending = card(&state, &pending_reply);
         let answer = approve(
             &state,
             card(&state, &ask(&state, BROCA, &over("answer"), NOW + 1)),
             false,
         );
+        // Model a prior use in the same scope without staging a second open
+        // question there. The answer's first use must replace that grant.
         let grant = approve(
             &state,
-            card(&state, &ask(&state, BROCA, &over("grant"), NOW + 1)),
+            BudgetCard {
+                card_id: "prior-grant".into(),
+                request_id: "grant".into(),
+                ..answer.clone()
+            },
             true,
         );
         assert!(state.flush_budget_mirror().unwrap());
@@ -319,7 +327,7 @@ fn budget_run_naming_unknown_machine_defers_claim_and_use_until_identified() {
             assert_eq!(reply["limit"]["spent_nanos"], 4 * DOLLAR);
             assert!(!state.flush_budget_mirror().unwrap());
         }
-        assert_eq!(ask(&state, BROCA, &over("pending"), NOW + 2), pending_reply);
+        assert_eq!(ask(&state, BROCA, &pending_ask, NOW + 2), pending_reply);
         let new_run = step("new-crossing", "other-run", "key", 2 * DOLLAR, None);
         assert_eq!(ask(&state, BROCA, &new_run, NOW + 2)["decision"], "refuse");
         assert_eq!(
@@ -445,7 +453,12 @@ fn budget_run_naming_shared_hold_retires_authority_across_placements() {
 #[test]
 fn budget_run_naming_release_requires_the_runner_and_the_exact_run_id() {
     let state = test_state();
-    prepare(&state, Some(HOME), settings(), true);
+    prepare(
+        &state,
+        Some(HOME),
+        json!({"overall":{"day_usd":5},"sign_in":{"swap-key":{"day_usd":0}},"at_limit":"card"}),
+        true,
+    );
     let placed = ask(
         &state,
         BROCA,
@@ -489,10 +502,11 @@ fn budget_run_naming_release_requires_the_runner_and_the_exact_run_id() {
         &ask(
             &state,
             BROCA,
-            &step("swapped", "run", "other", 6 * DOLLAR, Some("swap")),
+            &step("swapped", "run", "swap-key", 1, Some("swap")),
             NOW,
         ),
     );
+    assert_eq!(swapped.limit.scope, "sign_in");
     let release = |module: &str, hold_id: &str, run: &str| {
         state.budget_release_for_module(
             ReleaseRequest::new(hold_id).with_ended_run_id(run),

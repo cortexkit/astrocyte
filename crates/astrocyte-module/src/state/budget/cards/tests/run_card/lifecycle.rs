@@ -21,7 +21,16 @@ fn run_verdict(state: &SharedState, clock: impl FnOnce() -> i64) -> VerdictReply
 }
 
 fn pending_run(state: &SharedState, presence: bool) -> BudgetCard {
-    prepare(state, 5, 100);
+    pending_run_with_limits(state, presence, 5, 100)
+}
+
+fn pending_run_with_limits(
+    state: &SharedState,
+    presence: bool,
+    day: u64,
+    month: u64,
+) -> BudgetCard {
+    prepare(state, day, month);
     state.identify_budget_computer_from_hello_at(Some(MACHINE), AT);
     state.publish_card_capabilities(Some(capabilities_with_presence(presence)));
     let reply = json!(run_verdict(state, || AT));
@@ -178,7 +187,7 @@ async fn run_card_peer_deadline_freezes_and_reply_cannot_cross_it() {
 fn run_card_fallback_deadline_applies_on_verdict_and_reload_not_to_grants() {
     for presence in [true, false] {
         let state = test_state();
-        let pending = pending_run(&state, presence);
+        let pending = pending_run_with_limits(&state, presence, 100, 5);
         let deadline = AT + CARD_LIFETIME_MS;
         assert_eq!(
             pending_id(&json!(run_verdict(&state, || deadline - 1))),
@@ -193,7 +202,7 @@ fn run_card_fallback_deadline_applies_on_verdict_and_reload_not_to_grants() {
     }
     for first_use in [false, true] {
         let state = test_state();
-        let mut approved = pending_run(&state, true);
+        let mut approved = pending_run_with_limits(&state, true, 100, 5);
         approved.state = "approved".into();
         approved.answered_at_ms = Some(AT + 1);
         approved.elicitation_id = Some("verified-answer".into());

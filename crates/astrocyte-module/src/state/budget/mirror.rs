@@ -263,6 +263,13 @@ impl BudgetLedger {
             .map(|id| &self.cards[id])
     }
 
+    pub(super) fn live_run_cards(&self) -> impl Iterator<Item = &BudgetCard> {
+        self.run_cards
+            .values()
+            .flat_map(|questions| questions.values().flatten())
+            .map(|id| &self.cards[id])
+    }
+
     pub(super) fn run_cards_targeting(&self, hold: &Hold) -> impl Iterator<Item = &BudgetCard> {
         self.run_targets
             .get(&hold.placement_id())
@@ -280,10 +287,7 @@ impl BudgetLedger {
 
     pub(super) fn abandon_other_computers(&mut self, computer: &str, now: i64) -> bool {
         let cards: Vec<_> = self
-            .run_cards
-            .values()
-            .flat_map(|questions| questions.values().flatten())
-            .map(|id| &self.cards[id])
+            .live_run_cards()
             .filter(|card| card.named_run().is_some_and(|(_, saved)| saved != computer))
             .cloned()
             .collect();
@@ -321,10 +325,7 @@ impl BudgetLedger {
 
     pub(super) fn expire_run_questions(&mut self, now: i64) {
         let due: Vec<_> = self
-            .run_cards
-            .values()
-            .flat_map(|questions| questions.values().flatten())
-            .filter_map(|id| self.cards.get(id))
+            .live_run_cards()
             .filter(|card| super::cards::expired_run_question(card, now))
             .cloned()
             .collect();

@@ -215,6 +215,7 @@ fn run_card_never_rewords_a_damaged_grant() {
 #[test]
 fn run_card_saved_first_use_and_participants_round_trip_without_an_active_request_card() {
     let state = test_state();
+    prepare(&state, 5, 100);
     let mut approved = example(700 * CENT, 8 * CENT, 100 * CENT, true);
     approved.state = "approved".into();
     approved.answered_at_ms = Some(FIRST_OF_MONTH + 10);
@@ -246,7 +247,9 @@ fn run_card_saved_first_use_and_participants_round_trip_without_an_active_reques
             Ok(((), false))
         })
         .unwrap();
-    state.reload_budget().unwrap();
+    state
+        .reload_budget_with_clock(|| FIRST_OF_MONTH + 12)
+        .unwrap();
     state.with_budget_ledger(|ledger, _, _| {
         let loaded = &ledger.cards()[&approved.card_id];
         assert_eq!(loaded, &approved);

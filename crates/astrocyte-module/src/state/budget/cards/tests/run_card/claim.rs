@@ -1,9 +1,11 @@
 use super::*;
 
+mod one_question;
 mod pause;
 mod proof;
 mod recheck;
 mod replay;
+mod retirement;
 mod reuse;
 
 const AT: i64 = FIRST_OF_MONTH + 10;
@@ -305,6 +307,14 @@ async fn run_card_claim_on_second_limit_only_consumes_the_answer_when_replaced()
 
 #[tokio::test]
 async fn run_card_claim_failed_pass_keeps_the_answer_and_an_oversized_grant() {
+    let fail = |state: &SharedState| {
+        // An unrepresentable reconciliation clock fails the pass without
+        // replacing the totals that the next verdict would otherwise use.
+        state.reconcile_budget_at(
+            i64::MAX,
+            crate::state::budget::BudgetTimezone::Local("UTC".parse().unwrap()),
+        );
+    };
     for presence in [false, true] {
         let state = test_state();
         ready(&state, 5);
@@ -318,16 +328,6 @@ async fn run_card_claim_failed_pass_keeps_the_answer_and_an_oversized_grant() {
             None,
         )
         .await;
-        let fail = || {
-            state
-                .0
-                .budget
-                .published
-                .write()
-                .unwrap()
-                .matched
-                .pass_failed(true)
-        };
         let recover = || {
             state.reconcile_budget_at(
                 AT + 5,
@@ -335,7 +335,7 @@ async fn run_card_claim_failed_pass_keeps_the_answer_and_an_oversized_grant() {
             )
         };
         let events = || state.with_budget_ledger(|ledger, _, _| ledger.events().clone());
-        fail();
+        fail(&state);
         let before = events();
         let refused = approve_again(&state, &ask, AT + 3);
         assert_eq!(refused["decision"], "refuse");
@@ -350,7 +350,7 @@ async fn run_card_claim_failed_pass_keeps_the_answer_and_an_oversized_grant() {
         if presence {
             let mut large = step("large", 10 * ONE_DOLLAR, allowed["hold_id"].as_str());
             large["card"] = json!("never");
-            fail();
+            fail(&state);
             assert_eq!(approve_again(&state, &large, AT + 5)["decision"], "refuse");
             assert_eq!(saved(&state, &id).state, "approved");
             assert_eq!(before, events());
@@ -360,6 +360,21 @@ async fn run_card_claim_failed_pass_keeps_the_answer_and_an_oversized_grant() {
             assert_eq!(saved(&state, &id).state, "abandoned");
         }
     }
+
+    let state = test_state();
+    ready(&state, 5);
+    let plain = request("unmarked", 6, None);
+    let pending = approve_again(&state, &plain, AT);
+    let id = approve(&state, &pending, ALLOW, None).await;
+    assert!(!saved(&state, &id).names_run());
+    fail(&state);
+    assert_eq!(approve_again(&state, &plain, AT + 3)["decision"], "allow");
+    assert_eq!(
+        holds(&state, "unmarked")
+            .unwrap()
+            .original_estimate("unmarked"),
+        Some(6 * ONE_DOLLAR)
+    );
 }
 
 #[tokio::test]

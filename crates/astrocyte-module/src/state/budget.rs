@@ -202,6 +202,12 @@ struct Published {
 }
 
 impl Published {
+    fn retire_obsolete_run_cards(&mut self, settings: &crate::config::SpendLimits, now: i64) {
+        let periods = BudgetPeriods::at(now, self.zone.zone());
+        self.ledger
+            .retire_obsolete_run_cards(settings, periods, now);
+    }
+
     fn new(zone: BudgetTimezone) -> Self {
         Self {
             ledger: BudgetLedger::default(),
@@ -420,6 +426,7 @@ impl SharedState {
         for card in obsolete {
             published.ledger.abandon_card(card, now);
         }
+        published.retire_obsolete_run_cards(settings, now);
         if disabled {
             published.card_unavailable = false;
         }
@@ -530,23 +537,47 @@ impl SharedState {
     }
 
     fn reload_budget_with_clock(&self, clock: impl FnOnce() -> i64) -> Result<(), String> {
-        let (mut ledger, counts) = self
+        let (ledger, counts) = self
             .with_budget_reader(|conn| {
                 let ledger = BudgetLedger::load(conn).map_err(|error| error.to_string())?;
                 let counts = match_index::read_counts(conn).map_err(|error| error.to_string())?;
                 Ok((ledger, counts))
             })
             .map_err(|error| format!("reload budget ledger: {error}"))?;
+        let desired = self
+            .0
+            .desired
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut published = self
             .0
             .budget
             .published
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        ledger.expire_run_questions(clock());
+        let now = clock();
         published.ledger = ledger;
+        published.retire_obsolete_run_cards(&desired.config.spend_limits, now);
+        published.ledger.expire_run_questions(now);
         published.matched.replace_counts(counts);
         Ok(())
+    }
+
+    fn upkeep_run_cards(&self, clock: impl FnOnce() -> i64) {
+        let desired = self
+            .0
+            .desired
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut published = self
+            .0
+            .budget
+            .published
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let now = clock();
+        published.retire_obsolete_run_cards(&desired.config.spend_limits, now);
+        published.ledger.expire_run_questions(now);
     }
 
     pub fn budget_mirror_lag_ms(&self, now: i64) -> i64 {
@@ -1037,7 +1068,7 @@ impl<'a> BudgetWorker<'a> {
             };
             let new_day = new_day.first_seen(state, now_ms());
             if pending || upkeep.prune || new_day || Instant::now() >= reconcile_at {
-                state.with_budget_ledger(|ledger, _, _| ledger.expire_run_questions(now_ms()));
+                state.upkeep_run_cards(now_ms);
                 state.reconcile_budget_inner(now_ms(), None, upkeep);
                 reconcile_at = Instant::now() + next_reconcile_delay(state, interval, now_ms());
                 if upkeep.prune {

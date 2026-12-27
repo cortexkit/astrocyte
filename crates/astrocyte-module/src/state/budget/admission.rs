@@ -23,6 +23,7 @@ use crate::config::{AtLimit, PeriodLimits, SpendLimits, WhenUnreachable};
 mod media_admission;
 mod projection;
 mod run;
+mod run_lifecycle;
 mod run_permission;
 mod run_replay;
 mod strict;
@@ -521,6 +522,10 @@ impl Published {
             None
         };
         let spender_module = saved_spender.as_deref().unwrap_or(spender_module);
+        if let Some(run) = request.run.as_ref().filter(|_| request.run_permissions) {
+            let periods = BudgetPeriods::at(now, self.zone.zone());
+            self.ledger.retire_stale_grants(run, settings, periods, now);
+        }
         let existing = if let Some(card) = &active {
             named = media_admission::named_beside_card(&request, card);
             request.hold_id.clone_from(&card.hold_id);
@@ -758,6 +763,11 @@ impl Published {
                     self.card_unavailable = true;
                     return record(&mut self.ledger, refusal());
                 };
+                if let Some(limit) =
+                    self.open_question_limit(settings, &request, &crossed, periods, now)
+                {
+                    return record(&mut self.ledger, Verdict::Refuse { limit });
+                }
                 let filing_request = active.take().and_then(|card| {
                     let filing_request = card.filing_request.clone();
                     self.ledger.abandon_card(card, now);

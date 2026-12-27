@@ -791,6 +791,11 @@ impl SharedState {
     }
 
     fn pending_card_work(&self, clock: impl FnOnce() -> i64) -> Vec<BudgetCard> {
+        let desired = self
+            .0
+            .desired
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut published = self
             .0
             .budget
@@ -798,6 +803,7 @@ impl SharedState {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let now = clock();
+        published.retire_obsolete_run_cards(&desired.config.spend_limits, now);
         published.ledger.expire_run_questions(now);
         let Some(periods) = BudgetPeriods::at(now, published.zone.zone()) else {
             return Vec::new();

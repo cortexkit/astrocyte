@@ -69,9 +69,7 @@ impl Published {
             if cards::expired_run_question(card, now) || self.run_card_target(card).is_none() {
                 return false;
             }
-            let mut sign_ins = hold.sign_ins();
-            sign_ins.extend(card.credential_id.as_deref());
-            self.run_card_limits_current(card, settings, hold.owner(), sign_ins, periods)
+            run_lifecycle::limits_current(card, settings, periods)
         });
         if !paused {
             return PauseLookup::NotPaused;
@@ -116,19 +114,6 @@ impl Published {
             self.ledger.abandon_card(card, now);
             return Ok(None);
         }
-        if !request.run_permissions {
-            self.ledger.expire_run_request(&request.request_id, now);
-            let Some(card) = self.ledger.run_card(&request.request_id) else {
-                return Ok(None);
-            };
-            if card.state == "approved" {
-                return self.deferred_run_refusal(card, now).map(Some);
-            }
-            return self
-                .replay_blocked_card(card, request, settings, now)
-                .map(Some);
-        }
-
         let Some((run, computer)) = card.named_run() else {
             return Ok(None);
         };
@@ -142,13 +127,15 @@ impl Published {
             project_id: card.project_id.clone(),
             credential_id: card.credential_id.clone(),
         };
-        let mut sign_ins = existing.map_or_else(BTreeSet::new, Hold::sign_ins);
-        sign_ins.extend(card.credential_id.as_deref());
         let periods = BudgetPeriods::at(now, self.zone.zone());
-        let valid = self.run_card_limits_current(&card, settings, &owner, sign_ins, periods)
+        let valid = run_lifecycle::limits_current(&card, settings, periods)
             && self.fleet.own().is_none_or(|id| id.as_str() == computer);
         let expired = cards::expired_run_question(&card, now);
         if card.state == "pending" {
+            if !valid {
+                self.ledger.abandon_card(card, now);
+                return Ok(None);
+            }
             if expired {
                 let mut timed_out = card;
                 timed_out.state = "timed_out".into();
@@ -157,10 +144,18 @@ impl Published {
                     .replay_blocked_card(&timed_out, request, settings, now)
                     .map(Some);
             }
-            if !valid {
+        }
+        if !request.run_permissions {
+            if !valid || expired {
                 self.ledger.abandon_card(card, now);
                 return Ok(None);
             }
+            if card.state == "approved" {
+                return self.deferred_run_refusal(&card, now).map(Some);
+            }
+            return self
+                .replay_blocked_card(&card, request, settings, now)
+                .map(Some);
         }
         if valid
             && !expired
@@ -242,7 +237,7 @@ impl Published {
     }
 
     /// Outer None is a lost target. Inner None is an intact new placement.
-    fn run_card_target(&self, card: &BudgetCard) -> Option<Option<&Hold>> {
+    pub(super) fn run_card_target(&self, card: &BudgetCard) -> Option<Option<&Hold>> {
         match card.proof.as_ref()?.target.as_ref()? {
             CardTarget::Existing {
                 placement,
@@ -267,34 +262,6 @@ impl Published {
                 (!taken).then_some(None)
             }
         }
-    }
-
-    fn run_card_limits_current(
-        &self,
-        card: &BudgetCard,
-        settings: &SpendLimits,
-        owner: &HoldOwner,
-        sign_ins: BTreeSet<&str>,
-        periods: Option<BudgetPeriods>,
-    ) -> bool {
-        let Some(periods) = periods else { return false };
-        if settings.at_limit != AtLimit::Card {
-            return false;
-        }
-        let limits = configured_limits(settings, owner, sign_ins);
-        let wire: Vec<_> = limits
-            .iter()
-            .map(|limit| limit.wire(Some(periods), 0))
-            .collect();
-        wire.iter().any(|limit| {
-            limit_key(limit, periods) == card.limit
-                && card
-                    .saved_run_reset()
-                    .is_none_or(|reset| u64::try_from(reset).ok() == Some(limit.resets_at_ms))
-        }) && card.further_limits.iter().all(|saved| {
-            wire.iter()
-                .any(|limit| cards::names_limit(std::slice::from_ref(saved), limit))
-        })
     }
 
     pub(super) fn replay_bound_increment(
