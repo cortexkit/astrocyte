@@ -101,14 +101,10 @@ fn budget_unpriced_v1_served_vectors() {
     let mut card = asking.with_budget_ledger(|ledger, _, _| ledger.cards()[card_id].clone());
     card.card_id = "example-card".into();
     card.explain_no_answer = true;
-    // The published card is one from before cards saved a balance.
-    assert!(card
-        .filing_request
-        .as_mut()
-        .unwrap()
-        .balance
-        .take()
-        .is_some());
+    // The published card predates both the saved balance and the format.
+    let request = card.filing_request.as_mut().unwrap();
+    assert!(request.balance.take().is_some());
+    request.format = Default::default();
     let filing = json!({"method":"consent.request", "params":cards::filing(&card).unwrap()});
 
     let mut samples = BTreeMap::from([

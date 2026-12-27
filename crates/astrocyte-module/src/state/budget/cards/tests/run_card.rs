@@ -202,6 +202,15 @@ fn run_card_reads_recorded_replies_from_approvals() {
     for (name, id, mut card, expected) in samples {
         card.card_id = format!("example-card-{name}");
         card.elicitation_id = Some(id.into());
+        // These captures predate the format field. Reopen the original
+        // question, not a new question for the same amount.
+        let mut saved = serde_json::to_value(card.filing_request.as_ref().unwrap()).unwrap();
+        assert_eq!(
+            saved.as_object_mut().unwrap().remove("format"),
+            Some(json!("english"))
+        );
+        card.filing_request = Some(serde_json::from_value(saved).unwrap());
+        assert!(original(&card));
         let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/vectors/consent-requester-astrocyte-run-v1")
             .join(format!("{name}-requester-get-reply.json"));
