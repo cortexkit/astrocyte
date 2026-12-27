@@ -204,6 +204,9 @@ fn runs_paid_extras_live_hour_day_and_filtered_keep_independent_money() {
     assert_read(DAY_MS, &filtered, credit(50, 0, 2, 1, 1), 56);
 
     conn.execute("UPDATE usage_event SET charge_basis='subscription_included',pricing_generation=pricing_generation+1 WHERE event_key=?1", [pending]).unwrap();
+    let items = crate::runs::detail_items(&conn, &[pending]).unwrap();
+    assert_eq!(items.len(), 1);
+    assert!(items[0].paid_extra.is_none());
     assert!(!Valuer::new(&conn, NOW)
         .unwrap()
         .ready_hours(0, HOUR_MS)
@@ -359,4 +362,102 @@ fn values_day_ready(conn: &Connection) -> bool {
         |r| r.get(0),
     )
     .unwrap()
+}
+
+#[test]
+fn runs_paid_extras_replies_keep_current_heads_through_maintenance_restart_and_stale_values() {
+    use super::super::{detail, list, DetailRequest, ListRequest};
+    use rusqlite::backup::{Backup, StepResult};
+
+    let conn = crate::test_support::conn();
+    let key = call(&conn, "mixed", "chat", 1, Some(false));
+    measure_input(&conn, key);
+    price(&conn, key, "USD", 10, "{}");
+    price(&conn, key, "USD", 42, CONFIRMED_PRICE);
+    conn.execute(
+        "INSERT INTO measurement(event_key,role,unit,kind,source,quantity_units,quantity_exponent)
+         VALUES (?1,'output','token','billed','fixture',9,0),
+                (?1,'cache_read','token','billed','fixture',1,0)",
+        [key],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO priced_charge(event_key,role,unit,pricing_generation,outcome,charge_basis,
+            basis_covered,currency,charge_nanos,rate_units,rate_exponent,floor_state,catalog_source,
+            resolved_at_ms,catalog_entry,origin,recorded_at_ms)
+         SELECT ?1,'output','token',pricing_generation,'priced','metered_api',0,'USD',8,1,9,
+                'unknown','fixture',recorded_at_ms,?2,'pricing_pass',recorded_at_ms
+         FROM usage_event WHERE event_key=?1",
+        params![key, ESTIMATED_PRICE],
+    )
+    .unwrap();
+    let confirmed = call(&conn, "confirmed", "chat", 2, Some(false));
+    measure_input(&conn, confirmed);
+    price(&conn, confirmed, "USD", 15, ESTIMATED_PRICE);
+    price(&conn, confirmed, "USD", 20, CONFIRMED_PRICE);
+    project_runs(&conn);
+
+    let expected =
+        json!({"nanos":70,"estimated_nanos":8,"calls":2,"estimated_calls":1,"unpriced_calls":1});
+    let check = |conn: &Connection| {
+        let clock = StatusSnapshot::default();
+        let zone = chrono_tz::UTC;
+        for to in [HOUR_MS, DAY_MS] {
+            let request: ListRequest =
+                serde_json::from_value(json!({"v":2,"from_ms":0,"to_ms":to})).unwrap();
+            let reply = list(conn, &request, Some("computer"), clock, NOW, zone).unwrap();
+            let reply = serde_json::to_value(reply).unwrap();
+            assert_eq!(reply["totals"]["paid_extras"], expected);
+            let row = &reply["rows"][0];
+            for entry in [row, &row["models"][0]] {
+                for period in ["range", "whole"] {
+                    assert_eq!(entry[period]["paid_extras"], expected);
+                }
+            }
+            let request: DetailRequest =
+                serde_json::from_value(json!({"v":2,"key":row["key"]})).unwrap();
+            let reply = detail(conn, &request, Some("computer"), clock, NOW, zone).unwrap();
+            let reply = serde_json::to_value(reply).unwrap();
+            assert_eq!(reply["row"]["whole"]["paid_extras"], expected);
+            assert_eq!(
+                reply["items"][0]["paid_extra"],
+                json!({"payer_is_estimated":false,"price_is_estimated":true})
+            );
+            assert_eq!(
+                reply["items"][1]["paid_extra"],
+                json!({"payer_is_estimated":false,"price_is_estimated":false})
+            );
+        }
+    };
+    check(&conn);
+    rebuild(&conn);
+    check(&conn);
+
+    struct Scratch(std::path::PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let scratch =
+        Scratch(std::env::temp_dir().join(format!("astrocyte-runs-credit-{}", std::process::id())));
+    std::fs::create_dir(&scratch.0).unwrap();
+    let path = scratch.0.join("store.sqlite3");
+    let mut disk = Connection::open(&path).unwrap();
+    assert_eq!(
+        Backup::new(&conn, &mut disk).unwrap().step(-1).unwrap(),
+        StepResult::Done
+    );
+    drop(disk);
+    drop(conn);
+    let conn = Connection::open(&path).unwrap();
+    crate::store::initialize_connection(&conn).unwrap();
+    check(&conn);
+
+    conn.execute("UPDATE valuation_state SET config='stale' WHERE id=1", [])
+        .unwrap();
+    let mut valuer = Valuer::new(&conn, NOW).unwrap();
+    assert_eq!(valuer.ready_hours(0, HOUR_MS).unwrap(), BTreeSet::from([0]));
+    assert!(!valuer.values_current(0));
+    check(&conn);
 }

@@ -9,6 +9,7 @@ use serde_json::{json, Value};
 
 mod broca_references;
 mod check;
+mod paid_extras;
 mod thalamus_references;
 mod v2;
 mod v2_1;

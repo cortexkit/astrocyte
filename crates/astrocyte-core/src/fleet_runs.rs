@@ -19,6 +19,7 @@ use sha2::{Digest, Sha256};
 
 use crate::execution::{read::ListRequest, Identity, Key};
 use crate::money::round_nano_num;
+use crate::paid_extras::{PaidExtras, PaidExtrasSum};
 pub use crate::report::hourly::valuation::surface::ListValue;
 use crate::report::{ReportError, ReportTokens};
 use crate::runs::{self, Error};
@@ -134,6 +135,8 @@ pub struct Figures<V> {
     #[serde(flatten)]
     pub usage: Usage<V>,
     pub covered_by_plan_calls: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paid_extras: Option<PaidExtras>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -182,6 +185,8 @@ pub struct Earlier<V> {
     pub reason: String,
     #[serde(flatten)]
     pub figures: Usage<V>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paid_extras: Option<PaidExtras>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -205,6 +210,8 @@ pub struct Totals<V> {
     pub earlier_calls: Vec<Earlier<V>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unmanaged: Option<Vec<Unmanaged<V>>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paid_extras: Option<PaidExtras>,
 }
 
 pub type ShareTotals = Totals<ExactListValue>;
@@ -635,6 +642,7 @@ impl Figures<ExactListValue> {
                 list_value: list_value.render()?,
             },
             covered_by_plan_calls: self.covered_by_plan_calls,
+            paid_extras: self.paid_extras,
         })
     }
 }
@@ -750,7 +758,8 @@ struct TotalSum {
     report: Totals<ListValue>,
     cost: CostSum,
     credit: CostSum,
-    earlier: BTreeMap<String, UsageSum>,
+    paid_extras: PaidExtrasSum,
+    earlier: BTreeMap<String, (UsageSum, PaidExtrasSum)>,
     unmanaged: BTreeMap<String, UsageSum>,
 }
 
@@ -774,11 +783,11 @@ impl TotalSum {
         self.cost.add(totals.cost)?;
         self.credit
             .add(totals.allowance_credit.into_iter().collect())?;
+        self.paid_extras.add_reported(totals.paid_extras)?;
         for earlier in totals.earlier_calls {
-            self.earlier
-                .entry(earlier.reason)
-                .or_default()
-                .add(earlier.figures)?;
+            let (figures, paid_extras) = self.earlier.entry(earlier.reason).or_default();
+            figures.add(earlier.figures)?;
+            paid_extras.add_reported(earlier.paid_extras)?;
         }
         for unmanaged in totals.unmanaged.into_iter().flatten() {
             self.unmanaged
@@ -792,13 +801,15 @@ impl TotalSum {
     fn render(mut self, include_unmanaged: bool) -> Result<Totals<ListValue>, ReportError> {
         self.report.cost = self.cost.render()?;
         self.report.allowance_credit = self.credit.render()?.pop();
+        self.report.paid_extras = self.paid_extras.finish()?;
         self.report.earlier_calls = self
             .earlier
             .into_iter()
-            .map(|(reason, figures)| {
+            .map(|(reason, (figures, paid_extras))| {
                 Ok(Earlier {
                     reason,
                     figures: figures.render()?,
+                    paid_extras: paid_extras.finish()?,
                 })
             })
             .collect::<Result<_, ReportError>>()?;
@@ -900,6 +911,51 @@ mod tests {
             "unspread_fees": {"currency": "USD", "nanos": 900}
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn fleet_runs_paid_extras_are_optional_and_released_flattened_figures_ignore_them() {
+        #[derive(Deserialize, Serialize)]
+        struct ReleasedFigures {
+            #[serde(flatten)]
+            usage: Usage<ExactListValue>,
+            covered_by_plan_calls: u64,
+        }
+
+        #[derive(Deserialize, Serialize)]
+        struct ReleasedEarlier {
+            reason: String,
+            #[serde(flatten)]
+            figures: Usage<ExactListValue>,
+        }
+
+        let extras = Some(PaidExtras {
+            nanos: 5,
+            estimated_nanos: 3,
+            calls: 1,
+            estimated_calls: 1,
+            unpriced_calls: 0,
+        });
+        let mut row = row("local", 20);
+        let mut totals = totals(2);
+        assert_eq!(row.whole.paid_extras, None);
+        assert_eq!(totals.paid_extras, None);
+        assert_eq!(totals.earlier_calls[0].paid_extras, None);
+        let previous_figures = serde_json::to_vec(&row.whole).unwrap();
+        let previous_earlier = serde_json::to_vec(&totals.earlier_calls[0]).unwrap();
+        row.whole.paid_extras = extras;
+        totals.earlier_calls[0].paid_extras = extras;
+        let released_figures: ReleasedFigures = serde_json::from_value(json!(row.whole)).unwrap();
+        let released_earlier: ReleasedEarlier =
+            serde_json::from_value(json!(totals.earlier_calls[0])).unwrap();
+        assert_eq!(
+            serde_json::to_vec(&released_figures).unwrap(),
+            previous_figures
+        );
+        assert_eq!(
+            serde_json::to_vec(&released_earlier).unwrap(),
+            previous_earlier
+        );
     }
 
     fn serve(read: Read<'_>, starts: &[i64], revision: i64, retired: &[(i64, &str)]) -> RunsPart {

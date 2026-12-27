@@ -7,6 +7,7 @@ use super::{
 use crate::{
     execution::Identity,
     fleet_runs::{self, ExactListValue, Money, ShareTotals},
+    paid_extras::{PaidExtras, PaidExtrasSum},
     report::{
         allowances::Credits,
         hourly::{
@@ -64,6 +65,8 @@ pub struct Figures {
     deduced: Option<Deduced>,
     fee_share: Option<Money>,
     covered_by_plan_calls: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    paid_extras: Option<PaidExtras>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -92,6 +95,8 @@ struct Earlier {
     reason: &'static str,
     #[serde(flatten)]
     figures: Other,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    paid_extras: Option<PaidExtras>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -124,6 +129,8 @@ pub struct Totals {
     #[serde(skip_serializing_if = "Option::is_none")]
     unmanaged: Option<Vec<Unmanaged>>,
     unspread_fees: Option<Money>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    paid_extras: Option<PaidExtras>,
 }
 
 #[derive(Default)]
@@ -318,7 +325,16 @@ impl Amount {
         Ok(fleet_runs::Figures {
             usage: self.share_usage(Rounding::Once)?,
             covered_by_plan_calls: self.recorded.covered_by_plan_calls,
+            paid_extras: self.paid_extras()?,
         })
+    }
+
+    fn paid_extras(&self) -> Result<Option<PaidExtras>, ReportError> {
+        self.recorded
+            .paid_extras
+            .as_deref()
+            .copied()
+            .map_or(Ok(None), PaidExtrasSum::finish)
     }
 
     fn render(&self, allocation: &Allocation, rounding: Rounding) -> Result<Figures, ReportError> {
@@ -333,6 +349,7 @@ impl Amount {
             deduced,
             fee_share: (fee_share != 0).then(|| usd(fee_share)),
             covered_by_plan_calls: recorded.covered_by_plan_calls,
+            paid_extras: self.paid_extras()?,
         })
     }
 
@@ -1078,6 +1095,7 @@ impl Range {
                 Ok(Earlier {
                     reason,
                     figures: render(amount)?,
+                    paid_extras: amount.paid_extras()?,
                 })
             })
             .collect::<Result<_, ReportError>>()?;
@@ -1119,6 +1137,7 @@ impl Range {
             earlier_calls,
             unmanaged,
             unspread_fees: (unspread != 0).then(|| usd(unspread)),
+            paid_extras: total.paid_extras()?,
         })
     }
 
@@ -1145,6 +1164,7 @@ impl Range {
                     Ok(fleet_runs::Earlier {
                         reason: (*reason).into(),
                         figures: amount.share_usage(Rounding::ByDay)?,
+                        paid_extras: amount.paid_extras()?,
                     })
                 })
                 .collect::<Result<_, ReportError>>()?,
@@ -1162,6 +1182,7 @@ impl Range {
                         .collect::<Result<_, ReportError>>()
                 })
                 .transpose()?,
+            paid_extras: total.paid_extras()?,
         })
     }
 

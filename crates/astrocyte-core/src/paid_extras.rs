@@ -1,5 +1,6 @@
 //! Subset of recorded metered spend paid from plan credit or extra usage.
 
+use rusqlite::types::ValueRef;
 use serde::{Deserialize, Serialize};
 
 use crate::{fact::ChargeBasis, plan_credit::PlanCredit, report::ReportError};
@@ -94,6 +95,35 @@ pub struct PaidExtra {
     pub price_is_estimated: bool,
 }
 
+impl PaidExtra {
+    pub(crate) fn for_paid_mark(mark: Option<PlanCredit>) -> Option<Self> {
+        mark.filter(PlanCredit::is_paid).map(|mark| Self {
+            payer_is_estimated: mark.provider_paid_credits.is_none(),
+            price_is_estimated: false,
+        })
+    }
+
+    pub(crate) fn observe_priced_head(
+        &mut self,
+        catalog_entry: ValueRef<'_>,
+    ) -> Result<bool, PaidExtraError> {
+        let ValueRef::Text(bytes) = catalog_entry else {
+            return Err(PaidExtraError::PriceEstimate);
+        };
+        let price_is_estimated = serde_json::from_slice::<serde_json::Value>(bytes)
+            .ok()
+            .and_then(|entry| {
+                entry
+                    .get("credit_billing")?
+                    .get("price_is_estimated")?
+                    .as_bool()
+            })
+            .ok_or(PaidExtraError::PriceEstimate)?;
+        self.price_is_estimated |= price_is_estimated;
+        Ok(price_is_estimated)
+    }
+}
+
 /// Keep evidence failures with their event so readers can apply their filters
 /// before deciding whether to report an integrity error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -140,12 +170,8 @@ pub(crate) struct PaidExtraCall {
 
 impl PaidExtraCall {
     pub(crate) fn new(basis: ChargeBasis, mark: Option<PlanCredit>) -> Option<Self> {
-        let mark = mark.filter(PlanCredit::is_paid)?;
         (basis == ChargeBasis::MeteredApi).then_some(Self {
-            flags: PaidExtra {
-                payer_is_estimated: mark.provider_paid_credits.is_none(),
-                price_is_estimated: false,
-            },
+            flags: PaidExtra::for_paid_mark(mark)?,
             nanos: 0,
             estimated_nanos: 0,
         })
@@ -154,18 +180,9 @@ impl PaidExtraCall {
     pub(crate) fn observe_priced_head(
         &mut self,
         nanos: i64,
-        catalog_entry: Option<&[u8]>,
+        catalog_entry: ValueRef<'_>,
     ) -> Result<(), PaidExtraError> {
-        let price_is_estimated = catalog_entry
-            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(bytes).ok())
-            .and_then(|entry| {
-                entry
-                    .get("credit_billing")?
-                    .get("price_is_estimated")?
-                    .as_bool()
-            })
-            .ok_or(PaidExtraError::PriceEstimate)?;
-        self.flags.price_is_estimated |= price_is_estimated;
+        let price_is_estimated = self.flags.observe_priced_head(catalog_entry)?;
         let nanos = i128::from(nanos);
         self.nanos = self
             .nanos

@@ -167,7 +167,7 @@ fn paid_extras_estimate_each_charge_but_count_the_call_only_once() {
                 } else {
                     (12, CONFIRMED_PRICE)
                 };
-                call.observe_priced_head(amount, Some(entry.as_bytes()))
+                call.observe_priced_head(amount, rusqlite::types::ValueRef::Text(entry.as_bytes()))
                     .unwrap();
             }
             let contribution = call.finish(true);

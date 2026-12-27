@@ -1,4 +1,4 @@
-use rusqlite::{types::ValueRef, Connection, Row};
+use rusqlite::{Connection, Row};
 
 use super::{EventLookup, FastMap, LedgerEvent, ReportError};
 use crate::{
@@ -45,16 +45,12 @@ impl Call<'_> {
     fn observe_head(&mut self, row: &Row<'_>) -> Result<(), ReportError> {
         if let Ok(Some(call)) = &mut self.evidence {
             if let Some(nanos) = row.get::<_, Option<i64>>(3)? {
-                let catalog = match row.get_ref(4)? {
-                    ValueRef::Text(bytes) => Some(bytes),
-                    _ => None,
-                };
                 let nanos = if self.event.currency.is_some() {
                     nanos
                 } else {
                     0
                 };
-                if let Err(fault) = call.observe_priced_head(nanos, catalog) {
+                if let Err(fault) = call.observe_priced_head(nanos, row.get_ref(4)?) {
                     self.evidence = Err(fault);
                 }
             }

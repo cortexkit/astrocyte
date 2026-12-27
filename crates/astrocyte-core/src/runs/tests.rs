@@ -81,6 +81,7 @@ fn runs_query_plans_seek_the_selected_events_and_their_measurements() {
     let p = plan(&conn(), &detail_sql());
     assert!(p.contains("INTEGER PRIMARY KEY"), "{p}");
     assert!(p.contains("SEARCH usage_event"), "{p}");
+    assert!(p.contains("SEARCH credit USING PRIMARY KEY"), "{p}");
     assert!(!p.contains("SCAN usage_event"), "{p}");
     assert!(!p.contains("SCAN m"), "{p}");
 }
