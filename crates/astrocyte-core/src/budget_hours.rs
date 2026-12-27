@@ -34,7 +34,7 @@ use crate::budget_holds::store::{
 };
 use crate::budget_holds::{MatchedByRequest, MatchedSpend};
 use crate::budget_periods::BudgetPeriods;
-use crate::budget_totals::{self, BudgetTotals, PricedSpend, Scope};
+use crate::budget_totals::{self, BudgetTotals, PricedSpend, Scope, SIGN_IN_SQL};
 use crate::calendar::local_date;
 
 pub mod run_prices;
@@ -684,7 +684,7 @@ fn calls_sql(calls: &str) -> String {
         "SELECT calls.budget_date,
                 CASE WHEN c.charge_basis='metered_api' AND c.currency='USD' THEN c.charge_nanos END,
                 COALESCE(l.agent_id,s.agent_id,b.agent_id,v.agent_id),COALESCE(l.project_id,s.project_id),
-                COALESCE(e.resolved_credential,l.credential_id,NULLIF(e.auth_selection,'')),
+                {SIGN_IN_SQL},
                 e.runner,e.session,e.run_ref,e.flow_ref,b.agent_id,b.agent_run_id,b.flow_id,b.call_kind,
                 COALESCE(e.resolved_credential,e.auth_selection),l.request_id,
                 calls.event_key,COALESCE(({PRICEABLE_MEASUREMENT}),0),m.unit,m.quantity_units,m.quantity_exponent,

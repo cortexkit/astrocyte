@@ -110,6 +110,72 @@ fn budget_run_prices_keep_a_link_even_if_the_call_has_no_measurements() {
 }
 
 #[test]
+fn budget_run_prices_count_a_late_thalamus_call_under_its_own_sign_in() {
+    let conn = crate::test_support::conn();
+    install_hour_marks(&conn).unwrap();
+    let tx = conn.unchecked_transaction().unwrap();
+    let now = at("2026-03-20T12:30:00Z");
+    let id = placement("placement", 1);
+    let mut request: EventRecordRequest = serde_json::from_value(json!({
+        "producer":"opencode", "producer_ref":"earlier", "auth_selection":"K2",
+        "charge_basis":"metered_api", "occurred_at_ms":now-1,
+        "measurements":[measurement("input","token",Some((1,0)))]
+    }))
+    .unwrap();
+    request.runner = Some("thalamus".into());
+    let event_id = record_event_in_tx(&tx, &request, now, DeliveryPath::Read)
+        .unwrap()
+        .event_id;
+    let event = tx
+        .query_row(
+            "SELECT event_key FROM usage_event WHERE event_id=?1",
+            [event_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    price(&tx, event, "metered_api", "USD", || Some(Some(10)));
+    store::save_link(
+        &tx,
+        event,
+        &id.request_id,
+        &HoldOwner {
+            credential_id: Some("K1".into()),
+            ..HoldOwner::default()
+        },
+        now,
+    )
+    .unwrap();
+    let keys = half();
+    let billing = Billing {
+        zone: UTC,
+        month: BudgetPeriods::at(now, UTC).unwrap().month,
+        keys: &keys,
+    };
+    let candidates = [(id.clone(), BTreeSet::from([now]))].into();
+    for restart in [false, true] {
+        let mut hours = HourlySpend::default();
+        let (prices, totals) = published(&tx, now, Some(&billing), &candidates, &mut hours);
+        let priced = prices.placement(&id).unwrap().unwrap();
+        for (key, amount) in [("K1", 0), ("K2", 5)] {
+            let scope = Scope::SignIn(key.into());
+            assert_eq!(totals.scopes.get(&scope).map_or(0, |p| p.day_nanos), amount);
+            for period in [PricePeriod::Month, PricePeriod::Day] {
+                assert_eq!(priced.whole(&scope, period), amount);
+                assert_eq!(
+                    i128::from(priced.joining_deduction(&scope, period, now).unwrap()),
+                    amount
+                );
+            }
+        }
+        if restart {
+            assert_eq!(hours.reads().saved, 1);
+        } else {
+            save_hours(&tx, &mut hours);
+        }
+    }
+}
+
+#[test]
 fn budget_run_prices_distinguish_sign_in_scope_from_allowance_key_after_reload() {
     for resolved in [None, Some("K2")] {
         let conn = crate::test_support::conn();
