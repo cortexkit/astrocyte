@@ -283,11 +283,11 @@ fn analytics_report_copy_measurement() {
             }
             let tx = conn.unchecked_transaction().unwrap();
             let started = Instant::now();
-            let summary = spend(&tx, &request, to);
+            let summary = spend(&tx, &request, to, true);
             let available = matches!(&summary, Ok(Some(_)));
             let summary_seconds = started.elapsed().as_secs_f64();
             let started = Instant::now();
-            let base = spend_report_base(&tx, &request, to, None).unwrap();
+            let base = spend_report_base(&tx, &request, to, None, true).unwrap();
             let ledger_seconds = started.elapsed().as_secs_f64();
             if let Ok(Some(summary)) = summary {
                 assert_eq!(json(&summary), json(&base));
@@ -670,17 +670,18 @@ fn matrix(path: &Path, half_dirty: bool) {
         let expected = spend_report_from_ledger(
             &tx,
             &oracle,
+            &credit::LedgerCredits::default(),
             &parse_grouping(&request.grouping).unwrap(),
             Grain::parse(&request.grain).unwrap(),
             request.timezone.parse().unwrap(),
             NOW,
         )
         .unwrap();
-        let summary = spend(&tx, &request, NOW).unwrap();
+        let summary = spend(&tx, &request, NOW, true).unwrap();
         let fast = summary.is_some();
         assert!(fast || half_dirty, "caught-up spend unexpectedly fell back");
         let actual =
-            summary.unwrap_or_else(|| spend_report_base(&tx, &request, NOW, None).unwrap());
+            summary.unwrap_or_else(|| spend_report_base(&tx, &request, NOW, None, true).unwrap());
         same(
             &format!(
                 "spend/{index:04}/{}/{}/{}",
@@ -763,12 +764,12 @@ impl Case {
             Self::Spend(_, request) => {
                 if summary {
                     json(
-                        &spend(conn, request, NOW)
+                        &spend(conn, request, NOW, true)
                             .unwrap()
                             .expect("spend summary path unavailable"),
                     )
                 } else {
-                    json(&spend_report_base(conn, request, NOW, None).unwrap())
+                    json(&spend_report_base(conn, request, NOW, None, true).unwrap())
                 }
             }
             Self::Subscription => {

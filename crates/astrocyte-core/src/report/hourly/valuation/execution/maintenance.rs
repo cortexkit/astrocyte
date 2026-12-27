@@ -134,9 +134,10 @@ impl Maintenance {
                 &chunk_filter(build.hour, build.after, last),
                 &PlanBook::load(conn)?,
                 &mut Cells::new(),
-                None,
-                None,
-                Some(&mut build.cells),
+                Reduction {
+                    runs: Some(&mut build.cells),
+                    ..Default::default()
+                },
             )?;
             build.fetched &= fetched;
             count

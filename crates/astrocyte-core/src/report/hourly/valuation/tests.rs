@@ -10,6 +10,8 @@ use serde_json::json;
 mod attribution_report_tests;
 #[path = "origin_storage_tests.rs"]
 mod origin_storage_tests;
+#[path = "paid_extras_tests.rs"]
+mod paid_extras_tests;
 #[path = "window_tests.rs"]
 mod window_tests;
 

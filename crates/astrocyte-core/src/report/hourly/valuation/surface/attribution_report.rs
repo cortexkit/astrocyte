@@ -180,9 +180,11 @@ impl Live<'_> {
             filter,
             self.plans,
             &mut ordinary,
-            Some((&mut projection, &mut self.resolver)),
-            None,
-            None,
+            Reduction {
+                projection: Some((&mut projection, &mut self.resolver)),
+                paid_extras: CreditRead::Selected,
+                ..Default::default()
+            },
         )?;
         Ok((projection.into_iter().collect(), fetched))
     }
@@ -261,7 +263,7 @@ impl Output {
             let row = self.buckets.entry(request.bucket(at, key)?).or_default();
             let total = self.totals.entry(key.currency.clone()).or_default();
             for acc in [row, total] {
-                acc.observe(&cell.value, hour, pending, member.clone(), &ordinary)?;
+                acc.observe(&cell.value, hour, pending, member.clone(), &ordinary, true)?;
                 acc.unfetched |= !fetched;
                 sum(&mut acc.spend.metered, cell.metered)?;
                 if pending {
@@ -477,6 +479,7 @@ pub(in crate::report) fn read(
         let (cells, _) = live.cells("occurred_at_ms IS NULL")?;
         for ((key, _), cell) in cells {
             if request.non_attribution(&key) && request.attribution(&key) {
+                cell.value.recorded.cell.selected_paid_extras()?;
                 add_count(&mut undated.events_undated, cell.value.recorded.cell.events)?;
                 output.staleness.merge(&cell.value.recorded.cell)?;
             }

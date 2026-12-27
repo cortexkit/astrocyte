@@ -28,6 +28,7 @@ use crate::broca::{self, ModeSource};
 use crate::capacity::CapacityWindow;
 use crate::fact::{ChargeBasis, Measurement, UsageEvent};
 use crate::media;
+use crate::paid_extras::{PaidExtraError, PaidExtras, PaidExtrasSum};
 use crate::store::{read_sql_integer, sql_integer};
 use crate::subscription::{recurring_cost_nanos, PlanLedger, SubscriptionPeriod};
 
@@ -298,6 +299,8 @@ pub struct SpendRow {
     /// tokens, and 111 output tokens while the provider's cost export was
     /// exactly zero because the organization was on an incentivized tier.
     pub metered_nanos: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub paid_extras: Option<PaidExtras>,
     pub events_total: u64,
     pub events_priced: u64,
     pub events_unpriced: u64,
@@ -337,6 +340,8 @@ pub struct SpendTotal {
     /// tokens, and 111 output tokens while the provider's cost export was
     /// exactly zero because the organization was on an incentivized tier.
     pub metered_nanos: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub paid_extras: Option<PaidExtras>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub allowance_credit: Option<AllowanceCredit>,
     pub events_total: u64,
@@ -1243,6 +1248,7 @@ type CompactBucketKey = (i64, i64, [Option<u32>; GROUPING_DIMENSIONS], Option<u3
 
 #[derive(Debug, Default)]
 struct SpendAccumulator {
+    paid_extras: PaidExtrasSum,
     quantities: Quantities,
     total_nanos: i128,
     metered_nanos: i128,
@@ -1342,11 +1348,13 @@ fn recorded_spend_report(
     conn: &Connection,
     request: &ReportRequest,
     now_ms: i64,
+    paid_extras: bool,
 ) -> Result<SpendReport, ReportError> {
-    if let Ok(Some(report)) = hourly::spend(conn, request, now_ms) {
-        return Ok(report);
+    match hourly::spend(conn, request, now_ms, paid_extras) {
+        Ok(Some(report)) => Ok(report),
+        Err(error) if PaidExtraError::is_integrity(&error) => Err(error),
+        _ => spend_report_base(conn, request, now_ms, None, paid_extras),
     }
-    spend_report_base(conn, request, now_ms, None)
 }
 
 fn spend_report_base(
@@ -1354,20 +1362,23 @@ fn spend_report_base(
     request: &ReportRequest,
     now_ms: i64,
     filter: Option<&str>,
+    paid_extras: bool,
 ) -> Result<SpendReport, ReportError> {
     let parsed = ParsedReport::new(request)?;
     let (filter, parameters) = parsed.sql(filter);
+    let mut credits = credit::LedgerCredits::default();
     let ledger = load_scoped_ledger_bound(
         conn,
         &parsed.grouping,
         Some(&filter),
         &parameters,
         true,
-        None,
+        paid_extras.then_some(&mut credits),
     )?;
     spend_report_from_ledger(
         conn,
         &ledger,
+        &credits,
         &parsed.grouping,
         parsed.grain,
         parsed.timezone,
@@ -1378,6 +1389,7 @@ fn spend_report_base(
 fn spend_report_from_ledger(
     conn: &Connection,
     ledger: &Ledger,
+    credits: &credit::LedgerCredits,
     grouping: &[Grouping],
     grain: Grain,
     timezone: Tz,
@@ -1390,6 +1402,7 @@ fn spend_report_from_ledger(
     let mut last_bounds: Option<(NaiveDate, (i64, i64))> = None;
 
     for event in &ledger.events {
+        let extra = credits.get(&event.key).copied().transpose()?;
         let Some(occurred_at_ms) = event.occurred_at_ms else {
             undated = undated.checked_add(1).ok_or(ReportError::Arithmetic)?;
             continue;
@@ -1413,6 +1426,9 @@ fn spend_report_from_ledger(
             .or_default();
         accumulator.population.observe(event)?;
         accumulator.quantities.merge(&event.quantities)?;
+        if let Some(extra) = extra {
+            accumulator.paid_extras.checked_add(extra.sum)?;
+        }
         let event_total = event.report_total()?;
         accumulator.total_nanos = accumulator
             .total_nanos
@@ -1450,14 +1466,14 @@ fn spend_report_from_ledger(
         )
         .collect::<Vec<_>>();
     keyed.sort_by(|left, right| left.0.cmp(&right.0));
-    let mut headline_quantities: BTreeMap<Option<String>, Quantities> = BTreeMap::new();
+    let mut headline_figures: BTreeMap<Option<String>, (Quantities, PaidExtrasSum)> =
+        BTreeMap::new();
     let rows = keyed
         .into_iter()
         .map(|(key, accumulator)| {
-            headline_quantities
-                .entry(key.currency.clone())
-                .or_default()
-                .merge(&accumulator.quantities)?;
+            let (quantities, extras) = headline_figures.entry(key.currency.clone()).or_default();
+            quantities.merge(&accumulator.quantities)?;
+            extras.checked_add(accumulator.paid_extras)?;
             let population = accumulator.population;
             let events_unpriced = population
                 .events_total
@@ -1475,6 +1491,7 @@ fn spend_report_from_ledger(
                     .map_err(|_| ReportError::Arithmetic)?,
                 metered_nanos: i64::try_from(accumulator.metered_nanos)
                     .map_err(|_| ReportError::Arithmetic)?,
+                paid_extras: accumulator.paid_extras.finish()?,
                 events_total: population.events_total,
                 events_priced: population.events_priced,
                 events_unpriced,
@@ -1501,6 +1518,7 @@ fn spend_report_from_ledger(
             currency: row.currency.clone(),
             total_nanos: 0,
             metered_nanos: 0,
+            paid_extras: None,
             allowance_credit: None,
             events_total: 0,
             events_priced: 0,
@@ -1531,11 +1549,12 @@ fn spend_report_from_ledger(
             .checked_add(row.zero_measurement_events)
             .ok_or(ReportError::Arithmetic)?;
     }
-    for (currency, quantities) in headline_quantities {
-        headline
+    for (currency, (quantities, extras)) in headline_figures {
+        let total = headline
             .get_mut(&currency)
-            .ok_or(ReportError::Integrity("headline currency absent"))?
-            .usage = quantities.render()?;
+            .ok_or(ReportError::Integrity("headline currency absent"))?;
+        total.usage = quantities.render()?;
+        total.paid_extras = extras.finish()?;
     }
     let mut undated_reasons = BTreeMap::new();
     if undated > 0 {

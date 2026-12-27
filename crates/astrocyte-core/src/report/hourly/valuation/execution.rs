@@ -201,9 +201,10 @@ impl<'a> Valuer<'a> {
             filter,
             &self.book,
             &mut Cells::new(),
-            None,
-            Some(&mut visit),
-            None,
+            Reduction {
+                visit: Some(&mut visit),
+                ..Default::default()
+            },
         )?;
         Ok(())
     }
@@ -285,7 +286,7 @@ impl<'a> Valuer<'a> {
             let cells = if state.summary_clean {
                 surface::pending_cells(stored_recorded(self.conn, hour, &mut dictionary)?.0)?
             } else {
-                surface::live(self.conn, &hour.filter(), &self.book)?.0
+                surface::live(self.conn, &hour.filter(), &self.book, false)?.0
             };
             for ((key, member), _) in cells {
                 if member.plan == "pending" {

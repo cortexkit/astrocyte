@@ -16,6 +16,8 @@ use tokio::io::AsyncWriteExt;
 #[cfg(test)]
 mod allowance_vectors;
 #[cfg(test)]
+mod paid_extras_report;
+#[cfg(test)]
 mod synced_allowance;
 
 #[cfg(test)]

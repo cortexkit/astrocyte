@@ -335,7 +335,7 @@ fn analytics_unknown_quantities_are_not_measured_zero_on_either_path() {
     let q: ReportRequest =
         serde_json::from_value(json!({"grouping":[],"grain":"day","timezone":"UTC"})).unwrap();
     assert!(
-        hourly::spend(&conn, &q, 100).unwrap().is_some(),
+        hourly::spend(&conn, &q, 100, true).unwrap().is_some(),
         "must exercise the summary path"
     );
     for (q, want) in requests.iter().zip(&expected) {
@@ -363,8 +363,8 @@ fn analytics_unknown_quantities_are_not_measured_zero_on_either_path() {
     measurement(&conn, "dirty", "input", "token", 7);
     let q:ReportRequest=serde_json::from_value(json!({"grouping":["producer"],"grain":"day","timezone":"UTC","where":{"work_class":[null]}})).unwrap();
     assert_eq!(
-        serde_json::to_value(recorded_spend_report(&conn, &q, 100).unwrap()).unwrap(),
-        serde_json::to_value(spend_report_base(&conn, &q, 100, None).unwrap()).unwrap()
+        serde_json::to_value(recorded_spend_report(&conn, &q, 100, true).unwrap()).unwrap(),
+        serde_json::to_value(spend_report_base(&conn, &q, 100, None, true).unwrap()).unwrap()
     );
 }
 

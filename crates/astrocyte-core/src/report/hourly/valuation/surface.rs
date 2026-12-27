@@ -88,8 +88,14 @@ impl Accumulator {
         pending: bool,
         member: PlanMember,
         key: &Key,
+        paid_extras: bool,
     ) -> Result<(), ReportError> {
         self.spend.population.merge(&cell.recorded.cell)?;
+        if paid_extras {
+            self.spend
+                .paid_extras
+                .checked_add(cell.recorded.cell.selected_paid_extras()?)?;
+        }
         sum(&mut self.spend.total, cell.recorded.cell.total)?;
         if key.0[Grouping::ChargeBasis as usize].as_deref() == Some("metered_api") {
             sum(&mut self.spend.metered, cell.recorded.cell.total)?;
@@ -273,9 +279,10 @@ pub(super) fn live(
     conn: &Connection,
     filter: &str,
     book: &PlanBook,
+    paid_extras: bool,
 ) -> Result<(Cells, bool), ReportError> {
     let mut cells = Cells::new();
-    let (_, fetched) = reduce_with_book(conn, filter, book, &mut cells)?;
+    let (_, fetched) = reduce_with_book(conn, filter, book, &mut cells, paid_extras)?;
     Ok((cells, fetched))
 }
 
@@ -343,6 +350,7 @@ fn render_row(key: BucketKey, accumulator: &Accumulator) -> Result<SpendRow, Rep
         total_nanos: i64::try_from(accumulator.spend.total).map_err(|_| ReportError::Arithmetic)?,
         metered_nanos: i64::try_from(accumulator.spend.metered)
             .map_err(|_| ReportError::Arithmetic)?,
+        paid_extras: accumulator.spend.paid_extras.finish()?,
         events_total: cell.events,
         events_priced: cell.priced,
         events_unpriced: cell
@@ -364,6 +372,7 @@ pub(in crate::report) fn empty_total(currency: Option<String>) -> SpendTotal {
         currency,
         total_nanos: 0,
         metered_nanos: 0,
+        paid_extras: None,
         events_total: 0,
         events_priced: 0,
         events_unpriced: 0,
@@ -372,12 +381,18 @@ pub(in crate::report) fn empty_total(currency: Option<String>) -> SpendTotal {
     }
 }
 fn recorded_totals(rows: &[SpendRow]) -> Result<Vec<SpendTotal>, ReportError> {
-    let mut totals: BTreeMap<Option<String>, (SpendTotal, Quantities)> = BTreeMap::new();
+    let mut totals: BTreeMap<Option<String>, (SpendTotal, Quantities, PaidExtrasSum)> =
+        BTreeMap::new();
     for row in rows {
-        let (total, quantities) = totals
-            .entry(row.currency.clone())
-            .or_insert_with(|| (empty_total(row.currency.clone()), Quantities::default()));
+        let (total, quantities, extras) = totals.entry(row.currency.clone()).or_insert_with(|| {
+            (
+                empty_total(row.currency.clone()),
+                Quantities::default(),
+                PaidExtrasSum::default(),
+            )
+        });
         quantities.merge(&row.quantities)?;
+        extras.add_reported(row.paid_extras)?;
         total.total_nanos = checked_add(total.total_nanos, row.total_nanos)?;
         total.metered_nanos = checked_add(total.metered_nanos, row.metered_nanos)?;
         add_count(&mut total.events_total, row.events_total)?;
@@ -391,8 +406,9 @@ fn recorded_totals(rows: &[SpendRow]) -> Result<Vec<SpendTotal>, ReportError> {
     }
     totals
         .into_values()
-        .map(|(mut total, quantities)| {
+        .map(|(mut total, quantities, extras)| {
             total.usage = quantities.render()?;
+            total.paid_extras = extras.finish()?;
             Ok(total)
         })
         .collect()
@@ -510,7 +526,9 @@ pub(in crate::report) fn read(
     recorded_request
         .filters
         .retain(|name, _| name != "plan" && name != "plan_account");
-    let mut report = recorded_spend_report(conn, &recorded_request, now_ms)?;
+    // Plan filters are only known to the valuation cells, not the recorded rows.
+    // Read credit evidence where the final selection is made, not in both passes.
+    let mut report = recorded_spend_report(conn, &recorded_request, now_ms, !plan_request)?;
     let cache_current = valuation_cache_current(conn)?;
     let (from, to) = if let Some(range) = parsed.range {
         range
@@ -572,7 +590,7 @@ pub(in crate::report) fn read(
         let (cells, fetched) = if current {
             (stored_cells(conn, hour)?, true)
         } else if !summary_clean {
-            live(conn, &hour.filter(), &plans)?
+            live(conn, &hour.filter(), &plans, plan_request)?
         } else {
             (
                 pending_cells(stored_recorded(conn, hour, &mut dictionary)?.0)?,
@@ -624,10 +642,10 @@ pub(in crate::report) fn read(
                     let filter = format!("occurred_at_ms>={at} AND occurred_at_ms<{until}");
                     split = if pending && summary_clean {
                         let mut data = Data::default();
-                        data.observe(conn, &filter)?;
+                        data.observe(conn, &filter, plan_request)?;
                         pending_cells(data)?
                     } else {
-                        live(conn, &filter, &plans)?.0
+                        live(conn, &filter, &plans, plan_request)?.0
                     };
                     &split
                 };
@@ -646,7 +664,7 @@ pub(in crate::report) fn read(
                         .or_default();
                     let total = totals.entry(key.1.clone()).or_default();
                     for acc in [accumulator, total] {
-                        acc.observe(cell, hour, pending, member.clone(), key)?;
+                        acc.observe(cell, hour, pending, member.clone(), key, plan_request)?;
                         acc.unfetched |= !fetched;
                         if pending {
                             for member in inferred.get(key).into_iter().flatten() {

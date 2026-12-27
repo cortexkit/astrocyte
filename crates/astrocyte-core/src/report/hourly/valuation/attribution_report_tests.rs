@@ -793,8 +793,8 @@ fn unknown_basis_derived_and_stored_heads_have_identical_reader_replies() {
                 spend_report(new, &request, DAY_MS).unwrap(),
             );
             same_bytes(
-                spend_report_base(old, &request, DAY_MS, None).unwrap(),
-                spend_report_base(new, &request, DAY_MS, None).unwrap(),
+                spend_report_base(old, &request, DAY_MS, None, true).unwrap(),
+                spend_report_base(new, &request, DAY_MS, None, true).unwrap(),
             );
         }
         same_bytes(

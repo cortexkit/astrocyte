@@ -16,7 +16,7 @@ pub struct PaidExtras {
 }
 
 /// Wide intermediate money for grouping and combining subsets across readers.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PaidExtrasSum {
     pub nanos: i128,
     pub estimated_nanos: i128,
@@ -25,7 +25,26 @@ pub struct PaidExtrasSum {
     pub unpriced_calls: u64,
 }
 
+impl From<PaidExtras> for PaidExtrasSum {
+    fn from(extras: PaidExtras) -> Self {
+        Self {
+            nanos: i128::from(extras.nanos),
+            estimated_nanos: i128::from(extras.estimated_nanos),
+            calls: extras.calls,
+            estimated_calls: extras.estimated_calls,
+            unpriced_calls: extras.unpriced_calls,
+        }
+    }
+}
+
 impl PaidExtrasSum {
+    pub(crate) fn add_reported(&mut self, extras: Option<PaidExtras>) -> Result<(), ReportError> {
+        if let Some(extras) = extras {
+            self.checked_add(extras.into())?;
+        }
+        Ok(())
+    }
+
     pub fn checked_add(&mut self, other: Self) -> Result<(), ReportError> {
         *self = Self {
             nanos: self
@@ -84,13 +103,24 @@ pub(crate) enum PaidExtraError {
     Arithmetic,
 }
 
+impl PaidExtraError {
+    const MARK: &'static str = "invalid stored plan credit flags";
+    const PRICE_ESTIMATE: &'static str =
+        "priced plan credit head lacks a valid price estimate flag";
+
+    pub(crate) fn is_integrity(error: &ReportError) -> bool {
+        matches!(
+            error,
+            ReportError::Integrity(Self::MARK | Self::PRICE_ESTIMATE)
+        )
+    }
+}
+
 impl From<PaidExtraError> for ReportError {
     fn from(error: PaidExtraError) -> Self {
         match error {
-            PaidExtraError::Mark => Self::Integrity("invalid stored plan credit flags"),
-            PaidExtraError::PriceEstimate => {
-                Self::Integrity("priced plan credit head lacks a valid price estimate flag")
-            }
+            PaidExtraError::Mark => Self::Integrity(PaidExtraError::MARK),
+            PaidExtraError::PriceEstimate => Self::Integrity(PaidExtraError::PRICE_ESTIMATE),
             PaidExtraError::Arithmetic => Self::Arithmetic,
         }
     }

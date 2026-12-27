@@ -35,6 +35,7 @@ fn schema_before_114(conn: &Connection) {
     {
         conn.execute_batch(migration.statements).unwrap();
     }
+    crate::test_support::add_plan_credit_schema_for_historical_report(conn);
     conn.execute(
         "UPDATE summary_audit_state SET next_due_ms=9223372036854775807",
         [],

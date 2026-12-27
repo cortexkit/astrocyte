@@ -667,7 +667,8 @@ fn report_surface_existing_members_are_byte_identical() {
         let mut req = request(&["provider", "model", "charge_basis"], 0, DAY_MS);
         req.timezone = zone.into();
         let before =
-            serde_json::to_value(recorded_spend_report(&conn, &req, 10 * DAY_MS).unwrap()).unwrap();
+            serde_json::to_value(recorded_spend_report(&conn, &req, 10 * DAY_MS, true).unwrap())
+                .unwrap();
         assert_eq!(
             serde_json::to_vec(&old_members(report(&conn, &req))).unwrap(),
             serde_json::to_vec(&old_members(before)).unwrap()

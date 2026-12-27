@@ -116,7 +116,7 @@ pub(crate) fn reduce(
     filter: &str,
     cells: &mut Cells,
 ) -> Result<(usize, bool), ReportError> {
-    reduce_with_book(conn, filter, &PlanBook::load(conn)?, cells)
+    reduce_with_book(conn, filter, &PlanBook::load(conn)?, cells, true)
 }
 
 fn measurement_sql(filter: &str) -> String {
@@ -137,24 +137,57 @@ fn reduce_with_book(
     filter: &str,
     book: &PlanBook,
     cells: &mut Cells,
+    paid_extras: bool,
 ) -> Result<(usize, bool), ReportError> {
-    reduce_both(conn, filter, book, cells, None, None, None)
+    reduce_both(
+        conn,
+        filter,
+        book,
+        cells,
+        Reduction {
+            paid_extras: if paid_extras {
+                CreditRead::Selected
+            } else {
+                CreditRead::None
+            },
+            ..Default::default()
+        },
+    )
 }
 
 type VisitCall<'a> =
     dyn FnMut(&Ledger, &LedgerEvent, PlanMember, Option<ListValue>) -> Result<(), ReportError> + 'a;
+
+#[derive(Default, PartialEq, Eq)]
+enum CreditRead {
+    #[default]
+    None,
+    Selected,
+    Publish,
+}
+
+#[derive(Default)]
+struct Reduction<'a> {
+    projection: Option<(
+        &'a mut attribution::ValuationProjection,
+        &'a mut crate::attribution::Resolver,
+    )>,
+    visit: Option<&'a mut VisitCall<'a>>,
+    runs: Option<&'a mut execution::cells::Builder>,
+    paid_extras: CreditRead,
+}
 
 fn reduce_both(
     conn: &Connection,
     filter: &str,
     book: &PlanBook,
     cells: &mut Cells,
-    projection: Option<(
-        &mut attribution::ValuationProjection,
-        &mut crate::attribution::Resolver,
-    )>,
-    mut visit: Option<&mut VisitCall<'_>>,
-    mut runs: Option<&mut execution::cells::Builder>,
+    Reduction {
+        projection,
+        mut visit,
+        mut runs,
+        paid_extras,
+    }: Reduction<'_>,
 ) -> Result<(usize, bool), ReportError> {
     let explore = visit.is_none() && runs.is_none();
     let (mut projection, mut maps) = projection.map_or((None, None), |(projection, maps)| {
@@ -163,11 +196,18 @@ fn reduce_both(
     use crate::multiplier::ModelResolution;
     use crate::rate_era::{catalog_identity, ModelTimeline};
     use crate::valuation::MeasuredRole;
-    let ledger = if visit.is_some() || runs.is_some() {
-        load_scoped_ledger_bound(conn, &DIMENSIONS, Some(filter), &[], true, None)?
-    } else {
-        load_scoped_ledger(conn, &DIMENSIONS, Some(filter))?
-    };
+    let mut credits = credit::LedgerCredits::default();
+    let ledger = load_scoped_ledger_bound(
+        conn,
+        &DIMENSIONS,
+        Some(filter),
+        &[],
+        !explore,
+        (paid_extras != CreditRead::None).then_some(&mut credits),
+    )?;
+    if paid_extras == CreditRead::Publish {
+        credit::check(&credits)?;
+    }
     if let Some(runs) = runs.as_deref_mut() {
         runs.begin_chunk(conn, filter)?;
     }
@@ -287,7 +327,7 @@ fn reduce_both(
         );
         if explore {
             let data = members.entry((member.clone(), tuple.clone())).or_default();
-            data.observe_event(&ledger, event, &key)?;
+            data.observe_event(&ledger, event, &key, &credits)?;
             if let Some(projected) = projection.as_deref_mut().filter(|_| disagrees) {
                 let cell = projected
                     .entry((
@@ -435,14 +475,14 @@ fn reduce_both(
                     sum(&mut cell.metered, recorded.total)?;
                 }
                 cell.original_keys.insert(key.clone());
-                cell.value.recorded.cell.merge(&recorded)?;
+                cell.value.recorded.cell.merge_recorded(&recorded)?;
             }
             cells
                 .entry((key, member.clone()))
                 .or_default()
                 .recorded
                 .cell
-                .merge(&recorded)?;
+                .merge_recorded(&recorded)?;
         }
         for ((key, quantity_key), quantity) in data.quantities {
             if let Some(projected) = projection.as_deref_mut() {
@@ -672,9 +712,11 @@ impl ValuationMaintenance {
                 &chunk_filter(pending.hour, pending.after, last),
                 &PlanBook::load(conn)?,
                 &mut pending.cells,
-                Some((&mut pending.attribution, &mut pending.attribution_resolver)),
-                None,
-                None,
+                Reduction {
+                    projection: Some((&mut pending.attribution, &mut pending.attribution_resolver)),
+                    paid_extras: CreditRead::Publish,
+                    ..Default::default()
+                },
             )?;
             pending.fetched &= fetched;
             count

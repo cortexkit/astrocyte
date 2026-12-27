@@ -297,7 +297,7 @@ impl Projection {
             if key.0[Grouping::ChargeBasis as usize].as_deref() == Some("metered_api") {
                 sum(&mut projected.metered, cell.total)?;
             }
-            projected.recorded.cell.merge(cell)?;
+            projected.recorded.cell.merge_recorded(cell)?;
             if disagrees {
                 add_count(&mut projected.stamp_disagreement_calls, cell.events)?;
             }
@@ -444,7 +444,16 @@ pub(super) fn observe(
     filter: &str,
     resolver: &mut crate::attribution::Resolver,
 ) -> Result<usize, ReportError> {
-    let ledger = load_scoped_ledger(conn, &DIMENSIONS, Some(filter))?;
+    let mut credits = credit::LedgerCredits::default();
+    let ledger = load_scoped_ledger_bound(
+        conn,
+        &DIMENSIONS,
+        Some(filter),
+        &[],
+        false,
+        Some(&mut credits),
+    )?;
+    credit::check(&credits)?;
     let stamps = stamps(conn, filter)?;
     let mut groups: BTreeMap<(Attribution, bool), Data> = BTreeMap::new();
     let mut events = HashMap::new();
@@ -454,7 +463,7 @@ pub(super) fn observe(
         groups
             .entry(tuple.clone())
             .or_default()
-            .observe_event(&ledger, event, &key)?;
+            .observe_event(&ledger, event, &key, &credits)?;
         events.insert(
             event.key,
             (
@@ -517,7 +526,7 @@ pub(super) fn observe(
         min(&mut data.first, group.first);
         max(&mut data.last, group.last);
         for (key, cell) in group.cells {
-            data.cells.entry(key).or_default().merge(&cell)?;
+            data.cells.entry(key).or_default().merge_recorded(&cell)?;
         }
         for (key, q) in group.quantities {
             data.quantities.entry(key).or_default().merge(&q)?;

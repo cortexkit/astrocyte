@@ -1,0 +1,628 @@
+use super::*;
+use crate::broca::{record_scope_in_tx, CallKind, ScopeStamp};
+use crate::plan_credit::PlanCredit;
+use crate::report::hourly;
+
+const SIGN_IN: &str = "chatgpt:openai";
+const OTHER_SIGN_IN: &str = "chatgpt:openai:second";
+const CONFIRMED: &str = r#"{"credit_billing":{"price_is_estimated":false}}"#;
+const ESTIMATED: &str = r#"{"credit_billing":{"price_is_estimated":true}}"#;
+const MINUTE: i64 = 60_000;
+
+fn instant(text: &str) -> i64 {
+    chrono::DateTime::parse_from_rfc3339(text)
+        .unwrap()
+        .timestamp_millis()
+}
+
+fn record(
+    conn: &mut Connection,
+    model: &str,
+    at: i64,
+    payer: &str,
+    mark: Option<PlanCredit>,
+    measurements: &[(&str, Option<i64>)],
+) -> String {
+    let mut call: ingest::EventRecordRequest = serde_json::from_value(json!({
+        "producer":"broca", "producer_ref":model, "model":model, "provider":"openai",
+        "occurred_at_ms":at, "charge_basis":"metered_api", "auth_selection":"fixture-route"
+    }))
+    .unwrap();
+    call.runner = Some("broca".into());
+    call.resolved_credential = Some(payer.into());
+    call.plan_credit = mark;
+    call.measurements = measurements
+        .iter()
+        .map(|(role, units)| crate::test_support::measurement(role, *units))
+        .collect();
+    let tx = conn.transaction().unwrap();
+    let initial = ingest::record_event_in_tx(&tx, &call, at, ingest::DeliveryPath::Read).unwrap();
+    tx.commit().unwrap();
+    let tx = conn.transaction().unwrap();
+    let replay =
+        ingest::record_event_in_tx(&tx, &call, at + 1, ingest::DeliveryPath::Read).unwrap();
+    assert_eq!(
+        replay.disposition,
+        ingest::RecordDisposition::ExactRedelivery
+    );
+    assert_eq!(initial.event_id, replay.event_id);
+    let stamp = ScopeStamp {
+        agent_id: Some(model.into()),
+        ..Default::default()
+    };
+    assert_eq!(
+        record_scope_in_tx(&tx, model, CallKind::Segment, &stamp).unwrap(),
+        1
+    );
+    tx.commit().unwrap();
+    initial.event_id
+}
+
+fn price(conn: &Connection, event: &str, role: &str, currency: &str, nanos: i64, catalog: &str) {
+    conn.execute("UPDATE usage_event SET currency=?2,pricing_generation=pricing_generation+1 WHERE event_id=?1", params![event, currency]).unwrap();
+    conn.execute(
+        "INSERT INTO priced_charge(event_key,role,unit,pricing_generation,outcome,charge_basis,
+            basis_covered,currency,charge_nanos,rate_units,rate_exponent,floor_state,catalog_source,
+            resolved_at_ms,catalog_entry,supersedes,origin,recorded_at_ms)
+         SELECT e.event_key,?2,'token',e.pricing_generation,'priced','metered_api',0,?3,?4,1,9,
+                'unknown','fixture',e.occurred_at_ms,?5,
+                (SELECT h.charge_key FROM priced_charge h WHERE h.event_key=e.event_key AND h.role=?2
+                 ORDER BY h.pricing_generation DESC LIMIT 1),'pricing_pass',e.recorded_at_ms
+         FROM usage_event e WHERE e.event_id=?1",
+        params![event, role, currency, nanos, catalog],
+    ).unwrap();
+}
+
+fn list_rates(conn: &Connection, model: &str) {
+    let prices = json!([{"from_ms":0,"until_ms":null,"state":"value","value":{
+        "state":"priced","units":1_000_000,"exponent":9,"currency":"USD","unit_provenance":{"kind":"stated"}
+    }}]);
+    let history = serde_json::from_value(json!({
+        "source":"synthetic", "provider_id":"openai", "model_id":model,
+        "fact_prefix":"rate.", "eras":[], "served_by_key":{"rate.input":prices,"rate.output":prices}
+    }))
+    .unwrap();
+    publish(conn, &fetched(history, "openai", model, None).unwrap(), 1).unwrap();
+}
+
+fn extras(
+    nanos: i64,
+    estimated_nanos: i64,
+    calls: u64,
+    estimated_calls: u64,
+    unpriced_calls: u64,
+) -> PaidExtras {
+    PaidExtras {
+        nanos,
+        estimated_nanos,
+        calls,
+        estimated_calls,
+        unpriced_calls,
+    }
+}
+
+fn request(grain: &str, timezone: &str, grouping: &[&str]) -> ReportRequest {
+    ReportRequest {
+        grain: grain.into(),
+        timezone: timezone.into(),
+        grouping: grouping.iter().map(ToString::to_string).collect(),
+        ..Default::default()
+    }
+}
+
+fn currency_total<'a>(report: &'a SpendReport, currency: Option<&str>) -> &'a SpendTotal {
+    report
+        .totals
+        .iter()
+        .find(|total| total.currency.as_deref() == currency)
+        .unwrap()
+}
+
+fn without_extras(mut value: serde_json::Value) -> serde_json::Value {
+    for collection in ["rows", "totals"] {
+        for row in value[collection].as_array_mut().unwrap() {
+            row.as_object_mut().unwrap().remove("paid_extras");
+        }
+    }
+    value
+}
+
+fn reopened(conn: &Connection) -> Connection {
+    let mut copy = Connection::open_in_memory().unwrap();
+    let backup = rusqlite::backup::Backup::new(conn, &mut copy).unwrap();
+    assert_eq!(backup.step(-1).unwrap(), rusqlite::backup::StepResult::Done);
+    drop(backup);
+    crate::store::initialize_connection(&copy).unwrap();
+    copy
+}
+
+fn refund(conn: &Connection, event: &str, at: i64) {
+    conn.execute(
+        "INSERT INTO adjustment(adjustment_id,event_key,currency,amount_nanos,reason,occurred_at_ms,recorded_at_ms,origin)
+         SELECT 'fixture-refund',event_key,'USD',-21,'refund',?2,?2,'operator'
+         FROM usage_event WHERE event_id=?1",
+        params![event, at],
+    ).unwrap();
+}
+
+#[test]
+fn spend_report_paid_extras_match_recorded_valuation_and_attribution_across_a_month_edge() {
+    let mut conn = conn();
+    let seam = instant("2025-01-31T18:30:00Z");
+    let before = seam - 10 * MINUTE;
+    let after = seam + 10 * MINUTE;
+    let now = seam + 2 * fees::DAY_MS;
+    let confirmed = PlanCredit::new(false, Some(true));
+    let routed = PlanCredit::new(true, None);
+    let declined = PlanCredit::new(true, Some(false));
+
+    // History can represent a synthetic dollar allowance on this sign-in.
+    conn.execute(
+        "INSERT INTO vault_allowance_history VALUES(?1,'2025-02','1','usd',1)",
+        [OTHER_SIGN_IN],
+    )
+    .unwrap();
+    let allowance = record(
+        &mut conn,
+        "allowance",
+        after,
+        OTHER_SIGN_IN,
+        confirmed,
+        &[("input", Some(10)), ("output", Some(2))],
+    );
+    price(&conn, &allowance, "input", "USD", 2_000_000_000, CONFIRMED);
+    price(&conn, &allowance, "output", "USD", 1_000_000_000, ESTIMATED);
+    let partial = record(
+        &mut conn,
+        "partial",
+        before,
+        SIGN_IN,
+        confirmed,
+        &[
+            ("input", Some(2)),
+            ("output", Some(3)),
+            ("reasoning", Some(1)),
+        ],
+    );
+    price(&conn, &partial, "input", "USD", 999, "{}");
+    price(&conn, &partial, "input", "USD", 200, CONFIRMED);
+    price(&conn, &partial, "output", "USD", 50, ESTIMATED);
+    refund(&conn, &partial, before);
+
+    for (model, mark, currency, amount, evidence) in [
+        ("explicit-false", declined, "USD", 7, "{}"),
+        ("unmarked", None, "USD", 88, "{}"),
+        ("priced-zero", routed, "USD", 0, ESTIMATED),
+        ("euro", routed, "EUR", 9, CONFIRMED),
+    ] {
+        let event = record(
+            &mut conn,
+            model,
+            after + HOUR_MS,
+            SIGN_IN,
+            mark,
+            &[("input", Some(amount))],
+        );
+        // A later basis correction does not change the original evidence.
+        conn.execute("UPDATE usage_event SET charge_basis='metered_api',pricing_generation=pricing_generation+1 WHERE event_id=?1 AND charge_basis<>'metered_api'", [&event]).unwrap();
+        price(&conn, &event, "input", currency, amount, evidence);
+    }
+    record(
+        &mut conn,
+        "pending",
+        after,
+        SIGN_IN,
+        routed,
+        &[("input", None)],
+    );
+    record(&mut conn, "no-measurement", after, SIGN_IN, confirmed, &[]);
+    let zero = record(
+        &mut conn,
+        "declined-zero",
+        after,
+        SIGN_IN,
+        confirmed,
+        &[("input", Some(0))],
+    );
+    crate::report::tests::unpriced_head(&conn, &zero, "input", "token", "no_rate");
+    for model in [
+        "allowance",
+        "partial",
+        "explicit-false",
+        "unmarked",
+        "priced-zero",
+        "euro",
+        "pending",
+        "no-measurement",
+        "declined-zero",
+    ] {
+        list_rates(&conn, model);
+    }
+
+    let mut plain = reopened(&conn);
+    plain.execute_batch("DROP TABLE plan_credit").unwrap();
+    crate::test_support::add_plan_credit_schema_for_historical_report(&plain);
+    let zone = chrono_tz::Asia::Kolkata;
+    let mut cases = [
+        request("day", "Asia/Kolkata", &[]),
+        request("hour", "UTC", &["model"]),
+        request("range", "Asia/Kolkata", &["alfonso", "model"]),
+        request("day", "UTC", &["plan"]),
+    ];
+    cases[1].from_ms = Some(seam - HOUR_MS);
+    cases[1].to_ms = Some(seam + 2 * HOUR_MS);
+    cases[2].from_ms = Some(seam - fees::DAY_MS);
+    cases[2].to_ms = Some(seam + fees::DAY_MS);
+    cases[3]
+        .filters
+        .insert("plan".into(), vec![Some("api".into())]);
+    let mut dirty = Vec::new();
+    for maintenance in [false, true] {
+        if maintenance {
+            summaries(&mut conn);
+            drain(&mut conn);
+            summaries(&mut plain);
+            drain(&mut plain);
+            conn = reopened(&conn);
+        }
+        for (i, request) in cases.iter().enumerate() {
+            let report = spend_report_in_zone(&conn, request, now, zone).unwrap();
+            let usd = currency_total(&report, Some("USD"));
+            assert_eq!(usd.total_nanos, 2_000_000_324, "{request:?}");
+            assert_eq!(usd.allowance_credit, AllowanceCredit::usd(1_000_000_000));
+            assert_eq!(
+                usd.paid_extras,
+                Some(extras(3_000_000_250, 1_000_000_050, 3, 3, 1))
+            );
+            assert_eq!(
+                currency_total(&report, Some("EUR")).paid_extras,
+                Some(extras(9, 9, 1, 1, 0))
+            );
+            assert_eq!(
+                currency_total(&report, None).paid_extras,
+                Some(extras(0, 0, 3, 1, 2))
+            );
+            if request.grouping.iter().any(|name| name == "model") {
+                for (model, expected) in [
+                    (
+                        "allowance",
+                        Some(extras(3_000_000_000, 1_000_000_000, 1, 1, 0)),
+                    ),
+                    ("partial", Some(extras(250, 50, 1, 1, 1))),
+                    ("priced-zero", Some(extras(0, 0, 1, 1, 0))),
+                    ("declined-zero", Some(extras(0, 0, 1, 0, 0))),
+                    ("euro", Some(extras(9, 9, 1, 1, 0))),
+                    ("pending", Some(extras(0, 0, 1, 1, 1))),
+                    ("no-measurement", Some(extras(0, 0, 1, 0, 1))),
+                    ("explicit-false", None),
+                    ("unmarked", None),
+                ] {
+                    let row = report
+                        .rows
+                        .iter()
+                        .find(|row| row.grouping["model"].as_deref() == Some(model))
+                        .unwrap();
+                    assert_eq!(row.paid_extras, expected, "{model}: {request:?}");
+                    match model {
+                        "allowance" => assert_eq!(row.total_nanos, 2_000_000_000),
+                        "partial" => assert_eq!(row.total_nanos, 229),
+                        _ => {}
+                    }
+                }
+            }
+            let json = serde_json::to_value(report).unwrap();
+            assert_eq!(
+                without_extras(json.clone()),
+                serde_json::to_value(spend_report_in_zone(&plain, request, now, zone).unwrap())
+                    .unwrap()
+            );
+            // Valuation readiness and fees can differ before the cache is built;
+            // only the recorded subset should be identical across those reads.
+            let subset: Vec<_> = json["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| row["paid_extras"].clone())
+                .collect();
+            if maintenance {
+                assert_eq!(subset, dirty[i]);
+            } else {
+                dirty.push(subset);
+            }
+        }
+    }
+    let utc = request("day", "UTC", &[]);
+    let cached = hourly::spend(&conn, &utc, now, true).unwrap().unwrap();
+    assert_eq!(
+        currency_total(&cached, Some("USD")).paid_extras,
+        Some(extras(3_000_000_250, 1_000_000_050, 3, 3, 1))
+    );
+    assert_eq!(
+        cached,
+        crate::report::spend_report_base(&conn, &utc, now, None, true).unwrap()
+    );
+    let month = ReportRequest {
+        from_ms: Some(seam),
+        to_ms: Some(seam + fees::DAY_MS),
+        ..request("day", "Asia/Kolkata", &[])
+    };
+    let month = spend_report_in_zone(&conn, &month, now, zone).unwrap();
+    assert_eq!(
+        currency_total(&month, Some("USD")).paid_extras,
+        Some(extras(3_000_000_000, 1_000_000_000, 2, 2, 0))
+    );
+}
+
+#[test]
+fn spend_report_paid_extras_follow_repricing_and_effective_basis_in_dirty_and_rebuilt_hours() {
+    let mut conn = conn();
+    let marked = PlanCredit::new(false, Some(true));
+    let call = record(
+        &mut conn,
+        "repriced",
+        1,
+        SIGN_IN,
+        marked,
+        &[("input", Some(10)), ("output", Some(2))],
+    );
+    price(&conn, &call, "input", "USD", 20, CONFIRMED);
+    price(&conn, &call, "output", "USD", 5, ESTIMATED);
+    let waiting = record(
+        &mut conn,
+        "corrected",
+        2,
+        SIGN_IN,
+        PlanCredit::new(true, None),
+        &[],
+    );
+    list_rates(&conn, "repriced");
+    list_rates(&conn, "corrected");
+    let report = |conn: &Connection, paid, unfinished| {
+        for grouping in [&["plan"][..], &["model", "alfonso"][..], &[]] {
+            let report = spend_report(conn, &request("day", "UTC", grouping), HOUR_MS).unwrap();
+            assert_eq!(currency_total(&report, Some("USD")).paid_extras, Some(paid));
+            assert_eq!(currency_total(&report, None).paid_extras, unfinished);
+        }
+    };
+    summaries(&mut conn);
+    drain(&mut conn);
+    report(&conn, extras(25, 5, 1, 1, 0), Some(extras(0, 0, 1, 1, 1)));
+    price(&conn, &call, "output", "USD", 9, CONFIRMED);
+    for (basis, expected) in [
+        ("subscription_included", None),
+        ("metered_api", Some(extras(0, 0, 1, 1, 1))),
+    ] {
+        conn.execute("UPDATE usage_event SET charge_basis=?1,pricing_generation=pricing_generation+1 WHERE event_id=?2", params![basis, waiting]).unwrap();
+        assert!(conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM summary_dirty_hour WHERE kind=0 AND hour_number=0)",
+                [],
+                |row| row.get::<_, bool>(0)
+            )
+            .unwrap());
+        report(&conn, extras(29, 0, 1, 0, 0), expected);
+        summaries(&mut conn);
+        drain(&mut conn);
+        report(&conn, extras(29, 0, 1, 0, 0), expected);
+    }
+}
+
+#[test]
+fn spend_report_paid_extras_fault_is_selected_by_group_and_does_not_pin_maintenance() {
+    let mut conn = conn();
+    let marked = PlanCredit::new(false, Some(true));
+    let first = record(
+        &mut conn,
+        "fault",
+        1,
+        SIGN_IN,
+        marked,
+        &[("input", Some(1))],
+    );
+    let neighbor = record(
+        &mut conn,
+        "neighbor",
+        2,
+        SIGN_IN,
+        marked,
+        &[("input", Some(1))],
+    );
+    price(&conn, &first, "input", "USD", 11, CONFIRMED);
+    price(&conn, &neighbor, "input", "USD", 22, CONFIRMED);
+    for model in ["fault", "neighbor", "later"] {
+        list_rates(&conn, model);
+    }
+    summaries(&mut conn);
+    drain(&mut conn);
+    price(
+        &conn,
+        &first,
+        "input",
+        "USD",
+        13,
+        r#"{"credit_billing":{"price_is_estimated":null}}"#,
+    );
+
+    let at = 2 * HOUR_MS + 1;
+    let later = record(
+        &mut conn,
+        "later",
+        at,
+        SIGN_IN,
+        marked,
+        &[("input", Some(1))],
+    );
+    price(&conn, &later, "input", "USD", 33, ESTIMATED);
+    let check = |conn: &Connection| {
+        for dimension in ["model", "alfonso"] {
+            let mut query = ReportRequest {
+                from_ms: Some(0),
+                to_ms: Some(4 * HOUR_MS),
+                ..request("hour", "UTC", &[dimension])
+            };
+            assert!(
+                matches!(spend_report(conn, &query, 4 * HOUR_MS), Err(error) if PaidExtraError::is_integrity(&error))
+            );
+            query
+                .filters
+                .insert(dimension.into(), vec![Some("neighbor".into())]);
+            assert_eq!(
+                spend_report(conn, &query, 4 * HOUR_MS).unwrap().totals[0].paid_extras,
+                Some(extras(22, 0, 1, 0, 0))
+            );
+            query.filters.clear();
+            query.from_ms = Some(2 * HOUR_MS);
+            query.to_ms = Some(3 * HOUR_MS);
+            assert_eq!(
+                spend_report(conn, &query, 4 * HOUR_MS).unwrap().totals[0].paid_extras,
+                Some(extras(33, 33, 1, 1, 0))
+            );
+        }
+        let mut plan = request("day", "UTC", &["plan"]);
+        plan.filters
+            .insert("plan".into(), vec![Some("none".into())]);
+        assert!(spend_report(conn, &plan, 4 * HOUR_MS)
+            .unwrap()
+            .rows
+            .is_empty());
+        let coverage = ledger_coverage(conn, &LedgerCoverageRequest {}, 4 * HOUR_MS).unwrap();
+        assert_eq!((coverage.events_total, coverage.events_unpriced), (3, 0));
+        let classes = work_class_report(conn, &WorkClassReportRequest {}).unwrap();
+        assert_eq!(classes.rows[0].cost_sample_n, 3);
+        assert_eq!(classes.rows[0].p50_nanos, Some(22));
+        let subscriptions = subscription_report(conn, &SubscriptionReportRequest {}).unwrap();
+        assert!(subscriptions.rows.is_empty() && subscriptions.credential_rows.is_empty());
+    };
+    check(&conn);
+
+    let mut maintenance = SummaryMaintenance::default();
+    conn.execute("UPDATE summary_audit_state SET next_due_ms=0", [])
+        .unwrap();
+    let mut now = 5 * HOUR_MS;
+    let mut audited = Vec::new();
+    let mut rebuilt = Vec::new();
+    let mut saw_error = false;
+    for _ in 0..12 {
+        match maintenance.read_chunk(&conn, now) {
+            Err(error) if PaidExtraError::is_integrity(&error) => {
+                saw_error = true;
+                maintenance.defer_after_error(now);
+                now += HOUR_MS;
+            }
+            Ok(true) => {
+                let tx = conn.transaction().unwrap();
+                let outcome = maintenance.publish(&tx, now).unwrap();
+                tx.commit().unwrap();
+                if outcome.audit_completed {
+                    break;
+                }
+                if outcome.audited {
+                    audited.push(outcome.hour.unwrap().1);
+                }
+                if outcome.published {
+                    rebuilt.push(outcome.hour.unwrap().1);
+                }
+            }
+            other => panic!("unexpected maintenance step: {other:?}"),
+        }
+    }
+    assert!(saw_error);
+    assert_eq!(rebuilt, [2]);
+    assert_eq!(audited, [0, 2]);
+    assert_eq!(
+        conn.query_row("SELECT hour_number FROM summary_dirty_hour", [], |row| row
+            .get::<_, i64>(
+            0
+        ))
+        .unwrap(),
+        0
+    );
+    assert_eq!(drain(&mut conn), [2]);
+    check(&reopened(&conn));
+
+    price(&conn, &first, "input", "USD", 13, CONFIRMED);
+    summaries(&mut conn);
+    drain(&mut conn);
+    for grouping in [&["plan"][..], &["alfonso"][..], &[]] {
+        assert_eq!(
+            spend_report(&conn, &request("day", "UTC", grouping), now)
+                .unwrap()
+                .totals[0]
+                .paid_extras,
+            Some(extras(68, 33, 3, 1, 0))
+        );
+    }
+
+    // Simulate corruption found only by the audit: no ledger write marked
+    // this otherwise clean hour dirty.
+    conn.execute_batch(
+        "DROP TRIGGER priced_charge_no_update; UPDATE summary_audit_state SET next_due_ms=0",
+    )
+    .unwrap();
+    conn.execute("UPDATE priced_charge SET catalog_entry='{}' WHERE charge_key=(SELECT MAX(charge_key) FROM priced_charge JOIN usage_event USING(event_key) WHERE event_id=?1)", [&first]).unwrap();
+    let mut audit = SummaryMaintenance::default();
+    assert!(audit.read_chunk(&conn, now).unwrap());
+    let tx = conn.transaction().unwrap();
+    let outcome = audit.publish(&tx, now).unwrap();
+    assert!(outcome.audited && outcome.mismatch);
+    assert_eq!(outcome.hour, Some((0, 0)));
+    tx.commit().unwrap();
+    check(&conn);
+}
+
+#[test]
+fn spend_report_paid_extras_round_trip_sparse_attribution_payload_and_use_clean_caches() {
+    let historical = concat!(
+        r#"{"base_rate_tier_untested_tokens":0,"cell":{"events":0,"priced":0,"measurements":0,"zero_measurements":0,"budget_uncertain":0,"priced_measurements":0,"head_contributions":0,"oldest":null,"#,
+        r#""heads":"0","adjustments":"0","total":"0","reasons":{},"declines":{},"work_excluded":{},"work_unknown":0,"subscription_complete":0,"#,
+        r#""subscription_missing_account":0,"covered_measurements":0},"quantities":[],"money":[],"metered":"0"}"#,
+    );
+    let mut payload: attribution::Payload = serde_json::from_str(historical).unwrap();
+    assert_eq!(hourly::encode(&payload).unwrap(), historical);
+    let wide = PaidExtrasSum {
+        nanos: i128::from(u64::MAX) + 1,
+        estimated_nanos: 9,
+        calls: 2,
+        estimated_calls: 1,
+        unpriced_calls: 1,
+    };
+    payload.recorded.cell.add_paid_extras(wide).unwrap();
+    let saved = hourly::encode(&payload).unwrap();
+    assert_eq!(saved.matches("paid_extras").count(), 1);
+    assert!(saved.contains(r#""covered_measurements":0,"paid_extras":{"nanos":18446744073709551616,"estimated_nanos":9,"calls":2,"estimated_calls":1,"unpriced_calls":1}}"#));
+    assert_eq!(
+        serde_json::from_str::<attribution::Payload>(&saved).unwrap(),
+        payload
+    );
+
+    let mut conn = conn();
+    let call = record(
+        &mut conn,
+        "selected",
+        fees::DAY_MS + 1,
+        SIGN_IN,
+        PlanCredit::new(true, None),
+        &[("input", Some(10))],
+    );
+    price(&conn, &call, "input", "USD", 42, CONFIRMED);
+    list_rates(&conn, "selected");
+    summaries(&mut conn);
+    drain(&mut conn);
+    let conn = reopened(&conn);
+    // A clean bounded report must be possible with only the recorded cells:
+    // even preparing a live evidence query would now fail.
+    conn.execute_batch("DROP TABLE plan_credit").unwrap();
+    for grouping in [&["plan"][..], &["alfonso"][..], &[]] {
+        let query = ReportRequest {
+            from_ms: Some(fees::DAY_MS),
+            to_ms: Some(2 * fees::DAY_MS),
+            ..request("day", "UTC", grouping)
+        };
+        let report = spend_report(&conn, &query, 2 * fees::DAY_MS).unwrap();
+        assert_eq!(report.rows[0].paid_extras, Some(extras(42, 42, 1, 1, 0)));
+        assert_eq!(
+            currency_total(&report, Some("USD")).paid_extras,
+            Some(extras(42, 42, 1, 1, 0))
+        );
+    }
+}

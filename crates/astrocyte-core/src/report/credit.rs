@@ -8,6 +8,13 @@ use crate::{
 
 pub(super) type LedgerCredits = FastMap<i64, Result<PaidExtraContribution, PaidExtraError>>;
 
+pub(super) fn check(credits: &LedgerCredits) -> Result<(), ReportError> {
+    if let Some(fault) = credits.values().find_map(|extra| extra.as_ref().err()) {
+        return Err((*fault).into());
+    }
+    Ok(())
+}
+
 fn credit_sql(filter: Option<&str>) -> String {
     let scope = filter.map_or_else(String::new, |filter| {
         format!(" AND credit.event_key IN (SELECT event_key FROM usage_event WHERE {filter})")

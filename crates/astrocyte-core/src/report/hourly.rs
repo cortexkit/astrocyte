@@ -108,6 +108,10 @@ struct Cell {
     subscription_complete: u64,
     subscription_missing_account: u64,
     covered_measurements: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    paid_extras: Option<Box<PaidExtrasSum>>,
+    #[serde(skip)]
+    credit_fault: Option<PaidExtraError>,
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct Quantity {
@@ -240,8 +244,14 @@ impl Data {
         ledger: &Ledger,
         event: &LedgerEvent,
         key: &Key,
+        credits: &credit::LedgerCredits,
     ) -> Result<(), ReportError> {
         let cell = self.cells.entry(key.clone()).or_default();
+        match credits.get(&event.key) {
+            Some(Ok(extra)) => cell.add_paid_extras(extra.sum)?,
+            Some(Err(fault)) => cell.credit_fault = Some(*fault),
+            None => {}
+        }
         add_count(&mut self.events, 1)?;
         add_count(&mut cell.events, 1)?;
         add_count(&mut cell.measurements, event.measurement_rows())?;
@@ -344,7 +354,7 @@ impl Data {
         };
         for (key, cell) in self.cells {
             let key = without_account_payer(key);
-            merged.cells.entry(key).or_default().merge(&cell)?;
+            merged.cells.entry(key).or_default().merge_recorded(&cell)?;
         }
         for ((key, name), quantity) in self.quantities {
             let key = (without_account_payer(key), name);
@@ -356,12 +366,25 @@ impl Data {
         }
         Ok(merged)
     }
-    fn observe(&mut self, conn: &Connection, filter: &str) -> Result<usize, ReportError> {
-        let ledger = load_scoped_ledger(conn, &DIMENSIONS, Some(filter))?;
+    fn observe(
+        &mut self,
+        conn: &Connection,
+        filter: &str,
+        paid_extras: bool,
+    ) -> Result<usize, ReportError> {
+        let mut credits = credit::LedgerCredits::default();
+        let ledger = load_scoped_ledger_bound(
+            conn,
+            &DIMENSIONS,
+            Some(filter),
+            &[],
+            false,
+            paid_extras.then_some(&mut credits),
+        )?;
         let mut event_keys = HashMap::new();
         for event in &ledger.events {
             let key = summary_cell_key(&ledger, event);
-            self.observe_event(&ledger, event, &key)?;
+            self.observe_event(&ledger, event, &key, &credits)?;
             event_keys.insert(
                 event.key,
                 (
@@ -1142,15 +1165,21 @@ impl SummaryMaintenance {
             Some(last) => {
                 let filter = chunk_filter(build.hour, build.after, last);
                 if build.audit {
-                    build.data.observe(conn, &filter)?
+                    build.data.observe(conn, &filter, true)?
                 } else {
-                    attribution::observe(
+                    let result = attribution::observe(
                         &mut build.data,
                         &mut build.attribution,
                         conn,
                         &filter,
                         &mut build.attribution_resolver,
-                    )?
+                    );
+                    // A fault can leave this as the only dirty hour. Give a
+                    // due audit its turn even if this rebuild never finishes.
+                    if result.as_ref().is_err_and(PaidExtraError::is_integrity) {
+                        self.prefer_audit = true;
+                    }
+                    result?
                 }
             }
             None => 0,
@@ -1244,21 +1273,30 @@ impl SummaryMaintenance {
             )?;
             let metadata=tx.query_row("SELECT built_revision,format_version,events_total FROM summary_hour WHERE kind=?1 AND hour_number=?2",params![build.hour.kind,build.hour.number],|row|Ok((row.get::<_,Option<i64>>(0)?,row.get::<_,Option<i64>>(1)?,read_sql_integer::<u64>(row, 2)?))).optional().ok().flatten();
             // A malformed derived payload is a rebuild request, never a zero total.
-            let cached =
-                if metadata == Some((Some(build.revision), Some(FORMAT), build.data.events)) {
-                    stored(tx, build.hour)
-                        .and_then(|cached| compare_stored(&cached, &build.data))
-                        .unwrap_or(Stored::Wrong)
-                } else {
-                    Stored::Wrong
-                };
+            let credit_fault = build
+                .data
+                .cells
+                .values()
+                .any(|cell| cell.credit_fault.is_some());
+            let cached = if !credit_fault
+                && metadata == Some((Some(build.revision), Some(FORMAT), build.data.events))
+            {
+                stored(tx, build.hour)
+                    .and_then(|cached| compare_stored(&cached, &build.data))
+                    .unwrap_or(Stored::Wrong)
+            } else {
+                Stored::Wrong
+            };
             // Known revision or format staleness is ordinary rebuild work,
             // not evidence that a clean summary differs from base facts.
             let known_stale = metadata.is_some_and(|(revision, format, _)| {
                 revision != Some(build.revision) || format != Some(FORMAT)
             });
             let waiting = dirty || known_stale;
-            if !waiting && (build.revision == 0 || matches!(cached, Stored::Wrong)) {
+            if !dirty
+                && (credit_fault
+                    || (!known_stale && (build.revision == 0 || matches!(cached, Stored::Wrong))))
+            {
                 tx.execute(
                     "INSERT INTO summary_hour(kind,hour_number,revision) VALUES(?1,?2,1)
                     ON CONFLICT(kind,hour_number) DO UPDATE SET revision=revision+1",
@@ -1325,6 +1363,28 @@ fn merge_map(
     Ok(())
 }
 impl Cell {
+    fn add_paid_extras(&mut self, extras: PaidExtrasSum) -> Result<(), ReportError> {
+        self.paid_extras
+            .get_or_insert_with(Default::default)
+            .checked_add(extras)
+    }
+
+    fn merge_recorded(&mut self, other: &Self) -> Result<(), ReportError> {
+        self.merge(other)?;
+        if let Some(extras) = other.paid_extras.as_deref() {
+            self.add_paid_extras(*extras)?;
+        }
+        self.credit_fault = self.credit_fault.or(other.credit_fault);
+        Ok(())
+    }
+
+    fn selected_paid_extras(&self) -> Result<PaidExtrasSum, ReportError> {
+        if let Some(fault) = self.credit_fault {
+            return Err(fault.into());
+        }
+        Ok(self.paid_extras.as_deref().copied().unwrap_or_default())
+    }
+
     fn merge(&mut self, other: &Self) -> Result<(), ReportError> {
         macro_rules! counts {($($field:ident),*)=>{$(add_count(&mut self.$field,other.$field)?;)*};}
         counts!(
@@ -1517,7 +1577,7 @@ fn scoped_frame<'c>(
     }
     let mut live = Data::default();
     if live_data && dirty != "0" {
-        live.observe(conn, &dirty)?;
+        live.observe(conn, &dirty, false)?;
     }
     Ok(Some(Frame {
         cells,
@@ -1741,6 +1801,7 @@ fn calendar_bucket(ms: i64, timezone: Tz, grain: Grain) -> Result<(i64, i64), Re
 struct SpendBucket {
     quantities: Quantities,
     population: Cell,
+    paid_extras: PaidExtrasSum,
     total: i128,
     metered: i128,
 }
@@ -1748,6 +1809,7 @@ pub(super) fn spend(
     conn: &Connection,
     request: &ReportRequest,
     now_ms: i64,
+    paid_extras: bool,
 ) -> Result<Option<SpendReport>, ReportError> {
     use chrono::Offset;
     let parsed = ParsedReport::new(request)?;
@@ -1784,7 +1846,13 @@ pub(super) fn spend(
     else {
         return Ok(None);
     };
-    let base = spend_report_base(conn, request, now_ms, Some(&frame.dirty))?;
+    let base = spend_report_base(
+        conn,
+        request,
+        now_ms,
+        Some(&frame.dirty),
+        paid_extras && frame.dirty != "0",
+    )?;
     let mut buckets: BTreeMap<BucketKey, SpendBucket> = BTreeMap::new();
     for row in base.rows {
         let key = BucketKey {
@@ -1803,6 +1871,7 @@ pub(super) fn spend(
         };
         let bucket = buckets.entry(key).or_default();
         bucket.quantities.merge(&row.quantities)?;
+        bucket.paid_extras.add_reported(row.paid_extras)?;
         sum(&mut bucket.total, i128::from(row.total_nanos))?;
         sum(&mut bucket.metered, i128::from(row.metered_nanos))?;
         let cell = Cell {
@@ -1886,6 +1955,11 @@ pub(super) fn spend(
         add_count(&mut staleness.measurements, cell.measurements)?;
         add_count(&mut staleness.priced_measurements, cell.priced_measurements)?;
         min(&mut staleness.oldest, cell.oldest);
+        let extras = if paid_extras {
+            cell.selected_paid_extras()?
+        } else {
+            PaidExtrasSum::default()
+        };
         if hour.kind == 1 {
             add_count(&mut undated, cell.events)?;
             continue;
@@ -1915,15 +1989,16 @@ pub(super) fn spend(
             sum(&mut bucket.metered, cell.total)?;
         }
         bucket.population.merge(&cell)?;
+        bucket.paid_extras.checked_add(extras)?;
     }
     let mut rows = Vec::new();
     let mut headline: BTreeMap<Option<String>, SpendTotal> = BTreeMap::new();
-    let mut headline_quantities: BTreeMap<Option<String>, Quantities> = BTreeMap::new();
+    let mut headline_figures: BTreeMap<Option<String>, (Quantities, PaidExtrasSum)> =
+        BTreeMap::new();
     for (key, bucket) in buckets {
-        headline_quantities
-            .entry(key.currency.clone())
-            .or_default()
-            .merge(&bucket.quantities)?;
+        let (quantities, extras) = headline_figures.entry(key.currency.clone()).or_default();
+        quantities.merge(&bucket.quantities)?;
+        extras.checked_add(bucket.paid_extras)?;
         let cell = bucket.population;
         let row = SpendRow {
             valuation: Default::default(),
@@ -1935,6 +2010,7 @@ pub(super) fn spend(
             currency: key.currency,
             total_nanos: i64::try_from(bucket.total).map_err(|_| ReportError::Arithmetic)?,
             metered_nanos: i64::try_from(bucket.metered).map_err(|_| ReportError::Arithmetic)?,
+            paid_extras: bucket.paid_extras.finish()?,
             events_total: cell.events,
             events_priced: cell.priced,
             events_unpriced: cell
@@ -1956,6 +2032,7 @@ pub(super) fn spend(
                 currency: row.currency.clone(),
                 total_nanos: 0,
                 metered_nanos: 0,
+                paid_extras: None,
                 events_total: 0,
                 events_priced: 0,
                 events_unpriced: 0,
@@ -1974,11 +2051,12 @@ pub(super) fn spend(
         )?;
         rows.push(row);
     }
-    for (currency, quantities) in headline_quantities {
-        headline
+    for (currency, (quantities, extras)) in headline_figures {
+        let total = headline
             .get_mut(&currency)
-            .ok_or(ReportError::Integrity("headline currency absent"))?
-            .usage = quantities.render()?;
+            .ok_or(ReportError::Integrity("headline currency absent"))?;
+        total.usage = quantities.render()?;
+        total.paid_extras = extras.finish()?;
     }
     let mut reasons = BTreeMap::new();
     if undated > 0 {
@@ -2491,11 +2569,11 @@ mod tests {
         request
             .filters
             .insert("model".into(), vec![Some("model-0".into())]);
-        let expected = spend_report_base(&conn, &request, 10_000, None).unwrap();
+        let expected = spend_report_base(&conn, &request, 10_000, None, true).unwrap();
         assert!(!expected.rows.is_empty());
         RAW_CELLS.set(Some((0, 0)));
         let counter = crate::store::VmCounter::start(&conn);
-        let served = spend(&conn, &request, 10_000).unwrap().unwrap();
+        let served = spend(&conn, &request, 10_000, true).unwrap().unwrap();
         let steps = counter.steps();
         let (active, peak) = RAW_CELLS.replace(None).unwrap();
         eprintln!("spend model filter: {steps} SQLite VM steps; {peak} buffered payloads at peak");
@@ -2558,12 +2636,12 @@ mod tests {
                 request
                     .filters
                     .insert("harness".into(), vec![Some(harness.into())]);
-                let summary = spend(&conn, &request, 10_000)
+                let summary = spend(&conn, &request, 10_000, true)
                     .unwrap()
                     .expect("clean summaries must serve these dimensions");
                 equal(
                     &summary,
-                    &spend_report_base(&conn, &request, 10_000, None).unwrap(),
+                    &spend_report_base(&conn, &request, 10_000, None, true).unwrap(),
                 );
                 assert_eq!(summary.totals[0].events_total, count);
                 assert_eq!(summary.totals[0].total_nanos, nanos);
@@ -2623,8 +2701,8 @@ mod tests {
                 ] {
                     let request = request(timezone, grain, grouping);
                     equal(
-                        &recorded_spend_report(conn, &request, 10_000).unwrap(),
-                        &spend_report_base(conn, &request, 10_000, None).unwrap(),
+                        &recorded_spend_report(conn, &request, 10_000, true).unwrap(),
+                        &spend_report_base(conn, &request, 10_000, None, true).unwrap(),
                     );
                 }
             }
@@ -2647,8 +2725,8 @@ mod tests {
                 let mut request = request("UTC", "day", &["producer", "model"]);
                 request.filters.insert(dimension.name().into(), values);
                 equal(
-                    &recorded_spend_report(conn, &request, 10_000).unwrap(),
-                    &spend_report_base(conn, &request, 10_000, None).unwrap(),
+                    &recorded_spend_report(conn, &request, 10_000, true).unwrap(),
+                    &spend_report_base(conn, &request, 10_000, None, true).unwrap(),
                 );
             }
         }
@@ -2670,8 +2748,8 @@ mod tests {
                             .insert("work_class".into(), vec![None, Some("coding".into())]);
                     }
                     equal(
-                        &recorded_spend_report(conn, &request, 10_000).unwrap(),
-                        &spend_report_base(conn, &request, 10_000, None).unwrap(),
+                        &recorded_spend_report(conn, &request, 10_000, true).unwrap(),
+                        &spend_report_base(conn, &request, 10_000, None, true).unwrap(),
                     );
                 }
             }
@@ -2909,14 +2987,14 @@ mod tests {
         observed_record(&mut conn, 2 * HOUR_MS + 1000);
         add_reading(&conn, &id);
         catch_up(&mut conn);
-        assert!(spend(&conn, &request("UTC", "day", &[]), 10_000)
+        assert!(spend(&conn, &request("UTC", "day", &[]), 10_000, true)
             .unwrap()
             .is_some());
         assert!(coverage(&conn, 10_000).unwrap().is_some());
         assert!(workclass(&conn).unwrap().is_some());
         compare(&conn);
         adjust(&mut conn, &id, "USD", -25, "refund");
-        let report = spend(&conn, &request("UTC", "day", &[]), 10_000)
+        let report = spend(&conn, &request("UTC", "day", &[]), 10_000, true)
             .unwrap()
             .unwrap();
         assert_eq!(
@@ -3038,10 +3116,10 @@ mod tests {
         }
         catch_up(&mut conn);
         let request = request("Asia/Kolkata", "day", &[]);
-        let actual = spend(&conn, &request, 10_000).unwrap().unwrap();
+        let actual = spend(&conn, &request, 10_000, true).unwrap().unwrap();
         equal(
             &actual,
-            &spend_report_base(&conn, &request, 10_000, None).unwrap(),
+            &spend_report_base(&conn, &request, 10_000, None, true).unwrap(),
         );
         assert_eq!(actual.rows.len(), 2);
         assert_eq!(actual.rows[0].total_nanos, 100);
@@ -3390,7 +3468,7 @@ mod tests {
         adjust(&mut conn, &id, "USD", -25, "unmarked");
         assert_eq!(dirty(&conn), 0);
         assert_eq!(
-            spend(&conn, &request("UTC", "day", &[]), 10_000)
+            spend(&conn, &request("UTC", "day", &[]), 10_000, true)
                 .unwrap()
                 .unwrap()
                 .totals[0]
@@ -3834,7 +3912,8 @@ mod tests {
             assert!(spend(
                 &conn,
                 &request("UTC", "month", &["provider", "model"]),
-                10_000
+                10_000,
+                true,
             )
             .unwrap()
             .is_some());
