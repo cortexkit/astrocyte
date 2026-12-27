@@ -1,0 +1,19 @@
+{
+  "calls": [
+    {"id":"confirmed", "minute":-600, "mark":"confirmed", "currency":"USD", "heads":[{"role":"input", "nanos":13000000}]},
+    {"id":"payer-estimate", "minute":-111, "mark":"routed", "currency":"USD", "heads":[{"role":"input", "nanos":17000000}]},
+    {"id":"price-estimate", "minute":-110, "mark":"confirmed", "currency":"USD", "heads":[{"role":"input", "nanos":19000000, "estimated":true}, {"role":"output", "nanos":23000000}]},
+    {"id":"both-estimates", "minute":-109, "mark":"routed", "currency":"USD", "heads":[{"role":"input", "nanos":29000000, "estimated":true}]},
+    {"id":"ordinary", "minute":-108, "currency":"USD", "heads":[{"role":"input", "nanos":31000000}]},
+    {"id":"unpriced", "minute":-107, "mark":"routed", "heads":[]},
+    {"id":"partly-priced", "minute":-106, "mark":"confirmed", "currency":"USD", "heads":[{"role":"input", "nanos":99000000}, {"role":"input", "nanos":37000000, "estimated":true}, {"role":"output", "pending":true}]},
+    {"id":"adjusted", "minute":-105, "mark":"confirmed", "model":"adjusted", "currency":"USD", "heads":[{"role":"input", "nanos":41000000}], "adjustment":-45000000},
+    {"id":"other-currency", "minute":-104, "mark":"routed", "model":"euro", "currency":"EUR", "heads":[{"role":"input", "nanos":43000000, "estimated":true}]},
+    {"id":"priced-zero", "minute":-103, "mark":"confirmed", "currency":"USD", "heads":[{"role":"input", "nanos":0, "quantity":0}]},
+    {"id":"declined-zero", "minute":-102, "mark":"confirmed", "heads":[{"role":"input", "quantity":0}]},
+    {"id":"provider-false", "minute":-101, "mark":"provider_false", "heads":[]},
+    {"id":"reservation-fallback", "minute":-65, "heads":[{"role":"input", "pending":true}], "reservation_nanos":59000000},
+    {"id":"peer-priced", "peer":true, "minute":-100, "mark":"confirmed", "currency":"USD", "heads":[{"role":"input", "nanos":47000000}]},
+    {"id":"peer-earlier", "peer":true, "earlier":true, "minute":-99, "mark":"confirmed", "heads":[]}
+  ]
+}

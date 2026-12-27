@@ -467,6 +467,37 @@ dropping a successful computer.
  fresh, reachable empty listings at least two minutes apart before reporting
  `not_shared`. A failed discovery or offline listing restarts that wait.
 
+### Paid extras in served figures
+
+`paid_extras` is an optional object with `nanos`, `estimated_nanos`, `calls`,
+`estimated_calls` and `unpriced_calls`, all present together when the subset
+is reported. It counts metered calls with [paid plan credit evidence](data-model.md#paid-extras-in-reports).
+An estimated payer or a priced measurement with an estimated price makes the
+call estimated; an incomplete billed total makes it unpriced. A call can
+count in both. Estimated money is the part of the recorded charges with an
+estimated payer or price, not a sum of the two kinds of estimate.
+
+| Reply | Where the optional object appears |
+|---|---|
+| `spend.report` | Each `totals` and `rows` entry and each computer's `totals` entries. |
+| `usage.runs.list`, `usage.runs.rows` | Each row's `whole` and `range`, the same figures for each of its `models`, `totals`, and each `totals.earlier_calls` entry. |
+| `usage.runs.detail` | `row.whole` and `row.range`, and the same figures for each of `row.models`. Qualifying `items` instead have `paid_extra: {payer_is_estimated, price_is_estimated}`. Both flags can be false. |
+| `spend.limits.status` | `day` and `month` on `overall` and each `alfonso`, `project` and `sign_in` row, including each period's `by_computer` entries. |
+
+Spend reports use the enclosing figure's currency. Runs and Budgets aggregates
+count USD or currency-less calls only; a currency-less call contributes no
+priced money. Runs detail items can have flags even when their calls are
+unpriced or in a currency other than USD.
+
+`nanos` and `estimated_nanos` in the object are recorded before adjustments
+and allowances. They can exceed the net total: never subtract the subset from
+a net total or add it again. Budgets' period-level `estimated_nanos` is a
+reservation fallback for unresolved usage, separate from the billed estimate
+inside `paid_extras`. The Budgets object is a known subtotal, so absence does
+not prove there were no extras. It does not select or create scope rows:
+Overall may count a call that no other row shows. It is not part of admission
+or `spend.limits.media_check`.
+
 ### Spending and other reads
 
 - `spend.report`, served to local apps and to paired phones and desktop apps

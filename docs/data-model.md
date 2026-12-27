@@ -1942,3 +1942,53 @@ Tests: `plan_credit_rule_changes_only_the_paid_call_of_a_long_fast_prompt`,
 `plan_credit_is_priced_by_saved_rules_after_a_bad_reply_and_a_restart`,
 `plan_credit_is_not_decided_by_the_rules_of_a_withdrawn_catalog`,
 `plan_credit_is_not_priced_by_a_rule_that_was_replaced_during_the_lookup`.
+
+## Paid extras in reports
+
+`paid_extras` describes a subset of usage already included in the enclosing
+figures, not another charge or balance. A call counts once when its original
+credit evidence says it was paid and its current basis is `metered_api`. Calls
+with no evidence or an explicit provider false do not count. A correction away from
+metered removes the call from the subset; a correction back uses the original
+evidence again.
+
+When at least one call counts, the object has all five fields:
+
+| Field | Meaning |
+|---|---|
+| `nanos` | Sum of the call measurements' priced current heads, including the priced part of an incomplete call. |
+| `estimated_nanos` | Part of `nanos` for which either the payer or that particular head's price is estimated. A price estimate does not affect a confirmed sibling head. |
+| `calls` | Number of qualifying physical calls. |
+| `estimated_calls` | Calls with an estimated payer, at least one priced head with an estimated price, or both. |
+| `unpriced_calls` | Calls whose billed total is incomplete, including calls with no measurements or pending prices. A declined measurement with an exact stated zero does not itself make the call incomplete. |
+
+The payer is estimated when the routing mark is true but the provider did not
+confirm it. A price estimate comes only from the priced head's recorded
+`catalog_entry.credit_billing.price_is_estimated`, not an estimate of tokens,
+list value, balance or reserved spend. One call can be both estimated and
+unpriced, including a routing-only paid call without a price.
+
+Money fields use signed 64-bit integer nanos and the counts are unsigned
+integers. A spend-report row or total uses its own currency; a currency-less
+figure can count calls but cannot carry priced money in the subset. Runs and
+spend-limit aggregates use USD and count calls whose currency is USD or absent.
+A paid Runs detail item shows flags even in another currency.
+
+`nanos` and its estimated portion use recorded charges before adjustments and
+allowances. `nanos` can exceed the net total. Never subtract it from a net
+total or add it again. It does not allocate subscription fees. An allowance on
+an OAuth sign-in used to test this arithmetic is synthetic, not a feature the
+Vault supports.
+
+Schema 117 stores the sparse Runs aggregates in `runs_extra_credit`, keyed by
+the existing Runs detail group. Ordinary and attributed spend summaries keep
+the object in their existing cell payloads. Spend limits retain it with their
+existing hour data and publish it alongside, not inside, ordinary fleet spend
+amounts. There is no historical backfill.
+
+The Budgets object is a known subtotal of the latest counted local and peer
+records. A newer record without the object replaces the previous value;
+absence does not prove there were no extras. The object never makes a scope
+appear, so Overall may count a call that no other row shows. The period's own
+`estimated_nanos` is still a reservation fallback for unresolved usage, not the
+billed estimate inside `paid_extras`.

@@ -8,6 +8,7 @@ use cortexkit_role_budget::MAX_NANOS;
 use serde_json::Value;
 
 mod fleet;
+mod vectors;
 
 const SIGN_IN: &str = "oauth:anthropic:fixture";
 const OWN: &str = "00000000000000000000000000000001";
