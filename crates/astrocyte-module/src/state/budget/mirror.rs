@@ -40,6 +40,7 @@ pub struct BudgetLedger {
 struct Batch {
     oldest_ms: Option<i64>,
     holds: BTreeMap<String, Hold>,
+    grants: store::GrantChanges,
     taken_hold_ids: BTreeMap<String, i64>,
     cards: BTreeMap<String, BudgetCard>,
     events: Vec<LimitEvent>,
@@ -74,6 +75,12 @@ fn ordinary_replay_eligible(card: &BudgetCard) -> bool {
 }
 
 impl BudgetLedger {
+    pub(super) fn stage_grant(&mut self, placement: &str, request: &str, now: i64) {
+        let hold = self.holds.by_request(placement).expect("just granted");
+        self.pending.grants.note(hold, request);
+        self.stage_hold(placement, now);
+    }
+
     pub(super) fn place_hold(
         &mut self,
         hold_id: String,
@@ -392,9 +399,7 @@ impl SharedState {
                         [prune.events_before_ms],
                     )?;
                 }
-                for hold in batch.holds.values() {
-                    store::save_hold(tx, hold)?;
-                }
+                batch.grants.save(tx, &batch.holds)?;
                 for (id, incarnation) in &batch.taken_hold_ids {
                     store::displace_hold(tx, id, *incarnation)?;
                 }

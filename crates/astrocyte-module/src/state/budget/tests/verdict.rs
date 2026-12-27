@@ -8,6 +8,7 @@ pub(super) mod fleet;
 mod mc_spend_samples;
 mod placement;
 mod plexus_samples;
+mod renewed;
 mod routing_samples;
 mod run_estimate;
 mod samples;

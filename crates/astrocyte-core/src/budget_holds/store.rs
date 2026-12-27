@@ -46,8 +46,54 @@ fn decode<T: DeserializeOwned>(
         })
 }
 
+/// A batch keeps only the last snapshot of each hold. A released hold can
+/// still be queued when another hold takes one of its step IDs. The grant
+/// decides which hold owns that step, not the order of the saves.
+#[derive(Default)]
+pub struct GrantChanges {
+    requests: BTreeMap<String, String>,
+}
+
+impl GrantChanges {
+    pub fn note(&mut self, hold: &Hold, request: &str) {
+        self.requests
+            .insert(request.into(), hold.request_id.clone());
+    }
+
+    pub fn save(
+        &self,
+        tx: &Transaction<'_>,
+        holds: &BTreeMap<String, Hold>,
+    ) -> rusqlite::Result<()> {
+        for (request, owner) in &self.requests {
+            // A former placement ID can itself become a step on another hold.
+            if request != owner {
+                crate::store::execute_cached(
+                    tx,
+                    "DELETE FROM budget_hold WHERE request_id=?1",
+                    [request],
+                )?;
+            }
+        }
+        for (request, hold) in holds {
+            if self
+                .requests
+                .get(request)
+                .is_none_or(|owner| owner == request)
+            {
+                save_owned(tx, hold, self)?;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Save one hold and its grants in the caller's write transaction.
 pub fn save_hold(tx: &Transaction<'_>, hold: &Hold) -> rusqlite::Result<()> {
+    save_owned(tx, hold, &GrantChanges::default())
+}
+
+fn save_owned(tx: &Transaction<'_>, hold: &Hold, changes: &GrantChanges) -> rusqlite::Result<()> {
     tx.execute(
         "DELETE FROM budget_hold WHERE request_id=?1 AND incarnation<?2",
         params![hold.request_id, hold.incarnation],
@@ -87,18 +133,26 @@ pub fn save_hold(tx: &Transaction<'_>, hold: &Hold) -> rusqlite::Result<()> {
             encode((!hold.predecessor_summary.is_empty()).then_some(&hold.predecessor_summary))?,
         ],
     )?;
-    // A saved grant changes only when its sign-in was named later, or when its hold
-    // had expired and it was granted again.
+    // A re-granted step can change holds even when its grant time and credential are unchanged.
     let mut statement = tx.prepare_cached(
         "INSERT INTO budget_increment(request_id,hold_request_id,estimated_nanos,credential_id,granted_at_ms,request_terms,allowance_grant)
          VALUES (?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(request_id) DO UPDATE SET
+              hold_request_id=excluded.hold_request_id,
               estimated_nanos=excluded.estimated_nanos,credential_id=excluded.credential_id,
               granted_at_ms=excluded.granted_at_ms,request_terms=excluded.request_terms,
               allowance_grant=excluded.allowance_grant
-         WHERE credential_id IS NOT excluded.credential_id
+         WHERE hold_request_id<>excluded.hold_request_id
+            OR credential_id IS NOT excluded.credential_id
             OR granted_at_ms<>excluded.granted_at_ms",
     )?;
     for increment in hold.increments.values() {
+        if changes
+            .requests
+            .get(&increment.request_id)
+            .is_some_and(|owner| owner != &hold.request_id)
+        {
+            continue;
+        }
         statement.execute(params![
             increment.request_id,
             hold.request_id,

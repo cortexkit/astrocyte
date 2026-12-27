@@ -641,7 +641,7 @@ impl Published {
         if let Some(grant) = allowance {
             self.ledger.holds.set_allowance_grant(&request_id, grant);
         }
-        self.ledger.stage_hold(&placement, now);
+        self.ledger.stage_grant(&placement, &request_id, now);
         if let Some(card) = active {
             self.ledger.abandon_card(card, now);
         }
