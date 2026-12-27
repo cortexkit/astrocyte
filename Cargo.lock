@@ -75,6 +75,7 @@ dependencies = [
  "cortexkit-bus-naming",
  "cortexkit-bus-nats",
  "cortexkit-bus-trait",
+ "cortexkit-causes",
  "cortexkit-claustrum-client",
  "cortexkit-doctor",
  "cortexkit-doctor-conformance",
@@ -505,6 +506,16 @@ checksum = "99d5304c25fbd474819881cb0c6da816880318d9932fe7824f071390a81a54d7"
 dependencies = [
  "async-trait",
  "sha2",
+]
+
+[[package]]
+name = "cortexkit-causes"
+version = "0.1.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aabc4af1a56b30d8b20633d2185bd8a077f4cef07e285c658c30f3fe4a4d83db"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
