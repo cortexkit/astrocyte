@@ -87,6 +87,123 @@ fn follow(state: &SharedState, session: &str) -> mpsc::Receiver<i64> {
 }
 
 #[test]
+fn a_failed_live_step_commit_leaves_the_writer_ready_for_the_next_call() {
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization, TransactionOperation};
+
+    let state = test_state();
+    let mut notices = follow(&state, "s");
+    // Fail every attempt to finish the write by committing it, but permit a
+    // full rollback. SQLite reports COMMIT as Unknown in this hooks API.
+    state
+        .test_writer()
+        .authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
+            AuthAction::Savepoint {
+                operation: TransactionOperation::Release,
+                ..
+            }
+            | AuthAction::Transaction {
+                operation: TransactionOperation::Unknown,
+            } => Authorization::Deny,
+            _ => Authorization::Allow,
+        }))
+        .unwrap();
+    let error = state
+        .publish_runner_step(&live_step("failed", now_ms()))
+        .unwrap_err();
+    assert!(error.contains("not authorized"), "{error}");
+    state
+        .test_writer()
+        .authorizer(None::<fn(AuthContext<'_>) -> Authorization>)
+        .unwrap();
+    assert!(
+        state.test_writer().is_autocommit(),
+        "failed publication left an open transaction"
+    );
+    assert!(notices.try_recv().is_err());
+    assert_eq!(state.crash_cause(), None);
+    record(&state, "kept").unwrap();
+    assert_eq!(
+        feed::through(&state.test_writer()).unwrap(),
+        notices.try_recv().unwrap()
+    );
+    assert_eq!(served(&state, None).unwrap(), ["kept"]);
+}
+
+#[test]
+fn a_failed_full_rollback_stops_the_writer_instead_of_reusing_it() {
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization, TransactionOperation};
+    for live in [true, false] {
+        let state = test_state();
+        let mut notices = follow(&state, "s");
+        state
+            .test_writer()
+            .authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
+                AuthAction::Transaction {
+                    operation: TransactionOperation::Unknown | TransactionOperation::Rollback,
+                } => Authorization::Deny,
+                _ => Authorization::Allow,
+            }))
+            .unwrap();
+        let error = if live {
+            state
+                .publish_runner_step(&live_step("failed", now_ms()))
+                .unwrap_err()
+        } else {
+            record(&state, "failed").unwrap_err()
+        };
+        assert!(error.contains("not authorized"), "{error}");
+        assert!(!state.test_writer().is_autocommit());
+        assert!(notices.try_recv().is_err());
+        assert!(state.crash_cause().unwrap().contains("transaction open"));
+        state
+            .test_writer()
+            .authorizer(None::<fn(AuthContext<'_>) -> Authorization>)
+            .unwrap();
+        execute(&state, "ROLLBACK");
+        assert_eq!(count(&state, "SELECT COUNT(*) FROM step_feed"), 0);
+    }
+}
+
+#[test]
+fn a_failed_nested_feed_rollback_cannot_commit_partial_rows() {
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization, TransactionOperation};
+    let state = test_state();
+    let mut notices = follow(&state, "s");
+    execute(
+        &state,
+        "CREATE TEMP TRIGGER fail_feed BEFORE UPDATE ON main.step_feed_state
+        BEGIN SELECT RAISE(ABORT, 'injected feed failure'); END;",
+    );
+    state
+        .test_writer()
+        .authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
+            AuthAction::Savepoint {
+                operation: TransactionOperation::Rollback,
+                ..
+            } => Authorization::Deny,
+            _ => Authorization::Allow,
+        }))
+        .unwrap();
+    let result = record(&state, "step");
+    state
+        .test_writer()
+        .authorizer(None::<fn(AuthContext<'_>) -> Authorization>)
+        .unwrap();
+    assert!(state.test_writer().is_autocommit());
+    assert_eq!(state.crash_cause(), None);
+    assert!(
+        result.is_err(),
+        "committed despite an unconfirmed savepoint rollback"
+    );
+    assert_eq!(count(&state, "SELECT COUNT(*) FROM usage_event"), 0);
+    assert_eq!(count(&state, "SELECT COUNT(*) FROM step_feed"), 0);
+    assert!(notices.try_recv().is_err());
+    execute(&state, "DROP TRIGGER fail_feed");
+    record(&state, "step").unwrap();
+    assert_eq!(served(&state, None).unwrap(), ["step"]);
+}
+
+#[test]
 fn a_recorded_call_and_a_live_step_cost_one_commit_each() {
     let directory = tempfile::tempdir().unwrap();
     let (state, log) = state_with_counted_log(&directory);
