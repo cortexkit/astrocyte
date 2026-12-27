@@ -6,7 +6,7 @@ use std::path::Path;
 
 use astrocyte_core::store::MIGRATIONS;
 use cortexkit_restore::answer::codes;
-use cortexkit_restore::folder::{Destination, Restored};
+use cortexkit_restore::folder::{Destination, Restored, REFUSED_NAME, RESTORED_NAME};
 use cortexkit_store::{LeaseError, SqliteStore, StoreError};
 use rusqlite::Connection;
 
@@ -21,6 +21,18 @@ impl Restore {
     pub(super) fn take(store_path: &Path) -> Result<Option<Self>, ModuleError> {
         let data_folder = store_path.parent().unwrap_or_else(|| Path::new(""));
         let Some(restored) = Restored::take(data_folder).map_err(|error| {
+            // A damaged handoff still needs a refusal so the service can undo
+            // the copy now. Never replace an earlier refusal, even an unreadable one.
+            if fs::symlink_metadata(data_folder.join(RESTORED_NAME)).is_ok()
+                && matches!(fs::symlink_metadata(data_folder.join(REFUSED_NAME)),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+            {
+                if let Err(write) = Restored::refuse_in(data_folder, error.code()) {
+                    return ModuleError::Message(format!(
+                        "read restore marker restored.json: {error}; write restore refusal: {write}"
+                    ));
+                }
+            }
             ModuleError::Message(format!("read restore marker restored.json: {error}"))
         })?
         else {

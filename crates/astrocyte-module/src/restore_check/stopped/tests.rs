@@ -38,6 +38,16 @@ fn check(path: &Path) -> String {
     assert_eq!(bytes.iter().filter(|&&b| b == b'\n').count(), 1);
     assert!(reply.here_now.is_empty());
     assert!(!reply.sentence.contains("Spending Tracker"));
+    let wire: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    if reply.code == "spending_history_here" {
+        let rows = wire["causes"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["code"], "spending_history_here");
+        assert_eq!(rows[0]["module"], "astrocyte");
+        assert_eq!(rows[0]["group"], "input");
+    } else {
+        assert!(wire.get("causes").is_none());
+    }
     reply.code
 }
 

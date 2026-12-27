@@ -621,8 +621,28 @@ fn assert_start_refused(path: &Path) {
     let failure = start_failure(path);
     assert!(failure.to_string().contains("restored.json"), "{failure}");
     let home = path.parent().unwrap();
-    assert!(!home.join("restored-refused.json").exists());
+    assert_eq!(
+        Restored::status(home).unwrap(),
+        RestoredStatus::Refused {
+            code: codes::FOLDER_UNREADABLE.into()
+        }
+    );
     assert!(!home.join("restored-progress.json").exists());
+    fs::remove_file(home.join("restored-refused.json")).unwrap();
+}
+
+#[test]
+fn copy_restore_damaged_handoff_never_replaces_a_previous_refusal() {
+    let home = tempfile::tempdir().unwrap();
+    let store = home.path().join("store.db");
+    let refusal = home.path().join("restored-refused.json");
+    fs::write(home.path().join("restored.json"), b"{").unwrap();
+    for previous in [br#"{"code":"in_use"}"#.as_slice(), b"{"] {
+        fs::write(&refusal, previous).unwrap();
+        assert!(start_failure(&store).to_string().contains("restored.json"));
+        assert_eq!(fs::read(&refusal).unwrap(), previous);
+        assert!(!store.exists());
+    }
 }
 
 #[cfg(unix)]

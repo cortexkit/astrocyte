@@ -150,16 +150,19 @@ fn answer(id: Option<&str>, lookup: impl FnOnce(&str) -> Option<RestoreRunReply>
             AnswerResult::Nothing,
             "There are no spending records on this computer.",
         ),
-        Err(reason) => Answer::refused(
+        Err(reason @ Refusal::SpendingHistoryHere) => Answer::refused(
             reason.code(),
-            match reason {
-                Refusal::SpendingHistoryHere => {
-                    "A restore cannot replace the spending records on this computer."
-                }
-                Refusal::HereUnreadable => {
-                    "The spending records on this computer could not be checked."
-                }
-            },
+            "A restore cannot replace the spending records on this computer.",
+        )
+        .with_causes(
+            &crate::causes::Problem::SpendingHistoryHere
+                .cause()
+                .with_module(DEFAULT_MODULE_ID)
+                .into(),
+        ),
+        Err(reason @ Refusal::HereUnreadable) => Answer::refused(
+            reason.code(),
+            "The spending records on this computer could not be checked.",
         ),
     }
 }
