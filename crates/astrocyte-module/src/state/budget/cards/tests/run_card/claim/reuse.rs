@@ -1,6 +1,64 @@
 use super::*;
 
 #[tokio::test]
+async fn run_card_grant_never_follows_a_different_owner_or_runner() {
+    let state = test_state();
+    ready(&state, 5);
+    let mut original = step("first", 6 * ONE_DOLLAR, None);
+    original["project_id"] = json!("alpha");
+    let id = approve(
+        &state,
+        &approve_again(&state, &original, AT),
+        ALLOW_RUN,
+        None,
+    )
+    .await;
+    let granted = approve_again(&state, &original, AT + 3);
+    assert_eq!(granted["decision"], "allow");
+    reload_at(&state, AT + 4);
+    let used = saved(&state, &id);
+    for (field, value) in [
+        ("agent_id", "another"),
+        ("project_id", "beta"),
+        ("run_id", "another"),
+        ("credential_id", "another"),
+        ("runner", "thalamus-harness"),
+        ("est_covers", "run"),
+        ("unpriced", ""),
+    ] {
+        let mut next = step(field, 1, None);
+        next["card"] = json!("never");
+        next["project_id"] = json!("alpha");
+        let mut runner = "broca";
+        match field {
+            "runner" => runner = value,
+            "unpriced" => {
+                next.as_object_mut().unwrap().remove("est_cost_nanos");
+            }
+            _ => next[field] = json!(value),
+        }
+        let result = admit(&state, &next, runner, AT + 5);
+        assert_eq!(result["decision"], "refuse", "{field}");
+        assert!(holds(&state, field).is_none());
+        assert_eq!(saved(&state, &id), used);
+    }
+    let mut next = step("continues", 1, None);
+    next["project_id"] = json!("alpha");
+    next["card"] = json!("never");
+    assert_eq!(approve_again(&state, &next, AT + 6)["decision"], "allow");
+    reload_at(&state, AT + 7);
+    let joined = holds(&state, "continues").unwrap().placement_id();
+    let card = saved(&state, &id);
+    let participants = card.proof.as_ref().unwrap().participants.as_ref().unwrap();
+    assert_eq!(participants.len(), 2);
+    let later = participants.iter().find(|p| p.placement == joined).unwrap();
+    let join = later.join.as_ref().unwrap();
+    assert_eq!(join.joined_at_ms, AT + 6);
+    assert_eq!(join.deduction_nanos, Some(0));
+    assert_eq!(card.first_use(), used.first_use());
+}
+
+#[tokio::test]
 async fn run_card_grants_for_two_keys_count_the_same_run_without_pooling_ceilings() {
     let state = test_state();
     ready(&state, 5);
