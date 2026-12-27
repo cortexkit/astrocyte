@@ -462,8 +462,9 @@ sharing is switched off. Only subscription measurement treats this like no
 fleet. Fleet reports remain unavailable and the Tracker keeps the computers
 it knows about for shared allowances. An update, a restore, a timeout, a
 malformed reply or another discovery failure with no valid cached roster is
-transient. Peer reads run in parallel with one three-second
-deadline per computer, including route open. If a share reply is oversized, its
+transient. Peer reads run in parallel. Each batch has a three-second deadline
+including route open, except that `spend.overview` uses a single 15-second
+deadline across discovery and both batches. If a share reply is oversized, its
 computer is excluded with `reason: "error"`. If the merged fleet reply is
 oversized, the read refuses `reply_too_large` rather than truncating it or
 dropping a successful computer.
@@ -543,7 +544,13 @@ or `spend.limits.media_check`.
   `compare_grain` adds the ungrouped previous chart. The operation has the same
   population default and filter syntax as `spend.report`. A fleet reply includes
   only computers that contributed to every result and uses the same `computers`
-  fields as `spend.first_recorded`. A complete allowance usage reply still
+  fields as `spend.first_recorded`. When `computers` is `fleet`, the list of
+  computers, their allowance usage and their charts share one 15-second deadline
+  for remote work. Discovery still has its own shorter limit. A known offline
+  computer does not delay a reply. A computer that misses the deadline has
+  `included: false` and `reason: "timeout"`. Local reporting and returning the
+  combined result to the app can take additional time. Other reads keep their
+  own deadlines. A complete allowance usage reply still
   affects the shared allowance if that computer fails to return its Overview
   figures. Only `current.totals` includes `paid_extras`, when present, for
   each currency including null. It is part of the cost, not an additional fee.

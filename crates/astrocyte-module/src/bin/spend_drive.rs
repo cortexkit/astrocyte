@@ -23,11 +23,17 @@ use tokio::net::TcpStream;
 
 const TIMEOUT: Duration = Duration::from_secs(15);
 
-fn request_timeout(operation: &str) -> Duration {
+fn request_timeout(operation: &str, params: &Value) -> Duration {
     if ops::LEDGER_WRITE_OPERATIONS.contains(&operation) {
         // The daemon allows 290 seconds for operator confirmation. Leave time
-        // for its reply without extending read or authentication deadlines.
+        // for its reply without extending the authentication deadline.
         Duration::from_secs(300)
+    } else if operation == ops::OP_OVERVIEW
+        && params.get("computers").and_then(Value::as_str) == Some("fleet")
+    {
+        // Like Desktop, leave time for local reporting and delivery after the
+        // 15-second wait for remote figures, including on a partial reply.
+        Duration::from_secs(60)
     } else {
         TIMEOUT
     }
@@ -51,7 +57,7 @@ async fn main() {
         }
     };
     let reply = match tokio::time::timeout(
-        request_timeout(&args[1]),
+        request_timeout(&args[1], &params),
         connect_and_call(Path::new(&args[0]), &args[1], params),
     )
     .await
@@ -188,11 +194,25 @@ mod tests {
                 15
             };
             assert_eq!(
-                super::request_timeout(operation),
+                super::request_timeout(operation, &json!({})),
                 std::time::Duration::from_secs(expected),
                 "{operation}"
             );
+            let fleet = if operation == ops::OP_OVERVIEW {
+                60
+            } else {
+                expected
+            };
+            assert_eq!(
+                super::request_timeout(operation, &json!({"computers":"fleet"})),
+                Duration::from_secs(fleet),
+                "{operation}"
+            );
         }
+        assert_eq!(
+            super::request_timeout(ops::OP_OVERVIEW, &json!({"computers":"this"})),
+            super::TIMEOUT
+        );
     }
     use super::*;
 
