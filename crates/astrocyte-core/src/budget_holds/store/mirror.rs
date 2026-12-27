@@ -104,6 +104,10 @@ impl BudgetCard {
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
 pub struct CardFilingRequest {
     pub spender_module: String,
+    /// Part of the saved question, not a preference of the current reader.
+    /// Adding translation facts on a retry would create a second approval.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub words_v1: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wording: Option<CardWaitWording>,
     /// Absent on Fonso media cards and on cards saved before this field existed.

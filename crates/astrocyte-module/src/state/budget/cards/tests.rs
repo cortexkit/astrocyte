@@ -13,6 +13,7 @@ mod named_limits;
 mod run_card;
 mod run_estimate;
 mod withdrawal;
+mod words_delivery;
 
 const FIRST_OF_MONTH: i64 = 1_767_225_600_000;
 const FORTY_MINUTES: i64 = 40 * 60_000;
@@ -31,10 +32,7 @@ fn prepare(state: &SharedState, day: u64, month: u64) {
         FIRST_OF_MONTH,
         super::super::BudgetTimezone::Local("UTC".parse().unwrap()),
     );
-    state.publish_card_capabilities(Some(Capabilities {
-        presence: true,
-        no_answer: true,
-    }));
+    state.publish_card_capabilities(Some(full_capabilities()));
 }
 
 fn request(id: &str, dollars: u64, hold: Option<&str>) -> Value {
@@ -60,15 +58,7 @@ async fn tick(state: &SharedState, peer: &Fake, now: i64) {
     let abandoned = state.cards_to_take_back(now);
     state.take_back_cards(peer, abandoned, now).await;
     state
-        .poll_budget_cards(
-            peer,
-            Capabilities {
-                presence: true,
-                no_answer: true,
-            },
-            cards,
-            now,
-        )
+        .poll_budget_cards(peer, full_capabilities(), cards, now)
         .await;
 }
 
@@ -105,6 +95,7 @@ pub(in crate::state::budget) fn full_capabilities() -> Capabilities {
     Capabilities {
         presence: true,
         no_answer: true,
+        words: false,
     }
 }
 
@@ -161,6 +152,7 @@ struct FakeRows {
     filings: Vec<Value>,
     calls: Vec<(String, Value)>,
     lose_next_reply: bool,
+    reject_words: bool,
     first_page_empty: bool,
 }
 
@@ -185,6 +177,9 @@ impl ConsentPeer for Fake {
                 assert_eq!(params["kind"], "consent");
                 assert_eq!(params["dedup_key"], params["requester_ref"]);
                 rows.filings.push(params.clone());
+                if rows.reject_words && params.get("words").is_some() {
+                    return Err(Unavailable::RejectedWords);
+                }
                 let id = params["dedup_key"].as_str().unwrap();
                 let peer_id = format!("el_{}", rows.filings.len());
                 let record = rows.records.entry(id.to_owned()).or_insert_with(|| json!({
@@ -196,6 +191,11 @@ impl ConsentPeer for Fake {
                 }
                 reply
             }
+            "consent.get" if params.get("dedup_key").is_some() => rows
+                .records
+                .get(params["dedup_key"].as_str().unwrap())
+                .ok_or(Unavailable::MissingCard)?
+                .clone(),
             "consent.get" => rows
                 .records
                 .values()
@@ -834,6 +834,18 @@ fn budget_card_uses_cingulate_catalog_and_published_card_samples() {
     assert!(Capabilities::from_catalog(&advertised(PEER, "stopped", &[REQUESTER])).is_none());
     assert!(Capabilities::from_catalog(&advertised(PEER, "running", &[NO_ANSWER])).is_none());
     let bare = Capabilities::from_catalog(&advertised(PEER, "running", &[REQUESTER])).unwrap();
+    for (claims, expected) in [
+        (vec![REQUESTER, WORDS], false),
+        (vec![REQUESTER, GET_BY_KEY], false),
+        (vec![REQUESTER, WORDS, GET_BY_KEY], true),
+    ] {
+        assert_eq!(
+            Capabilities::from_catalog(&advertised(PEER, "running", &claims))
+                .unwrap()
+                .words,
+            expected
+        );
+    }
     let full = Capabilities::from_catalog(&advertised(
         PEER,
         "running",
@@ -944,10 +956,7 @@ fn budget_card_consent_requests_match_pinned_vectors() {
             super::super::BudgetTimezone::Local("UTC".parse().unwrap()),
         );
         // Live Cingulate advertises presence and no-answer handling.
-        state.publish_card_capabilities(Some(Capabilities {
-            presence: true,
-            no_answer: true,
-        }));
+        state.publish_card_capabilities(Some(full_capabilities()));
         let params = json!({
             "request_id": "run-1",
             "est_cost_nanos": 2 * ONE_DOLLAR,
@@ -1061,10 +1070,7 @@ fn budget_card_words_name_the_crossed_limit_per_scope() {
             FIRST_OF_MONTH,
             super::super::BudgetTimezone::Local("UTC".parse().unwrap()),
         );
-        state.publish_card_capabilities(Some(Capabilities {
-            presence: true,
-            no_answer: true,
-        }));
+        state.publish_card_capabilities(Some(full_capabilities()));
         let mut params = json!({
             "request_id": "run-1",
             "est_cost_nanos": 2 * ONE_DOLLAR,

@@ -266,6 +266,7 @@ fn budget_placement_damaged_card_proof_is_abandoned_without_losing_withdrawal_ev
         }
         question.filing_request = Some(CardFilingRequest {
             spender_module: "broca".into(),
+            words_v1: false,
             wording: None,
             balance: None,
             run: SavedField::Absent,

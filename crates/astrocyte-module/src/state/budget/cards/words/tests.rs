@@ -1,0 +1,592 @@
+use std::path::Path;
+
+use astrocyte_core::budget_holds::store::{CardContext, CardFilingRequest, LimitKey};
+use astrocyte_core::budget_holds::{RequestTerms, SavedField};
+use serde_json::json;
+
+use super::super::filing;
+use super::*;
+
+const DOLLAR: i64 = 1_000_000_000;
+const CENT: i64 = DOLLAR / 100;
+
+fn saved_card() -> BudgetCard {
+    BudgetCard {
+        card_id: "example-card".into(),
+        request_id: "example-request".into(),
+        hold_request_id: "example-request".into(),
+        hold_id: None,
+        limit: LimitKey {
+            scope: "overall".into(),
+            scope_id: "overall".into(),
+            period_kind: "day".into(),
+            period_start_ms: 0,
+            limit_nanos: 5 * DOLLAR,
+        },
+        further_limits: Vec::new(),
+        estimated_nanos: 4 * DOLLAR,
+        counted_nanos: 280 * CENT,
+        held_nanos: None,
+        agent_id: Some("example-agent".into()),
+        project_id: None,
+        credential_id: Some("example-sign-in".into()),
+        created_at_ms: 1,
+        sent_state: "unsent".into(),
+        state: "pending".into(),
+        answered_at_ms: None,
+        require_presence: true,
+        explain_no_answer: true,
+        elicitation_id: None,
+        card_expires_at_ms: None,
+        media_context: None,
+        filing_request: Some(CardFilingRequest {
+            spender_module: "example-spender".into(),
+            words_v1: false,
+            wording: None,
+            balance: Some(CardBalance {
+                paid_nanos: DOLLAR,
+                held_nanos: 180 * CENT,
+                estimated_nanos: 0,
+                increase_nanos: None,
+            }),
+            run: SavedField::Absent,
+        }),
+        proof: SavedField::Absent,
+    }
+}
+
+fn fixture(path: &str) -> Value {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(path);
+    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+}
+
+fn p(code: &str, values: Value) -> Value {
+    if values.is_null() {
+        json!({"code":code,"module":"astrocyte"})
+    } else {
+        json!({"code":code,"module":"astrocyte","values":values})
+    }
+}
+
+fn p0(code: &str) -> Value {
+    p(code, Value::Null)
+}
+
+fn usd(nanos: i64) -> Value {
+    json!({"currency":"USD","nanos":nanos})
+}
+
+fn cash(code: &str, nanos: i64) -> Value {
+    p(code, json!({"amount":usd(nanos)}))
+}
+
+fn row(label: &str, value: Value) -> Value {
+    json!({"label":p0(label),"value":value})
+}
+
+fn expected(
+    title: Value,
+    sentences: Vec<Value>,
+    facts: Vec<Value>,
+    allow: (&str, Value),
+    blocked: Option<&str>,
+) -> Value {
+    let mut words = json!({
+        "title":title, "prompt":{"join":"sentences","of":sentences},
+        "facts":facts, "target":{"label":p0("tracker")},
+        "options":{(allow.0):{"label":allow.1}, "deny":{"label":p0("deny")}}
+    });
+    if let Some(code) = blocked {
+        words["no_answer"] = p0(code);
+    }
+    words
+}
+
+fn once() -> (&'static str, Value) {
+    ("allow_once", p0("allow_once"))
+}
+
+fn assert_words(name: &str, card: &BudgetCard, params: &Value, want: Value) {
+    let words = project(card).unwrap_or_else(|| panic!("missing words for {name}"));
+    assert_eq!(words, want, "{name}");
+    let list = cortexkit_causes::CauseList::parse(include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/test-vectors/causes-astrocyte.json"
+    )))
+    .unwrap();
+    for text in [&words["title"], &words["prompt"], &words["target"]["label"]]
+        .into_iter()
+        .chain(words.get("no_answer"))
+        .chain(
+            words["facts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .flat_map(|row| [&row["label"], &row["value"]]),
+        )
+        .chain(
+            words["options"]
+                .as_object()
+                .unwrap()
+                .values()
+                .map(|option| &option["label"]),
+        )
+    {
+        let text = Text::from_json(text).unwrap();
+        assert!(text.phrases().next().is_some());
+        assert_eq!(list.allows_text(&text).unwrap(), 0, "foreign phrase");
+    }
+    assert!(params.get("words").is_none());
+    assert_eq!(
+        words.get("no_answer").is_some(),
+        params.get("no_answer").is_some()
+    );
+    let options = params["options"].as_array().unwrap();
+    assert_eq!(words["options"].as_object().unwrap().len(), options.len());
+    for option in options {
+        let id = option["id"].as_str().unwrap();
+        assert!(words["options"][id].get("label").is_some(), "{name}: {id}");
+    }
+    assert_eq!(
+        words["facts"].as_array().unwrap().len(),
+        params["facts"].as_array().unwrap().len()
+    );
+
+    let mut translated = card.clone();
+    translated.filing_request.as_mut().unwrap().words_v1 = true;
+    let mut actual = filing(&translated).unwrap();
+    assert_eq!(actual.as_object_mut().unwrap().remove("words"), Some(words));
+    assert_eq!(&actual, params);
+    if let Some(dir) = std::env::var_os("ASTROCYTE_WORD_EXAMPLES") {
+        let dir = Path::new(&dir);
+        std::fs::create_dir_all(dir).unwrap();
+        translated.card_id = format!("example-{name}");
+        let params = filing(&translated).unwrap();
+        let mut bytes =
+            serde_json::to_vec_pretty(&json!({"method":"consent.request","params":params}))
+                .unwrap();
+        bytes.push(b'\n');
+        std::fs::write(dir.join(format!("{name}.json")), bytes).unwrap();
+    }
+}
+
+fn remaining(scope: &str, period: &str, cap: i64, left: i64) -> Value {
+    p(
+        "limit_remaining",
+        json!({"scope":scope,"period":period,"limit":usd(cap),"left":usd(left)}),
+    )
+}
+
+fn used(scope: &str, period: &str, cap: i64) -> Value {
+    p(
+        "limit_used",
+        json!({"scope":scope,"period":period,"limit":usd(cap)}),
+    )
+}
+
+fn balance_facts(period: &str, cap: i64, paid: i64, held: i64, pending: i64) -> Vec<Value> {
+    let (limit, paid_label) = if period == "day" {
+        ("daily_limit", "paid_today")
+    } else {
+        ("monthly_limit", "paid_month")
+    };
+    vec![
+        row(limit, cash("amount", cap)),
+        row(paid_label, cash("amount", paid)),
+        row("reserved", cash("amount", held)),
+        row("pending_price", cash("amount", pending)),
+    ]
+}
+
+fn optional_str(value: &Value) -> Option<String> {
+    value.as_str().map(str::to_owned)
+}
+
+#[test]
+fn words_match_all_spend_card_balance_filings() {
+    // Amounts in cents. The vectors expose the total, not the saved split.
+    let samples = [
+        ("fleet", 150, 325, 115, 410, None),
+        ("fonso", 0, 200, 0, 300, None),
+        ("project", 0, 200, 0, 300, None),
+        ("remaining", 100, 180, 0, 220, None),
+        ("restored-run", 0, 500, 0, 500, Some(800)),
+        ("search", 100, 180, 0, 220, None),
+        ("several-limits", 0, 200, 0, 300, None),
+        ("sign-in", 0, 200, 0, 300, None),
+        ("unpriced", 500, 0, 0, 0, None),
+        ("used-up", 500, 0, 0, 0, None),
+    ];
+    for (name, paid, held, pending, left, increase) in samples {
+        let sample = fixture(&format!("test-vectors/spend-card-balance-v1/{name}.json"));
+        let request = &sample["request"]["params"];
+        let reply = &sample["reply"]["result"];
+        let limit = &reply["limit"];
+        let scope = limit["scope"].as_str().unwrap();
+        let period = limit["period"].as_str().unwrap();
+        let cap = limit["limit_nanos"].as_i64().unwrap();
+        let mut card = saved_card();
+        card.limit = LimitKey {
+            scope: scope.into(),
+            scope_id: limit["id"].as_str().unwrap_or("overall").into(),
+            period_kind: period.into(),
+            period_start_ms: 0,
+            limit_nanos: cap,
+        };
+        card.request_id = request["request_id"].as_str().unwrap().into();
+        card.agent_id = optional_str(&request["agent_id"]);
+        card.project_id = optional_str(&request["project_id"]);
+        card.credential_id = optional_str(&request["credential_id"]);
+        card.hold_id = optional_str(&request["hold_id"]);
+        card.counted_nanos = limit["spent_nanos"].as_i64().unwrap();
+        let estimate = request["est_cost_nanos"].as_i64();
+        card.estimated_nanos = estimate.unwrap_or_default();
+        if estimate.is_none() {
+            card.media_context = Some(CardContext {
+                terms: RequestTerms::default(),
+                rule_id: None,
+                rule: None,
+                crossed_media: Vec::new(),
+                crossed_ordinary: Vec::new(),
+            });
+        }
+        let saved = card.filing_request.as_mut().unwrap();
+        saved.wording = (name == "search").then_some(CardWaitWording::SearchV1);
+        saved.balance = Some(CardBalance {
+            paid_nanos: paid * CENT,
+            held_nanos: held * CENT,
+            estimated_nanos: pending * CENT,
+            increase_nanos: increase.map(|cents| cents * CENT),
+        });
+
+        let mut sentences = vec![if left == 0 {
+            used(scope, period, cap)
+        } else {
+            remaining(scope, period, cap, left * CENT)
+        }];
+        let mut facts = balance_facts(period, cap, paid * CENT, held * CENT, pending * CENT);
+        let blocked = if let Some(estimate) = estimate {
+            sentences.push(cash("request_cost", estimate));
+            facts.push(row("estimated_request", cash("amount", estimate)));
+            "blocked_over"
+        } else {
+            sentences.push(p0("price_unknown"));
+            facts.push(row("price", p0("not_known")));
+            "blocked_at"
+        };
+        if let Some(increase) = increase {
+            sentences.push(cash("add_with_reservation", increase * CENT));
+        }
+        if name == "several-limits" {
+            card.further_limits = vec![
+                json!({"scope":"alfonso","period":"month","limit_nanos":2*DOLLAR,"spent_nanos":2*DOLLAR}),
+                json!({"scope":"project","period":"day","limit_nanos":4*DOLLAR,"spent_nanos":2*DOLLAR}),
+                json!({"scope":"overall","period":"month","limit_nanos":5*DOLLAR,"spent_nanos":350*CENT}),
+            ];
+            sentences.extend([
+                used("alfonso", "month", 2 * DOLLAR),
+                remaining("project", "day", 4 * DOLLAR, 2 * DOLLAR),
+                remaining("overall", "month", 5 * DOLLAR, 150 * CENT),
+            ]);
+            facts.extend([
+                other_limit("alfonso", "month", 2 * DOLLAR, 2 * DOLLAR, 0),
+                other_limit("project", "day", 4 * DOLLAR, 2 * DOLLAR, 2 * DOLLAR),
+                other_limit("overall", "month", 5 * DOLLAR, 350 * CENT, 150 * CENT),
+            ]);
+        }
+        if name == "search" {
+            sentences.extend([p0("allow_search"), p0("resume_search")]);
+        } else {
+            sentences.push(p0("ask_once"));
+        }
+        let params = filing(&card).unwrap();
+        assert_eq!(params, sample["filing"]["params"], "{name}");
+        assert_words(
+            name,
+            &card,
+            &params,
+            expected(
+                p0("spending_limit"),
+                sentences,
+                facts,
+                once(),
+                Some(blocked),
+            ),
+        );
+    }
+}
+
+fn other_limit(scope: &str, period: &str, cap: i64, counted: i64, left: i64) -> Value {
+    json!({"label":p("other_limit", json!({"scope":scope,"period":period})),
+        "value":p("limit_balance", json!({"limit":usd(cap),"counted":usd(counted),"left":usd(left)}))})
+}
+
+#[test]
+fn words_match_run_and_step_filings() {
+    let samples = [
+        (
+            "remaining",
+            280,
+            400,
+            500,
+            true,
+            "run_above_limit",
+            "day",
+            Some("blocked_step"),
+        ),
+        (
+            "over",
+            700,
+            8,
+            100,
+            true,
+            "run_above_total",
+            "day",
+            Some("blocked_step"),
+        ),
+        (
+            "once",
+            280,
+            800,
+            580,
+            false,
+            "step_above_limit",
+            "day",
+            Some("blocked_step"),
+        ),
+        (
+            "step-over-total",
+            700,
+            800,
+            900,
+            false,
+            "step_above_total",
+            "month",
+            None,
+        ),
+    ];
+    for (name, counted, estimate, extra, reusable, question, period, blocked) in samples {
+        let mut card = saved_card();
+        card.agent_id = Some("sage".into());
+        card.limit.period_kind = period.into();
+        card.counted_nanos = counted * CENT;
+        card.estimated_nanos = estimate * CENT;
+        card.explain_no_answer = blocked.is_some();
+        let saved = card.filing_request.as_mut().unwrap();
+        saved.spender_module = "broca".into();
+        let held = (counted - 100) * CENT;
+        let increase = (name == "step-over-total").then_some(9 * DOLLAR);
+        saved.balance.as_mut().unwrap().held_nanos = held;
+        saved.balance.as_mut().unwrap().increase_nanos = increase;
+        saved.run = SavedField::Valid(RunQuestion {
+            run_id: "example-run".into(),
+            computer: "00000000000000000000000000000001".into(),
+            resets_at_ms: 86_400_000,
+            run_counted_nanos: 0,
+            projected_nanos: u64::try_from(
+                card.counted_nanos + increase.unwrap_or(card.estimated_nanos),
+            )
+            .unwrap(),
+            extra_nanos: u64::try_from(extra * CENT).unwrap(),
+            reusable,
+        });
+        let params = filing(&card).unwrap();
+        let mut question_values = json!({"extra":usd(extra * CENT), "period":period});
+        let limit = if counted > 500 {
+            question_values["total"] = usd(counted * CENT);
+            used("overall", period, 5 * DOLLAR)
+        } else {
+            remaining("overall", period, 5 * DOLLAR, 220 * CENT)
+        };
+        let mut sentences = vec![limit, cash("step_cost", estimate * CENT)];
+        if let Some(increase) = increase {
+            sentences.push(cash("add_with_reservation", increase));
+            assert_eq!(params["prompt"], "Your $5.00 monthly limit is used up. The next step could cost $8.00. Including the earlier reservation, this would add $9.00 to the total. Allow only this step, $9.00 above the current total of $7.00 this month?");
+        } else {
+            let recorded = fixture(&format!(
+                "tests/vectors/consent-requester-astrocyte-run-v1/{name}-requester-get-reply.json"
+            ));
+            for key in [
+                "title",
+                "prompt",
+                "facts",
+                "options",
+                "target",
+                "no_answer",
+                "scope",
+            ] {
+                assert_eq!(params[key], recorded["result"][key], "{name}: {key}");
+            }
+        }
+        sentences.push(p(question, question_values));
+        let (title, label, allow) = if reusable {
+            (
+                "run_title",
+                "extra_run",
+                (
+                    "allow_run",
+                    p("allow_run", json!({"extra":usd(extra * CENT)})),
+                ),
+            )
+        } else {
+            ("step_title", "extra_step", once())
+        };
+        let mut facts = balance_facts(period, 5 * DOLLAR, DOLLAR, held, 0);
+        facts.extend([
+            row("estimated_step", cash("amount", estimate * CENT)),
+            row(label, cash("amount", extra * CENT)),
+        ]);
+        let want = expected(
+            p(title, json!({"extra":usd(extra * CENT)})),
+            sentences,
+            facts,
+            allow,
+            blocked,
+        );
+        assert_words(&format!("run-{name}"), &card, &params, want);
+    }
+}
+
+fn media_card(params: &Value) -> BudgetCard {
+    let scope = &params["scope"];
+    let saved = &scope["media"];
+    let mut card = saved_card();
+    card.agent_id = optional_str(&scope["agent_id"]);
+    card.project_id = optional_str(&scope["project_id"]);
+    card.request_id = scope["request_id"].as_str().unwrap().into();
+    card.estimated_nanos = saved["est_cost_nanos"].as_i64().unwrap();
+    card.counted_nanos = 0;
+    card.require_presence = params["require_presence"] == true;
+    card.explain_no_answer = params.get("no_answer").is_some();
+    card.filing_request.as_mut().unwrap().balance = None;
+    card.media_context = Some(CardContext {
+        terms: RequestTerms {
+            media: Some(serde_json::from_value(saved.clone()).unwrap()),
+            est_cost_nanos: saved["est_cost_nanos"].as_u64(),
+            max_cost_nanos: saved["max_cost_nanos"].as_u64(),
+            workspace_id: optional_str(&scope["workspace_id"]),
+            ..RequestTerms::default()
+        },
+        rule_id: optional_str(&saved["rule_id"]),
+        rule: if saved["reason"] == "default_ask" {
+            Some(json!({"scope":"overall", "covers":"media", "mode":"ask", "default":true}))
+        } else {
+            saved.get("rule").cloned()
+        },
+        crossed_media: saved["allowances"].as_array().unwrap().clone(),
+        crossed_ordinary: saved["limits"].as_array().unwrap().clone(),
+    });
+    card
+}
+
+#[test]
+fn words_keep_the_entire_media_card_in_english() {
+    for name in [
+        "default-ask",
+        "rule-ask",
+        "allowance-exhausted",
+        "ordinary-limit-only",
+        "scoped-limit",
+    ] {
+        let original = fixture(&format!("test-vectors/budget-media-v1.7/{name}.card.json"));
+        let mut card = media_card(&original);
+        card.filing_request.as_mut().unwrap().words_v1 = true;
+        assert_eq!(filing(&card).unwrap(), original);
+        assert!(project(&card).is_none());
+    }
+}
+
+#[test]
+fn words_keep_exact_nanos_and_unpriced_increases() {
+    let mut card = saved_card();
+    card.limit.limit_nanos = 5 * DOLLAR + 1;
+    card.estimated_nanos = 0;
+    card.media_context = Some(CardContext {
+        terms: RequestTerms::default(),
+        rule_id: None,
+        rule: None,
+        crossed_media: Vec::new(),
+        crossed_ordinary: Vec::new(),
+    });
+    card.filing_request
+        .as_mut()
+        .unwrap()
+        .balance
+        .as_mut()
+        .unwrap()
+        .increase_nanos = Some(3 * DOLLAR + 2);
+    let params = filing(&card).unwrap();
+    assert_eq!(
+        params["no_answer"],
+        "The request stays blocked without approval."
+    );
+    let sentences = vec![
+        remaining("overall", "day", 5 * DOLLAR + 1, 220 * CENT + 1),
+        p0("price_unknown"),
+        cash("add_with_reservation", 3 * DOLLAR + 2),
+        p0("ask_once"),
+    ];
+    let mut facts = balance_facts("day", 5 * DOLLAR + 1, DOLLAR, 180 * CENT, 0);
+    facts.push(row("price", p0("not_known")));
+    assert_words(
+        "unpriced-increase",
+        &card,
+        &params,
+        expected(
+            p0("spending_limit"),
+            sentences,
+            facts,
+            once(),
+            Some("blocked_request"),
+        ),
+    );
+}
+
+#[test]
+fn words_omit_legacy_and_invalid_snapshots_as_a_whole() {
+    let mut card = saved_card();
+    card.filing_request.as_mut().unwrap().balance = None;
+    assert_eq!(filing(&card).unwrap()["title"], "Spending limit reached");
+    assert!(project(&card).is_none());
+
+    let mut card = saved_card();
+    card.filing_request.as_mut().unwrap().run = SavedField::Damaged;
+    assert!(project(&card).is_none());
+
+    let mut card = saved_card();
+    card.limit.limit_nanos = i64::try_from(MAX_NANOS + 1).unwrap();
+    assert!(project(&card).is_none());
+
+    for row in [
+        json!({"scope":"project","period":"month","limit_nanos":DOLLAR}),
+        json!({"scope":"project","period":"year","limit_nanos":DOLLAR,"spent_nanos":DOLLAR}),
+        json!({"scope":"workspace","period":"month","limit_nanos":DOLLAR,"spent_nanos":DOLLAR}),
+        json!({"scope":"project","period":"day","limit_nanos":DOLLAR,"spent_nanos":MAX_NANOS + 1}),
+    ] {
+        let mut card = saved_card();
+        card.further_limits = vec![row];
+        assert!(project(&card).is_none());
+    }
+
+    let example = fixture("test-vectors/budget-media-v1.7/allowance-exhausted.card.json");
+    let mut card = media_card(&example);
+    card.filing_request = None;
+    assert_eq!(filing(&card).unwrap(), example);
+    assert!(project(&card).is_none());
+}
+
+#[test]
+fn words_omit_excessive_joins() {
+    let mut card = saved_card();
+    let row = json!({"scope":"project","period":"month","limit_nanos":DOLLAR,"spent_nanos":0});
+    card.further_limits = vec![row.clone(); 29];
+    assert_eq!(
+        project(&card).unwrap()["prompt"]["of"]
+            .as_array()
+            .unwrap()
+            .len(),
+        32
+    );
+    card.further_limits.push(row);
+    assert!(project(&card).is_none());
+}
