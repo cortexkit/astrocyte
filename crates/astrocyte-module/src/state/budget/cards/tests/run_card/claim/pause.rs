@@ -27,6 +27,7 @@ async fn run_card_pause_broca_locates_expired_hold_before_repeating_the_step() {
         if two_limits {
             set_sign_in_limit(&state, 5);
         }
+        state.confirm_limit_settings(true);
         let placement = admit(&state, &request("placement", 2, None), "striatum", AT);
         let hold_id = placement["hold_id"].as_str().unwrap();
         let held = holds(&state, "placement").unwrap();
@@ -66,6 +67,17 @@ async fn run_card_pause_broca_locates_expired_hold_before_repeating_the_step() {
                     )
                     .unwrap();
                     assert_eq!(served, placement);
+                    let format = crate::ops::VerdictFormat {
+                        limits_known: true,
+                        ..Default::default()
+                    };
+                    let mut known =
+                        crate::ops::op_verdict(&state, &probe, "broca", format, || now).unwrap();
+                    assert_eq!(
+                        known.as_object_mut().unwrap().remove("limits"),
+                        Some(json!("set"))
+                    );
+                    assert_eq!(known, placement);
                     assert_eq!(holds(&state, "placement").unwrap(), held);
                     assert_eq!(saved(&state, id), question);
                     assert!(holds(&state, "step").is_none());

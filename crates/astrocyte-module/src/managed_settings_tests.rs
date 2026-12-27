@@ -394,7 +394,9 @@ async fn budget_limits_known_requires_a_complete_view_on_each_connection() {
         .await;
     check("set");
     handler.config_apply(active.clone()).await.unwrap();
-    handler.on_config_state(ConfigState::Active(active)).await;
+    handler
+        .on_config_state(ConfigState::Active(active.clone()))
+        .await;
     check("none");
     handler
         .on_config_error(subc_client_rs::config::ConfigError::Protocol(
@@ -402,6 +404,29 @@ async fn budget_limits_known_requires_a_complete_view_on_each_connection() {
         ))
         .await;
     check("set");
+    let last = ConfigAvailability::LastView(active.clone());
+    for unavailable in [
+        ConfigState::ConfigGated {
+            view: last.clone(),
+            refusal: subc_protocol::ErrorBody::new("config_gated", "gated"),
+        },
+        ConfigState::AnchorPending {
+            view: last.clone(),
+            refusal: subc_protocol::ErrorBody::new("anchor_pending", "pending"),
+        },
+        ConfigState::NotDeliveryTarget {
+            view: last,
+            refusal: subc_protocol::ErrorBody::new("not_delivery_target", "replaced"),
+        },
+    ] {
+        handler.config_apply(active.clone()).await.unwrap();
+        handler
+            .on_config_state(ConfigState::Active(active.clone()))
+            .await;
+        check("none");
+        handler.on_config_state(unavailable).await;
+        check("set");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
