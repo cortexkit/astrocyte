@@ -79,7 +79,10 @@ pub(crate) fn read_credit_timeline(
 
     struct Timeline(PlanPricesResponse);
     impl PlanPriceSource for Timeline {
-        fn plan_prices(&self, _: PlanPricesRequest) -> Result<PlanPricesResponse, CatalogCallError> {
+        fn plan_prices(
+            &self,
+            _: PlanPricesRequest,
+        ) -> Result<PlanPricesResponse, CatalogCallError> {
             Ok(self.0.clone())
         }
     }
