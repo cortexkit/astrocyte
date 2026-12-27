@@ -49,7 +49,7 @@ fn budget_strict_placement_cleanup_keeps_released_link_target() {
                 );
             });
         }
-        assert!(state.budget_release(id, NOW + 2));
+        assert!(release(&state, id, NOW + 2));
         let original = placed(&state).unwrap();
         assert!(original.is_open(NOW + 3)); // The released hold still reserves during grace.
         assert!(original.is_released());

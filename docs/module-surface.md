@@ -116,7 +116,7 @@ Test: `every_operation_name_reaches_its_own_handler`.
 
 | Operation | Kind | Request fields (required unless marked `?`) |
 |---|---|---|
-| `budget.verdict` | admission | `request_id`, `kind`, `est_cost_nanos?`, `max_cost_nanos?`, `agent_id?`, `project_id?`, `credential_id?`, `decision_id?`, `hold_id?`, `media?`, `card?` |
+| `budget.verdict` | admission | `request_id`, `kind`, `est_cost_nanos?`, `max_cost_nanos?`, `agent_id?`, `project_id?`, `credential_id?`, `decision_id?`, `hold_id?`, `media?`, `card?`, `est_covers?`, `strict_placement?` |
 | `budget.release` | admission | `hold_id` |
 | `budget.withdraw` | admission | `request_id` |
  | `spend.limits.status` | read | none |
@@ -2163,7 +2163,8 @@ exceed the frame limit refuses `reply_too_large`.
 ### Spend limits
 
 Astrocyte advertises `budget/v1`, `budget-media/v1`, `budget-card-wait/v1`,
-`budget-unpriced/v1`, `budget-unpriced-extend/v1` and `budget-run-estimate/v1`.
+`budget-unpriced/v1`, `budget-unpriced-extend/v1`, `budget-run-estimate/v1` and
+`budget-strict-placement/v1`.
 Limits count current USD charges for
 `metered_api` calls and counted reservations. Subscription-included calls do not
 count. Periods follow `spend_limits.time_zone` or, when unset, the computer's
@@ -2230,8 +2231,23 @@ routing sends a first-step estimate instead. For example, a routing placement
 can send `{"request_id":"example-run","kind":"model","est_cost_nanos":8000000000,"est_covers":"run"}`;
 its first step sends its own estimate with the returned `hold_id`.
 
+Only AI Model Routing, attested by the daemon as the reserved module `striatum`,
+may send `"strict_placement":true`. It applies to initial `model` placements,
+priced or unpriced, with no `hold_id`. Among admitted callers, another reserved
+module, a different value or kind, or use on an extension gets `malformed` with
+`detail.field: "strict_placement"`. The same refusal applies if `run_id` is also
+present. Omit the flag for ordinary retries, including the zero-cost hold lookup
+under `budget-run-estimate/v1`.
+
 - `{"decision":"allow"}` permits spend without a reservation. When a hold
   is placed or extended, the reply includes `hold_id` and `hold_expires_at_ms`.
+- `{"decision":"placement_mismatch"}` means do not spend. Only a strict request
+  can get this reply. It means the request ID belongs to an extension or Fonso
+  media request, or the Tracker could not prove that the relevant saved terms
+  cover the retry. The reply does not change or disclose the earlier placement
+  or card. For example, after a strict model placement with
+  `{"request_id":"example-strict","kind":"model","credential_id":"a","est_cost_nanos":10,"strict_placement":true}`,
+  a strict retry of its open hold with `credential_id: "b"` gets this reply.
 - `{"decision":"refuse","limit":…}` means do not spend. The `limit` is
   the first crossed limit, with `scope` (`sign_in`, `alfonso`, `project` or
   `overall`), `id` (omitted for overall), `period` (`day` or `month`),

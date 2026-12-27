@@ -2,6 +2,12 @@ use super::*;
 
 #[test]
 fn budget_strict_placement_denial_stands_after_a_late_bill_for_the_original() {
+    for refusal in ["denied", "timed_out"] {
+        check_late_bill_beside_refusal(refusal);
+    }
+}
+
+fn check_late_bill_beside_refusal(refusal: &str) {
     let state = test_state();
     ask_at_limit(&state, OLD);
     let original = quote(100);
@@ -13,11 +19,18 @@ fn budget_strict_placement_denial_stands_after_a_late_bill_for_the_original() {
     let id = pending["card_id"].as_str().unwrap();
     state.with_budget_ledger(|ledger, _, _| {
         let mut card = ledger.cards()[id].clone();
-        card.state = "denied".into();
+        card.state = refusal.into();
         card.answered_at_ms = Some(NOW);
         ledger.stage_card(card, NOW);
     });
     assert!(state.flush_budget_mirror().unwrap());
+    state.reconcile_budget_at(i64::MAX, zone("UTC"));
+    for retry in [&original, &quote(2_000_000_001)] {
+        let reply = routing(&state, retry, NOW + 1);
+        assert_eq!(reply["decision"], "refuse");
+        assert_eq!(reply["limit"]["scope"], "overall");
+    }
+    assert!(!state.flush_budget_mirror().unwrap());
     linked(&state, "delayed-original", "metered_api");
     for reload in [false, true] {
         if reload {
@@ -34,8 +47,13 @@ fn budget_strict_placement_denial_stands_after_a_late_bill_for_the_original() {
     }
 
     limits(&state, json!({"overall":{"day_usd":3}, "at_limit":"card"}));
-    assert_eq!(routing(&state, &original, NOW + 3), first);
-    assert_mismatch(&state, &quote(101), NOW + 3);
+    if refusal == "timed_out" {
+        assert_eq!(routing(&state, &original, NOW + 3)["decision"], "refuse");
+        assert_eq!(routing(&state, &quote(101), NOW + 3)["decision"], "refuse");
+    } else {
+        assert_eq!(routing(&state, &original, NOW + 3), first);
+        assert_mismatch(&state, &quote(101), NOW + 3);
+    }
     assert!(!state.flush_budget_mirror().unwrap());
 }
 
@@ -219,13 +237,13 @@ fn budget_strict_placement_release_does_not_cancel_the_replacement() {
     ask_at_limit(&state, NOW);
     let first = routing(&state, &quote(100), NOW);
     let id = hold(&first);
-    assert!(state.budget_release(id, NOW + 1));
+    assert!(release(&state, id, NOW + 1));
     let second = quote(2_000_000_000);
     let pending = routing(&state, &second, NOW + 2);
     assert_eq!(pending["decision"], "pending");
     assert!(state.flush_budget_mirror().unwrap());
     state.reload_budget().unwrap();
-    assert!(state.budget_release(id, NOW + 3));
+    assert!(release(&state, id, NOW + 3));
     let mut cleanup = request(ID, 0);
     cleanup["card"] = json!("never");
     assert_eq!(verdict(&state, cleanup, NOW + 4)["decision"], "refuse");
@@ -332,7 +350,7 @@ fn budget_strict_placement_reopening_old_hold_leaves_unmarked_question_untouched
     };
     let original = routing(&state, &unmarked(100), NOW);
     let id = hold(&original);
-    assert!(state.budget_release(id, NOW + 1));
+    assert!(release(&state, id, NOW + 1));
     assert!(state.flush_budget_mirror().unwrap());
     let mut second = unmarked(2_000_000_000);
     second["credential_id"] = json!("b");

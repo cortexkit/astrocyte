@@ -272,6 +272,7 @@ fn operation_params_schema(name: &str) -> Value {
                 })),
                 "card": {"enum": ["never"]},
                 "est_covers": {"enum": ["run"]},
+                "strict_placement": {"enum": [true]},
             }),
         ),
         OP_BUDGET_RELEASE => closed_object(&["hold_id"], json!({"hold_id": string})),
@@ -2157,6 +2158,7 @@ mod tests {
                 OP_VERDICT,
                 vec![
                     json!({"request_id":"minimal", "kind":"model"}),
+                    json!({"request_id":"strict", "kind":"model", "strict_placement":true}),
                     json!({"request_id":"whole-task", "kind":"model", "est_cost_nanos":3000000, "est_covers":"run"}),
                     json!({"request_id":"zero", "kind":"model", "est_cost_nanos":0}),
                     json!({"request_id":"no-card", "kind":"embedding", "est_cost_nanos":1, "card":"never"}),

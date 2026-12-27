@@ -94,6 +94,29 @@ pub(in crate::state::budget) async fn deny_once(state: &SharedState, id: &str, n
     answer_once(state, id, now, DENY, true).await;
 }
 
+pub(in crate::state::budget) async fn withdraw_pending(
+    state: &SharedState,
+    request_id: &str,
+    card_id: &str,
+    spender: &str,
+    now: i64,
+) {
+    let peer = Fake::default();
+    tick(state, &peer, now).await;
+    assert!(state.flush_budget_mirror().unwrap());
+    state.reload_budget().unwrap();
+    let reply = crate::ops::dispatch_budget_withdraw(json!({"request_id":request_id}), |id| {
+        let peer = &peer;
+        async move { state.withdraw_card_using(&id, spender, peer, now).await }
+    })
+    .await
+    .unwrap();
+    assert_eq!(reply, json!({"withdrawn":true}));
+    let rows = peer.0.lock().unwrap();
+    assert_eq!(rows.filings.len(), 1);
+    assert_eq!(rows.records[card_id]["state"], "withdrawn");
+}
+
 pub(in crate::state::budget) fn capabilities_with_presence(presence: bool) -> Capabilities {
     Capabilities {
         presence,

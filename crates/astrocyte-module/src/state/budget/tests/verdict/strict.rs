@@ -1,10 +1,10 @@
 use super::*;
 use astrocyte_core::budget_holds::PredecessorSummary;
-use cortexkit_role_budget::decode_verdict_ask;
 
 mod match_evidence;
 mod mirror_cases;
 mod precedence;
+mod served_replays;
 
 const ID: &str = "placement";
 const OLD: i64 = NOW - 31 * 60_000;
@@ -15,8 +15,14 @@ pub(in super::super) fn quote(cost: u64) -> Value {
 }
 
 pub(in super::super) fn routing(state: &SharedState, proposal: &Value, now: i64) -> Value {
-    let ask = decode_verdict_ask(proposal).unwrap();
-    serde_json::to_value(state.budget_verdict(ask, "striatum", now).unwrap()).unwrap()
+    crate::ops::budget_verdict_for_module_with_clock(state, proposal, "striatum", || now).unwrap()
+}
+
+fn release(state: &SharedState, id: &str, now: i64) -> bool {
+    dispatch_with_clock(state, OP_BUDGET_RELEASE, json!({"hold_id":id}), || now).unwrap()
+        ["released"]
+        .as_bool()
+        .unwrap()
 }
 
 pub(in super::super) fn ask_at_limit(state: &SharedState, now: i64) {
@@ -136,15 +142,10 @@ fn budget_strict_placement_cannot_replay_another_attested_spender() {
     let strict = quote(100);
     let mut unmarked = strict.clone();
     unmarked.as_object_mut().unwrap().remove("strict_placement");
-    let ask = decode_verdict_ask(&unmarked).unwrap();
-    let first = state.budget_verdict(ask, "broca", NOW).unwrap();
-    assert!(matches!(
-        first.verdict,
-        cortexkit_role_budget::Verdict::Allow {
-            hold_id: Some(_),
-            ..
-        }
-    ));
+    let first =
+        crate::ops::budget_verdict_for_module_with_clock(&state, &unmarked, "broca", || NOW)
+            .unwrap();
+    assert!(first["hold_id"].is_string());
     let snapshot = placed(&state).unwrap();
     let terms = snapshot
         .placement_terms()

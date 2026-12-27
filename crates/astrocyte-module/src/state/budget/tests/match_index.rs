@@ -164,14 +164,27 @@ fn budget_match_index_plan_link_does_not_wake_the_spending_pass() {
 
 #[test]
 fn budget_match_index_another_bill_and_rollback_keep_the_committed_match() {
+    use super::verdict::strict::{ask_at_limit, quote, routing};
+
     let directory = tempfile::tempdir().unwrap();
     let state = leased_test_state(&directory);
     without_daily_check(&state);
     let first = ingest(&state, "first", NOW, "metered_api");
     let second = ingest(&state, "second", NOW, "metered_api");
-    expired_placement(&state);
+    let earlier = NOW - 31 * 60_000;
+    ask_at_limit(&state, earlier);
+    let original = routing(&state, &quote(100), earlier);
+    assert!(original["hold_id"].is_string());
+    assert!(state.flush_budget_mirror().unwrap());
     sql_write(&state, |tx| link(tx, &first, "placement", NOW));
     state.reconcile_budget_at(NOW, zone("UTC"));
+    let replay = || {
+        assert_eq!(routing(&state, &quote(100), NOW), original);
+        assert_eq!(
+            routing(&state, &quote(101), NOW),
+            json!({"decision":"placement_mismatch"})
+        );
+    };
     let outcome = EventRecordOutcome {
         event_id: second,
         disposition: RecordDisposition::Recorded,
@@ -184,12 +197,18 @@ fn budget_match_index_another_bill_and_rollback_keep_the_committed_match() {
             .link_budget_event(tx, &outcome, Some("placement"), NOW)
             .unwrap();
         assert_eq!(evidence(&state, "placement").0, Matched);
+        replay();
         state.reconcile_budget_at(NOW, zone("UTC"));
         assert_eq!(evidence(&state, "placement").0, Matched);
+        replay();
         Err("cancel write".into())
     });
     assert_eq!(result, Err("cancel write".into()));
     assert_eq!(evidence(&state, "placement").0, Matched);
+    replay();
+    assert!(!state.flush_budget_mirror().unwrap());
+    state.reload_budget().unwrap();
+    replay();
     correct_basis(&state, &first, "subscription_included");
     assert_eq!(evidence(&state, "placement").0, Unrecorded);
 }
