@@ -223,7 +223,14 @@ fn budget_strict_placement_uses_a_later_metered_correction_without_a_price() {
     ask_at_limit(&state, OLD);
     let grant = routing(&state, &quote(100), OLD);
     assert!(state.flush_budget_mirror().unwrap());
-    let event = linked(&state, "becomes-metered", "subscription_included");
+    let event = linked_with_measurements(
+        &state,
+        "becomes-metered",
+        "subscription_included",
+        json!([
+            {"role":"input","unit":"token","kind":"billed","source":"fixture","quantity_units":1,"quantity_exponent":0}
+        ]),
+    );
     let unrelated = ingest(&state, "unrelated-old", OLD, "metered_api");
     state
         .ordered_write(|tx| {
@@ -244,21 +251,29 @@ fn budget_strict_placement_uses_a_later_metered_correction_without_a_price() {
         "corrected_basis":"metered_api", "reason":"confirmed list billing"}),
     )
     .unwrap();
-    let check = || {
+    let check = |refreshed| {
         let published = state.0.budget.published.read().unwrap();
         assert_eq!(published.matched.state(ID), MatchState::Matched);
-        assert!(!published.matched.contains_key(ID));
+        // The link is confirmed at commit, but the unpriced measurement only
+        // enters reservation accounting at the next spending refresh.
+        if refreshed {
+            let amount = published.matched.get(ID).unwrap();
+            assert_eq!(amount.priced_nanos, 0);
+            assert_eq!(amount.earliest_unresolved_ms, Some(NOW));
+        } else {
+            assert!(!published.matched.contains_key(ID));
+        }
         drop(published);
         assert_eq!(routing(&state, &quote(100), NOW), grant);
         assert_mismatch(&state, &quote(101), NOW);
     };
-    check();
+    check(false);
     state.reconcile_budget_at(NOW, zone("UTC"));
-    check();
+    check(true);
     state.reconcile_budget_inner(NOW, Some(zone("UTC")), PRUNE);
     assert!(state.flush_budget_mirror().unwrap());
     state.reload_budget().unwrap();
-    check();
+    check(true);
     assert!(!state.flush_budget_mirror().unwrap());
 }
 

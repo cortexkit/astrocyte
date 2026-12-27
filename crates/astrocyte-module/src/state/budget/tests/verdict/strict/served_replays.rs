@@ -423,7 +423,14 @@ fn budget_strict_placement_rejects_a_legacy_card_without_original_kind() {
         let id = pending["card_id"].as_str().unwrap();
         state.with_budget_ledger(|ledger, _, _| {
             let mut card = ledger.cards()[id].clone();
-            card.media_context.as_mut().unwrap().terms.placement = Default::default();
+            assert!(card
+                .original_placement_terms()
+                .unwrap()
+                .placement
+                .as_ref()
+                .is_some());
+            card.proof = Default::default();
+            assert!(card.original_placement_terms().is_none());
             if approved {
                 card.state = "approved".into();
                 card.answered_at_ms = Some(NOW);
@@ -549,9 +556,23 @@ fn budget_strict_placement_preserves_free_units_and_compares_the_original_ceilin
     ask_at_limit(&state, NOW);
     state.replace_vault_answers(BTreeMap::from([(
         "a".into(),
-        crate::state::budget::tests::allowances::answer("1", "usd", "anthropic", NOW),
+        crate::state::budget::tests::allowances::answer("1", "usd", "tavily", NOW),
     )]));
+    // A previous bill gives admission a price for converting the quote into
+    // free units. The public balance reports usage, not reservations.
+    crate::state::budget::tests::allowances::seed_call(&state, "a", NOW - 1, 1, 100_000_000);
     state.reconcile_budget_at(NOW, zone("UTC"));
+    let held = |now| {
+        state.with_budget_ledger(|ledger, totals, _| {
+            ledger.holds.allowance_held(
+                "a",
+                "usd",
+                totals.unwrap().periods.month.start_ms,
+                &Default::default(),
+                now,
+            )
+        })
+    };
     let allowance = |now| {
         dispatch_with_clock(
             &state,
@@ -562,14 +583,16 @@ fn budget_strict_placement_preserves_free_units_and_compares_the_original_ceilin
         .unwrap()
     };
     let before_grant = allowance(NOW);
+    assert_eq!(before_grant["keys"][0]["left"], "0.9");
+    assert_eq!(held(NOW), 0);
     let mut original = quote(10);
     original["max_cost_nanos"] = json!(20);
     let grant = routing(&state, &original, NOW);
     assert!(grant["hold_id"].is_string());
     assert!(state.flush_budget_mirror().unwrap());
     let before = saved(&state);
-    let reserved = allowance(NOW);
-    assert_ne!(reserved, before_grant);
+    let reserved = held(NOW);
+    assert_eq!(reserved, 20);
     for reload in [false, true] {
         if reload {
             state.reload_budget().unwrap();
@@ -581,7 +604,8 @@ fn budget_strict_placement_preserves_free_units_and_compares_the_original_ceilin
         covered["est_cost_nanos"] = json!(9);
         covered["max_cost_nanos"] = json!(19);
         assert_eq!(routing(&state, &covered, NOW + 1), grant);
-        assert_eq!(allowance(NOW + 1), reserved);
+        assert_eq!(allowance(NOW + 1), before_grant);
+        assert_eq!(held(NOW + 1), reserved);
         assert!(!state.flush_budget_mirror().unwrap());
         assert_eq!(saved(&state), before);
     }
