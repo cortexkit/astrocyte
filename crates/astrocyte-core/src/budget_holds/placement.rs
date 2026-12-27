@@ -1,0 +1,226 @@
+use serde::{Deserialize, Serialize};
+
+use super::{store::LimitKey, Hold};
+
+/// Zero identifies a placement written before incarnations were recorded.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlacementId {
+    pub request_id: String,
+    pub hold_id: String,
+    pub incarnation: i64,
+}
+
+impl PlacementId {
+    pub(super) fn is_valid(&self) -> bool {
+        !self.request_id.is_empty() && !self.hold_id.is_empty() && self.incarnation >= 0
+    }
+}
+
+/// A damaged optional field must not become an absent legacy field on a later save.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub enum SavedField<T> {
+    #[default]
+    Absent,
+    Valid(T),
+    Damaged,
+}
+
+impl<T> SavedField<T> {
+    pub fn is_absent(&self) -> bool {
+        matches!(self, Self::Absent)
+    }
+
+    pub fn is_damaged(&self) -> bool {
+        matches!(self, Self::Damaged)
+    }
+
+    pub fn as_ref(&self) -> Option<&T> {
+        match self {
+            Self::Valid(value) => Some(value),
+            Self::Absent | Self::Damaged => None,
+        }
+    }
+
+    pub fn as_mut(&mut self) -> Option<&mut T> {
+        match self {
+            Self::Valid(value) => Some(value),
+            Self::Absent | Self::Damaged => None,
+        }
+    }
+}
+
+pub(super) trait CheckSaved {
+    fn is_valid(&self) -> bool;
+}
+
+impl<'de, T: serde::de::DeserializeOwned + CheckSaved> Deserialize<'de> for SavedField<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        Ok(match serde_json::from_value::<T>(value) {
+            Ok(value) if value.is_valid() => Self::Valid(value),
+            _ => Self::Damaged,
+        })
+    }
+}
+
+impl<T: Serialize> Serialize for SavedField<T> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.as_ref().serialize(serializer)
+    }
+}
+
+pub fn valid_run_id(id: &str) -> bool {
+    !id.is_empty() && id.chars().count() <= 512 && !id.chars().any(char::is_control)
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RunSpender {
+    Broca,
+    ThalamusHarness,
+}
+
+impl RunSpender {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Broca => "broca",
+            Self::ThalamusHarness => "thalamus-harness",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunIdentity {
+    pub runner: RunSpender,
+    pub run_id: String,
+}
+
+impl RunIdentity {
+    pub(super) fn is_valid(&self) -> bool {
+        valid_run_id(&self.run_id)
+    }
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PredecessorSummary {
+    #[default]
+    None,
+    One(RunIdentity),
+    Shared,
+    LostSuccessor,
+}
+
+impl PredecessorSummary {
+    pub(super) fn is_empty(&self) -> bool {
+        matches!(self, Self::None)
+    }
+
+    pub fn excludes(&self, run: &RunIdentity) -> bool {
+        match self {
+            Self::None => false,
+            Self::One(prior) => prior != run,
+            Self::Shared | Self::LostSuccessor => true,
+        }
+    }
+
+    pub(super) fn read(value: Option<&str>) -> Self {
+        match value.map(serde_json::from_str) {
+            None => Self::None,
+            Some(Ok(Self::One(run))) if run.is_valid() => Self::One(run),
+            Some(Ok(Self::None)) => Self::None,
+            Some(Ok(Self::LostSuccessor)) => Self::LostSuccessor,
+            _ => Self::Shared,
+        }
+    }
+
+    pub(super) fn with_bindings<'a>(
+        mut self,
+        bindings: impl Iterator<Item = &'a SavedField<RunBinding>>,
+    ) -> Self {
+        for binding in bindings {
+            match (&self, binding) {
+                (Self::Shared | Self::LostSuccessor, _) => break,
+                (_, SavedField::Damaged) => self = Self::Shared,
+                (Self::None, SavedField::Valid(binding)) => self = Self::One(binding.run.clone()),
+                (Self::One(run), SavedField::Valid(binding)) if run != &binding.run => {
+                    self = Self::Shared;
+                }
+                _ => {}
+            }
+        }
+        self
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlacementKind {
+    Model,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlacementTerms {
+    pub kind: PlacementKind,
+    pub spender_module: String,
+    pub strict: bool,
+}
+
+impl CheckSaved for PlacementTerms {
+    fn is_valid(&self) -> bool {
+        !self.spender_module.is_empty()
+            && !self.spender_module.chars().any(char::is_control)
+            && (!self.strict || self.spender_module == "striatum")
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunBinding {
+    pub run: RunIdentity,
+    pub newest_priced_ms: Option<i64>,
+    pub limit: LimitKey,
+    pub counted_nanos: u64,
+    pub resets_at_ms: i64,
+    pub ordinal: u64,
+}
+
+impl CheckSaved for RunBinding {
+    fn is_valid(&self) -> bool {
+        self.run.is_valid()
+            && self.ordinal > 0
+            && self.limit.is_valid()
+            && self.resets_at_ms > self.limit.period_start_ms
+    }
+}
+
+impl Hold {
+    pub fn placement_id(&self) -> PlacementId {
+        PlacementId {
+            request_id: self.request_id.clone(),
+            hold_id: self.hold_id.clone(),
+            incarnation: self.incarnation,
+        }
+    }
+
+    pub fn incarnation(&self) -> i64 {
+        self.incarnation
+    }
+
+    pub fn predecessor_summary(&self) -> &PredecessorSummary {
+        &self.predecessor_summary
+    }
+
+    pub fn excludes_run(&self, run: &RunIdentity) -> bool {
+        self.attribution_summary().excludes(run)
+    }
+
+    pub(super) fn attribution_summary(&self) -> PredecessorSummary {
+        self.predecessor_summary
+            .clone()
+            .with_bindings(self.request_terms.values().map(|terms| &terms.run_binding))
+    }
+}

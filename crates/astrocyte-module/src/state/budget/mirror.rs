@@ -1,7 +1,7 @@
 use std::collections::{btree_map::Entry, BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use astrocyte_core::budget_holds::{store, Hold, HoldIndex, HoldOwner};
+use astrocyte_core::budget_holds::{store, Hold, HoldIndex, HoldOwner, Increment};
 use cortexkit_role_budget::{Period, SpendLimit, Verdict};
 use store::{BudgetCard, LimitEvent, LimitKey};
 
@@ -40,6 +40,7 @@ pub struct BudgetLedger {
 struct Batch {
     oldest_ms: Option<i64>,
     holds: BTreeMap<String, Hold>,
+    taken_hold_ids: BTreeMap<String, i64>,
     cards: BTreeMap<String, BudgetCard>,
     events: Vec<LimitEvent>,
     prune: Option<Prune>,
@@ -57,7 +58,42 @@ impl Batch {
     }
 }
 
+fn ordinary_replay_eligible(card: &BudgetCard) -> bool {
+    // Keep run questions and run-marked cards on disk, but do not file or
+    // replay them as ordinary cards. The ordinary path cannot verify the
+    // runner, machine, or original placement.
+    card.state != "abandoned"
+        && card
+            .filing_request
+            .as_ref()
+            .is_none_or(|request| request.run.is_absent())
+        && !card.proof.is_damaged()
+        && card.proof.as_ref().is_none_or(|proof| {
+            !proof.is_damaged() && proof.run_mark.is_absent() && proof.first_use.is_absent()
+        })
+}
+
 impl BudgetLedger {
+    pub(super) fn place_hold(
+        &mut self,
+        hold_id: String,
+        owner: HoldOwner,
+        increment: Increment,
+    ) -> Result<&Hold, String> {
+        let previous = self.holds.highest_incarnation();
+        let now = increment.granted_at_ms;
+        let hold = self.holds.place(hold_id, owner, increment)?;
+        if hold.incarnation() > previous {
+            // A later placement or prune can remove the queued hold without
+            // undoing its displacement of an older holder of this ID.
+            self.pending
+                .taken_hold_ids
+                .insert(hold.hold_id().into(), hold.incarnation());
+            self.pending.note_acknowledgement(now);
+        }
+        Ok(hold)
+    }
+
     /// Stage a changed hold and its grants before releasing the budget lock.
     /// Returns false if the request has no hold.
     pub fn stage_hold(&mut self, request_id: &str, now: i64) -> bool {
@@ -79,7 +115,8 @@ impl BudgetLedger {
         if self.cards.get(&card.card_id) == Some(&card) {
             return;
         }
-        if card.state == "pending" && card.sent_state == "unsent" {
+        let eligible = ordinary_replay_eligible(&card);
+        if eligible && card.state == "pending" && card.sent_state == "unsent" {
             // Only a draft created in this process is known not to have reached Cingulate.
             if !self.cards.contains_key(&card.card_id) {
                 self.new_unsent_cards.insert(card.card_id.clone());
@@ -87,7 +124,7 @@ impl BudgetLedger {
         } else {
             self.new_unsent_cards.remove(&card.card_id);
         }
-        if card.state == "abandoned" {
+        if !eligible {
             if self.active_cards.get(&card.request_id) == Some(&card.card_id) {
                 self.active_cards.remove(&card.request_id);
             }
@@ -255,28 +292,38 @@ impl BudgetLedger {
     }
 
     pub(super) fn load(conn: &rusqlite::Connection) -> rusqlite::Result<Self> {
-        let holds = store::load_holds(conn)?;
+        let mut holds = store::load_holds(conn)?;
         let cards = store::load_cards(conn)?;
         let events = store::load_events(conn)?;
         let newest_committed_cursor = store::newest_event_cursor(conn)?;
-        Ok(Self {
+        for card in &cards {
+            if let Some(proof) = card.proof.as_ref() {
+                holds.observe_incarnation(proof.highest_incarnation());
+            }
+        }
+        let mut ledger = Self {
             holds,
-            active_cards: cards
-                .iter()
-                .filter(|card| card.state != "abandoned")
-                .map(|card| (card.request_id.clone(), card.card_id.clone()))
-                .collect(),
-            cards: cards
-                .into_iter()
-                .map(|card| (card.card_id.clone(), card))
-                .collect(),
             events: events
                 .into_iter()
                 .map(|(_, event)| (event.limit.clone(), event))
                 .collect(),
             newest_committed_cursor,
             ..Self::default()
-        })
+        };
+        let now = crate::state::now_ms();
+        for card in cards {
+            if card.state != "abandoned" && super::cards::damaged_saved_authority(&card) {
+                ledger.abandon_card(card, now);
+            } else {
+                if ordinary_replay_eligible(&card) {
+                    ledger
+                        .active_cards
+                        .insert(card.request_id.clone(), card.card_id.clone());
+                }
+                ledger.cards.insert(card.card_id.clone(), card);
+            }
+        }
+        Ok(ledger)
     }
 
     pub(super) fn stage_prune(
@@ -347,6 +394,9 @@ impl SharedState {
                 }
                 for hold in batch.holds.values() {
                     store::save_hold(tx, hold)?;
+                }
+                for (id, incarnation) in &batch.taken_hold_ids {
+                    store::displace_hold(tx, id, *incarnation)?;
                 }
                 for card in batch.cards.values() {
                     store::save_card(tx, card)?;

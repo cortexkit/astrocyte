@@ -123,6 +123,7 @@ pub(super) fn request_terms(request: &Ask) -> Option<RequestTerms> {
             .as_ref()
             .map(|value| value.as_str().to_owned()),
         stack_media: request.kind == Kind::Media && request.media.is_none(),
+        ..RequestTerms::default()
     })
 }
 

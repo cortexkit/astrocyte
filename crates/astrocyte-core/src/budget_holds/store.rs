@@ -6,7 +6,7 @@ use rusqlite::{params, Connection, Transaction};
 
 use super::{
     checked_add, Hold, HoldIndex, HoldOwner, Increment, MatchedByRequest, MatchedSpend,
-    RequestTerms,
+    PredecessorSummary, RequestTerms,
 };
 use crate::allowance::{BilledFraction, Billing};
 use crate::budget_periods::BudgetPeriods;
@@ -14,11 +14,13 @@ use crate::report::reported_quantity_sql;
 use serde::{de::DeserializeOwned, Serialize};
 
 mod mirror;
+mod proof;
 pub use mirror::{
     append_event, load_cards, load_events, newest_event_cursor, page_events, save_card, BudgetCard,
     CardBalance, CardContext, CardFilingRequest, CardWaitWording, LimitEvent, LimitKey,
     RunQuestion,
 };
+pub use proof::{CardParticipant, CardProof, CardTarget, FirstUse, ParticipantJoin, RunMark};
 
 fn encode<T: Serialize>(value: Option<&T>) -> rusqlite::Result<Option<String>> {
     value
@@ -46,19 +48,30 @@ fn decode<T: DeserializeOwned>(
 
 /// Save one hold and its grants in the caller's write transaction.
 pub fn save_hold(tx: &Transaction<'_>, hold: &Hold) -> rusqlite::Result<()> {
-    // An earlier hold of this request was given back unspent, or had expired when the
-    // request was asked again. Its grants go with it, so that a restart doesn't add
-    // them to this one's.
     tx.execute(
-        "DELETE FROM budget_hold WHERE request_id=?1 AND hold_id<>?2",
-        params![hold.request_id, hold.hold_id],
+        "DELETE FROM budget_hold WHERE request_id=?1 AND incarnation<?2",
+        params![hold.request_id, hold.incarnation],
     )?;
+    // The attempted placement already superseded its previous row, even if a
+    // later placement has since taken the ID it wanted to save.
+    let superseded: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM budget_hold WHERE request_id=?1 AND incarnation>?3)
+             OR EXISTS(SELECT 1 FROM budget_hold WHERE hold_id=?2 AND request_id<>?1 AND incarnation>=?3)",
+        params![hold.request_id, hold.hold_id, hold.incarnation],
+        |row| row.get(0),
+    )?;
+    if superseded {
+        return Ok(());
+    }
+    displace_hold(tx, &hold.hold_id, hold.incarnation)?;
     tx.execute(
         "INSERT INTO budget_hold(request_id,hold_id,agent_id,project_id,credential_id,
-              placed_at_ms,last_granted_at_ms,released_at_ms,allowance_epoch,lapsed_nanos) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
+              placed_at_ms,last_granted_at_ms,released_at_ms,allowance_epoch,lapsed_nanos,
+              incarnation,predecessor_summary) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)
          ON CONFLICT(request_id) DO UPDATE SET last_granted_at_ms=excluded.last_granted_at_ms,
               released_at_ms=excluded.released_at_ms, credential_id=excluded.credential_id,
-              allowance_epoch=excluded.allowance_epoch, lapsed_nanos=excluded.lapsed_nanos",
+              allowance_epoch=excluded.allowance_epoch, lapsed_nanos=excluded.lapsed_nanos,
+              predecessor_summary=excluded.predecessor_summary",
         params![
             hold.request_id,
             hold.hold_id,
@@ -70,6 +83,8 @@ pub fn save_hold(tx: &Transaction<'_>, hold: &Hold) -> rusqlite::Result<()> {
             hold.released_at_ms,
             hold.allowance_epoch,
             hold.lapsed_nanos,
+            hold.incarnation,
+            encode((!hold.predecessor_summary.is_empty()).then_some(&hold.predecessor_summary))?,
         ],
     )?;
     // A saved grant changes only when its sign-in was named later, or when its hold
@@ -97,18 +112,38 @@ pub fn save_hold(tx: &Transaction<'_>, hold: &Hold) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// Remove older rows for this hold ID, even if the placement that took it was
+/// itself replaced or pruned before the batch was saved.
+pub fn displace_hold(
+    tx: &Transaction<'_>,
+    hold_id: &str,
+    incarnation: i64,
+) -> rusqlite::Result<()> {
+    crate::store::execute_cached(
+        tx,
+        "DELETE FROM budget_hold WHERE hold_id=?1 AND incarnation<?2",
+        params![hold_id, incarnation],
+    )?;
+    Ok(())
+}
+
 /// Reload the index in a read transaction that keeps holds and grants on one snapshot.
 pub fn load_holds(tx: &Connection) -> rusqlite::Result<HoldIndex> {
     let mut index = HoldIndex::default();
     let mut holds = tx.prepare(
         "SELECT request_id,hold_id,agent_id,project_id,credential_id,placed_at_ms,
-                last_granted_at_ms,released_at_ms,allowance_epoch,lapsed_nanos FROM budget_hold",
+                 last_granted_at_ms,released_at_ms,allowance_epoch,lapsed_nanos,
+                 incarnation,predecessor_summary FROM budget_hold",
     )?;
     let mut rows = holds.query([])?;
     while let Some(row) = rows.next()? {
         let hold = Hold {
             request_id: row.get(0)?,
             hold_id: row.get(1)?,
+            incarnation: row.get(10)?,
+            predecessor_summary: PredecessorSummary::read(
+                row.get::<_, Option<String>>(11)?.as_deref(),
+            ),
             owner: HoldOwner {
                 agent_id: row.get(2)?,
                 project_id: row.get(3)?,
@@ -124,6 +159,7 @@ pub fn load_holds(tx: &Connection) -> rusqlite::Result<HoldIndex> {
             allowance_epoch: row.get(8)?,
             lapsed_nanos: row.get(9)?,
         };
+        index.observe_incarnation(hold.incarnation);
         index
             .by_hold_id
             .insert(hold.hold_id.clone(), hold.request_id.clone());
@@ -166,6 +202,14 @@ pub fn load_holds(tx: &Connection) -> rusqlite::Result<HoldIndex> {
         hold.increments
             .insert(increment.request_id.clone(), increment);
     }
+    let linked_incarnation = tx.query_row(
+        "SELECT max(incarnation) FROM budget_event_link",
+        [],
+        |row| row.get::<_, Option<i64>>(0),
+    )?;
+    if let Some(incarnation) = linked_incarnation {
+        index.observe_incarnation(incarnation);
+    }
     Ok(index)
 }
 
@@ -177,7 +221,7 @@ pub fn save_link(
     owner: &HoldOwner,
     linked_at_ms: i64,
 ) -> rusqlite::Result<()> {
-    save_link_with_terms(tx, event_key, request_id, owner, linked_at_ms, None)
+    save_link_with_terms(tx, event_key, request_id, owner, linked_at_ms, None, None)
 }
 
 pub fn save_link_with_terms(
@@ -187,13 +231,14 @@ pub fn save_link_with_terms(
     owner: &HoldOwner,
     linked_at_ms: i64,
     terms: Option<&RequestTerms>,
+    incarnation: Option<i64>,
 ) -> rusqlite::Result<()> {
     let media_kind = terms.and_then(RequestTerms::alfonso_kind);
     let workspace_id = terms.and_then(|terms| terms.workspace_id.as_deref());
     tx.execute(
-        "INSERT INTO budget_event_link(event_id,request_id,agent_id,project_id,credential_id,linked_at_ms,media_kind,workspace_id)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
-        params![event_key, request_id, owner.agent_id, owner.project_id, owner.credential_id, linked_at_ms, media_kind, workspace_id],
+        "INSERT INTO budget_event_link(event_id,request_id,agent_id,project_id,credential_id,linked_at_ms,media_kind,workspace_id,incarnation)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+        params![event_key, request_id, owner.agent_id, owner.project_id, owner.credential_id, linked_at_ms, media_kind, workspace_id, incarnation],
     )?;
     Ok(())
 }

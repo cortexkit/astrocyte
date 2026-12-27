@@ -9,6 +9,8 @@ const MINUTE: i64 = 60_000;
 const DAY: i64 = 24 * 60 * MINUTE;
 const DOLLAR: i64 = 1_000_000_000;
 
+mod placement;
+
 fn periods(now: i64) -> BudgetPeriods {
     BudgetPeriods::at(now, chrono_tz::UTC).unwrap()
 }
@@ -766,6 +768,7 @@ fn budget_run_estimate_allowance_only_uses_a_step_share_after_it_was_granted() {
             workspace_id: None,
             est_covers: Some("run".into()),
             stack_media: false,
+            ..RequestTerms::default()
         },
     );
     holds.extend("hold", increment("later-step", 200)).unwrap();

@@ -247,6 +247,7 @@ fn media_approval_context(rule_id: Option<&str>, rule: Option<Value>) -> CardCon
             workspace_id: None,
             est_covers: None,
             stack_media: false,
+            ..RequestTerms::default()
         },
         rule_id: rule_id.map(str::to_owned),
         rule,

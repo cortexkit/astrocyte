@@ -150,6 +150,7 @@ pub(super) fn draft(
         card_expires_at_ms: None,
         media_context: None,
         filing_request: None,
+        proof: Default::default(),
     }
 }
 
@@ -164,7 +165,7 @@ pub(super) fn filing_request(request: &Ask, spender: &str) -> CardFilingRequest 
             _ => None,
         },
         balance: None,
-        run: None,
+        run: Default::default(),
     }
 }
 
@@ -327,6 +328,51 @@ pub(super) fn filing(card: &BudgetCard) -> Result<Value, &'static str> {
 
 fn run_question(card: &BudgetCard) -> Option<&astrocyte_core::budget_holds::store::RunQuestion> {
     card.filing_request.as_ref()?.run.as_ref()
+}
+
+pub(super) fn damaged_saved_authority(card: &BudgetCard) -> bool {
+    use astrocyte_core::budget_holds::store::{CardProof, CardTarget};
+
+    let proof = card.proof.as_ref();
+    if card.proof.is_damaged()
+        || proof.is_some_and(CardProof::is_damaged)
+        || card
+            .filing_request
+            .as_ref()
+            .is_some_and(|request| request.run.is_damaged())
+    {
+        return true;
+    }
+    let question = run_question(card);
+    if question.is_some_and(|q| !text::valid_run(card, q)) {
+        return true;
+    }
+    let mark = proof.and_then(|proof| proof.run_mark.as_ref());
+    if mark.is_some_and(|mark| {
+        question.is_some()
+            || subc_protocol::MachineId::parse(&mark.computer).is_err()
+            || card
+                .filing_request
+                .as_ref()
+                .is_none_or(|request| request.spender_module != mark.run.runner.as_str())
+    }) || (card.first_use().is_some()
+        && (card.state != "approved" || !question.is_some_and(|q| q.reusable)))
+    {
+        return true;
+    }
+    let strict = proof
+        .and_then(|proof| proof.request_terms.as_ref())
+        .and_then(|terms| terms.placement.as_ref())
+        .is_some_and(|placement| placement.strict);
+    match proof.and_then(|proof| proof.target.as_ref()) {
+        Some(CardTarget::Existing { placement, .. }) => {
+            strict
+                || placement.request_id != card.hold_request_id
+                || card.hold_id.as_ref() != Some(&placement.hold_id)
+        }
+        Some(CardTarget::New { .. }) => card.request_id != card.hold_request_id,
+        None => strict || mark.is_some() || question.is_some(),
+    }
 }
 
 fn describe_media(

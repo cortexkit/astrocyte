@@ -187,12 +187,22 @@ impl Published {
         // A late bill may match an older grant while its replacement is still
         // on a card. Keep attributing the bill, but do not replay the old grant.
         let superseded = fresh_card && placement;
-        if self.matched.contains_key(hold.request_id()) && !superseded {
+        let matched = self.matched.contains_key(hold.request_id());
+        if matched && !superseded {
             return None;
         }
+        let released_with_evidence = !matched
+            && placement
+            && request.hold_id.is_none()
+            && hold.is_released()
+            && hold.has_attribution_evidence();
         // A step that has lost its hold's ID still belongs to that hold.
         let step_of = (!placement).then(|| hold.hold_id().to_owned());
-        let lapsed = holds.take_lapsed(&request.request_id, now, superseded)?;
+        let lapsed = holds.take_lapsed(
+            &request.request_id,
+            now,
+            superseded || released_with_evidence,
+        )?;
         request.hold_id = request.hold_id.take().or(step_of);
         request.replaces_lapsed = placement && (superseded || request.hold_id.is_none());
         Some(lapsed)
@@ -464,7 +474,7 @@ impl Published {
                 // A card that replaces another one shows the amounts of its own check.
                 card.filing_request = Some(CardFilingRequest {
                     balance,
-                    run: None,
+                    run: Default::default(),
                     ..filing_request
                 });
                 card.further_limits = crossed[1..].iter().map(|limit| json!(limit)).collect();
@@ -603,7 +613,7 @@ impl Published {
             self.ledger.holds.extend(&id, increment)?
         } else {
             let id = request.hold_id.unwrap_or_else(|| self.mint_hold_id(now));
-            let hold = self.ledger.holds.place(id, owner, increment)?;
+            let hold = self.ledger.place_hold(id, owner, increment)?;
             if covers_run {
                 self.matched.remove(&request_id);
             }

@@ -362,12 +362,26 @@ impl SharedState {
             .ledger
             .holds
             .by_request(request_id)
-            .map(|hold| (hold.link_owner(), hold.placement_terms().cloned()));
-        if let Some((owner, terms)) = hold {
+            .map(|hold| {
+                (
+                    hold.link_owner(),
+                    hold.placement_terms().cloned(),
+                    hold.incarnation(),
+                )
+            });
+        if let Some((owner, terms, incarnation)) = hold {
             let event_key = tx
                 .prepare_cached("SELECT event_key FROM usage_event WHERE event_id=?1")?
                 .query_row([&outcome.event_id], |row| row.get(0))?;
-            store::save_link_with_terms(tx, event_key, request_id, &owner, at, terms.as_ref())?;
+            store::save_link_with_terms(
+                tx,
+                event_key,
+                request_id,
+                &owner,
+                at,
+                terms.as_ref(),
+                Some(incarnation),
+            )?;
         }
         Ok(())
     }
@@ -539,9 +553,18 @@ impl SharedState {
             ledger
                 .holds
                 .run_placements()
-                .map(|(id, at)| (id.to_owned(), at))
+                .map(|hold| {
+                    (
+                        hold.request_id().to_owned(),
+                        (hold.placement_id(), hold.placed_at_ms()),
+                    )
+                })
                 .collect()
         });
+        let placement_times = run_placements
+            .iter()
+            .map(|(id, (_, at))| (id.clone(), *at))
+            .collect();
         let result = BudgetPeriods::at(now, zone.zone())
             .ok_or_else(|| "could not resolve the current day and month".to_string())
             .and_then(|periods| {
@@ -568,7 +591,7 @@ impl SharedState {
                     let billing = billing(&keys, periods, zone);
                     let charges = store::read_billed_media_charges(conn, billing.as_ref())?;
                     let run_matches =
-                        hours.run_match_overrides(conn, billing.as_ref(), &run_placements)?;
+                        hours.run_match_overrides(conn, billing.as_ref(), &placement_times)?;
                     Ok((spend, allowances, media::Prices::from(charges), run_matches))
                 })
             });
@@ -591,8 +614,12 @@ impl SharedState {
             let LedgerSpend {
                 totals, matched, ..
             } = &mut spend;
-            for (id, placed_at_ms) in published.ledger.holds.run_placements() {
-                if run_placements.get(id) != Some(&placed_at_ms) {
+            for hold in published.ledger.holds.run_placements() {
+                let id = hold.request_id();
+                if run_placements
+                    .get(id)
+                    .is_none_or(|(placement, _)| *placement != hold.placement_id())
+                {
                     // This placement was not part of the read. Do not spend its
                     // reservation on old calls while waiting for the next snapshot.
                     matched.remove(id);

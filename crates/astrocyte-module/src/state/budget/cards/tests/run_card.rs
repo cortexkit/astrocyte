@@ -1,5 +1,8 @@
 use super::*;
-use astrocyte_core::budget_holds::store::RunQuestion;
+use astrocyte_core::budget_holds::store::{
+    CardParticipant, CardProof, CardTarget, FirstUse, ParticipantJoin, RunMark, RunQuestion,
+};
+use astrocyte_core::budget_holds::{PlacementId, RunIdentity, RunSpender, SavedField};
 
 const CENT: u64 = ONE_DOLLAR / 100;
 
@@ -25,7 +28,7 @@ fn example(counted: u64, step: u64, extra: u64, reusable: bool) -> BudgetCard {
         estimated_nanos: 0,
         increase_nanos: None,
     });
-    request.run = Some(RunQuestion {
+    request.run = SavedField::Valid(RunQuestion {
         run_id: "example-run".into(),
         computer: "00000000000000000000000000000001".into(),
         resets_at_ms: FIRST_OF_MONTH + 86_400_000,
@@ -98,7 +101,7 @@ fn run_card_accepts_only_its_own_verified_choice() {
     for reusable in [false, true] {
         let mut card = example(280 * CENT, 400 * CENT, 500 * CENT, true);
         if !reusable {
-            card.filing_request.as_mut().unwrap().run = None;
+            card.filing_request.as_mut().unwrap().run = SavedField::Absent;
         }
         card.elicitation_id = Some("el_1".into());
         let (right, wrong) = if reusable {
@@ -199,5 +202,105 @@ fn run_card_never_rewords_a_damaged_grant() {
                 .push(json!({"limit_nanos":1,"spent_nanos":0})),
         }
         assert!(filing(&card).is_err(), "{change}");
+    }
+}
+
+#[test]
+fn run_card_saved_first_use_and_participants_round_trip_without_an_active_request_card() {
+    let state = test_state();
+    let mut approved = example(700 * CENT, 8 * CENT, 100 * CENT, true);
+    approved.state = "approved".into();
+    approved.answered_at_ms = Some(FIRST_OF_MONTH + 10);
+    approved.proof = SavedField::Valid(CardProof {
+        target: SavedField::Valid(CardTarget::New {
+            highest_issued_incarnation: 4,
+        }),
+        first_use: SavedField::Valid(FirstUse {
+            used_at_ms: FIRST_OF_MONTH + 11,
+        }),
+        participants: SavedField::Valid(vec![CardParticipant {
+            placement: PlacementId {
+                request_id: "later-placement".into(),
+                hold_id: "later-hold".into(),
+                incarnation: 6,
+            },
+            last_ordinal: 0,
+            join: Some(ParticipantJoin {
+                joined_at_ms: FIRST_OF_MONTH + 12,
+                deduction_nanos: None,
+            }),
+        }]),
+        ..CardProof::default()
+    });
+    let body = filing(&approved).unwrap();
+    state
+        .ordered_write(|tx| {
+            store::save_card(tx, &approved).map_err(|error| error.to_string())?;
+            Ok(((), false))
+        })
+        .unwrap();
+    state.reload_budget().unwrap();
+    state.with_budget_ledger(|ledger, _, _| {
+        let loaded = &ledger.cards()[&approved.card_id];
+        assert_eq!(loaded, &approved);
+        assert_eq!(filing(loaded).unwrap(), body);
+        assert!(ledger.active_card(&approved.request_id).is_none());
+        assert_eq!(ledger.holds.highest_incarnation(), 6);
+    });
+}
+
+#[test]
+fn run_card_saved_question_is_not_filed_or_claimed_through_ordinary_replay() {
+    for marked_only in [false, true] {
+        let state = test_state();
+        prepare(&state, 5, 100);
+        let mut saved = example(700 * CENT, 8 * CENT, 100 * CENT, true);
+        let mut proof = CardProof {
+            target: SavedField::Valid(CardTarget::New {
+                highest_issued_incarnation: 4,
+            }),
+            ..CardProof::default()
+        };
+        if marked_only {
+            let request = saved.filing_request.as_mut().unwrap();
+            let q = request.run.as_ref().unwrap();
+            proof.run_mark = SavedField::Valid(RunMark {
+                run: RunIdentity {
+                    runner: RunSpender::Broca,
+                    run_id: q.run_id.clone(),
+                },
+                computer: q.computer.clone(),
+            });
+            request.run = SavedField::Absent;
+        }
+        saved.proof = SavedField::Valid(proof);
+        state.with_budget_ledger(|ledger, _, _| {
+            ledger.stage_card(saved.clone(), FIRST_OF_MONTH);
+            assert!(ledger.active_card(&saved.request_id).is_none());
+        });
+        assert!(state.flush_budget_mirror().unwrap());
+        state.reload_budget().unwrap();
+        assert!(state.pending_card_work(FIRST_OF_MONTH + 1).is_empty());
+        state.with_budget_ledger(|ledger, _, _| assert_eq!(ledger.cards()[&saved.card_id], saved));
+
+        saved.state = "approved".into();
+        saved.answered_at_ms = Some(FIRST_OF_MONTH + 2);
+        state.with_budget_ledger(|ledger, _, _| {
+            ledger.stage_card(saved.clone(), FIRST_OF_MONTH + 2)
+        });
+        assert!(state.flush_budget_mirror().unwrap());
+        state.reload_budget().unwrap();
+
+        let mut retry = request(&saved.request_id, 6, None);
+        retry["card"] = json!("never");
+        assert_eq!(
+            verdict(&state, retry, FIRST_OF_MONTH + 3)["decision"],
+            "refuse"
+        );
+        state.with_budget_ledger(|ledger, _, _| {
+            assert!(ledger.holds.by_increment(&saved.request_id).is_none());
+            assert_eq!(ledger.cards()[&saved.card_id], saved);
+            assert_eq!(ledger.holds.highest_incarnation(), 4);
+        });
     }
 }

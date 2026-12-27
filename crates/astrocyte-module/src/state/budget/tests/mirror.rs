@@ -3,6 +3,8 @@ use store::{BudgetCard, LimitEvent, LimitKey};
 
 use super::*;
 
+mod placement;
+
 const RUN: &str = "fixture-run";
 const HOLD: &str = "fixture-hold";
 const IDLE_MS: i64 = 30 * 60_000;
@@ -353,6 +355,7 @@ fn card(at: i64) -> BudgetCard {
         further_limits: Vec::new(),
         media_context: None,
         filing_request: None,
+        proof: Default::default(),
     }
 }
 

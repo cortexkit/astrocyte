@@ -6,6 +6,7 @@ mod card_balance;
 mod events;
 pub(super) mod fleet;
 mod mc_spend_samples;
+mod placement;
 mod plexus_samples;
 mod routing_samples;
 mod run_estimate;

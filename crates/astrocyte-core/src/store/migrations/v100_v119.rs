@@ -802,3 +802,32 @@ BEGIN
     );
 END;
 "#;
+
+pub(in crate::store) const V116: &str = r#"
+-- A turn's budget run ID is separate from the execution identity in run_id.
+ALTER TABLE run_event ADD COLUMN budget_run_id TEXT CHECK (
+    budget_run_id IS NULL OR (runner='thalamus' AND kind='ended'
+                              AND length(budget_run_id) BETWEEN 1 AND 512)
+);
+CREATE INDEX run_event_budget_run ON run_event(budget_run_id) WHERE budget_run_id IS NOT NULL;
+CREATE INDEX thalamus_payer_run_link_run ON thalamus_payer_run_link(run_id) WHERE run_id IS NOT NULL;
+
+CREATE TABLE thalamus_budget_run_late_id (
+    turn_id TEXT PRIMARY KEY CHECK(turn_id<>''),
+    run_id TEXT NOT NULL CHECK(length(run_id) BETWEEN 1 AND 512)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX thalamus_budget_run_late_id_run ON thalamus_budget_run_late_id(run_id);
+
+-- An upgrade has no proof of a clean budget close from the old binary.
+CREATE TABLE budget_clean_close (
+    id INTEGER PRIMARY KEY CHECK(id=1),
+    clean INTEGER NOT NULL CHECK(clean IN (0,1))
+) STRICT;
+INSERT INTO budget_clean_close(id,clean) VALUES (1,0);
+
+-- Zero is reserved for legacy placements, and older links supply no identity.
+ALTER TABLE budget_hold ADD COLUMN incarnation INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE budget_hold ADD COLUMN predecessor_summary TEXT;
+ALTER TABLE budget_event_link ADD COLUMN incarnation INTEGER;
+ALTER TABLE run_end_learned ADD COLUMN warm_checked INTEGER NOT NULL DEFAULT 0;
+"#;

@@ -7,7 +7,12 @@ use crate::allowance::{LinkedCall, LinkedUsage};
 use crate::budget_periods::{BudgetPeriods, PeriodBounds};
 use crate::budget_totals::Scope;
 
+mod placement;
 pub mod store;
+pub use placement::{
+    valid_run_id, PlacementId, PlacementKind, PlacementTerms, PredecessorSummary, RunBinding,
+    RunIdentity, RunSpender, SavedField,
+};
 
 /// How long a hold stays open after its last grant if nothing else ends it.
 pub const IDLE_MS: i64 = 30 * 60 * 1_000;
@@ -59,7 +64,7 @@ pub struct MediaDetails {
     pub output: String,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
 pub struct RequestTerms {
     pub media: Option<MediaDetails>,
     /// `None` when the spender couldn't know the price. Its increment reserves
@@ -71,6 +76,10 @@ pub struct RequestTerms {
     pub est_covers: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stack_media: bool,
+    #[serde(default, skip_serializing_if = "SavedField::is_absent")]
+    pub placement: SavedField<PlacementTerms>,
+    #[serde(default, skip_serializing_if = "SavedField::is_absent")]
+    pub run_binding: SavedField<RunBinding>,
 }
 
 impl RequestTerms {
@@ -97,6 +106,8 @@ impl RequestTerms {
 pub struct Hold {
     request_id: String,
     hold_id: String,
+    incarnation: i64,
+    predecessor_summary: PredecessorSummary,
     owner: HoldOwner,
     latest_credential_id: Option<String>,
     placed_at_ms: i64,
@@ -168,6 +179,10 @@ impl Hold {
 
     pub fn placed_at_ms(&self) -> i64 {
         self.placed_at_ms
+    }
+
+    pub fn has_attribution_evidence(&self) -> bool {
+        !self.attribution_summary().is_empty()
     }
 
     pub fn link_owner(&self) -> HoldOwner {
@@ -416,6 +431,7 @@ pub struct HoldIndex {
     holds: BTreeMap<String, Hold>,
     by_hold_id: BTreeMap<String, String>,
     by_increment: BTreeMap<String, String>,
+    highest_incarnation: i64,
 }
 
 impl HoldIndex {
@@ -467,18 +483,26 @@ impl HoldIndex {
         self.by_request(self.by_increment.get(request_id)?)
     }
 
-    pub fn run_placements(&self) -> impl Iterator<Item = (&str, i64)> {
-        self.holds
-            .values()
-            .filter(|hold| hold.covers_run())
-            .map(|hold| (hold.request_id(), hold.placed_at_ms()))
+    pub fn run_placements(&self) -> impl Iterator<Item = &Hold> {
+        self.holds.values().filter(|hold| hold.covers_run())
+    }
+
+    pub fn highest_incarnation(&self) -> i64 {
+        self.highest_incarnation
+    }
+
+    pub fn observe_incarnation(&mut self, incarnation: i64) {
+        self.highest_incarnation = self.highest_incarnation.max(incarnation);
     }
 
     /// Forget a placement that its spender gave back unspent, so that the same
     /// request can be judged and placed again. The saved hold goes when the next
     /// one is saved under this request.
     pub fn forget_released(&mut self, request_id: &str) {
-        if self.by_request(request_id).is_some_and(Hold::is_released) {
+        if self
+            .by_request(request_id)
+            .is_some_and(|hold| hold.is_released() && !hold.has_attribution_evidence())
+        {
             self.remove(request_id);
         }
     }
@@ -519,6 +543,13 @@ impl HoldIndex {
         if let Some(placement) = self.by_increment.get(&request_id) {
             if hold.request_id == request_id {
                 let granted = self.holds.get_mut(placement).expect("indexed hold exists");
+                if granted.request_id == hold.request_id && granted.incarnation != hold.incarnation
+                {
+                    granted.predecessor_summary = match hold.attribution_summary() {
+                        PredecessorSummary::LostSuccessor => PredecessorSummary::Shared,
+                        summary => summary,
+                    };
+                }
                 granted.lapsed_nanos = hold
                     .increments
                     .values()
@@ -550,6 +581,11 @@ impl HoldIndex {
         if self.by_hold_id.contains_key(&hold_id) || increment.estimated_nanos < 0 {
             return Err("invalid hold placement".into());
         }
+        let incarnation = self
+            .highest_incarnation
+            .checked_add(1)
+            .ok_or("budget placement incarnation out of range")?;
+        self.highest_incarnation = incarnation;
         owner.credential_id.clone_from(&increment.credential_id);
         let at = increment.granted_at_ms;
         self.by_hold_id.insert(hold_id.clone(), request_id.clone());
@@ -565,6 +601,8 @@ impl HoldIndex {
                 allowance_grants: BTreeMap::new(),
                 allowance_epoch: None,
                 lapsed_nanos: 0,
+                incarnation,
+                predecessor_summary: PredecessorSummary::None,
                 request_id,
                 hold_id,
                 owner,

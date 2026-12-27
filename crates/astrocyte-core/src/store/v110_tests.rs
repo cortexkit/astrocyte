@@ -353,6 +353,13 @@ fn migration_110_keeps_earlier_holds_with_nothing_lapsed() {
             let lapsed: i64 =
                 conn.query_row("SELECT lapsed_nanos FROM budget_hold", [], |row| row.get(0))?;
             assert_eq!(lapsed, 0);
+            Ok(())
+        })
+        .unwrap();
+    // The current hold reader requires the later placement identity columns.
+    store.migrate("astrocyte", MIGRATIONS).unwrap();
+    store
+        .with_conn(|conn| {
             let holds = crate::budget_holds::store::load_holds(conn)?;
             let reserved = holds.by_request("run").unwrap().reservation(Default::default());
             assert_eq!(reserved, Ok(7));

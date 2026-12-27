@@ -83,6 +83,15 @@ VACUUM is not part of the migration. Check row counts, current heads, head money
 Take a new full backup baseline: rebuilds and VACUUM relocate pages. Keep the old
 file and matching binary for rollback; old binaries cannot read schema 23.
 
+### Schema 116 budget placement and restart evidence
+
+The regular startup migration adds columns and indexes without rewriting
+existing facts. Holds saved before the upgrade retain their identity with
+incarnation zero, and older event links do not prove an incarnation. Existing
+learned run ends remain available to their current readers but are not marked
+as checked for warm segments. The new clean-close row starts without proof;
+upgrading the store does not mark its previous shutdown as clean.
+
 ### SQLite log and temporary files
 
 The writer automatically checkpoints after the write-ahead log reaches 16,000

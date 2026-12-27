@@ -1,8 +1,10 @@
-use super::{decode, encode, RequestTerms};
+use super::super::{placement::CheckSaved, valid_run_id, SavedField};
+use super::{decode, encode, CardProof, RequestTerms};
 use rusqlite::{params, Connection, Row, Transaction};
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct LimitKey {
     pub scope: String,
     pub scope_id: String,
@@ -12,6 +14,16 @@ pub struct LimitKey {
 }
 
 impl LimitKey {
+    pub(in crate::budget_holds) fn is_valid(&self) -> bool {
+        self.limit_nanos >= 0
+            && matches!(self.period_kind.as_str(), "day" | "month")
+            && match self.scope.as_str() {
+                "overall" => self.scope_id == "overall",
+                "alfonso" | "project" | "sign_in" => !self.scope_id.is_empty(),
+                _ => false,
+            }
+    }
+
     fn read(row: &Row<'_>, start: usize) -> rusqlite::Result<Self> {
         Ok(Self {
             scope: row.get(start)?,
@@ -50,6 +62,7 @@ pub struct BudgetCard {
     pub card_expires_at_ms: Option<u64>,
     pub media_context: Option<CardContext>,
     pub filing_request: Option<CardFilingRequest>,
+    pub proof: SavedField<CardProof>,
 }
 
 impl BudgetCard {
@@ -61,6 +74,10 @@ impl BudgetCard {
             .as_ref()
             .is_some_and(|context| context.terms.is_unpriced());
         (!unpriced).then_some(self.estimated_nanos)
+    }
+
+    pub fn first_use(&self) -> Option<&super::FirstUse> {
+        self.proof.as_ref()?.first_use.as_ref()
     }
 }
 
@@ -76,8 +93,8 @@ pub struct CardFilingRequest {
     pub balance: Option<CardBalance>,
     /// Only direct runner steps can carry an offer. Its absence is always a
     /// single-request question, including when restoring an older card.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub run: Option<RunQuestion>,
+    #[serde(default, skip_serializing_if = "SavedField::is_absent")]
+    pub run: SavedField<RunQuestion>,
 }
 
 /// A question, not a grant. Only a verified answer to the corresponding
@@ -93,6 +110,12 @@ pub struct RunQuestion {
     pub projected_nanos: u64,
     pub extra_nanos: u64,
     pub reusable: bool,
+}
+
+impl CheckSaved for RunQuestion {
+    fn is_valid(&self) -> bool {
+        valid_run_id(&self.run_id) && !self.computer.is_empty()
+    }
 }
 
 /// What `BudgetCard::counted_nanos` was made of when the card's request was checked,
@@ -148,6 +171,8 @@ struct SavedCardRef<'a> {
     held_nanos: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     card_expires_at_ms: Option<u64>,
+    #[serde(skip_serializing_if = "SavedField::is_absent")]
+    proof: &'a SavedField<CardProof>,
 }
 
 #[derive(Deserialize)]
@@ -158,6 +183,8 @@ struct SavedOrdinaryCard {
     further_limits: Vec<serde_json::Value>,
     held_nanos: Option<u64>,
     card_expires_at_ms: Option<u64>,
+    #[serde(default)]
+    proof: SavedField<CardProof>,
 }
 
 #[derive(Deserialize)]
@@ -171,6 +198,8 @@ enum SavedCard {
         further_limits: Vec<serde_json::Value>,
         held_nanos: Option<u64>,
         card_expires_at_ms: Option<u64>,
+        #[serde(default)]
+        proof: SavedField<CardProof>,
     },
     Ordinary(SavedOrdinaryCard),
 }
@@ -196,6 +225,7 @@ pub fn save_card(tx: &Transaction<'_>, card: &BudgetCard) -> rusqlite::Result<()
         further_limits: &card.further_limits,
         held_nanos: card.held_nanos,
         card_expires_at_ms: card.card_expires_at_ms,
+        proof: &card.proof,
     };
     tx.prepare_cached(
         "INSERT INTO budget_card(card_id,request_id,hold_request_id,scope,scope_id,period_kind,
@@ -214,7 +244,7 @@ pub fn save_card(tx: &Transaction<'_>, card: &BudgetCard) -> rusqlite::Result<()
          card.require_presence, card.explain_no_answer, card.elicitation_id,
           encode((details.media.is_some() || details.filing_request.is_some()
               || !details.further_limits.is_empty() || details.held_nanos.is_some()
-              || details.card_expires_at_ms.is_some()).then_some(&details))?,
+              || details.card_expires_at_ms.is_some() || !details.proof.is_absent()).then_some(&details))?,
     ])?;
     Ok(())
 }
@@ -227,7 +257,7 @@ pub fn load_cards(conn: &Connection) -> rusqlite::Result<Vec<BudgetCard>> {
          FROM budget_card",
     )?;
     let rows = statement.query_map([], |row| {
-        let (media_context, filing_request, further_limits, held_nanos, card_expires_at_ms) =
+        let (media_context, filing_request, further_limits, held_nanos, card_expires_at_ms, proof) =
             match decode(row, 21)? {
                 Some(SavedCard::Media {
                     media,
@@ -235,12 +265,14 @@ pub fn load_cards(conn: &Connection) -> rusqlite::Result<Vec<BudgetCard>> {
                     further_limits,
                     held_nanos,
                     card_expires_at_ms,
+                    proof,
                 }) => (
                     Some(*media),
                     filing_request,
                     further_limits,
                     held_nanos,
                     card_expires_at_ms,
+                    proof,
                 ),
                 Some(SavedCard::Ordinary(details)) => (
                     None,
@@ -248,8 +280,9 @@ pub fn load_cards(conn: &Connection) -> rusqlite::Result<Vec<BudgetCard>> {
                     details.further_limits,
                     details.held_nanos,
                     details.card_expires_at_ms,
+                    details.proof,
                 ),
-                None => (None, None, Vec::new(), None, None),
+                None => (None, None, Vec::new(), None, None, SavedField::Absent),
             };
         Ok(BudgetCard {
             card_id: row.get(0)?,
@@ -274,6 +307,7 @@ pub fn load_cards(conn: &Connection) -> rusqlite::Result<Vec<BudgetCard>> {
             card_expires_at_ms,
             media_context,
             filing_request,
+            proof,
         })
     })?;
     rows.collect()
