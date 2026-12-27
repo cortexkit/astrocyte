@@ -5,6 +5,150 @@ mod model;
 const IDLE: i64 = 30 * 60_000;
 
 #[test]
+fn budget_next_step_checks_and_keeps_its_full_estimate_after_an_overrun() {
+    for (prior, at) in [(1, NOW + 1), (4, NOW + 1), (1, NOW + 3), (1, NOW + 10)] {
+        let state = five_dollar_limit("refuse", 0);
+        let placed = verdict(&state, request("hold", prior), NOW);
+        let id = hold(&placed);
+        let event = report(&state, "hold", at);
+        price_amount(&state, &event, 4 * DOLLAR);
+        state.reconcile_budget_at(NOW + 2, zone("UTC"));
+        assert_counts(&status(&state, NOW + 2), 4 * DOLLAR);
+
+        let mut next = extension("next", 2, id);
+        for estimate in [2 * DOLLAR, DOLLAR + 1] {
+            next["est_cost_nanos"] = json!(estimate);
+            let reply = verdict(&state, next.clone(), NOW + 3);
+            assert_eq!(reply["decision"], "refuse", "{prior} at {at}: {reply}");
+            assert_eq!(reply["limit"]["spent_nanos"], 4 * DOLLAR);
+            assert_counts(&status(&state, NOW + 3), 4 * DOLLAR);
+        }
+        next["est_cost_nanos"] = json!(DOLLAR);
+        let granted = verdict(&state, next.clone(), NOW + 3);
+        assert_eq!(hold(&granted), id);
+        for restart in [false, true] {
+            if restart {
+                assert!(state.flush_budget_mirror().unwrap());
+                state.reload_budget().unwrap();
+                state.reconcile_budget_at(NOW + 4, zone("UTC"));
+            }
+            assert_eq!(verdict(&state, next.clone(), NOW + 4), granted);
+            assert_eq!(day(&state, NOW + 4)["held_nanos"], DOLLAR);
+            assert_eq!(
+                verdict(&state, with_estimate("other", 1), NOW + 4)["decision"],
+                "refuse"
+            );
+        }
+        report_call(&state, "hold", NOW + 11, Some(1), NOW + 12);
+        assert_counts(&status(&state, NOW + 12), 5 * DOLLAR);
+    }
+}
+
+#[test]
+fn budget_next_step_partial_price_reduces_only_its_own_reservation() {
+    for steps in [1, 2] {
+        check_partial_price(steps);
+    }
+}
+
+fn check_partial_price(steps: i64) {
+    let state = five_dollar_limit("refuse", 0);
+    let first = verdict(&state, request("hold", 1), NOW);
+    report_call(&state, "hold", NOW + 1, Some(5 - steps), NOW + 2);
+    let next = extension("next", 1, hold(&first));
+    assert_eq!(hold(&verdict(&state, next, NOW + 3)), hold(&first));
+    if steps == 2 {
+        let last = extension("last", 1, hold(&first));
+        assert_eq!(hold(&verdict(&state, last, NOW + 5)), hold(&first));
+    }
+    let measure = |role| {
+        json!({"role":role,"unit":"token","kind":"billed",
+        "source":"fixture","quantity_units":1,"quantity_exponent":0})
+    };
+    let event = dispatch(
+        &state,
+        OP_EVENT_INGEST,
+        json!({
+            "producer":"fixture", "producer_ref":"second", "budget_request_id":"hold",
+            "occurred_at_ms":NOW+4, "charge_basis":"metered_api",
+            "measurements":[measure("input"),measure("output")]
+        }),
+    )
+    .unwrap();
+    // Only the input has a price. An overrun seen by two later grants is
+    // still just one overrun, and cannot settle the unpriced output.
+    price_amount(&state, event["event_id"].as_str().unwrap(), DOLLAR / 4);
+    let remaining = steps * DOLLAR - DOLLAR / 4;
+    for restart in [false, true] {
+        if restart {
+            state.flush_budget_mirror().unwrap();
+            state.reload_budget().unwrap();
+        }
+        state.reconcile_budget_at(NOW + 5, zone("UTC"));
+        let current = day(&state, NOW + 5);
+        assert_eq!(current["priced_nanos"], 5 * DOLLAR - remaining);
+        assert_eq!(current["held_nanos"], remaining);
+        assert_eq!(
+            verdict(&state, with_estimate("other", 1), NOW + 6)["decision"],
+            "refuse"
+        );
+    }
+    assert_eq!(day(&state, AFTER_EXPIRY)["estimated_nanos"], remaining);
+}
+
+#[test]
+fn budget_next_step_live_minutes_can_share_a_final_bill_dated_at_the_start() {
+    let state = five_dollar_limit("refuse", 0);
+    let mut minute = json!({"kind":"media", "request_id":"stream", "est_cost_nanos":DOLLAR});
+    let placed = verdict(&state, minute.clone(), NOW);
+    let id = hold(&placed);
+    minute["request_id"] = json!("second-minute");
+    minute["hold_id"] = json!(id);
+    assert_eq!(hold(&verdict(&state, minute.clone(), NOW + 60_000)), id);
+    assert_eq!(spent_today(&state, NOW + 60_000), [0, 2, 0]);
+    report_call(&state, "stream", NOW, Some(4), NOW + 90_000);
+    assert_eq!(spent_today(&state, NOW + 90_000), [4, 0, 0]);
+    minute["request_id"] = json!("third-minute");
+    assert_eq!(hold(&verdict(&state, minute, NOW + 120_000)), id);
+    assert_eq!(spent_today(&state, NOW + 120_000), [4, 1, 0]);
+}
+
+#[test]
+fn budget_next_step_survives_a_late_earlier_bill_but_not_its_own() {
+    let state = five_dollar_limit("refuse", 0);
+    let placed = verdict(&state, request("hold", 1), NOW);
+    let id = hold(&placed);
+    for (key, at) in [("a", 2), ("b", 3)] {
+        let mut next = extension(key, 1, id);
+        next["credential_id"] = json!(key);
+        assert_eq!(hold(&verdict(&state, next, NOW + at)), id);
+    }
+    report_call(&state, "hold", NOW + 1, Some(4), NOW + 4);
+    assert_eq!(spent_today(&state, NOW + 4), [4, 2, 0]);
+    report_call(&state, "hold", NOW + 2, Some(1), NOW + 5);
+    assert_eq!(spent_today(&state, NOW + 5), [5, 1, 0]);
+    report_call(&state, "hold", NOW + 3, Some(1), NOW + 6);
+    assert_eq!(spent_today(&state, NOW + 6), [6, 0, 0]);
+}
+
+#[tokio::test]
+async fn budget_next_step_approval_keeps_the_quoted_amount_after_an_overrun() {
+    let state = five_dollar_limit("card", 0);
+    let placed = verdict(&state, request("hold", 1), NOW);
+    let id = hold(&placed);
+    report_call(&state, "hold", NOW + 1, Some(4), NOW + 2);
+    let next = extension("next", 2, id);
+    let pending = verdict(&state, next, NOW + 3);
+    assert_eq!(pending["decision"], "pending");
+    assert_eq!(pending["limit"]["spent_nanos"], 4 * DOLLAR);
+    assert!(state.flush_budget_mirror().unwrap());
+    cards::tests::approve_once(&state, pending["card_id"].as_str().unwrap(), NOW + 4).await;
+    let retry = extension("next", 0, id);
+    assert_eq!(hold(&verdict(&state, retry, NOW + 5)), id);
+    assert_eq!(spent_today(&state, NOW + 5), [4, 2, 0]);
+}
+
+#[test]
 fn a_model_step_keeps_its_first_quote_across_a_restart_and_a_price_change() {
     use crate::ops::budget_verdict_for_module_with_clock;
 

@@ -102,7 +102,11 @@ pub(super) fn request_terms(request: &Ask) -> Option<RequestTerms> {
         || request.max_cost_nanos.is_some()
         || request.estimate.is_none()
         || request.est_covers.is_some();
-    keep.then(|| RequestTerms {
+    keep.then(|| terms_for_grant(request))
+}
+
+pub(super) fn terms_for_grant(request: &Ask) -> RequestTerms {
+    RequestTerms {
         media: request.media.as_ref().map(|media| MediaDetails {
             kind: media.kind.as_str().to_owned(),
             usage: media.media_use.as_str().to_owned(),
@@ -118,7 +122,9 @@ pub(super) fn request_terms(request: &Ask) -> Option<RequestTerms> {
             .as_ref()
             .map(|value| value.as_str().to_owned()),
         stack_media: request.kind == Kind::Media && request.media.is_none(),
-    })
+        step_after_ms: None,
+        prior_overrun_nanos: 0,
+    }
 }
 
 /// A media card approves the facts it showed. An ordinary repeat only looks
