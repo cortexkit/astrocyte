@@ -594,7 +594,7 @@ impl Shutdown {
                 // checks separately for handlers still finishing their work.
                 tracing::info!(target: "astrocyte",
                 stop_ms = u64::try_from(stopping_at.elapsed().as_millis()).unwrap_or(u64::MAX),
-                "refresher stopped, nothing further will be written");
+                "refresher stopped; the final budget write is still pending");
                 match state.crash_cause() {
                     Some(cause) => Err(ModuleError::Message(format!("internal crash: {cause}"))),
                     None => ended.clone().and_then(|end| refresher_result.map(|()| end)),
@@ -5586,10 +5586,8 @@ mod tests {
                 self.bodies[stopping]
             );
             assert!(
-                self.bodies[stopping + 1..]
-                    .iter()
-                    .any(|body| body
-                        .starts_with("refresher stopped, nothing further will be written")),
+                self.bodies[stopping + 1..].iter().any(|body| body
+                    .starts_with("refresher stopped; the final budget write is still pending")),
                 "the refresher was not joined after the stopping line:\n{}",
                 self.log
             );
@@ -6438,7 +6436,9 @@ mod logging_tests {
                     .iter()
                     .enumerate()
                     .filter(|(_, body)| {
-                        body.starts_with("refresher stopped, nothing further will be written")
+                        body.starts_with(
+                            "refresher stopped; the final budget write is still pending",
+                        )
                     })
                     .collect();
                 assert_eq!(stopping.len(), 1, "{text}");

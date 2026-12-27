@@ -121,6 +121,7 @@ fn budget_clean_close_an_active_handler_prevents_proof_and_late_work_cannot_save
     let guard = state.begin_budget_handler().unwrap();
     state.close_budget_ledger(true).unwrap();
     assert_eq!(count(&state, "SELECT clean FROM budget_clean_close"), 0);
+    assert!(state.begin_budget_handler().is_none());
 
     let ask = cortexkit_role_budget::decode_verdict_ask(&json!({"request_id":"late",
         "kind":"model", "est_cost_nanos":0}))
@@ -164,4 +165,61 @@ fn budget_clean_close_panicked_handler_cannot_leave_proof_after_its_guard_drops(
     assert!(panicked.is_err());
     state.close_budget_ledger(true).unwrap();
     assert_eq!(count(&state, "SELECT clean FROM budget_clean_close"), 0);
+}
+
+#[test]
+fn budget_clean_close_crash_during_the_final_write_prevents_proof() {
+    let directory = tempfile::TempDir::new().unwrap();
+    let state = leased_test_state(&directory);
+    configured(&state);
+    reserve(&state, "first");
+    let closing = state.clone();
+    state.0.budget.mark_settlement_pause.lock().unwrap()[1] = Some(Box::new(move || {
+        closing.report_crash("failure before the last batch was acknowledged".into());
+    }));
+    state.close_budget_ledger(true).unwrap();
+    assert!(state.crash_cause().is_some());
+    assert_eq!(count(&state, "SELECT count(*) FROM budget_hold"), 1);
+    assert_eq!(count(&state, "SELECT clean FROM budget_clean_close"), 0);
+}
+
+#[test]
+fn budget_clean_close_a_change_in_a_fully_flushed_batch_still_prevents_proof() {
+    let directory = tempfile::TempDir::new().unwrap();
+    let state = leased_test_state(&directory);
+    configured(&state);
+    let hold = reserve(&state, "first");
+    let closing = state.clone();
+    state.0.budget.mark_settlement_pause.lock().unwrap()[1] = Some(Box::new(move || {
+        assert!(closing.budget_release(&hold, NOW + 1));
+    }));
+    state.close_budget_ledger(true).unwrap();
+    assert_eq!(
+        count(&state, "SELECT released_at_ms FROM budget_hold"),
+        NOW + 1
+    );
+    // Nothing remains to save, but the hold was released while the ledger was closing.
+    assert_eq!(count(&state, "SELECT clean FROM budget_clean_close"), 0);
+}
+
+#[test]
+fn budget_clean_close_a_failed_seal_does_not_reopen_the_ledger() {
+    let directory = tempfile::TempDir::new().unwrap();
+    let state = leased_test_state(&directory);
+    configured(&state);
+    reserve(&state, "first");
+    exec(
+        &state,
+        "CREATE TRIGGER skip_seal BEFORE UPDATE ON budget_clean_close
+                  BEGIN SELECT RAISE(IGNORE); END;",
+    );
+    assert!(state
+        .close_budget_ledger(true)
+        .unwrap_err()
+        .contains("running budget marker"));
+    assert!(state.begin_budget_handler().is_none());
+    exec(&state, "DROP TRIGGER skip_seal");
+    state.close_budget_ledger(true).unwrap();
+    assert_eq!(count(&state, "SELECT clean FROM budget_clean_close"), 0);
+    assert_eq!(count(&state, "SELECT count(*) FROM budget_hold"), 1);
 }
