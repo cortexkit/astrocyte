@@ -244,20 +244,17 @@ pub(super) fn stored_cells(conn: &Connection, hour: Hour) -> Result<Cells, Repor
     while let Some(row) = rows.next()? {
         cells.insert(
             (
-                decode(&row.get::<_, String>(0)?)?,
+                decode(required_text_column(row, 0)?)?,
                 PlanMember {
                     plan: row.get(1)?,
                     plan_account: row.get(2)?,
-                    record: row
-                        .get::<_, Option<String>>(3)?
-                        .map(|s| decode(&s))
-                        .transpose()?,
+                    record: text_column(row, 3)?.map(decode).transpose()?,
                 },
             ),
             ValuedCell {
-                recorded: decode(&row.get::<_, String>(4)?)?,
+                recorded: decode(required_text_column(row, 4)?)?,
                 numerator: parse_exact(row.get(5)?)?,
-                unvalued: decode(&row.get::<_, String>(6)?)?,
+                unvalued: decode(required_text_column(row, 6)?)?,
             },
         );
     }

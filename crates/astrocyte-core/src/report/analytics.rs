@@ -438,7 +438,17 @@ impl Quantities {
         quantity: Option<(i128, i32)>,
         unknown: u64,
     ) -> Result<(), ReportError> {
-        let target = self.0.entry((role.into(), unit.into())).or_default();
+        // Token totals usually have only a handful of distinct pairs, reused
+        // for every cell. Avoid allocating two keys for every observation.
+        let found = if self.0.len() <= 8 {
+            self.0.iter_mut().find(|((r, u), _)| r == role && u == unit)
+        } else {
+            None
+        };
+        let target = match found {
+            Some((_, target)) => target,
+            None => self.0.entry((role.into(), unit.into())).or_default(),
+        };
         if let Some((units, exponent)) = quantity {
             target.0.add_exact(units, exponent)?;
         }

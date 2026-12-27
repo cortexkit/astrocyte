@@ -52,14 +52,24 @@ type QuantityKey = (String, String, i32);
 type FrequencyKey = (String, Option<String>, String, i64);
 
 mod exact {
-    use serde::{Deserialize, Deserializer, Serializer};
+    use serde::{de, Deserializer, Serializer};
     pub fn serialize<S: Serializer>(value: &i128, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_str(&value.to_string())
     }
     pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<i128, D::Error> {
-        String::deserialize(deserializer)?
-            .parse()
-            .map_err(serde::de::Error::custom)
+        // An hour contains many exact decimal strings. Parse straight from
+        // the decoder's buffer, including its scratch space for escapes.
+        struct Exact;
+        impl de::Visitor<'_> for Exact {
+            type Value = i128;
+            fn expecting(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                out.write_str("an integer stored as text")
+            }
+            fn visit_str<E: de::Error>(self, value: &str) -> Result<i128, E> {
+                value.parse().map_err(E::custom)
+            }
+        }
+        deserializer.deserialize_str(Exact)
     }
 }
 
@@ -2438,6 +2448,28 @@ mod tests {
     use crate::fact::ChargeBasis;
     use crate::test_support::{conn, AFTER_EVERY_HOUR_MS};
     use crate::{ingest, pricing, subscription};
+
+    #[test]
+    fn hourly_exact_amounts_require_text_and_preserve_every_digit() {
+        for nanos in [i128::MIN, 0, i128::MAX] {
+            let json = format!(r#"{{"nanos":"{nanos}","contributions":1}}"#);
+            let amount: Money = serde_json::from_str(&json).unwrap();
+            assert_eq!(amount.nanos, nanos);
+            assert_eq!(serde_json::to_string(&amount).unwrap(), json);
+        }
+        let parse = |raw: &str| {
+            serde_json::from_str::<Money>(&format!(r#"{{"nanos":{raw},"contributions":1}}"#))
+        };
+        assert_eq!(parse(r#""\u0031\u0032""#).unwrap().nanos, 12);
+        for raw in [
+            "1",
+            "null",
+            r#""1.5""#,
+            r#""170141183460469231731687303715884105728""#,
+        ] {
+            assert!(parse(raw).is_err(), "{raw}");
+        }
+    }
 
     #[test]
     fn media_skipped_local_coverage_is_live_on_base_and_hourly_paths() {

@@ -142,20 +142,20 @@ impl Dictionary<'_> {
                     None
                 },
             };
-            let encoded_member = row.get::<_, String>(4)?;
-            let member = if let Some(member) = self.members.get(&encoded_member) {
+            let encoded_member = required_text_column(row, 4)?;
+            let member = if let Some(member) = self.members.get(encoded_member) {
                 member.clone()
             } else {
-                let member: PlanMember = decode(&encoded_member)?;
-                self.members.insert(encoded_member, member.clone());
+                let member: PlanMember = decode(encoded_member)?;
+                self.members
+                    .insert(encoded_member.to_owned(), member.clone());
                 member
             };
-            let payload: Payload = decode(&row.get::<_, String>(5)?)?;
-            let numerator = row
-                .get::<_, String>(6)?
+            let payload: Payload = decode(required_text_column(row, 5)?)?;
+            let numerator = required_text_column(row, 6)?
                 .parse()
                 .map_err(|_| ReportError::Integrity("invalid attribution numerator"))?;
-            let unvalued = decode(&row.get::<_, String>(7)?)?;
+            let unvalued = decode(required_text_column(row, 7)?)?;
             cells.push((
                 (key, member),
                 ProjectedValue {
