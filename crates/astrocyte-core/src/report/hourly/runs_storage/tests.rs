@@ -35,6 +35,20 @@ fn runs_paid_extras_preserve_wide_limbs_and_update_reused_group_only() {
     cell.recorded.calls = 8;
     cell.recorded.cost.insert("EUR".into(), 16);
     cell.recorded.add_paid_extras(value).unwrap();
+    let member = |key: &str| PlanMember {
+        plan: "fixture-plan".into(),
+        plan_account: Some(key.into()),
+        record: Some(crate::report::valuation::PlanRecordId {
+            ledger: crate::subscription::PlanLedger::Account,
+            provider: "fixture".into(),
+            identity: key.into(),
+            effective_from_ms: 0,
+        }),
+    };
+    // Both weights share a detail ID with the EUR amount and paid subset.
+    // Losing the subset must not delete either weight.
+    let weights = vec![(member("a"), 73), (member("b"), 45)];
+    cell.weights.clone_from(&weights);
     let publish = |conn: &mut Connection, cell: &Cell| {
         let tx = conn.transaction().unwrap();
         let mut rows = Publication::open(&tx, &DAYS, params![0, 0, 0]).unwrap();
@@ -54,6 +68,7 @@ fn runs_paid_extras_preserve_wide_limbs_and_update_reused_group_only() {
         let mut rows = stmt.query([]).unwrap();
         let (actual, _) = read_cell(conn, rows.next().unwrap().unwrap(), 0).unwrap();
         assert_eq!(actual.recorded.cost, cell_money());
+        assert_eq!(actual.weights, weights);
         assert_eq!(actual.recorded.paid_extras.as_deref().copied(), expected);
         let mut summed = Figures::default();
         aggregate_credit(conn, &group(conn).to_string(), &mut summed).unwrap();

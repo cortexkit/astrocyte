@@ -224,6 +224,51 @@ fn runs_paid_extras_live_hour_day_and_filtered_keep_independent_money() {
 }
 
 #[test]
+fn runs_paid_extras_keep_earlier_calls_separate_across_two_hours_and_a_day() {
+    let conn = crate::test_support::conn();
+    for (id, run, at, estimated, nanos) in [
+        ("first", "chat", 1, false, 11),
+        ("outside-run", "", 2, true, 23),
+        ("second", "chat", HOUR_MS + 1, true, 17),
+        ("later", "later-run", DAY_MS + 1, false, 41),
+    ] {
+        let key = call(&conn, id, run, at, Some(estimated));
+        measure_input(&conn, key);
+        price(&conn, key, "USD", nanos, CONFIRMED_PRICE);
+    }
+    project_runs(&conn);
+    let check = || {
+        for (until, expected) in [
+            (HOUR_MS, credit(11, 0, 1, 0, 0)),
+            (2 * HOUR_MS, credit(28, 17, 2, 1, 0)),
+            (DAY_MS, credit(28, 17, 2, 1, 0)),
+            (DAY_MS + 2, credit(69, 17, 3, 1, 0)),
+        ] {
+            let all = range(&conn, 0, until, &Default::default()).unwrap();
+            assert_eq!(
+                all.executions.recorded.paid_extras.as_deref(),
+                Some(&expected)
+            );
+            assert_eq!(all.earlier.len(), 1);
+            assert_eq!(
+                all.earlier["not_a_run"].recorded.paid_extras.as_deref(),
+                Some(&credit(23, 23, 1, 1, 0))
+            );
+            let filter = serde_json::from_value(json!({"runner":[{"runner":"broca"}]})).unwrap();
+            let selected = range(&conn, 0, until, &filter).unwrap();
+            assert!(selected.earlier.is_empty());
+            assert_eq!(
+                selected.executions.recorded.paid_extras.as_deref(),
+                Some(&expected)
+            );
+        }
+    };
+    check();
+    rebuild(&conn);
+    check();
+}
+
+#[test]
 fn runs_paid_extras_fault_leaves_hour_dirty_but_another_day_rolls_up() {
     let conn = crate::test_support::conn();
     let bad = call(&conn, "bad", "", 1, Some(false));
