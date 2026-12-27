@@ -91,6 +91,42 @@ async fn run_card_pause_broca_locates_expired_hold_before_repeating_the_step() {
 }
 
 #[tokio::test]
+async fn run_card_pause_locator_stops_at_answer_deadline_or_first_use() {
+    for consumed in [false, true] {
+        let state = test_state();
+        ready(&state, 5);
+        let placement = admit(&state, &request("placement", 2, None), "striatum", AT);
+        let id = placement["hold_id"].as_str().unwrap();
+        let ask = step("step", 4 * ONE_DOLLAR, Some(id));
+        let pending = approve_again(&state, &ask, AT);
+        let end = AT + 2 * FORTY_MINUTES;
+        let card = approve(&state, &pending, ALLOW_RUN, Some(end)).await;
+        if consumed {
+            assert_eq!(approve_again(&state, &ask, AT + 3)["hold_id"], id);
+        }
+        let now = AT + FORTY_MINUTES;
+        reload_at(&state, now);
+        let before = holds(&state, "placement").unwrap();
+        assert!(!before.is_open(now));
+        assert_eq!(saved(&state, &card).first_use().is_some(), consumed);
+        let probe = lookup("placement", true);
+        if !consumed {
+            // No poll or upkeep runs between this lookup and the one at the deadline.
+            assert_eq!(approve_again(&state, &probe, end - 1), placement);
+            assert_eq!(holds(&state, "placement").unwrap(), before);
+        }
+        let at = if consumed { now } else { end };
+        let fresh = approve_again(&state, &probe, at);
+        assert_eq!(fresh["decision"], "allow");
+        assert_ne!(fresh["hold_id"], id);
+        assert_ne!(
+            holds(&state, "placement").unwrap().placement_id(),
+            before.placement_id()
+        );
+    }
+}
+
+#[tokio::test]
 async fn run_card_pause_thalamus_repeats_identical_question_after_reload() {
     let state = test_state();
     ready(&state, 5);
