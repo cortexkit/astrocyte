@@ -178,6 +178,42 @@ async fn run_card_retirement_checks_further_limits_at_settings_upkeep_and_reload
 }
 
 #[tokio::test]
+async fn run_card_retirement_same_start_but_different_reset_ends_the_question() {
+    use crate::state::budget::BudgetTimezone;
+
+    // London and UTC start 29 March 2026 together. The London day is an hour shorter.
+    let midnight = 1_774_742_400_000;
+    let now = midnight + 60_000;
+    for approved in [false, true] {
+        let state = test_state();
+        ready(&state, 5);
+        let utc = BudgetTimezone::Local("UTC".parse().unwrap());
+        let london = BudgetTimezone::Local("Europe/London".parse().unwrap());
+        state.reconcile_budget_at(now, utc);
+        let ask = step("first", 6 * ONE_DOLLAR, None);
+        let first = approve_again(&state, &ask, now);
+        let id = pending_id(&first);
+        assert_eq!(first["limit"]["resets_at_ms"], midnight + 86_400_000);
+        if approved {
+            approve(&state, &first, ALLOW_RUN, None).await;
+        }
+        state.0.budget.update_timezone(Some(london));
+        let work = state.pending_card_work(|| now + 3);
+        assert!(work.is_empty());
+        assert_eq!(saved(&state, id).state, "abandoned");
+        state.reconcile_budget_at(now + 4, london);
+        let next = approve_again(&state, &ask, now + 4);
+        assert_ne!(pending_id(&next), id);
+        assert_eq!(next["limit"]["resets_at_ms"], midnight + 82_800_000);
+        assert_eq!(
+            saved(&state, id).limit.period_start_ms,
+            saved(&state, pending_id(&next)).limit.period_start_ms
+        );
+        assert!(holds(&state, "first").is_none());
+    }
+}
+
+#[tokio::test]
 async fn run_card_retirement_of_a_saved_grant_survives_reload_and_clock_rollback() {
     let next_day = FIRST_OF_MONTH + 86_400_000;
     for reason in [

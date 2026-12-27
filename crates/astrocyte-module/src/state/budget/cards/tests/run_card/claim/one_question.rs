@@ -35,6 +35,59 @@ async fn run_card_one_question_does_not_block_after_its_placement_is_replaced() 
 }
 
 #[tokio::test]
+async fn run_card_one_question_reports_the_first_contested_limit_in_check_order() {
+    let state = test_state();
+    ready(&state, 5);
+    set_sign_in_limit(&state, 4);
+    let mut other = step("overall", 6 * ONE_DOLLAR, None);
+    other["credential_id"] = json!("other");
+    let overall = approve_again(&state, &other, AT);
+    assert_eq!(overall["limit"]["scope"], "overall");
+    let both = step("both", 6 * ONE_DOLLAR, None);
+    // The sign-in limit is checked first, but nobody has asked about it yet.
+    assert_busy(&approve_again(&state, &both, AT), "overall");
+    let key = step("sign-in", 5 * ONE_DOLLAR, None);
+    let sign_in = approve_again(&state, &key, AT);
+    assert_eq!(sign_in["limit"]["scope"], "sign_in");
+    assert_ne!(pending_id(&overall), pending_id(&sign_in));
+    reload_at(&state, AT + 1);
+    assert_busy(&approve_again(&state, &both, AT + 1), "sign_in");
+    assert!(holds(&state, "both").is_none());
+    assert_eq!(approve_again(&state, &other, AT + 1), overall);
+    assert_eq!(approve_again(&state, &key, AT + 1), sign_in);
+}
+
+#[tokio::test]
+async fn run_card_one_question_prefers_day_when_both_periods_have_questions() {
+    let state = test_state();
+    ready(&state, 5);
+    limits(&state, 5, 10);
+    let now = AT + 86_400_000;
+    state.reconcile_budget_at(
+        now,
+        crate::state::budget::BudgetTimezone::Local("UTC".parse().unwrap()),
+    );
+    let day = approve_again(&state, &step("daily", 6 * ONE_DOLLAR, None), now);
+    assert_eq!(day["limit"]["period"], "day");
+    // A bill from yesterday arrives after the daily question was filed.
+    {
+        let mut published = state.0.budget.published.write().unwrap();
+        let totals = std::sync::Arc::make_mut(published.totals.as_mut().unwrap());
+        totals
+            .scopes
+            .entry(astrocyte_core::budget_totals::Scope::Overall)
+            .or_default()
+            .month_nanos = i128::from(9 * ONE_DOLLAR);
+    }
+    let month = approve_again(&state, &step("monthly", 2 * ONE_DOLLAR, None), now + 1);
+    assert_eq!(month["limit"]["period"], "month");
+    assert_ne!(pending_id(&day), pending_id(&month));
+    let reply = approve_again(&state, &step("both", 6 * ONE_DOLLAR, None), now + 2);
+    assert_busy(&reply, "overall");
+    assert_eq!(reply["limit"]["period"], "day");
+}
+
+#[tokio::test]
 async fn run_card_one_question_blocks_thalamus_on_either_key_until_claim() {
     let state = test_state();
     ready(&state, 5);
