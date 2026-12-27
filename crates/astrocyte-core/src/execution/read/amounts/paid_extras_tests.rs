@@ -366,6 +366,12 @@ fn values_day_ready(conn: &Connection) -> bool {
 
 #[test]
 fn runs_paid_extras_replies_keep_current_heads_through_maintenance_restart_and_stale_values() {
+    // The estimated price can be on either side of the confirmed one in detail order.
+    check_mixed_prices(ESTIMATED_PRICE, CONFIRMED_PRICE, 42);
+    check_mixed_prices(CONFIRMED_PRICE, ESTIMATED_PRICE, 8);
+}
+
+fn check_mixed_prices(input: &str, output: &str, estimated: i64) {
     use super::super::{detail, list, DetailRequest, ListRequest};
     use rusqlite::backup::{Backup, StepResult};
 
@@ -373,7 +379,7 @@ fn runs_paid_extras_replies_keep_current_heads_through_maintenance_restart_and_s
     let key = call(&conn, "mixed", "chat", 1, Some(false));
     measure_input(&conn, key);
     price(&conn, key, "USD", 10, "{}");
-    price(&conn, key, "USD", 42, CONFIRMED_PRICE);
+    price(&conn, key, "USD", 42, input);
     conn.execute(
         "INSERT INTO measurement(event_key,role,unit,kind,source,quantity_units,quantity_exponent)
          VALUES (?1,'output','token','billed','fixture',9,0),
@@ -388,7 +394,7 @@ fn runs_paid_extras_replies_keep_current_heads_through_maintenance_restart_and_s
          SELECT ?1,'output','token',pricing_generation,'priced','metered_api',0,'USD',8,1,9,
                 'unknown','fixture',recorded_at_ms,?2,'pricing_pass',recorded_at_ms
          FROM usage_event WHERE event_key=?1",
-        params![key, ESTIMATED_PRICE],
+        params![key, output],
     )
     .unwrap();
     let confirmed = call(&conn, "confirmed", "chat", 2, Some(false));
@@ -397,8 +403,7 @@ fn runs_paid_extras_replies_keep_current_heads_through_maintenance_restart_and_s
     price(&conn, confirmed, "USD", 20, CONFIRMED_PRICE);
     project_runs(&conn);
 
-    let expected =
-        json!({"nanos":70,"estimated_nanos":8,"calls":2,"estimated_calls":1,"unpriced_calls":1});
+    let expected = json!({"nanos":70,"estimated_nanos":estimated,"calls":2,"estimated_calls":1,"unpriced_calls":1});
     let check = |conn: &Connection| {
         let clock = StatusSnapshot::default();
         let zone = chrono_tz::UTC;
@@ -439,9 +444,9 @@ fn runs_paid_extras_replies_keep_current_heads_through_maintenance_restart_and_s
             let _ = std::fs::remove_dir_all(&self.0);
         }
     }
-    let scratch =
-        Scratch(std::env::temp_dir().join(format!("astrocyte-runs-credit-{}", std::process::id())));
-    std::fs::create_dir(&scratch.0).unwrap();
+    let dir = std::env::temp_dir().join(format!("astrocyte-runs-credit-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let scratch = Scratch(dir);
     let path = scratch.0.join("store.sqlite3");
     let mut disk = Connection::open(&path).unwrap();
     assert_eq!(
