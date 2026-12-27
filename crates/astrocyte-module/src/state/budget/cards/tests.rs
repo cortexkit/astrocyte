@@ -817,6 +817,11 @@ async fn budget_card_check_asks_the_daemon_for_approvals_only() {
             .await
             .unwrap(),
     );
+    // Even a connected consumer waits until the daemon acknowledges the module.
+    assert!(state.card_tick(&mut consumer).await.is_ok());
+    assert!(!available());
+    assert!(asked.lock().unwrap().is_empty());
+    state.acknowledge_module_hello();
     assert!(state.card_tick(&mut consumer).await.is_ok());
     assert!(available());
     state.with_budget_ledger(|ledger, _, _| {

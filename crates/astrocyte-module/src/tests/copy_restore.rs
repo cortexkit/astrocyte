@@ -177,6 +177,87 @@ fn evidence(state: &SharedState) -> Vec<Vec<SqlValue>> {
 }
 
 #[test]
+fn copy_restore_on_this_computer_retires_even_an_already_used_run_approval() {
+    use astrocyte_core::budget_holds::{
+        store::{
+            self, CardBalance, CardFilingRequest, CardProof, CardTarget, FirstUse, RunQuestion,
+        },
+        SavedField,
+    };
+
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join("store.db");
+    let state = start_source(&path);
+    let now = now_ms();
+    state
+        .with_conn(|conn| {
+            let mut card = store::load_cards(conn)
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .find(|c| c.card_id == "yes")
+                .unwrap();
+            card.card_id = "run-approval".into();
+            card.request_id = "step".into();
+            card.hold_request_id = card.request_id.clone();
+            card.require_presence = true;
+            card.credential_id = Some("example-key".into());
+            card.elicitation_id = Some("el_run".into());
+            card.created_at_ms = now - 2;
+            card.answered_at_ms = Some(now - 1);
+            card.filing_request = Some(CardFilingRequest {
+                spender_module: "broca".into(),
+                wording: None,
+                balance: Some(CardBalance {
+                    paid_nanos: 0,
+                    held_nanos: 0,
+                    estimated_nanos: 0,
+                    increase_nanos: None,
+                }),
+                run: SavedField::Valid(RunQuestion {
+                    run_id: "example-run".into(),
+                    computer: OLD_COMPUTER.into(),
+                    resets_at_ms: now + 86_400_000,
+                    run_counted_nanos: 0,
+                    projected_nanos: 21,
+                    extra_nanos: 20,
+                    reusable: true,
+                }),
+            });
+            card.proof = SavedField::Valid(CardProof {
+                target: SavedField::Valid(CardTarget::New {
+                    highest_issued_incarnation: 0,
+                }),
+                first_use: SavedField::Valid(FirstUse { used_at_ms: now }),
+                ..CardProof::default()
+            });
+            let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+            store::save_card(&tx, &card).map_err(|e| e.to_string())?;
+            tx.commit().map_err(|e| e.to_string())
+        })
+        .unwrap();
+    drop(state);
+
+    for (mark, expected) in [
+        (false, "approved"),
+        (true, "abandoned"),
+        (false, "abandoned"),
+    ] {
+        if mark {
+            let mut instruction = marker();
+            instruction["this_computer"] = json!(true);
+            write_marker(&home.path().join("restored.json"), &instruction);
+        }
+        let state = start_at(&path);
+        state.with_budget_ledger(|ledger, _, _| {
+            let card = &ledger.cards()["run-approval"];
+            assert_eq!(card.state, expected);
+            assert_eq!(card.first_use().unwrap().used_at_ms, now);
+            assert_eq!(card.elicitation_id.is_some(), expected == "approved");
+        });
+    }
+}
+
+#[test]
 fn copy_restore_consumes_marker_and_quiets_cards_on_a_new_home() {
     let source = tempfile::tempdir().unwrap();
     let destination = tempfile::tempdir().unwrap();

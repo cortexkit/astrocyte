@@ -35,6 +35,8 @@ pub struct BudgetLedger {
     active_cards: BTreeMap<String, String>,
     opted_cards: BTreeMap<String, BTreeSet<String>>,
     run_cards: BTreeMap<RunIdentity, RunQuestions>,
+    // An abandoned question can still have an Approvals ID waiting for withdrawal.
+    restorable_cards: BTreeSet<String>,
     pub(super) price_cards: BTreeSet<String>,
     pub(super) noted_placements: BTreeSet<astrocyte_core::budget_holds::PlacementId>,
     new_unsent_cards: BTreeSet<String>,
@@ -165,6 +167,7 @@ impl BudgetLedger {
         self.index_price_card(&card);
         self.index_opted_card(&card);
         self.index_run_card(&card);
+        self.index_restorable_card(&card);
         let eligible = ordinary_replay_eligible(&card);
         if (eligible || card.names_run()) && card.state == "pending" && card.sent_state == "unsent"
         {
@@ -253,22 +256,6 @@ impl BudgetLedger {
         for card in cards {
             self.abandon_card(card, now);
         }
-    }
-
-    pub(super) fn abandon_other_computers(&mut self, computer: &str, now: i64) -> bool {
-        let cards: Vec<_> = self
-            .run_cards
-            .values()
-            .flat_map(|questions| questions.values().flatten())
-            .map(|id| &self.cards[id])
-            .filter(|card| card.named_run().is_some_and(|(_, saved)| saved != computer))
-            .cloned()
-            .collect();
-        let changed = !cards.is_empty();
-        for card in cards {
-            self.abandon_card(card, now);
-        }
-        changed
     }
 
     pub(super) fn abandon_unplaced_run_cards(&mut self, hold_id: &str, spender: &str, now: i64) {
@@ -361,25 +348,37 @@ impl BudgetLedger {
         self.stage_card(card, now);
     }
 
-    pub(super) fn retire_copied_cards(&mut self, now: i64) {
+    fn index_restorable_card(&mut self, card: &BudgetCard) {
+        if matches!(card.state.as_str(), "pending" | "approved")
+            || (card.state == "abandoned"
+                && card.answered_at_ms.is_none()
+                && card.elicitation_id.is_some())
+        {
+            self.restorable_cards.insert(card.card_id.clone());
+        } else {
+            self.restorable_cards.remove(&card.card_id);
+        }
+    }
+
+    pub(super) fn retire_copied_cards(&mut self, computer: &str, moved: bool, now: i64) -> bool {
+        // A run card can reach disk before the ledger first saves the ID of
+        // its host computer. In that case use the computer ID on the card.
         let copied: Vec<_> = self
-            .cards
-            .values()
-            .filter(|card| {
-                matches!(card.state.as_str(), "pending" | "approved")
-                    || (card.state == "abandoned"
-                        && card.answered_at_ms.is_none()
-                        && card.elicitation_id.is_some())
-            })
+            .restorable_cards
+            .iter()
+            .map(|id| &self.cards[id])
+            .filter(|card| moved || card.named_run().is_some_and(|(_, saved)| saved != computer))
             .cloned()
             .collect();
-        if !copied.is_empty() {
-            self.pending.retires_copied_cards = true;
+        if copied.is_empty() {
+            return false;
         }
+        self.pending.retires_copied_cards = true;
         for mut card in copied {
             card.elicitation_id = None;
             self.abandon_card(card, now);
         }
+        true
     }
 
     pub(super) fn copy_retirement_pending(&self) -> bool {
@@ -448,9 +447,10 @@ impl BudgetLedger {
     /// Cards that were put aside without an answer, so that a person can still see
     /// them although an answer changes nothing any more.
     pub(super) fn unanswered_abandoned_cards(&self) -> impl Iterator<Item = &BudgetCard> {
-        self.cards
-            .values()
-            .filter(|card| card.state == "abandoned" && card.answered_at_ms.is_none())
+        self.restorable_cards
+            .iter()
+            .map(|id| &self.cards[id])
+            .filter(|card| card.state == "abandoned")
     }
 
     pub(super) fn durable_pending_cards(&self) -> impl Iterator<Item = &BudgetCard> {
@@ -582,6 +582,7 @@ impl BudgetLedger {
                 ledger.index_price_card(&card);
                 ledger.index_opted_card(&card);
                 ledger.index_run_card(&card);
+                ledger.index_restorable_card(&card);
                 ledger.cards.insert(card.card_id.clone(), card);
             }
         }
@@ -617,6 +618,8 @@ impl BudgetLedger {
         self.new_unsent_cards
             .retain(|id| self.cards.contains_key(id));
         self.price_cards.retain(|id| self.cards.contains_key(id));
+        self.restorable_cards
+            .retain(|id| self.cards.contains_key(id));
         self.opted_cards.retain(|_, ids| {
             ids.retain(|id| self.cards.contains_key(id));
             !ids.is_empty()

@@ -712,6 +712,22 @@ async fn recovered(
 }
 
 impl SharedState {
+    // The local Approvals service cannot tell which computer issued a saved
+    // ID. Wait for this computer's identity before contacting it about a run.
+    fn can_contact_approval(&self, card: &BudgetCard) -> bool {
+        if !card.names_run() {
+            return true;
+        }
+        let published = self
+            .0
+            .budget
+            .published
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        card.named_run()
+            .is_some_and(|(_, saved)| published.fleet.own().is_some_and(|id| id.as_str() == saved))
+    }
+
     fn card_enabled(&self, card: &BudgetCard) -> bool {
         super::media::is_alfonso_card(card)
             || self
@@ -829,6 +845,9 @@ impl SharedState {
         for card in cards {
             let gate = self.0.budget.card_gates.for_card(&card.card_id);
             let _guard = gate.lock().await;
+            if !self.can_contact_approval(&card) {
+                continue;
+            }
             let id = card
                 .elicitation_id
                 .as_deref()
@@ -860,7 +879,10 @@ impl SharedState {
         for card in cards {
             let gate = self.0.budget.card_gates.for_card(&card.card_id);
             let _guard = gate.lock().await;
-            if !self.card_enabled(&card) || !self.is_current_card(&card, &clock) {
+            if !self.can_contact_approval(&card)
+                || !self.card_enabled(&card)
+                || !self.is_current_card(&card, &clock)
+            {
                 continue;
             }
             let update = if let Some(id) = &card.elicitation_id {
