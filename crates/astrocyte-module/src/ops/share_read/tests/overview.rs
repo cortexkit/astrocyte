@@ -23,6 +23,10 @@ fn without_envelope(mut request: Value) -> Value {
     request
 }
 
+fn decode(result: &Value) -> OverviewPart {
+    OverviewPart::decode_compact(result["overview_v1"].as_str().unwrap()).unwrap()
+}
+
 fn assert_refusal(state: &SharedState, schema: &Value, request: Value, valid: bool, code: &str) {
     assert_eq!(
         ops::tests::schema_accepts(schema, &request).is_ok(),
@@ -54,7 +58,9 @@ fn overview_share_returns_typed_ordered_pre_fee_parts_from_local_reports() {
     outbound["allowance"] = allowance.clone();
     assert_eq!(encode(SharePart::Overview, outbound).unwrap(), params);
 
-    let reply = dispatch_share_read(&state, params).unwrap();
+    let result = dispatch_share_read(&state, params).unwrap();
+    let decoded = decode(&result);
+    let reply = serde_json::to_value(&decoded).unwrap();
     assert_eq!(reply["selection"], selection_json);
     assert_eq!(reply["now_ms"], 400);
     let parts = reply["reports"].as_array().unwrap();
@@ -82,9 +88,12 @@ fn overview_share_returns_typed_ordered_pre_fee_parts_from_local_reports() {
         "575000"
     );
     assert_eq!(parts[0]["report"]["first_recorded_ms"], 70);
-    let decoded: OverviewPart = serde_json::from_value(reply.clone()).unwrap();
     check_peer(&selection, 400, super::COMPUTER, &decoded).unwrap();
-    assert_eq!(serde_json::to_value(decoded).unwrap(), reply);
+    let round_trip: OverviewPart = serde_json::from_value(reply).unwrap();
+    assert_eq!(
+        round_trip.encode_compact().unwrap(),
+        result["overview_v1"].as_str().unwrap()
+    );
 }
 
 #[test]
@@ -96,7 +105,8 @@ fn overview_share_keeps_explicit_unmanaged_origin_and_omits_optional_compare() {
     params["lists"] = json!([]);
     params.as_object_mut().unwrap().remove("compare_grain");
     assert!(ops::tests::schema_accepts(&published_schema(), &params).is_ok());
-    let reply = dispatch_share_read(&state, params.clone()).unwrap();
+    let result = dispatch_share_read(&state, params.clone()).unwrap();
+    let reply = serde_json::to_value(decode(&result)).unwrap();
     assert_eq!(reply["selection"], without_envelope(params));
     let parts = reply["reports"].as_array().unwrap();
     assert_eq!(parts.len(), 2);

@@ -293,7 +293,7 @@ pub fn dispatch_share_read(state: &SharedState, params: Value) -> OpResult {
             origin: request.origin,
             first_recorded_ms: first_recorded::local(state, request.origin)?,
         }),
-        Request::Overview(request) => value(request.read(state)?),
+        Request::Overview(request) => request.read(state),
         Request::AllowanceUsage(request) => {
             let part =
                 state.with_read_op(|conn| request.read_part(conn).map_err(map_report_error))?;

@@ -1,6 +1,6 @@
 use astrocyte_core::{
     ingest, rate_era,
-    report::{valuation::ValuationMaintenance, SummaryMaintenance},
+    report::{overview::OverviewPart, valuation::ValuationMaintenance, SummaryMaintenance},
 };
 use rusqlite::Transaction;
 
@@ -9,6 +9,14 @@ use super::*;
 pub(super) const HOUR: i64 = 3_600_000;
 pub(super) const CURRENT: i64 = AT - 36 * HOUR; // January 14 midnight UTC.
 pub(super) const WINNER: &str = "/shared/winner";
+
+pub(super) fn unpack(result: &Value) -> OverviewPart {
+    OverviewPart::decode_compact(result["overview_v1"].as_str().unwrap()).unwrap()
+}
+
+pub(super) fn pack(part: &OverviewPart) -> Value {
+    json!({"overview_v1":part.encode_compact().unwrap()})
+}
 
 pub(super) fn selection(split: &str) -> Value {
     json!({

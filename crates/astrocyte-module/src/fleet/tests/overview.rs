@@ -278,14 +278,15 @@ fn overview_fleet_keeps_complete_usage_but_discards_partial_or_invalid_usage() {
                         Reply::Result(reply)
                     }
                     "overview" => {
-                        let mut reply = tokio::task::spawn_blocking(move || {
+                        let reply = tokio::task::spawn_blocking(move || {
                             dispatch_share_read(&peer, request["params"].clone())
                         })
                         .await
                         .unwrap()
                         .unwrap();
-                        reply["now_ms"] = json!(NOW - 1);
-                        Reply::Result(reply)
+                        let mut part = fixture::unpack(&reply);
+                        part.now_ms = NOW - 1;
+                        Reply::Result(fixture::pack(&part))
                     }
                     "report" => Reply::Refusal("internal", "store is busy"),
                     other => panic!("unexpected share {other}"),

@@ -3,6 +3,11 @@ use super::{fixture::*, parity::*, *};
 #[derive(Clone, Copy, Debug)]
 enum ReplyMode {
     Unchanged,
+    MissingEnvelopeMember,
+    PlainPart,
+    DamagedBody,
+    ExtraEnvelopeMember,
+    Array,
     Omit(usize),
     ExtraSlot,
     RepeatSlot,
@@ -31,7 +36,31 @@ enum ReplyMode {
 }
 
 impl ReplyMode {
-    fn overview(self, mut response: Value) -> Reply {
+    fn overview(self, mut reply: Value) -> Reply {
+        let response = match self {
+            Self::MissingEnvelopeMember => json!({}),
+            Self::PlainPart => serde_json::to_value(unpack(&reply)).unwrap(),
+            Self::DamagedBody => {
+                let encoded = reply["overview_v1"].as_str().unwrap();
+                json!({"overview_v1":format!("!{encoded}")})
+            }
+            Self::ExtraEnvelopeMember => {
+                reply["now_ms"] = json!(NOW);
+                reply
+            }
+            Self::Array => json!([reply["overview_v1"]]),
+            Self::OlderBuild => {
+                return Reply::Refusal("malformed", "share_part_unsupported: unknown part")
+            }
+            Self::Oversized => return oversized(),
+            Self::EmptyUsage => unreachable!("only the ordinary controls change allowance usage"),
+            _ => self.change_parts(reply),
+        };
+        Reply::Result(response)
+    }
+
+    fn change_parts(self, reply: Value) -> Value {
+        let mut response = serde_json::to_value(unpack(&reply)).unwrap();
         let report = |slot| format!("/reports/{slot}/report");
         match self {
             Self::Omit(index) => {
@@ -99,10 +128,6 @@ impl ReplyMode {
                 &format!("{}/totals/0/list_value/numerator", report(0)),
                 json!(i128::MAX.to_string()),
             ),
-            Self::OlderBuild => {
-                return Reply::Refusal("malformed", "share_part_unsupported: unknown part")
-            }
-            Self::Oversized => return oversized(response),
             Self::Unchanged => {
                 let provider_rows = response["reports"][3]["report"]["rows"].as_array().unwrap();
                 for day in [CURRENT, CURRENT + DAY] {
@@ -110,10 +135,12 @@ impl ReplyMode {
                         && row["provider"] == "anthropic"
                         && row["currency"] == "USD"));
                 }
+                return reply;
             }
-            Self::EmptyUsage => unreachable!("only the ordinary controls change allowance usage"),
+            _ => unreachable!("{self:?} does not change the report parts"),
         }
-        Reply::Result(response)
+        let part = serde_json::from_value(response).unwrap();
+        pack(&part)
     }
 }
 
@@ -136,11 +163,11 @@ fn repeat(value: &mut Value) {
     entries.push(entries[0].clone());
 }
 
-fn oversized(mut response: Value) -> Reply {
+fn oversized() -> Reply {
     use subc_client_rs::HandlerOutcome;
 
-    response["reports"][0]["report"]["rows"][0]["alfonso"] =
-        json!("x".repeat(subc_protocol::MAX_DELIVERED_FRAME_LEN));
+    // The encoder caps its output below the route limit, so supply an oversized wire result.
+    let response = json!({"overview_v1":"A".repeat(subc_protocol::MAX_DELIVERED_FRAME_LEN)});
     let method = ops::OP_SHARE_READ;
     let outcome = crate::route_reply::finish(
         method,
@@ -157,6 +184,72 @@ fn oversized(mut response: Value) -> Reply {
     assert_eq!(code, "reply_too_large");
     assert!(detail["reply_bytes"].as_u64().unwrap() > detail["limit_bytes"].as_u64().unwrap());
     Reply::RoutedError(subc_protocol::ErrorBody::new(code, message).with_detail(detail))
+}
+
+#[test]
+fn overview_fleet_keeps_healthy_computers_when_a_compact_reply_is_invalid() {
+    let local = state(LOCAL);
+    let peer = state(OWNER);
+    let healthy = state(OTHER);
+    seed(&peer, false);
+    allowance_vectors::seed_metered(&healthy, false, 3_000_000, "broca");
+
+    let mode = Arc::new(Mutex::new(ReplyMode::MissingEnvelopeMember));
+    let setting = mode.clone();
+    let daemon = Daemon::start(move |target, call| {
+        let peer = peer.clone();
+        let healthy = healthy.clone();
+        let mode = *setting.lock().unwrap();
+        async move {
+            if open(&call) {
+                return Reply::Invalid;
+            }
+            if target == "callosum" {
+                return roster(vec![
+                    computer(OWNER, "owner", json!("Peer"), true, true),
+                    computer(OTHER, "healthy", json!("Healthy"), true, true),
+                ]);
+            }
+            let params = call["params"].clone();
+            assert_eq!(params["part"], "overview");
+            match target.as_str() {
+                "fed:owner:astrocyte" => mode.overview(serve(peer, params).await),
+                "fed:healthy:astrocyte" => Reply::Result(serve(healthy, params).await),
+                _ => panic!("unexpected target {target}"),
+            }
+        }
+    });
+    daemon.install(&local);
+
+    for bad_reply in [
+        ReplyMode::MissingEnvelopeMember,
+        ReplyMode::PlainPart,
+        ReplyMode::DamagedBody,
+        ReplyMode::ExtraEnvelopeMember,
+        ReplyMode::Array,
+        ReplyMode::Selection,
+        ReplyMode::Clock,
+    ] {
+        *mode.lock().unwrap() = bad_reply;
+        let reply = read(&local, params()).unwrap();
+        assert_eq!(
+            reply["computers"],
+            json!([
+                {"computer":LOCAL,"name":null,"included":true},
+                {"computer":OWNER,"name":"Peer","included":false,"reason":"error"},
+                {"computer":OTHER,"name":"Healthy","included":true}
+            ]),
+            "{bad_reply:?}"
+        );
+        assert_eq!(
+            reply["current"]["rows"][0]["events_total"], 1,
+            "{bad_reply:?}"
+        );
+        assert_eq!(
+            reply["current"]["totals"][0]["total_nanos"], 3_000_000,
+            "{bad_reply:?}"
+        );
+    }
 }
 
 #[test]

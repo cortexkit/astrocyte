@@ -1,4 +1,5 @@
 use super::*;
+use astrocyte_core::report::overview::OverviewPart;
 use astrocyte_core::{ingest, rate_era};
 use sha2::{Digest, Sha256};
 use std::path::Path;
@@ -174,7 +175,9 @@ fn overview_share_uses_the_askers_fraction_even_without_a_local_allowance() {
             });
         }
         let reply = dispatch_share_read(&peer, params.clone()).unwrap();
-        let reports = reply["reports"].as_array().unwrap();
+        let part = OverviewPart::decode_compact(reply["overview_v1"].as_str().unwrap()).unwrap();
+        let part = serde_json::to_value(part).unwrap();
+        let reports = part["reports"].as_array().unwrap();
         assert_eq!(reports.len(), 5);
         for entry in reports {
             let report = &entry["report"];

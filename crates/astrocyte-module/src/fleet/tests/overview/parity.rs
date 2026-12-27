@@ -296,11 +296,12 @@ fn overview_fleet_accepts_an_undated_peer_with_zero_coverage() {
             }
             assert_eq!(call["params"]["part"], "overview");
             let reply = serve(peer, call["params"].clone()).await;
-            for slot in reply["reports"].as_array().unwrap() {
+            let part = serde_json::to_value(unpack(&reply)).unwrap();
+            for slot in part["reports"].as_array().unwrap() {
                 assert!(slot["report"].get("first_recorded_ms").is_none());
             }
             assert_eq!(
-                reply["reports"][0]["report"]["attribution_coverage"],
+                part["reports"][0]["report"]["attribution_coverage"],
                 json!({"attributed_calls":0, "unattributed_calls":0})
             );
             Reply::Result(reply)
