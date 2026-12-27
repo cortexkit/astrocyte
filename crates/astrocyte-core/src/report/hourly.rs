@@ -1054,6 +1054,25 @@ fn needs_payers(conn: &Connection, hour: Hour, fresh: &Data) -> Result<bool, Rep
         .into_iter()
         .any(|(provider, account)| plans.summary_needs_payer(provider, account, span)))
 }
+
+/// Invalidate derived answers and leave an hour for normal summary rebuilding.
+fn requeue_summary(tx: &Transaction<'_>, hour: Hour) -> Result<bool, ReportError> {
+    let updated = tx.execute(
+        "INSERT INTO summary_hour(kind,hour_number,revision)
+         SELECT ?1,?2,1 WHERE NOT EXISTS (
+             SELECT 1 FROM summary_dirty_hour WHERE kind=?1 AND hour_number=?2)
+         ON CONFLICT(kind,hour_number) DO UPDATE SET revision=revision+1",
+        params![hour.kind, hour.number],
+    )?;
+    if updated != 0 {
+        tx.execute(
+            "INSERT INTO summary_dirty_hour VALUES(?1,?2)",
+            params![hour.kind, hour.number],
+        )?;
+    }
+    Ok(updated != 0)
+}
+
 impl SummaryMaintenance {
     pub fn has_pending(&self) -> bool {
         self.pending.is_some()
@@ -1297,16 +1316,7 @@ impl SummaryMaintenance {
                 && (credit_fault
                     || (!known_stale && (build.revision == 0 || matches!(cached, Stored::Wrong))))
             {
-                tx.execute(
-                    "INSERT INTO summary_hour(kind,hour_number,revision) VALUES(?1,?2,1)
-                    ON CONFLICT(kind,hour_number) DO UPDATE SET revision=revision+1",
-                    params![build.hour.kind, build.hour.number],
-                )?;
-                tx.execute(
-                    "INSERT OR IGNORE INTO summary_dirty_hour VALUES(?1,?2)",
-                    params![build.hour.kind, build.hour.number],
-                )?;
-                outcome.mismatch = true;
+                outcome.mismatch = requeue_summary(tx, build.hour)?;
             } else if !waiting
                 && matches!(cached, Stored::WithoutPayers)
                 && needs_payers(tx, build.hour, &build.data)?

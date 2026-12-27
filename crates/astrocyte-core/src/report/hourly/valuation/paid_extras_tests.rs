@@ -507,6 +507,7 @@ fn spend_report_paid_extras_fault_is_selected_by_group_and_does_not_pin_maintena
             Err(error) if PaidExtraError::is_integrity(&error) => {
                 saw_error = true;
                 maintenance.defer_after_error(now);
+                assert!(!maintenance.read_chunk(&conn, now + HOUR_MS - 1).unwrap());
                 now += HOUR_MS;
             }
             Ok(true) => {
@@ -568,6 +569,254 @@ fn spend_report_paid_extras_fault_is_selected_by_group_and_does_not_pin_maintena
     assert_eq!(outcome.hour, Some((0, 0)));
     tx.commit().unwrap();
     check(&conn);
+}
+
+fn paid_valuation_call(conn: &mut Connection, model: &str, at: i64, nanos: i64) -> String {
+    let event = record(
+        conn,
+        model,
+        at,
+        SIGN_IN,
+        PlanCredit::new(false, Some(true)),
+        &[("input", Some(1))],
+    );
+    price(conn, &event, "input", "USD", nanos, CONFIRMED);
+    list_rates(conn, model);
+    event
+}
+
+fn corrupt_head_without_invalidation(conn: &Connection, event: &str) {
+    // Simulate corruption on disk rather than a new charge, so the existing
+    // summary can still look current when valuation first discovers the fault.
+    assert_eq!(conn.execute(
+        "UPDATE priced_charge SET catalog_entry='{}' WHERE charge_key=(
+            SELECT MAX(charge_key) FROM priced_charge JOIN usage_event USING(event_key) WHERE event_id=?1)",
+        [event],
+    ).unwrap(), 1);
+}
+
+fn valuation_fault_snapshot(conn: &Connection, hour: i64) -> (i64, bool) {
+    conn.query_row(
+        "SELECT s.revision, d.kind IS NOT NULL FROM summary_hour s
+         LEFT JOIN summary_dirty_hour d USING(kind,hour_number)
+         WHERE s.kind=0 AND s.hour_number=?1",
+        [hour],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .unwrap()
+}
+
+#[test]
+fn spend_report_paid_extras_valuation_faults_leave_other_queues_a_turn() {
+    let mut conn = conn();
+    let now = 6 * HOUR_MS;
+    paid_valuation_call(&mut conn, "attribution-only", 1, 5);
+    let first = paid_valuation_call(&mut conn, "first-fault", HOUR_MS + 1, 11);
+    paid_valuation_call(&mut conn, "clean-neighbor", HOUR_MS + 2, 19);
+    let second = paid_valuation_call(&mut conn, "second-fault", 2 * HOUR_MS + 1, 23);
+    summaries(&mut conn);
+    drain(&mut conn);
+
+    let attr = Hour { kind: 0, number: 0 };
+    let attr_stale = |conn: &Connection| {
+        conn.query_row(
+            "SELECT valuation_attribution_revision IS NOT revision FROM attribution_hour
+             WHERE kind=0 AND hour_number=0",
+            [],
+            |r| r.get::<_, bool>(0),
+        )
+        .unwrap()
+    };
+    attribution::bump(&conn, attr);
+    assert!(attr_stale(&conn));
+    paid_valuation_call(&mut conn, "independent-run", 3 * HOUR_MS + 1, 29);
+    let run_dirty = |conn: &Connection| {
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM valuation_run_dirty_hour WHERE kind=0 AND hour_number=3)",
+            [],
+            |r| r.get::<_, bool>(0),
+        )
+        .unwrap()
+    };
+    assert!(run_dirty(&conn));
+    conn.execute_batch("DROP TRIGGER priced_charge_no_update")
+        .unwrap();
+    corrupt_head_without_invalidation(&conn, &first);
+    corrupt_head_without_invalidation(&conn, &second);
+    // Independently request a revaluation, as a rate change would do, while
+    // these two recorded summaries have not yet been audited.
+    prepare(&mut conn);
+    assert_eq!(
+        conn.execute(
+            "UPDATE valuation_hour SET state='dirty', revision=revision+1
+         WHERE kind=0 AND hour_number IN (1,2)",
+            []
+        )
+        .unwrap(),
+        2
+    );
+    assert_eq!(state(&conn, 0), "built");
+    let revisions = [1, 2].map(|hour| {
+        let (revision, dirty) = valuation_fault_snapshot(&conn, hour);
+        assert!(!dirty);
+        revision
+    });
+    let cells = [1, 2].map(|hour| stored_cells(&conn, hour));
+
+    let mut valuation = ValuationMaintenance::default();
+    let mut valuation_errors = 0;
+    let mut published = Vec::new();
+    for _ in 0..16 {
+        match valuation.read_chunk(&conn, now) {
+            Ok(true) => {
+                let hour = valuation
+                    .pending
+                    .as_ref()
+                    .map(|pending| pending.hour.number);
+                let tx = conn.transaction().unwrap();
+                if valuation.publish(&tx).unwrap() {
+                    published.push(hour);
+                }
+                tx.commit().unwrap();
+            }
+            Ok(false) if !valuation.has_pending() => break,
+            Ok(false) => (),
+            Err(error) if PaidExtraError::is_integrity(&error) => {
+                // A failed read returns control to the next tick.
+                if [1, 2]
+                    .into_iter()
+                    .any(|hour| !valuation_fault_snapshot(&conn, hour).1)
+                {
+                    valuation_errors += 1;
+                }
+            }
+            Err(error) => panic!("unexpected valuation error: {error:?}"),
+        }
+    }
+    assert!(
+        !run_dirty(&conn),
+        "the two credit faults pinned the Runs queue"
+    );
+    assert!(
+        !attr_stale(&conn),
+        "the two credit faults pinned attribution valuation"
+    );
+    let mut runs = execution::Valuer::new(&conn, now).unwrap();
+    assert!(runs
+        .ready_hours(3 * HOUR_MS, 4 * HOUR_MS)
+        .unwrap()
+        .contains(&3));
+    assert_eq!(valuation_errors, 0);
+    assert!(published.contains(&Some(0)));
+    for ((hour, revision), cells) in [1, 2].into_iter().zip(revisions).zip(cells) {
+        assert!(!published.contains(&Some(hour)));
+        assert_eq!(valuation_fault_snapshot(&conn, hour), (revision + 1, true));
+        assert_eq!(state(&conn, hour), "dirty");
+        assert_eq!(stored_cells(&conn, hour), cells);
+    }
+
+    // A restart reads the dirty report from base facts. The neighboring call
+    // still answers through both grouping paths without selecting either fault.
+    let mut conn = reopened(&conn);
+    for dimension in ["model", "alfonso"] {
+        let mut query = ReportRequest {
+            from_ms: Some(HOUR_MS),
+            to_ms: Some(3 * HOUR_MS),
+            ..request("hour", "UTC", &[dimension])
+        };
+        assert!(spend_report(&conn, &query, now)
+            .is_err_and(|error| PaidExtraError::is_integrity(&error)));
+        query
+            .filters
+            .insert(dimension.into(), vec![Some("clean-neighbor".into())]);
+        assert_eq!(
+            spend_report(&conn, &query, now).unwrap().totals[0].paid_extras,
+            Some(extras(19, 0, 1, 0, 0))
+        );
+    }
+    price(&conn, &first, "input", "USD", 13, ESTIMATED);
+    price(&conn, &second, "input", "USD", 31, CONFIRMED);
+    summaries(&mut conn);
+    drain(&mut conn);
+    for dimension in ["model", "alfonso"] {
+        let query = ReportRequest {
+            from_ms: Some(HOUR_MS),
+            to_ms: Some(3 * HOUR_MS),
+            ..request("hour", "UTC", &[dimension])
+        };
+        assert_eq!(
+            spend_report(&conn, &query, now).unwrap().totals[0].paid_extras,
+            Some(extras(63, 13, 3, 1, 0))
+        );
+    }
+}
+
+#[test]
+fn spend_report_paid_extras_valuation_fault_is_fenced_at_publication() {
+    let mut conn = conn();
+    let now = 2 * HOUR_MS;
+    let call = paid_valuation_call(&mut conn, "repaired", 1, 11);
+    summaries(&mut conn);
+    drain(&mut conn);
+    conn.execute_batch("DROP TRIGGER priced_charge_no_update")
+        .unwrap();
+    corrupt_head_without_invalidation(&conn, &call);
+    conn.execute(
+        "UPDATE valuation_hour SET state='dirty', revision=revision+1",
+        [],
+    )
+    .unwrap();
+
+    let mut already_queued = reopened(&conn);
+    let mut valuation = ValuationMaintenance::default();
+    assert!(valuation.read_chunk(&already_queued, now).unwrap());
+    let (revision, dirty) = valuation_fault_snapshot(&already_queued, 0);
+    assert!(!dirty);
+    // A summary may be queued without a revision bump, for example to add
+    // missing payers. Fault publication must not invalidate it a second time.
+    already_queued
+        .execute("INSERT INTO summary_dirty_hour VALUES(0,0)", [])
+        .unwrap();
+    let tx = already_queued.transaction().unwrap();
+    assert!(!valuation.publish(&tx).unwrap());
+    tx.commit().unwrap();
+    assert_eq!(
+        valuation_fault_snapshot(&already_queued, 0),
+        (revision, true)
+    );
+    valuation.read_chunk(&already_queued, now).unwrap();
+    assert!(
+        valuation.pending.is_none(),
+        "valuation retried an hour already queued for summary rebuild"
+    );
+
+    let mut valuation = ValuationMaintenance::default();
+    assert!(valuation.read_chunk(&conn, now).unwrap());
+    assert_eq!(valuation_fault_snapshot(&conn, 0), (revision, false));
+    price(&conn, &call, "input", "USD", 17, ESTIMATED);
+    summaries(&mut conn);
+    drain(&mut conn);
+    let (repaired_revision, dirty) = valuation_fault_snapshot(&conn, 0);
+    assert!(repaired_revision > revision && !dirty);
+    let tx = conn.transaction().unwrap();
+    assert!(!valuation.publish(&tx).unwrap());
+    tx.commit().unwrap();
+    assert_eq!(
+        valuation_fault_snapshot(&conn, 0),
+        (repaired_revision, false)
+    );
+    assert_eq!(state(&conn, 0), "built");
+    for dimension in ["model", "alfonso"] {
+        let query = ReportRequest {
+            from_ms: Some(0),
+            to_ms: Some(HOUR_MS),
+            ..request("hour", "UTC", &[dimension])
+        };
+        assert_eq!(
+            spend_report(&conn, &query, now).unwrap().totals[0].paid_extras,
+            Some(extras(17, 17, 1, 1, 0))
+        );
+    }
 }
 
 #[test]

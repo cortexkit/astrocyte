@@ -587,6 +587,13 @@ fn generations(conn: &Connection) -> Result<Generations, ReportError> {
     )?)
 }
 
+#[derive(PartialEq, Eq)]
+enum BuildState {
+    Reading,
+    Ready,
+    CreditFault,
+}
+
 struct Pending {
     hour: Hour,
     revision: i64,
@@ -599,7 +606,7 @@ struct Pending {
     after: Option<i64>,
     cells: Cells,
     fetched: bool,
-    ready: bool,
+    state: BuildState,
 }
 
 /// Independent cursor and queue; callers assign this builder its own time budget.
@@ -658,11 +665,39 @@ impl ValuationMaintenance {
         }
         if self.pending.is_none() {
             let read = |after: Option<Hour>| -> rusqlite::Result<Option<Hour>> {
-                let main=conn.query_row(&format!("SELECT v.kind,v.hour_number FROM valuation_hour v JOIN summary_hour s USING(kind,hour_number) WHERE v.state='dirty' AND s.built_revision=s.revision AND s.format_version={FORMAT} AND (?1 IS NULL OR (v.kind,v.hour_number)>(?1,?2)) ORDER BY v.kind,v.hour_number LIMIT 1"),params![after.map(|h|h.kind),after.map(|h|h.number)],|r|Ok(Hour {kind:r.get(0)?,number:r.get(1)?})).optional()?;
+                let (kind, number) = (after.map(|h| h.kind), after.map(|h| h.number));
+                let parameters = params![kind, number, FORMAT];
+                let read_hour = |row: &rusqlite::Row<'_>| {
+                    Ok(Hour {
+                        kind: row.get(0)?,
+                        number: row.get(1)?,
+                    })
+                };
+                let main = conn
+                    .query_row(
+                        &format!(
+                            "SELECT v.kind,v.hour_number FROM valuation_hour v
+                     JOIN summary_hour s USING(kind,hour_number)
+                     WHERE v.state='dirty' AND {CURRENT_SUMMARY}
+                       AND (?1 IS NULL OR (v.kind,v.hour_number)>(?1,?2))
+                     ORDER BY v.kind,v.hour_number LIMIT 1"
+                        ),
+                        parameters,
+                        read_hour,
+                    )
+                    .optional()?;
                 if main.is_some() {
                     return Ok(main);
                 }
-                conn.query_row(&format!("SELECT a.kind,a.hour_number FROM attribution_hour a INDEXED BY attribution_valuation_stale JOIN summary_hour s USING(kind,hour_number) WHERE (a.valuation_revision IS NULL OR a.valuation_attribution_revision IS NOT a.revision) AND s.built_revision=s.revision AND s.format_version={FORMAT} AND (?1 IS NULL OR (a.kind,a.hour_number)>(?1,?2)) ORDER BY a.kind,a.hour_number LIMIT 1"),params![after.map(|h|h.kind),after.map(|h|h.number)],|r|Ok(Hour {kind:r.get(0)?,number:r.get(1)?})).optional()
+                conn.query_row(
+                    &format!("SELECT a.kind,a.hour_number FROM attribution_hour a INDEXED BY attribution_valuation_stale
+                     JOIN summary_hour s USING(kind,hour_number)
+                     WHERE (a.valuation_revision IS NULL OR a.valuation_attribution_revision IS NOT a.revision)
+                       AND {CURRENT_SUMMARY} AND (?1 IS NULL OR (a.kind,a.hour_number)>(?1,?2))
+                     ORDER BY a.kind,a.hour_number LIMIT 1"),
+                    parameters,
+                    read_hour,
+                ).optional()
             };
             let hour = read(self.after)?.or(read(None)?);
             let Some(hour) = hour else {
@@ -685,7 +720,7 @@ impl ValuationMaintenance {
                 after: None,
                 cells: Cells::new(),
                 fetched: true,
-                ready: false,
+                state: BuildState::Reading,
             });
         }
         let mut pending = self
@@ -707,7 +742,7 @@ impl ValuationMaintenance {
             r.get::<_, Option<i64>>(0)
         })?;
         let count = if let Some(last) = last {
-            let (count, fetched) = reduce_both(
+            let result = reduce_both(
                 conn,
                 &chunk_filter(pending.hour, pending.after, last),
                 &PlanBook::load(conn)?,
@@ -717,14 +752,26 @@ impl ValuationMaintenance {
                     paid_extras: CreditRead::Publish,
                     ..Default::default()
                 },
-            )?;
+            );
+            if result.as_ref().is_err_and(PaidExtraError::is_integrity) {
+                // A revaluation can discover a fault before the summary audit.
+                // Queue a revision-checked invalidation instead of retrying the
+                // same hour ahead of unrelated valuation and Runs work.
+                pending.state = BuildState::CreditFault;
+                self.pending = Some(pending);
+                return Ok(true);
+            }
+            let (count, fetched) = result?;
             pending.fetched &= fetched;
             count
         } else {
             0
         };
         pending.after = last;
-        pending.ready = count < CHUNK;
+        let ready = count < CHUNK;
+        if ready {
+            pending.state = BuildState::Ready;
+        }
         // Bound publication just as summaries do. An oversized hour remains
         // pending rather than monopolizing the writer with an unbounded commit.
         let main_rows = pending
@@ -742,7 +789,6 @@ impl ValuationMaintenance {
         {
             return Ok(false);
         }
-        let ready = pending.ready;
         self.pending = Some(pending);
         Ok(ready)
     }
@@ -756,7 +802,7 @@ impl ValuationMaintenance {
         };
         let attribution_changed =
             pending.attribution_revision != attribution::own_revision(tx, pending.hour)?;
-        if !pending.ready
+        if pending.state == BuildState::Reading
             || pending.revision != valuation_revision(tx, pending.hour)?
             || (attribution_changed && !pending.main)
             || pending.generations != generations(tx)?
@@ -766,6 +812,10 @@ impl ValuationMaintenance {
             return Ok(false);
         }
         let h = pending.hour;
+        if pending.state == BuildState::CreditFault {
+            requeue_summary(tx, h)?;
+            return Ok(false);
+        }
         if pending.main {
             let mut rows = Vec::new();
             if pending.fetched {
@@ -811,8 +861,17 @@ fn cache_generation(conn: &Connection) -> Result<i64, ReportError> {
 
 // The model-to-hour invalidation lookup uses summary cells. Persisting a
 // valuation ahead of its summary could hide a newly added model from that lookup.
+// An already queued summary must rebuild first even if it kept its revision.
+const CURRENT_SUMMARY: &str = "s.built_revision IS s.revision AND s.format_version IS ?3
+    AND NOT EXISTS (SELECT 1 FROM summary_dirty_hour d
+                    WHERE d.kind=s.kind AND d.hour_number=s.hour_number)";
+
 fn summary_current(conn: &Connection, hour: Hour) -> Result<bool, ReportError> {
-    Ok(conn.query_row("SELECT built_revision IS revision AND format_version IS ?3 FROM summary_hour WHERE kind=?1 AND hour_number=?2",params![hour.kind,hour.number,FORMAT],|r|r.get(0))?)
+    Ok(conn.query_row(
+        &format!("SELECT {CURRENT_SUMMARY} FROM summary_hour s WHERE kind=?1 AND hour_number=?2"),
+        params![hour.kind, hour.number, FORMAT],
+        |r| r.get(0),
+    )?)
 }
 
 fn valuation_revision(conn: &Connection, hour: Hour) -> Result<i64, ReportError> {
