@@ -17,9 +17,28 @@ pub(super) struct PeerUpdate {
     elicitation_id: Option<String>,
     expires_at_ms: Option<u64>,
     sent_state: Option<&'static str>,
+    english_only: bool,
 }
 
 impl PeerUpdate {
+    pub(super) fn english() -> Self {
+        Self {
+            english_only: true,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn recovered(card: &BudgetCard, record: ConsentRecord) -> Option<Self> {
+        let id = record.elicitation_id.clone();
+        let mut update = if record.state == "pending" && record.is_for(card) {
+            Self::poll(card, record)
+        } else {
+            Self::answer(card, record)?
+        };
+        update.note_filed(id);
+        Some(update)
+    }
+
     pub(super) fn answer(card: &BudgetCard, record: ConsentRecord) -> Option<Self> {
         let mut update = Self::outcome(record.outcome(card)?);
         if card.names_run() {
@@ -110,6 +129,13 @@ impl SharedState {
                 .filter(|current| same_pending_question(current, sent))
             {
                 let mut current = current.clone();
+                // Save the fallback before sending it. A retry must reproduce
+                // the same filing even if Approvals has since been updated.
+                if update.english_only {
+                    if let Some(request) = &mut current.filing_request {
+                        request.words_v1 = false;
+                    }
+                }
                 current.card_expires_at_ms = current.card_expires_at_ms.or(update.expires_at_ms);
                 if let Some(id) = update.elicitation_id {
                     current.elicitation_id = Some(id);

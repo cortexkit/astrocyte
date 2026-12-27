@@ -164,5 +164,574 @@
       "group": "input",
       "about": "This time zone name is not recognized. Choose another time zone."
     }
+  ],
+  "phrases": [
+    {
+      "code": "add_with_reservation",
+      "as": "sentence",
+      "about": "Including the earlier reservation, this would add {amount} to the total.",
+      "values": [
+        {
+          "name": "amount",
+          "type": "money"
+        }
+      ]
+    },
+    {
+      "code": "allow_once",
+      "as": "button",
+      "about": "Allow once"
+    },
+    {
+      "code": "allow_run",
+      "as": "button",
+      "about": "Allow up to {extra} extra",
+      "values": [
+        {
+          "name": "extra",
+          "type": "money"
+        }
+      ]
+    },
+    {
+      "code": "allow_search",
+      "as": "sentence",
+      "about": "Allow once runs this search."
+    },
+    {
+      "code": "amount",
+      "as": "value",
+      "about": "{amount}",
+      "values": [
+        {
+          "name": "amount",
+          "type": "money"
+        }
+      ]
+    },
+    {
+      "code": "ask_once",
+      "as": "sentence",
+      "about": "Allow it once?"
+    },
+    {
+      "code": "blocked_at",
+      "as": "sentence",
+      "about": "The spend stays blocked while the limit is reached."
+    },
+    {
+      "code": "blocked_media",
+      "as": "sentence",
+      "about": "The media request stays blocked without approval."
+    },
+    {
+      "code": "blocked_over",
+      "as": "sentence",
+      "about": "The spend stays blocked while it exceeds the limit."
+    },
+    {
+      "code": "blocked_request",
+      "as": "sentence",
+      "about": "The request stays blocked without approval."
+    },
+    {
+      "code": "blocked_step",
+      "as": "sentence",
+      "about": "The step stays blocked without approval."
+    },
+    {
+      "code": "cost",
+      "as": "label",
+      "about": "Cost"
+    },
+    {
+      "code": "daily_limit",
+      "as": "label",
+      "about": "Daily limit"
+    },
+    {
+      "code": "deny",
+      "as": "button",
+      "about": "Don't allow"
+    },
+    {
+      "code": "estimated_request",
+      "as": "label",
+      "about": "Estimated request cost"
+    },
+    {
+      "code": "estimated_step",
+      "as": "label",
+      "about": "Estimated step cost"
+    },
+    {
+      "code": "exceeds_allowance",
+      "as": "sentence",
+      "about": "This would exceed a media allowance."
+    },
+    {
+      "code": "exceeds_limit",
+      "as": "sentence",
+      "about": "This would exceed a spending limit."
+    },
+    {
+      "code": "extra_run",
+      "as": "label",
+      "about": "Extra for this run only"
+    },
+    {
+      "code": "extra_step",
+      "as": "label",
+      "about": "Extra for this step only"
+    },
+    {
+      "code": "limit_balance",
+      "as": "value",
+      "about": "{limit} limit, {counted} counted, {left} left",
+      "values": [
+        {
+          "name": "counted",
+          "type": "money"
+        },
+        {
+          "name": "left",
+          "type": "money"
+        },
+        {
+          "name": "limit",
+          "type": "money"
+        }
+      ]
+    },
+    {
+      "code": "limit_remaining",
+      "as": "sentence",
+      "about": "{scope} {limit} {period} limit has {left} left after reservations.",
+      "values": [
+        {
+          "name": "left",
+          "type": "money"
+        },
+        {
+          "name": "limit",
+          "type": "money"
+        },
+        {
+          "name": "period",
+          "type": "choice",
+          "options": [
+            "day",
+            "month"
+          ]
+        },
+        {
+          "name": "scope",
+          "type": "choice",
+          "options": [
+            "overall",
+            "sign_in",
+            "project",
+            "alfonso"
+          ]
+        }
+      ]
+    },
+    {
+      "code": "limit_used",
+      "as": "sentence",
+      "about": "{scope} {limit} {period} limit is used up.",
+      "values": [
+        {
+          "name": "limit",
+          "type": "money"
+        },
+        {
+          "name": "period",
+          "type": "choice",
+          "options": [
+            "day",
+            "month"
+          ]
+        },
+        {
+          "name": "scope",
+          "type": "choice",
+          "options": [
+            "overall",
+            "sign_in",
+            "project",
+            "alfonso"
+          ]
+        }
+      ]
+    },
+    {
+      "code": "make_for",
+      "as": "sentence",
+      "about": "Make {output} for {amount}?",
+      "values": [
+        {
+          "name": "amount",
+          "type": "money"
+        },
+        {
+          "name": "output",
+          "type": "name"
+        }
+      ]
+    },
+    {
+      "code": "make_output",
+      "as": "sentence",
+      "about": "Make {output}?",
+      "values": [
+        {
+          "name": "output",
+          "type": "name"
+        }
+      ]
+    },
+    {
+      "code": "media_allowance",
+      "as": "label",
+      "about": "{media_scope} {kind} allowance",
+      "values": [
+        {
+          "name": "kind",
+          "type": "choice",
+          "options": [
+            "media",
+            "image",
+            "video",
+            "speech",
+            "transcription",
+            "music"
+          ]
+        },
+        {
+          "name": "media_scope",
+          "type": "choice",
+          "options": [
+            "overall",
+            "project",
+            "alfonso",
+            "workspace"
+          ]
+        }
+      ]
+    },
+    {
+      "code": "media_balance",
+      "as": "value",
+      "about": "{limit} limit, {left} left",
+      "values": [
+        {
+          "name": "left",
+          "type": "money"
+        },
+        {
+          "name": "limit",
+          "type": "money"
+        }
+      ]
+    },
+    {
+      "code": "media_cost",
+      "as": "value",
+      "about": "Estimated {estimate}, {reserve} to reserve",
+      "values": [
+        {
+          "name": "estimate",
+          "type": "money"
+        },
+        {
+          "name": "reserve",
+          "type": "money"
+        }
+      ]
+    },
+    {
+      "code": "media_limit",
+      "as": "label",
+      "about": "{scope} {period} limit",
+      "values": [
+        {
+          "name": "period",
+          "type": "choice",
+          "options": [
+            "day",
+            "month"
+          ]
+        },
+        {
+          "name": "scope",
+          "type": "choice",
+          "options": [
+            "overall",
+            "sign_in",
+            "project",
+            "alfonso"
+          ]
+        }
+      ]
+    },
+    {
+      "code": "media_reservation",
+      "as": "sentence",
+      "about": "Estimated cost {estimate}, {reserve} to reserve.",
+      "values": [
+        {
+          "name": "estimate",
+          "type": "money"
+        },
+        {
+          "name": "reserve",
+          "type": "money"
+        }
+      ]
+    },
+    {
+      "code": "media_title",
+      "as": "title",
+      "about": "Approve media spending"
+    },
+    {
+      "code": "model",
+      "as": "label",
+      "about": "Model"
+    },
+    {
+      "code": "monthly_limit",
+      "as": "label",
+      "about": "Monthly limit"
+    },
+    {
+      "code": "need_approval",
+      "as": "label",
+      "about": "Why approval is needed"
+    },
+    {
+      "code": "no_allowance",
+      "as": "sentence",
+      "about": "No allowance set."
+    },
+    {
+      "code": "not_known",
+      "as": "value",
+      "about": "Not known"
+    },
+    {
+      "code": "other_limit",
+      "as": "label",
+      "about": "{scope} {period} limit",
+      "values": [
+        {
+          "name": "period",
+          "type": "choice",
+          "options": [
+            "day",
+            "month"
+          ]
+        },
+        {
+          "name": "scope",
+          "type": "choice",
+          "options": [
+            "overall",
+            "sign_in",
+            "project",
+            "alfonso"
+          ]
+        }
+      ]
+    },
+    {
+      "code": "output",
+      "as": "label",
+      "about": "Output"
+    },
+    {
+      "code": "paid_month",
+      "as": "label",
+      "about": "Paid this month"
+    },
+    {
+      "code": "paid_today",
+      "as": "label",
+      "about": "Paid today"
+    },
+    {
+      "code": "pending_price",
+      "as": "label",
+      "about": "Estimated, price pending"
+    },
+    {
+      "code": "price",
+      "as": "label",
+      "about": "Price"
+    },
+    {
+      "code": "price_unknown",
+      "as": "sentence",
+      "about": "The price of this request isn't known."
+    },
+    {
+      "code": "provider",
+      "as": "label",
+      "about": "Provider"
+    },
+    {
+      "code": "request_cost",
+      "as": "sentence",
+      "about": "This request could cost {amount}.",
+      "values": [
+        {
+          "name": "amount",
+          "type": "money"
+        }
+      ]
+    },
+    {
+      "code": "reserved",
+      "as": "label",
+      "about": "Reserved"
+    },
+    {
+      "code": "resume_search",
+      "as": "sentence",
+      "about": "If the agent has stopped waiting, it runs when the agent resumes it."
+    },
+    {
+      "code": "rule_asks",
+      "as": "sentence",
+      "about": "A media rule requires approval."
+    },
+    {
+      "code": "run_above_limit",
+      "as": "sentence",
+      "about": "Allow this run to go up to {extra} over the limit {period}?",
+      "values": [
+        {
+          "name": "extra",
+          "type": "money"
+        },
+        {
+          "name": "period",
+          "type": "choice",
+          "options": [
+            "day",
+            "month"
+          ]
+        }
+      ]
+    },
+    {
+      "code": "run_above_total",
+      "as": "sentence",
+      "about": "Allow this run to go up to {extra} above the current total of {total} {period}?",
+      "values": [
+        {
+          "name": "extra",
+          "type": "money"
+        },
+        {
+          "name": "period",
+          "type": "choice",
+          "options": [
+            "day",
+            "month"
+          ]
+        },
+        {
+          "name": "total",
+          "type": "money"
+        }
+      ]
+    },
+    {
+      "code": "run_title",
+      "as": "title",
+      "about": "Allow up to {extra} extra for this run?",
+      "values": [
+        {
+          "name": "extra",
+          "type": "money"
+        }
+      ]
+    },
+    {
+      "code": "spending_limit",
+      "as": "title",
+      "about": "Spending limit"
+    },
+    {
+      "code": "step_above_limit",
+      "as": "sentence",
+      "about": "Allow only this step, {extra} over the limit {period}?",
+      "values": [
+        {
+          "name": "extra",
+          "type": "money"
+        },
+        {
+          "name": "period",
+          "type": "choice",
+          "options": [
+            "day",
+            "month"
+          ]
+        }
+      ]
+    },
+    {
+      "code": "step_above_total",
+      "as": "sentence",
+      "about": "Allow only this step, {extra} above the current total of {total} {period}?",
+      "values": [
+        {
+          "name": "extra",
+          "type": "money"
+        },
+        {
+          "name": "period",
+          "type": "choice",
+          "options": [
+            "day",
+            "month"
+          ]
+        },
+        {
+          "name": "total",
+          "type": "money"
+        }
+      ]
+    },
+    {
+      "code": "step_cost",
+      "as": "sentence",
+      "about": "The next step could cost {amount}.",
+      "values": [
+        {
+          "name": "amount",
+          "type": "money"
+        }
+      ]
+    },
+    {
+      "code": "step_title",
+      "as": "title",
+      "about": "Allow {extra} extra for this step?",
+      "values": [
+        {
+          "name": "extra",
+          "type": "money"
+        }
+      ]
+    },
+    {
+      "code": "tracker",
+      "as": "label",
+      "about": "Spending Tracker"
+    }
   ]
 }

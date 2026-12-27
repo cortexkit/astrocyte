@@ -3,6 +3,8 @@
 
 use cortexkit_causes::{Cause, CauseDefinition, CauseList, Group, Value, ValueSpec};
 
+mod phrases;
+
 // Declare each code once. Serving a cause doesn't build or search the list.
 macro_rules! definitions {
     ($($name:ident: $code:literal, $group:ident, $about:literal $(, $values:ident)?;)*) => {
@@ -24,7 +26,7 @@ macro_rules! definitions {
         pub fn list() -> CauseList {
             CauseList::new("astrocyte").with_causes([
                 $(CauseDefinition::new($code, Group::$group, $about)$(.with_values($values()))?,)*
-            ])
+            ]).with_phrases(phrases::definitions())
         }
     };
 }

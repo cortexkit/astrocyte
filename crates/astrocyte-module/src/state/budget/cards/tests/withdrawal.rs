@@ -219,6 +219,36 @@ async fn budget_card_wait_connector_card_keeps_the_plain_question() {
 }
 
 #[tokio::test]
+async fn budget_words_withdraw_after_a_lost_reply_never_files_a_second_question() {
+    let temp = tempfile::tempdir().unwrap();
+    let state = leased_test_state(&temp);
+    prepare(&state, 1, 10);
+    let capabilities = Capabilities {
+        words: true,
+        ..full_capabilities()
+    };
+    state.publish_card_capabilities(Some(capabilities));
+    let peer = Fake::default();
+    let pending = ask(&state, &search("example-search"), NOW);
+    peer.0.lock().unwrap().lose_next_reply = true;
+    assert!(state.flush_budget_mirror().unwrap());
+    state
+        .poll_budget_cards(&peer, capabilities, state.pending_card_work(|| NOW), || NOW)
+        .await;
+    drop(state);
+    let state = leased_test_state(&temp);
+    prepare(&state, 1, 10);
+    assert_eq!(
+        withdraw(&state, &peer, "example-search", OWNER).await,
+        json!({"result":{"withdrawn":true}})
+    );
+    let rows = peer.0.lock().unwrap();
+    assert_eq!(rows.filings.len(), 1);
+    assert!(rows.filings[0]["words"].is_object());
+    assert_eq!(rows.records[pending_id(&pending)]["state"], "withdrawn");
+}
+
+#[tokio::test]
 async fn budget_card_wait_withdraw_recovers_a_filing_that_lost_its_reply_after_restart() {
     let temp = tempfile::tempdir().unwrap();
     let state = leased_test_state(&temp);
@@ -291,10 +321,7 @@ async fn budget_card_wait_withdraw_retires_a_filing_accepted_while_it_waits() {
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         let polling = state.poll_budget_cards(
             &peer,
-            Capabilities {
-                presence: true,
-                no_answer: true,
-            },
+            full_capabilities(),
             state.pending_card_work(|| NOW),
             || NOW,
         );

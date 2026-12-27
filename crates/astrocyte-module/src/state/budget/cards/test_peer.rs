@@ -12,6 +12,7 @@ impl<F: Fn(&str, Value) -> Value + Sync> ConsentPeer for TestPeer<F> {
 const CAPABILITIES: Capabilities = Capabilities {
     presence: true,
     no_answer: true,
+    words: false,
 };
 
 impl SharedState {

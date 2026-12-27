@@ -188,6 +188,8 @@ impl Published {
                 .collect(),
         };
         let reply = card_reply(&card, &context)?;
+        // Voice and Media sends an English output description, not its quantity
+        // and duration. Keep the whole question in English, not a mixture.
         card.filing_request = Some(cards::filing_request(&request, spender));
         cards::finish_media_draft(&mut card, context);
         if let Some(outgrown) = outgrown {

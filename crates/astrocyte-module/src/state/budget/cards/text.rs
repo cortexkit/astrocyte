@@ -174,7 +174,7 @@ fn limit_sentence(scope: &str, period: &str, limit: i64, counted: i64) -> String
     }
 }
 
-fn room_left(limit: i64, counted: i64) -> i64 {
+pub(super) fn room_left(limit: i64, counted: i64) -> i64 {
     limit.saturating_sub(counted).max(0)
 }
 
@@ -239,7 +239,7 @@ fn balance_text(card: &BudgetCard, balance: CardBalance) -> Result<CardText, &'s
     })
 }
 
-fn further_amounts(limit: &Value) -> Result<(i64, i64), &'static str> {
+pub(super) fn further_amounts(limit: &Value) -> Result<(i64, i64), &'static str> {
     let amount = |member| {
         super::super::media::saved_limit_amount(limit, member)
             .ok_or("Saved budget card has a limit without its amounts.")

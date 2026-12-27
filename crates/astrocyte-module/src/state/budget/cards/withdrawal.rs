@@ -106,6 +106,20 @@ impl SharedState {
         } else if never_sent {
             // The poller shares the gate and has not sent this draft. There is no peer card to cancel.
             (PeerUpdate::outcome("abandoned"), true)
+        } else if uses_words(&card) {
+            match by_key(peer, &card).await? {
+                None => (PeerUpdate::outcome("abandoned"), true),
+                Some(record) if record.state == "pending" => {
+                    let id = record.elicitation_id;
+                    let (mut update, withdrawn) = withdraw_peer_card(peer, &card, &id).await?;
+                    update.note_filed(id);
+                    (update, withdrawn)
+                }
+                Some(record) => (
+                    PeerUpdate::recovered(&card, record).ok_or(Unavailable::Peer)?,
+                    false,
+                ),
+            }
         } else if let Some(answer) = recovered(peer, &card).await? {
             (answer, false)
         } else {

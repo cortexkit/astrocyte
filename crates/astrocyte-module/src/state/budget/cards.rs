@@ -22,6 +22,7 @@ use crate::peer_exchange::{self, PeerAccess};
 mod settlement;
 mod text;
 mod withdrawal;
+mod words;
 
 pub(super) use settlement::expired_run_question;
 use settlement::{same_pending_question, PeerUpdate};
@@ -48,6 +49,8 @@ impl Gates {
 pub(super) const REQUESTER: &str = "card-requester-astrocyte/v1";
 const PRESENCE: &str = "consent-card-picks/v1";
 const NO_ANSWER: &str = "card-no-answer/v1";
+const WORDS: &str = "card-words/v1";
+const GET_BY_KEY: &str = "consent-get-by-key/v1";
 const PEER: &str = "cingulate";
 const ALLOW: &str = "allow_once";
 const ALLOW_RUN: &str = "allow_run";
@@ -61,6 +64,7 @@ const CARD_LIFETIME_MS: i64 = 24 * 60 * 60 * 1_000;
 pub(super) struct Capabilities {
     presence: bool,
     no_answer: bool,
+    pub(super) words: bool,
 }
 
 impl Capabilities {
@@ -73,6 +77,7 @@ impl Capabilities {
         has(REQUESTER).then(|| Self {
             presence: has(PRESENCE),
             no_answer: has(NO_ANSWER),
+            words: has(WORDS) && has(GET_BY_KEY),
         })
     }
 
@@ -162,6 +167,7 @@ pub(super) fn filing_request(request: &Ask, spender: &str) -> CardFilingRequest 
     use cortexkit_role_budget::Kind;
     CardFilingRequest {
         spender_module: spender.into(),
+        words_v1: false,
         // Only searches wait on their card and resume today. A connector
         // spender doesn't, so its card must not promise that it runs later.
         wording: match request.kind {
@@ -327,7 +333,18 @@ pub(super) fn filing(card: &BudgetCard) -> Result<Value, &'static str> {
     {
         params["no_answer"] = json!("The request stays blocked without approval.");
     }
+    if uses_words(card) {
+        if let Some(words) = words::project(card) {
+            params["words"] = words;
+        }
+    }
     Ok(params)
+}
+
+fn uses_words(card: &BudgetCard) -> bool {
+    card.filing_request
+        .as_ref()
+        .is_some_and(|request| request.words_v1)
 }
 
 fn run_question(card: &BudgetCard) -> Option<&astrocyte_core::budget_holds::store::RunQuestion> {
@@ -601,6 +618,7 @@ impl ConsentRecord {
 
 enum Unavailable {
     InvalidCard,
+    RejectedWords,
     MissingCard,
     Peer,
 }
@@ -630,7 +648,18 @@ impl ConsentPeer for Route<'_> {
         .await
         {
             Ok(Ok(reply)) => Ok(reply),
-            Ok(Err(CallError::Module(error))) if is_missing_card(&error.code) => {
+            Ok(Err(CallError::Module(error)))
+                if method == "consent.request"
+                    && error.code == "elicitation_invalid_request"
+                    && params.get("words").is_some() =>
+            {
+                Err(Unavailable::RejectedWords)
+            }
+            Ok(Err(CallError::Module(error)))
+                if is_missing_card(&error.code)
+                    && (params.get("dedup_key").is_none()
+                        || error.code == "elicitation_not_found") =>
+            {
                 Err(Unavailable::MissingCard)
             }
             _ => Err(Unavailable::Peer),
@@ -907,9 +936,14 @@ impl SharedState {
                     _ => PeerUpdate::default(),
                 }
             } else if capabilities.can_file(&card) {
-                self.file_or_recover_card(peer, &card, &clock)
+                match self
+                    .file_or_recover_card(peer, &card, capabilities, &clock)
                     .await
-                    .unwrap_or_else(|_| PeerUpdate::unknown())
+                {
+                    Ok(update) => update,
+                    Err(Unavailable::RejectedWords) => PeerUpdate::english(),
+                    Err(_) => PeerUpdate::unknown(),
+                }
             } else {
                 PeerUpdate::default()
             };
@@ -921,10 +955,29 @@ impl SharedState {
         &self,
         peer: &impl ConsentPeer,
         card: &BudgetCard,
+        capabilities: Capabilities,
         clock: &impl Fn() -> i64,
     ) -> Result<PeerUpdate, Unavailable> {
         // Even a durable "unsent" row may have reached Cingulate before a crash.
-        if let Some(answer) = recovered(peer, card).await? {
+        if uses_words(card) {
+            let fresh = self
+                .with_open_budget_ledger(|ledger| ledger.never_attempted_card(&card.card_id))
+                .ok_or(Unavailable::Peer)?;
+            if !fresh {
+                if let Some(record) = by_key(peer, card).await? {
+                    return PeerUpdate::recovered(card, record).ok_or(Unavailable::Peer);
+                }
+            }
+            if !capabilities.words {
+                // A restart is not proof of rejection. Only an untouched draft
+                // can switch to English without a definite refusal.
+                return Ok(if fresh {
+                    PeerUpdate::english()
+                } else {
+                    PeerUpdate::default()
+                });
+            }
+        } else if let Some(answer) = recovered(peer, card).await? {
             return Ok(answer);
         }
         if !self.card_enabled(card) {
@@ -984,5 +1037,18 @@ fn settle(card: &mut BudgetCard, outcome: &str, now: i64) {
 
 #[cfg(feature = "test-support")]
 mod test_peer;
+
+/// Retry a lost reply only if Approvals confirms it has no record for this
+/// card's deduplication key. An unreadable answer proves nothing.
+async fn by_key(
+    peer: &impl ConsentPeer,
+    card: &BudgetCard,
+) -> Result<Option<ConsentRecord>, Unavailable> {
+    match call::<ConsentRecord>(peer, "consent.get", json!({"dedup_key":card.card_id})).await {
+        Ok(record) if record.is_for(card) => Ok(Some(record)),
+        Err(Unavailable::MissingCard) => Ok(None),
+        _ => Err(Unavailable::Peer),
+    }
+}
 #[cfg(test)]
 pub(super) mod tests;
