@@ -177,14 +177,18 @@ async fn run_card_claim_unmarked_served_lookup_cannot_use_an_internal_answer() {
     let id = approve(&state, &pending, ALLOW_RUN, None).await;
     reload_at(&state, AT + 3);
     let before = saved(&state, &id);
-    let reply = verdict(
-        &state,
-        json!({"kind":"model", "request_id":"permission", "est_cost_nanos":0, "card":"never"}),
-        AT + 3,
-    );
-    assert_eq!(reply["decision"], "refuse");
-    assert_eq!(saved(&state, &id), before);
-    assert!(holds(&state, "permission").is_none());
+    let lookup =
+        json!({"kind":"model", "request_id":"permission", "est_cost_nanos":0, "card":"never"});
+    // Broca filed this question. Check its lookup too: an unknown caller
+    // would be refused even if the service enabled claims before startup was safe.
+    for spender in ["unknown", "broca"] {
+        let reply =
+            crate::ops::budget_verdict_for_module_with_clock(&state, &lookup, spender, || AT + 3)
+                .unwrap();
+        assert_eq!(reply["decision"], "refuse", "{spender}");
+        assert_eq!(saved(&state, &id), before);
+        assert!(holds(&state, "permission").is_none());
+    }
     assert_eq!(approve_again(&state, &ask, AT + 4)["decision"], "allow");
 }
 
