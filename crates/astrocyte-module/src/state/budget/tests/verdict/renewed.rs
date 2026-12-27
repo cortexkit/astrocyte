@@ -126,6 +126,35 @@ fn budget_renewed_placement_id_can_become_a_step_of_another_hold() {
 }
 
 #[test]
+fn budget_renewed_expired_step_keeps_both_reservations_consistent() {
+    for id in ["a", "z"] {
+        let state = setup(id);
+        let later = NOW + 1 + HOLD_TIME;
+        assert_eq!(
+            hold(&verdict(&state, extension("step", 2, "second"), later)),
+            "second"
+        );
+        let expected = state.with_budget_ledger(|ledger, _, _| ledger.holds.clone());
+        assert!(expected
+            .by_request(id)
+            .unwrap()
+            .original_estimate("step")
+            .is_none());
+        assert!(state.flush_budget_mirror().unwrap());
+        state.reload_budget().unwrap();
+        state.with_budget_ledger(|ledger, _, _| {
+            for name in ["step", id] {
+                assert_eq!(
+                    ledger.holds.by_increment(name),
+                    expected.by_increment(name),
+                    "{name}"
+                );
+            }
+        });
+    }
+}
+
+#[test]
 fn budget_renewed_hold_id_cannot_be_reclaimed_by_a_queued_release() {
     for id in ["a", "z"] {
         let state = setup(id);
