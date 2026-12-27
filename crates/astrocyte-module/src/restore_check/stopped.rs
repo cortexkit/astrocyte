@@ -92,7 +92,7 @@ pub fn answer(id: Option<&str>, lookup: impl FnOnce(&str) -> Option<RestoreRunRe
     if !path.is_absolute() {
         return Answer::refused(
             codes::NO_DESTINATION,
-            "Spending Tracker could not locate its data folder.",
+            "The folder for spending records could not be located.",
         );
     }
     match inspect(path) {
@@ -107,7 +107,7 @@ pub fn answer(id: Option<&str>, lookup: impl FnOnce(&str) -> Option<RestoreRunRe
                     "A restore cannot replace the spending records on this computer."
                 }
                 Refusal::HereUnreadable => {
-                    "Spending Tracker could not check this computer for spending records."
+                    "The spending records on this computer could not be checked."
                 }
             },
         ),

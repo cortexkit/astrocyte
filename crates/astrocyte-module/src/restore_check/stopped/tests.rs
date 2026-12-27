@@ -33,6 +33,7 @@ fn check(path: &Path) -> String {
     assert_eq!(exit, i32::from(reply.result == AnswerResult::Refused));
     assert_eq!(bytes.iter().filter(|&&b| b == b'\n').count(), 1);
     assert!(reply.here_now.is_empty());
+    assert!(!reply.sentence.contains("Spending Tracker"));
     reply.code
 }
 

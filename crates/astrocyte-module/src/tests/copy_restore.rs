@@ -329,14 +329,56 @@ fn copy_restore_refuses_a_held_store_lease() {
 }
 
 #[test]
+fn copy_restore_a_refusal_is_final_for_this_handoff() {
+    let home = tempfile::tempdir().unwrap();
+    let store = home.path().join("store.db");
+    let running = start_source(&store);
+    write_marker(&home.path().join("restored.json"), &marker());
+    let _ = start_failure(&store);
+    assert_refusal(home.path(), codes::IN_USE);
+    drop(running);
+
+    // The conflict is gone, but the service must put the old files back. A restart
+    // cannot accept the same copy or retire any of its spending approvals.
+    for _ in 0..2 {
+        assert!(
+            open_state_at_store(store.to_str().unwrap()).is_err(),
+            "accepted a handoff that the service already sees as refused"
+        );
+        assert_refusal(home.path(), codes::IN_USE);
+        assert_card_still_approved(&rusqlite::Connection::open(&store).unwrap());
+    }
+}
+
+#[test]
+fn copy_restore_unreadable_refusal_stops_before_inspecting_the_ledger() {
+    let home = tempfile::tempdir().unwrap();
+    let store = home.path().join("store.db");
+    write_marker(&home.path().join("restored.json"), &marker());
+    let refusal = home.path().join("restored-refused.json");
+    fs::write(&refusal, b"{").unwrap();
+    let error = start_failure(&store).to_string();
+    assert!(error.contains("read restored-refused.json"), "{error}");
+    assert_eq!(fs::read(refusal).unwrap(), b"{");
+    assert!(!store.exists());
+}
+
+#[test]
 fn copy_restore_reports_refusal_write_failure_alongside_the_startup_error() {
     let home = tempfile::tempdir().unwrap();
     let store = home.path().join("store.db");
     let path = home.path().join("restored.json");
     write_marker(&path, &marker());
+    let restore = crate::copy_restore::Restore::take(&store).unwrap().unwrap();
+    // The destination becomes unwritable after the previous-refusal check.
     fs::create_dir(home.path().join("restored-refused.json")).unwrap();
 
-    let error = start_failure(&store).to_string();
+    let error = restore
+        .check_placement(&store)
+        .err()
+        .unwrap()
+        .report(Some(&restore))
+        .to_string();
     assert!(error.contains("inspect restored store file"), "{error}");
     assert!(
         error.contains("write restore refusal folder_unreadable"),
@@ -481,6 +523,50 @@ fn copy_restore_refuses_a_newer_actual_schema_in_the_wal() {
     );
     assert_refusal(home.path(), codes::UPDATE_REQUIRED);
     assert_card_still_approved(&conn);
+}
+
+#[test]
+fn copy_restore_only_skips_the_second_integrity_scan_for_a_verified_copy() {
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join("store.db");
+    drop(start_source(&path));
+    let store = open_sqlite(&storage_descriptor_at_store(path.to_str().unwrap())).unwrap();
+    let scans = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&scans);
+    store.with_conn_mut(|conn| {
+        conn.authorizer(Some(move |ctx: AuthContext<'_>| {
+            if matches!(ctx.action, AuthAction::Pragma { pragma_name, .. } if pragma_name.eq_ignore_ascii_case("quick_check")) {
+                count.fetch_add(1, Ordering::SeqCst);
+            }
+            Authorization::Allow
+        }))
+    }).unwrap();
+    let inspect = |run: Option<&str>, digest: bool| {
+        let mut contents = marker();
+        if let Some(run) = run {
+            contents["restore_run"] = json!(run);
+        }
+        if digest {
+            contents["entries"][0]["digest"] = json!("1".repeat(64));
+        }
+        write_marker(&home.path().join("restored.json"), &contents);
+        let restore = crate::copy_restore::Restore::take(&path).unwrap().unwrap();
+        assert!(restore.check_placement(&path).is_ok());
+        restore.check_store(&store)
+    };
+    for (run, digest) in [(None, false), (Some("rr_1234"), false), (None, true)] {
+        assert!(inspect(run, digest).is_ok());
+        assert_eq!(scans.swap(0, Ordering::SeqCst), 1);
+    }
+    assert!(inspect(Some("rr_1234"), true).is_ok());
+    assert_eq!(scans.load(Ordering::SeqCst), 0);
+    store
+        .with_conn(|conn| conn.execute_batch("DROP TABLE measurement"))
+        .unwrap();
+    assert!(inspect(Some("rr_1234"), true).is_err());
 }
 
 #[test]

@@ -20,11 +20,23 @@ pub(super) struct Restore(Restored);
 impl Restore {
     pub(super) fn take(store_path: &Path) -> Result<Option<Self>, ModuleError> {
         let data_folder = store_path.parent().unwrap_or_else(|| Path::new(""));
-        Restored::take(data_folder)
-            .map(|restored| restored.map(Self))
-            .map_err(|error| {
-                ModuleError::Message(format!("read restore marker restored.json: {error}"))
-            })
+        let Some(restored) = Restored::take(data_folder).map_err(|error| {
+            ModuleError::Message(format!("read restore marker restored.json: {error}"))
+        })?
+        else {
+            return Ok(None);
+        };
+        // The service may already be putting the old files back. Never reopen
+        // the copy or overwrite a refusal from the previous start.
+        if let Some(code) = restored
+            .already_refused()
+            .map_err(|error| ModuleError::Message(format!("read restored-refused.json: {error}")))?
+        {
+            return Err(ModuleError::Message(format!(
+                "restore already refused: {code}"
+            )));
+        }
+        Ok(Some(Self(restored)))
     }
 
     pub(super) fn check_placement(&self, store_path: &Path) -> Result<(), Failure> {
@@ -79,8 +91,14 @@ impl Restore {
     pub(super) fn check_store(&self, store: &SqliteStore) -> Result<(), Failure> {
         // Check the leased writer's view, including its WAL, before any
         // migration could turn a foreign SQLite file into a fresh ledger.
+        let handoff = &self.0.handoff;
+        let verified_copy = handoff
+            .restore_run
+            .as_deref()
+            .is_some_and(|id| !id.trim().is_empty())
+            && matches!(handoff.entries.as_slice(), [entry] if entry.digest.is_some());
         store
-            .with_conn(|conn| Ok(check_ledger(conn)))
+            .with_conn(|conn| Ok(check_ledger(conn, verified_copy)))
             .map_err(|error| Failure::invalid("inspect restored store", error))?
     }
 
@@ -181,7 +199,7 @@ fn check_version(label: &str, version: u64) -> Result<(), Failure> {
     Ok(())
 }
 
-fn check_ledger(conn: &Connection) -> Result<(), Failure> {
+fn check_ledger(conn: &Connection, verified_copy: bool) -> Result<(), Failure> {
     let version: i64 = conn
         .query_row(
             "SELECT max(version) FROM cortexkit_schema_version WHERE namespace='astrocyte'",
@@ -208,6 +226,12 @@ fn check_ledger(conn: &Connection) -> Result<(), Failure> {
         ));
     }
 
+    // Backup and Restore checked integrity and the CortexKit restore command
+    // verified the bytes. Scanning every page again can exceed the
+    // registration deadline. A manual copy still needs that scan.
+    if verified_copy {
+        return Ok(());
+    }
     let quick_check = || -> rusqlite::Result<Option<String>> {
         let mut query = conn.prepare("PRAGMA quick_check")?;
         let mut rows = query.query([])?;
