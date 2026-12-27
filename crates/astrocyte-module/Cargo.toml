@@ -36,9 +36,11 @@ sha2 = { workspace = true }
 astrocyte-core = { path = "../astrocyte-core" }
 astrocyte-readers = { workspace = true }
 chrono = { workspace = true }
+cortexkit-causes = { workspace = true }
 cortexkit-doctor = { workspace = true }
 cortexkit-log = { workspace = true }
 cortexkit-paths = { workspace = true }
+cortexkit-restore = { workspace = true }
 tracing = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

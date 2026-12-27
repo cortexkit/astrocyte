@@ -9,6 +9,7 @@ use astrocyte_core::budget_holds::{store, RequestTerms};
 mod approval_vectors;
 mod balance;
 mod card_never;
+mod copy_restore;
 mod named_limits;
 mod run_card;
 mod run_estimate;

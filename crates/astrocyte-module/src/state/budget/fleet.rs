@@ -732,6 +732,16 @@ impl SharedState {
                 .published
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if computer.as_ref().is_some_and(|id| {
+                published
+                    .fleet
+                    .history
+                    .last()
+                    .is_some_and(|entry| entry.computer != id.as_str())
+            }) {
+                published.ledger.retire_copied_cards(now);
+            }
+            // A run can have a saved computer even before the first history write.
             let retired = computer
                 .as_ref()
                 .is_some_and(|id| published.ledger.abandon_other_computers(id.as_str(), now));

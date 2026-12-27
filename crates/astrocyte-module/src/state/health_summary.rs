@@ -5,7 +5,9 @@
 //! Only the most important reason is said. `ck health astrocyte --verbose`
 //! shows them all.
 
+use crate::causes::Problem;
 use crate::set_aside_watch::display_name;
+use cortexkit_causes::{Causes, MAX_CAUSES};
 
 /// Every reason for "degraded", as health finds it.
 #[derive(Default)]
@@ -17,7 +19,7 @@ pub(super) struct Reasons<'a> {
     pub(super) peer_unreadable: bool,
     pub(super) approvals_missing: bool,
     pub(super) unread: Vec<String>,
-    pub(super) failed_source: Option<&'a str>,
+    pub(super) failed_sources: Vec<&'a str>,
     pub(super) time_zone_unknown: bool,
     pub(super) late_sources: Vec<&'a str>,
 }
@@ -27,6 +29,41 @@ impl Reasons<'_> {
     /// alone, or are true although everything else is served.
     pub(super) fn fails_work(&self) -> bool {
         self.records_unreadable || self.settings_refused || self.limits_failed
+    }
+
+    /// Match the order in `sentence`. A backlog can affect many apps;
+    /// show each separately, never pack English names into a translated value.
+    pub(super) fn causes(&self) -> Option<Causes> {
+        let sync = if self.peer_unreadable {
+            Problem::PeerData
+        } else {
+            Problem::PeerSync
+        };
+        let entries = [
+            (self.records_unreadable, Problem::Freshness),
+            (self.settings_refused, Problem::Settings),
+            (self.limits_failed, Problem::Limits),
+            (self.stopped_without_peers, sync),
+            (self.approvals_missing, Problem::Approvals),
+        ]
+        .into_iter()
+        .filter(|(active, _)| *active)
+        .map(|(_, problem)| problem.cause())
+        .chain(self.unread.iter().map(|key| Problem::Unread.source(key)))
+        .chain(
+            self.failed_sources
+                .iter()
+                .map(|key| Problem::Failed.source(key)),
+        )
+        .chain(self.time_zone_unknown.then(|| Problem::TimeZone.cause()))
+        .chain(
+            self.late_sources
+                .iter()
+                .map(|key| Problem::Late.source(key)),
+        )
+        .take(MAX_CAUSES)
+        .collect();
+        Causes::new(entries).ok()
     }
 }
 
@@ -53,7 +90,7 @@ pub(super) fn sentence(reasons: &Reasons<'_>) -> Option<String> {
     } else if !reasons.unread.is_empty() {
         let names = named(reasons.unread.iter().map(String::as_str));
         Some(format!("New records of {names} could not be read, so spending may be missing. Updating CortexKit usually fixes this."))
-    } else if let Some(source) = reasons.failed_source {
+    } else if let Some(source) = reasons.failed_sources.first() {
         let name = display_name(source);
         Some(why(&format!(
             "Some new calls of {name} could not be recorded."
@@ -134,7 +171,7 @@ mod tests {
                 ..Reasons::default()
             },
             Reasons {
-                failed_source: Some(longest),
+                failed_sources: vec![longest],
                 ..Reasons::default()
             },
             Reasons {
@@ -153,6 +190,56 @@ mod tests {
         let distinct = sentences.iter().collect::<std::collections::BTreeSet<_>>();
         assert_eq!(distinct.len(), sentences.len());
         assert_eq!(sentence(&Reasons::default()), None);
+    }
+
+    #[test]
+    fn health_causes_keep_the_first_problem_and_distinct_sources() {
+        let problems = Reasons {
+            settings_refused: true,
+            stopped_without_peers: true,
+            peer_unreadable: true,
+            unread: vec!["claude-code-thalamus".into(), "pi".into()],
+            failed_sources: vec!["broca", "thalamus-payer"],
+            time_zone_unknown: true,
+            late_sources: vec!["colliculus", "goose"],
+            ..Default::default()
+        };
+        let list = crate::causes::list();
+        let causes = problems.causes().unwrap();
+        causes.check().unwrap();
+        assert_eq!(causes.len(), 8);
+        let codes = causes
+            .as_slice()
+            .iter()
+            .map(|cause| {
+                list.allows(cause).unwrap();
+                cause.code.as_str()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            codes,
+            [
+                "settings_not_applied",
+                "shared_totals_unreadable",
+                "records_skipped",
+                "records_skipped",
+                "recording_failed",
+                "recording_failed",
+                "limits_use_utc",
+                "records_late"
+            ]
+        );
+        let sent = serde_json::to_value(causes).unwrap();
+        assert_eq!(sent[2]["values"]["program"]["id"], "claude-code");
+        assert_eq!(sent[2]["values"]["module"]["id"], "thalamus-harness");
+        assert_eq!(sent[3]["values"]["program"]["id"], "pi");
+        assert!(sent[3]["values"].get("module").is_none());
+        assert_eq!(sent[4]["values"]["module"]["id"], "broca");
+        assert!(sent[4]["values"].get("program").is_none());
+        assert_eq!(sent[5]["values"]["module"]["id"], "thalamus-harness");
+        assert_eq!(sent[7]["values"]["module"]["id"], "colliculus");
+        assert!(Problem::Failed.source("unknown/private").values.is_empty());
+        assert!(Reasons::default().causes().is_none());
     }
 
     #[test]

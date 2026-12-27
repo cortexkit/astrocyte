@@ -3,12 +3,13 @@
 use std::{ffi::OsString, io, path::Path, process::ExitCode};
 
 use astrocyte_core::store::MIGRATIONS;
+use astrocyte_module::restore_check::open_read_only as open;
 use cortexkit_doctor::{
     module::{self, CheckError, FixOutcome, FixRefusal},
-    store::{NotRead, Store, READ_PRAGMAS},
+    store::{NotRead, Store},
     Evidence, EvidenceValue, Finding, FindingId, Fix, Mode, PathCategory, Severity,
 };
-use rusqlite::{config::DbConfig, ffi, Connection, OpenFlags};
+use rusqlite::{ffi, Connection};
 
 use crate::DEFAULT_MODULE_ID;
 
@@ -110,17 +111,6 @@ fn inspect(uri: &str, path: &Path, mode: Mode) -> Result<Vec<Finding>, CheckErro
         }
     }
     Ok(findings)
-}
-
-fn open(uri: &str) -> rusqlite::Result<Connection> {
-    let conn = Connection::open_with_flags(
-        uri,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
-    )?;
-    // Otherwise closing it would try to move the log into the store.
-    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
-    conn.execute_batch(READ_PRAGMAS)?;
-    Ok(conn)
 }
 
 fn schema_version(conn: &Connection) -> rusqlite::Result<u32> {

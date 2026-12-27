@@ -53,6 +53,7 @@ struct Batch {
     cards: BTreeMap<String, BudgetCard>,
     events: Vec<LimitEvent>,
     prune: Option<Prune>,
+    retires_copied_cards: bool,
 }
 
 struct Prune {
@@ -358,6 +359,35 @@ impl BudgetLedger {
     pub(super) fn abandon_card(&mut self, mut card: BudgetCard, now: i64) {
         card.state = "abandoned".into();
         self.stage_card(card, now);
+    }
+
+    pub(super) fn retire_copied_cards(&mut self, now: i64) {
+        let copied: Vec<_> = self
+            .cards
+            .values()
+            .filter(|card| {
+                matches!(card.state.as_str(), "pending" | "approved")
+                    || (card.state == "abandoned"
+                        && card.answered_at_ms.is_none()
+                        && card.elicitation_id.is_some())
+            })
+            .cloned()
+            .collect();
+        if !copied.is_empty() {
+            self.pending.retires_copied_cards = true;
+        }
+        for mut card in copied {
+            card.elicitation_id = None;
+            self.abandon_card(card, now);
+        }
+    }
+
+    pub(super) fn copy_retirement_pending(&self) -> bool {
+        self.pending.retires_copied_cards
+            || self
+                .flushing
+                .as_ref()
+                .is_some_and(|batch| batch.retires_copied_cards)
     }
 
     pub(super) fn abandon_open_cards(&mut self, hold_request_id: &str, hold_id: &str, now: i64) {

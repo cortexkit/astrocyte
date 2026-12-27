@@ -753,6 +753,10 @@ impl SharedState {
     }
 
     async fn card_tick(&self, consumer: &mut Option<SubcConsumer>) -> Result<(), Unavailable> {
+        // The HELLO_ACK hook checks for a copied ledger before enabling peer access.
+        if !self.quota_bus().hello_acked() {
+            return Ok(());
+        }
         if consumer.is_none() {
             let access: PeerAccess = self.peer_access().ok_or(Unavailable::Peer)?;
             *consumer = Some(
