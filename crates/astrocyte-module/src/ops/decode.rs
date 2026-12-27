@@ -49,10 +49,18 @@ fn typed_as<T: DeserializeOwned>(params: Value, code: &str, label: &str) -> Resu
 }
 
 pub(super) fn verdict(params: &Value) -> Result<VerdictAsk, Refusal> {
+    // The role decoder knows these members, but the served schema stays closed
+    // to them until admission can enforce their replay and identity checks.
+    for field in ["strict_placement", "run_id"] {
+        if params.get(field).is_some() {
+            return Err((MALFORMED.into(), field.into()));
+        }
+    }
     decode_verdict_ask(params).map_err(|error| (error.code.to_owned(), error.field))
 }
 
 pub(super) fn budget_release(params: Value) -> Result<ReleaseRequest, Refusal> {
+    // Keep rejecting ended_run_id until release can retire the attested runner's run.
     budget_handle(params, "hold_id")
 }
 

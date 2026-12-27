@@ -3668,6 +3668,105 @@ mod tests {
         let _ = served(serving, "serving did not end at EOF").await;
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn budget_operations_reject_unadvertised_placement_and_run_fields() {
+        let state = Arc::new(test_state());
+        let mut desired = config::default_desired().config;
+        desired.spend_limits = serde_json::from_value(json!({"overall":{"day_usd":1}})).unwrap();
+        state.publish_desired(desired, 1);
+        astrocyte_module::hydrate_startup(&state);
+
+        let daemon = FakeDaemon::start().await;
+        let refresher = IdleRefresher::new();
+        let serving = serve_idle(&daemon, Arc::clone(&state), &refresher);
+        let mut stream = daemon.accept_and_ack().await;
+        bind_as(
+            &mut stream,
+            5,
+            1,
+            Principal::Reserved {
+                module_id: "striatum".into(),
+            },
+            "routing",
+        )
+        .await;
+        bind_as(&mut stream, 6, 2, thalamus_harness(), "harness").await;
+
+        let placement = json!({"request_id":"placement", "kind":"model", "est_cost_nanos":1});
+        send(
+            &mut stream,
+            request_frame(5, 10, ops::OP_VERDICT, placement.clone()),
+        )
+        .await;
+        let placed = answer_of(&frame_for(&mut stream, 5, 10).await);
+        let hold_id = placed["hold_id"].as_str().unwrap();
+
+        for (corr, channel, method, params, field) in [
+            (
+                11,
+                5,
+                ops::OP_VERDICT,
+                json!({"request_id":"placement", "kind":"model", "est_cost_nanos":1, "strict_placement":true}),
+                "strict_placement",
+            ),
+            (
+                12,
+                5,
+                ops::OP_VERDICT,
+                json!({"request_id":"placement", "kind":"model", "strict_placement":true}),
+                "strict_placement",
+            ),
+            (
+                13,
+                6,
+                ops::OP_VERDICT,
+                json!({"request_id":"step", "kind":"model", "est_cost_nanos":1,
+                    "credential_id":"key", "hold_id":hold_id, "run_id":"run"}),
+                "run_id",
+            ),
+            (
+                14,
+                6,
+                ops::OP_VERDICT,
+                json!({"request_id":"step", "kind":"model", "credential_id":"key",
+                    "hold_id":hold_id, "run_id":"run"}),
+                "run_id",
+            ),
+            (
+                15,
+                6,
+                ops::OP_BUDGET_RELEASE,
+                json!({"hold_id":hold_id, "ended_run_id":"run"}),
+                "ended_run_id",
+            ),
+        ] {
+            send(&mut stream, request_frame(channel, corr, method, params)).await;
+            let reply = frame_for(&mut stream, channel, corr).await;
+            assert_eq!(reply.header.ty, FrameType::Error, "{field}");
+            let refusal: ErrorBody = serde_json::from_slice(&reply.body).unwrap();
+            assert_eq!(refusal.code, "malformed");
+            assert_eq!(refusal.detail, Some(json!({"field":field})));
+        }
+
+        send(
+            &mut stream,
+            request_frame(5, 16, ops::OP_VERDICT, placement),
+        )
+        .await;
+        assert_eq!(answer_of(&frame_for(&mut stream, 5, 16).await), placed);
+        send(
+            &mut stream,
+            request_frame(6, 17, ops::OP_BUDGET_RELEASE, json!({"hold_id":hold_id})),
+        )
+        .await;
+        assert_eq!(
+            answer_of(&frame_for(&mut stream, 6, 17).await),
+            json!({"released":true})
+        );
+        drop(stream);
+        let _ = served(serving, "serving did not end at EOF").await;
+    }
+
     /// The actual HELLO must admit the report before a daemon can open a
     /// flow's route. The bound route then returns the stored coverage.
     #[tokio::test(flavor = "multi_thread")]
