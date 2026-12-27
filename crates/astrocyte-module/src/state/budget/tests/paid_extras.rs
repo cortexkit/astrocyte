@@ -518,6 +518,51 @@ fn budget_paid_extras_fault_isolated_from_admission_and_kept_until_recovery() {
 }
 
 #[test]
+fn budget_paid_extras_bad_reprice_retires_a_previously_saved_hour() {
+    let path = tempfile::tempdir().unwrap();
+    let state = leased_test_state(&path);
+    let id = call(
+        &state,
+        "saved-before-reprice",
+        (Some(NOW), NOW),
+        "writer",
+        Some(CONFIRMED),
+        &[measurement("input", 1)],
+    );
+    let saved = || {
+        state
+            .with_conn(|conn| {
+                conn.query_row("SELECT count(*) FROM budget_hour_saved", [], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .map_err(|error| error.to_string())
+            })
+            .unwrap()
+    };
+    head(&state, &id, "input", Some(("USD", USD, GOOD)));
+    state.reconcile_budget_at(NOW, zone("UTC"));
+    state.save_budget_hours(NOW, true).unwrap();
+    assert_eq!(saved(), 1);
+
+    // The new price is usable but no longer says whether it was estimated.
+    // The saved row must go, not be replaced with a claim of no extras.
+    head(&state, &id, "input", Some(("USD", 2 * USD, "{}")));
+    state.reconcile_budget_at(NOW, zone("UTC"));
+    assert_eq!(saved(), 1);
+    state.save_budget_hours(NOW, true).unwrap();
+    assert_eq!(saved(), 0);
+    let before = status(&state, NOW);
+    assert_eq!(before["overall"]["day"]["priced_nanos"], 2 * USD);
+    assert!(!before.to_string().contains("paid_extras"));
+    drop(state);
+
+    let state = leased_test_state(&path);
+    state.reconcile_budget_at(NOW, zone("UTC"));
+    assert_eq!(state.0.budget.hours.lock().unwrap().reads().saved, 0);
+    assert_eq!(status(&state, NOW)["overall"], before["overall"]);
+}
+
+#[test]
 fn budget_paid_extras_daily_audit_repairs_a_display_only_saved_hour_difference() {
     let path = tempfile::tempdir().unwrap();
     let state = leased_test_state(&path);
