@@ -5,7 +5,9 @@ use std::time::{Duration, Instant};
 
 use astrocyte_core::allowance::{read_usage, Billing, DayFractions};
 use astrocyte_core::budget_holds::{store, MatchedByRequest};
-use astrocyte_core::budget_hours::{install_hour_marks, take_hour_marks, Hour, HourlySpend};
+use astrocyte_core::budget_hours::{
+    install_hour_marks, take_hour_marks, Hour, HourlySpend, PaidExtrasByScope,
+};
 use astrocyte_core::budget_periods::{previous_month_start_ms, BudgetPeriods, BudgetTimezone};
 use astrocyte_core::budget_totals::{read_billed, read_priced, BudgetTotals};
 use astrocyte_core::ingest::{
@@ -21,6 +23,7 @@ mod cards;
 mod fleet;
 mod media;
 mod mirror;
+mod paid_extras;
 mod status;
 mod unknown_payer;
 pub use mirror::BudgetLedger;
@@ -125,6 +128,7 @@ struct Published {
     allowances: allowance::Snapshot,
     media_prices: media::Prices,
     totals: Option<Arc<BudgetTotals>>,
+    paid_extras: paid_extras::LocalPaidExtras,
     zone: BudgetTimezone,
     detail: Option<String>,
     card_capabilities: Option<cards::Capabilities>,
@@ -142,6 +146,7 @@ impl Published {
             allowances: allowance::Snapshot::default(),
             media_prices: media::Prices::default(),
             totals: None,
+            paid_extras: paid_extras::LocalPaidExtras::default(),
             zone,
             detail: None,
             card_capabilities: None,
@@ -562,14 +567,20 @@ impl SharedState {
                     hours.forget(hour);
                 }
                 self.with_budget_reader(|conn| {
-                    let (spend, allowances) =
+                    let (spend, allowances, extras) =
                         self.read_ledger_spend(conn, &mut hours, periods, zone, now, upkeep.check)?;
                     let keys = allowances.fractions();
                     let billing = billing(&keys, periods, zone);
                     let charges = store::read_billed_media_charges(conn, billing.as_ref())?;
                     let run_matches =
                         hours.run_match_overrides(conn, billing.as_ref(), &run_placements)?;
-                    Ok((spend, allowances, media::Prices::from(charges), run_matches))
+                    Ok((
+                        spend,
+                        allowances,
+                        media::Prices::from(charges),
+                        run_matches,
+                        extras,
+                    ))
                 })
             });
         // A live edit can arrive during the store read. Do not publish periods from the old setting.
@@ -587,7 +598,7 @@ impl SharedState {
             .published
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let result = result.and_then(|(mut spend, allowances, prices, mut run_matches)| {
+        let result = result.and_then(|(mut spend, allowances, prices, mut run_matches, extras)| {
             let LedgerSpend {
                 totals, matched, ..
             } = &mut spend;
@@ -623,10 +634,11 @@ impl SharedState {
                     now.saturating_sub(EVENT_RETENTION_MS),
                 );
             }
-            Ok((spend, allowances, prices))
+            Ok((spend, allowances, prices, extras))
         });
         match result {
-            Ok((spend, allowances, prices)) => {
+            Ok((spend, allowances, prices, extras)) => {
+                published.paid_extras.replace(spend.totals.periods, extras);
                 published.totals = Some(Arc::new(spend.totals));
                 published.matched = spend.matched;
                 published.allowances = allowances;
@@ -652,7 +664,7 @@ impl SharedState {
         zone: BudgetTimezone,
         now: i64,
         check: bool,
-    ) -> Result<(LedgerSpend, allowance::Snapshot), String> {
+    ) -> Result<(LedgerSpend, allowance::Snapshot, PaidExtrasByScope), String> {
         #[cfg(test)]
         let every_pass = self
             .0
@@ -696,7 +708,7 @@ impl SharedState {
                 unresolved_unmatched: store::count_unresolved_unmatched(conn, periods)
                     .map_err(|error| error.to_string())?,
             };
-            if differs || whole != spend {
+            if differs || whole != spend || !hours.audit_paid_extras(conn, periods)? {
                 let hours = hours.rebuild(conn, periods, now)?;
                 let hours = hours.iter().map(Hour::to_string).collect::<Vec<_>>();
                 let hours = hours.join(" ");
@@ -714,7 +726,11 @@ impl SharedState {
                 "checked the spend limit totals against the ledger"
             );
         }
-        Ok((spend, allowances))
+        let extras = hours.paid_extras(periods).unwrap_or_else(|error| {
+            tracing::warn!(%error, "could not sum paid extras for spend limits");
+            PaidExtrasByScope::default()
+        });
+        Ok((spend, allowances, extras))
     }
 
     pub(crate) fn start_budget_worker(&self) -> Result<BudgetWorker<'_>, String> {

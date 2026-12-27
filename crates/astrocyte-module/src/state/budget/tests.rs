@@ -27,6 +27,7 @@ mod kept_hours;
 mod long_prompts;
 mod media_rules;
 mod mirror;
+mod paid_extras;
 mod unknown_payer;
 mod verdict;
 

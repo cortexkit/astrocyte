@@ -126,7 +126,7 @@ impl PaidExtra {
 
 /// Keep evidence failures with their event so readers can apply their filters
 /// before deciding whether to report an integrity error.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum PaidExtraError {
     Mark,
     PriceEstimate,

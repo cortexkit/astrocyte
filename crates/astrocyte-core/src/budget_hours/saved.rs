@@ -13,9 +13,11 @@ use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::{
-    hour_revisions, intern, sql, ChargeKey, Entry, Hour, HourMatch, HourUsage, HourlySpend,
-    LinkedCall, MatchedKey, MatchedSpend, PricePoint, RecentPrice, Revisions, REVISIONS,
+    credit::CreditHour, hour_revisions, intern, sql, ChargeKey, Entry, Hour, HourMatch, HourUsage,
+    HourlySpend, LinkedCall, MatchedKey, MatchedSpend, PricePoint, RecentPrice, Revisions,
+    REVISIONS,
 };
+use crate::paid_extras::PaidExtrasSum;
 
 /// The version of what an hour holds. Raise it with every change after which the
 /// same calls give an hour other contents: another query, another rule for the
@@ -38,6 +40,21 @@ struct Body<T> {
     usage: Vec<Usage<T>>,
     matched: Vec<Matched<T>>,
     unresolved: Vec<(Day, i64)>,
+    #[serde(default = "Vec::new", skip_serializing_if = "Vec::is_empty")]
+    credit: Vec<Credit<T>>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Credit<T> {
+    date: Day,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    agent: Option<T>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    project: Option<T>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sign_in: Option<T>,
+    extras: PaidExtrasSum,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -156,6 +173,18 @@ fn encode(entry: &Entry) -> Result<String, String> {
             .iter()
             .map(|(date, calls)| (Day(*date), *calls))
             .collect(),
+        credit: entry
+            .credit
+            .iter()
+            .flat_map(|credit| &credit.groups)
+            .map(|(key, extras)| Credit {
+                date: Day(key.date),
+                agent: key.agent.as_deref(),
+                project: key.project.as_deref(),
+                sign_in: key.sign_in.as_deref(),
+                extras: *extras,
+            })
+            .collect(),
     };
     serde_json::to_string(&body).map_err(|error| error.to_string())
 }
@@ -241,6 +270,27 @@ fn decode(
             )
         })
         .collect();
+    let credit = (!body.credit.is_empty()).then(|| {
+        Box::new(CreditHour {
+            groups: body
+                .credit
+                .iter()
+                .map(|credit| {
+                    (
+                        ChargeKey {
+                            date: credit.date.0,
+                            agent: credit.agent.as_deref().map(&mut name),
+                            project: credit.project.as_deref().map(&mut name),
+                            sign_in: credit.sign_in.as_deref().map(&mut name),
+                            payer: None,
+                        },
+                        credit.extras,
+                    )
+                })
+                .collect(),
+            faults: BTreeSet::new(),
+        })
+    });
     Some(Entry {
         revisions,
         detail_from_ms,
@@ -248,6 +298,7 @@ fn decode(
         charges,
         usage,
         matched,
+        credit,
         unresolved: body
             .unresolved
             .iter()
@@ -329,6 +380,7 @@ impl HourlySpend {
             }
         }
         let unsaved = |hour: Hour, entry: &Entry| match saved.get(&hour) {
+            existing if entry.has_credit_fault() => existing.is_some(),
             None => entry.paid,
             // After the clock was set back, the row can lack details that the
             // hour in memory has again.
@@ -396,7 +448,7 @@ impl HourlySpend {
             if stored != Some((hour, entry.revisions)) {
                 continue;
             }
-            if entry.paid {
+            if entry.paid && !entry.has_credit_fault() {
                 sql(write.execute(params![
                     hour.kind,
                     hour.number,
@@ -406,7 +458,7 @@ impl HourlySpend {
                     encode(entry)?
                 ]))?;
             } else {
-                // The hour's last paid call was corrected to another basis.
+                // Do not keep a saved answer for an empty hour or one with a fault.
                 sql(remove.execute([hour.kind, hour.number]))?;
             }
             saved.push(hour);

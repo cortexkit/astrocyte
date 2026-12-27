@@ -482,12 +482,20 @@ impl From<rusqlite::Error> for ReportError {
 /// A measurement no pass has examined blocks too: never examined is a
 /// different claim from examined and declined, and no quantity makes an
 /// unasked question answered.
-fn blocks_event_total(head_outcome: Option<&str>, stated_zero: bool) -> bool {
+pub(crate) fn blocks_event_total(head_outcome: Option<&str>, stated_zero: bool) -> bool {
     match head_outcome {
         Some("priced" | "covered") => false,
         Some(_) => !stated_zero,
         None => true,
     }
+}
+
+pub(crate) fn has_complete_price(
+    measurements: u32,
+    examined: u32,
+    has_blocking_decline: bool,
+) -> bool {
+    measurements > 0 && examined == measurements && !has_blocking_decline
 }
 
 /// The label a declining head contributes to the unpriced breakdowns. A head
@@ -658,7 +666,7 @@ impl LedgerEvent {
     /// it is -- that incompleteness is reported per measurement instead, and
     /// never dropped, by `declined`.
     fn is_fully_priced(&self) -> bool {
-        self.measurements > 0 && self.examined == self.measurements && self.blocking_reasons == 0
+        has_complete_price(self.measurements, self.examined, self.blocking_reasons != 0)
     }
 
     fn current_head_total(&self) -> Result<i64, ReportError> {

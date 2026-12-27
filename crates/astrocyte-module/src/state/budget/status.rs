@@ -3,6 +3,7 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use astrocyte_core::budget_totals::Scope;
+use astrocyte_core::paid_extras::PaidExtras;
 use cortexkit_role_budget::{Period, Scope as WireScope, SpendLimit, MAX_NANOS};
 use serde::Serialize;
 use serde_json::Value;
@@ -10,6 +11,7 @@ use subc_protocol::MachineId;
 use tokio::sync::watch;
 
 use super::fleet::{configured_scopes, ComputerStatus, FleetTotals, LocalSpend, Spend, WideSpend};
+use super::paid_extras::LocalPaidExtras;
 use super::unknown_payer::{MonthPayers, UnknownPayer};
 use super::{admission::wire_amount, now_ms, BudgetLedger, BudgetPeriods, Published, SharedState};
 use crate::config::{AtLimit, PeriodLimits, SpendLimits, WhenUnreachable};
@@ -96,13 +98,23 @@ struct StatusRow {
 struct PeriodStatus {
     #[serde(flatten)]
     totals: Spend,
-    by_computer: BTreeMap<MachineId, Spend>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    paid_extras: Option<PaidExtras>,
+    by_computer: BTreeMap<MachineId, ComputerSpend>,
     #[serde(skip_serializing_if = "Option::is_none")]
     limit_nanos: Option<u64>,
     resets_at_ms: i64,
     reached: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     source: Option<LimitSource>,
+}
+
+#[derive(PartialEq, Eq, Serialize)]
+struct ComputerSpend {
+    #[serde(flatten)]
+    spend: Spend,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    paid_extras: Option<PaidExtras>,
 }
 
 #[derive(PartialEq, Eq, Serialize)]
@@ -181,6 +193,7 @@ impl SharedState {
         };
         let rows = RowSpend {
             local: &local,
+            paid_extras: None,
             ledger: &published.ledger,
             fleet: &published.fleet,
             now,
@@ -349,6 +362,7 @@ impl Published {
             RowSpend {
                 ledger: &self.ledger,
                 local: &local,
+                paid_extras: Some(&self.paid_extras),
                 fleet: &self.fleet,
                 now,
             }
@@ -425,6 +439,7 @@ impl Published {
 struct RowSpend<'a> {
     ledger: &'a BudgetLedger,
     local: &'a LocalSpend<'a>,
+    paid_extras: Option<&'a LocalPaidExtras>,
     fleet: &'a FleetTotals,
     now: i64,
 }
@@ -445,13 +460,28 @@ impl RowSpend<'_> {
         let periods = self.local.periods;
         let period_status = |(kind, resets_at_ms), local: WideSpend, cap, fallback| {
             let mut totals = local.as_status();
+            let paid_extras = self
+                .paid_extras
+                .and_then(|extras| extras.get(key, &kind, periods).reported());
             let mut by_computer = BTreeMap::new();
             if let Some(own) = self.fleet.own() {
-                by_computer.insert(own.clone(), totals);
+                by_computer.insert(
+                    own.clone(),
+                    ComputerSpend {
+                        spend: totals,
+                        paid_extras,
+                    },
+                );
             }
             for (computer, spend) in self.fleet.contributions(key, &kind, periods, self.now) {
                 totals = totals.add(spend);
-                by_computer.insert(computer.clone(), spend);
+                by_computer.insert(
+                    computer.clone(),
+                    ComputerSpend {
+                        spend,
+                        paid_extras: None,
+                    },
+                );
             }
             let source = default.map(|_| match (cap, fallback) {
                 (Some(_), _) => LimitSource::Override,
@@ -475,6 +505,7 @@ impl RowSpend<'_> {
             });
             PeriodStatus {
                 totals,
+                paid_extras,
                 by_computer,
                 limit_nanos,
                 resets_at_ms,
