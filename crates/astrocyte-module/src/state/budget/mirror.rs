@@ -40,6 +40,7 @@ pub struct BudgetLedger {
 struct Batch {
     oldest_ms: Option<i64>,
     holds: BTreeMap<String, Hold>,
+    grants: store::GrantChanges,
     cards: BTreeMap<String, BudgetCard>,
     events: Vec<LimitEvent>,
     prune: Option<Prune>,
@@ -58,6 +59,12 @@ impl Batch {
 }
 
 impl BudgetLedger {
+    pub(super) fn stage_grant(&mut self, placement: &str, request: &str, now: i64) {
+        let hold = self.holds.by_request(placement).expect("just granted");
+        self.pending.grants.note(hold, request);
+        self.stage_hold(placement, now);
+    }
+
     /// Stage a changed hold and its grants before releasing the budget lock.
     /// Returns false if the request has no hold.
     pub fn stage_hold(&mut self, request_id: &str, now: i64) -> bool {
@@ -345,9 +352,7 @@ impl SharedState {
                         [prune.events_before_ms],
                     )?;
                 }
-                for hold in batch.holds.values() {
-                    store::save_hold(tx, hold)?;
-                }
+                batch.grants.save(tx, &batch.holds)?;
                 for card in batch.cards.values() {
                     store::save_card(tx, card)?;
                 }
