@@ -194,6 +194,10 @@ pub(super) struct Projection {
 pub(super) struct Payload {
     #[serde(flatten)]
     pub(super) recorded: Recorded,
+    // A pending hour has no list values. Keep its contributing summary
+    // keys until rates arrive so reports can defer the right plan fees.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub(super) pending_keys: BTreeSet<Key>,
     // The projection no longer has charge_basis in its key. Preserve its
     // exact metered portion before combining different charge bases.
     #[serde(with = "exact")]
@@ -206,6 +210,8 @@ pub(super) struct Payload {
 // through serde flatten. The stored representation stays byte-identical.
 #[derive(Deserialize)]
 struct ReadPayload {
+    #[serde(default)]
+    pending_keys: BTreeSet<Key>,
     #[serde(default)]
     base_rate_tier_untested_tokens: i64,
     cell: Cell,
@@ -226,6 +232,7 @@ impl From<ReadPayload> for Payload {
                 money: value.money,
             },
             metered: value.metered,
+            pending_keys: value.pending_keys,
             stamp_disagreement_calls: value.stamp_disagreement_calls,
         }
     }
@@ -325,30 +332,38 @@ pub(super) fn replace_valuation(
 ) -> Result<(), ReportError> {
     let mut values = HashMap::new();
     let mut rows = Vec::new();
-    if fetched {
-        for ((key, member), cell) in cells {
-            let [currency, tuple, provider, model] = key.ids(tx, &mut values)?;
-            let recorded = Payload {
-                recorded: cell.value.recorded,
-                metered: cell.metered,
-                stamp_disagreement_calls: cell.stamp_disagreement_calls,
-            };
-            rows.push(vec![
-                hour.kind.into(),
-                hour.number.into(),
-                currency.into(),
-                tuple.into(),
-                provider.into(),
-                model.into(),
-                encode(&member)?.into(),
-                member.plan.into(),
-                member.plan_account.into(),
-                member.record.as_ref().map(encode).transpose()?.into(),
-                encode(&recorded)?.into(),
-                cell.value.numerator.to_string().into(),
-                encode(&cell.value.unvalued)?.into(),
-            ]);
+    for ((key, member), mut cell) in cells {
+        if !fetched {
+            cell.value.numerator = 0;
+            cell.value.unvalued = Default::default();
+            cell.value.recorded.base_rate_tier_untested_tokens = 0;
         }
+        let [currency, tuple, provider, model] = key.ids(tx, &mut values)?;
+        let recorded = Payload {
+            recorded: cell.value.recorded,
+            pending_keys: if fetched {
+                BTreeSet::new()
+            } else {
+                cell.original_keys
+            },
+            metered: cell.metered,
+            stamp_disagreement_calls: cell.stamp_disagreement_calls,
+        };
+        rows.push(vec![
+            hour.kind.into(),
+            hour.number.into(),
+            currency.into(),
+            tuple.into(),
+            provider.into(),
+            model.into(),
+            encode(&member)?.into(),
+            member.plan.into(),
+            member.plan_account.into(),
+            member.record.as_ref().map(encode).transpose()?.into(),
+            encode(&recorded)?.into(),
+            cell.value.numerator.to_string().into(),
+            encode(&cell.value.unvalued)?.into(),
+        ]);
     }
     VALUATION_CELLS.publish(tx, params![hour.kind, hour.number], rows)?;
     tx.execute("UPDATE attribution_hour SET valuation_revision=?3,valuation_attribution_revision=?4 WHERE kind=?1 AND hour_number=?2",params![hour.kind,hour.number,main_revision,own_revision])?;

@@ -240,7 +240,11 @@ from its effective time, including a superseded placement's earlier window.
 Ordinary summary and valuation revisions do not change. Stale attribution reads
 reduce only their affected hours; cached reads seek the split tables' primary
 keys. List values and subscription fee allocation reuse the ordinary arithmetic
-and unfiltered subscription-pool day totals.
+and unfiltered subscription-pool day totals. If a new breakdown needs a price
+timeline that the catalog must supply again, both views mark that hour's list
+value and the affected plan fees as pending. The breakdown keeps the recorded
+usage and its summary keys until the price arrives, so a report can identify
+the affected plans without reading the calls again.
 
 `attribution_cell` and `attribution_valuation_cell` are rowid tables. Each keeps
 its logical composite primary key enforced by a unique index. Their larger

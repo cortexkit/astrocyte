@@ -398,7 +398,36 @@ fn recorded_totals(rows: &[SpendRow]) -> Result<Vec<SpendTotal>, ReportError> {
         .collect()
 }
 
-pub(super) const HOUR_STATES: &str = "SELECT s.hour_number,s.revision,s.built_revision,s.format_version,EXISTS(SELECT 1 FROM summary_dirty_hour d WHERE d.kind=s.kind AND d.hour_number=s.hour_number),v.state='built' AND v.config_generation=g.config_generation AND NOT EXISTS(SELECT 1 FROM rate_dirty_hour d WHERE d.hour_number=s.hour_number) FROM summary_hour s LEFT JOIN valuation_hour v USING(kind,hour_number) CROSS JOIN valuation_state g WHERE s.kind=0";
+// When an owner changes, its breakdown reads the calls again. If a catalog
+// refresh has withdrawn a rate needed for that read, neither report can use
+// yesterday's fee weights. Only check the models of hours needing a new split.
+pub(super) const HOUR_STATES: &str = "WITH RECURSIVE unread(provider,model) AS (
+    SELECT provider,model FROM rate_model WHERE catalog_version IS NULL
+    UNION
+    SELECT r.provider,r.model FROM unread u JOIN rate_model r
+      ON r.reference_provider=u.provider AND r.reference_model=u.model
+)
+SELECT s.hour_number,s.revision,s.built_revision,s.format_version,
+    EXISTS(SELECT 1 FROM summary_dirty_hour d WHERE d.kind=s.kind AND d.hour_number=s.hour_number),
+    CASE WHEN v.state='built' AND v.config_generation=g.config_generation
+        AND NOT EXISTS(SELECT 1 FROM rate_dirty_hour d WHERE d.hour_number=s.hour_number)
+    THEN CASE
+        WHEN a.summary_revision=s.revision AND a.summary_attribution_revision=a.revision
+         AND a.valuation_revision=v.revision AND a.valuation_attribution_revision=a.revision THEN 1
+        WHEN NOT EXISTS(SELECT 1 FROM rate_model WHERE catalog_version IS NULL) THEN 1
+        ELSE NOT EXISTS(
+            SELECT 1 FROM summary_cell c WHERE c.kind=0 AND c.hour_number=s.hour_number
+              AND (c.provider,c.model) IN (
+                 SELECT p.value_id,m.value_id FROM unread u
+                 JOIN summary_value p ON p.value=u.provider JOIN summary_value m ON m.value=u.model))
+    END ELSE 0 END,
+    s.events_total,
+    a.summary_revision=s.revision AND a.summary_attribution_revision=a.revision
+      AND a.valuation_revision=v.revision AND a.valuation_attribution_revision=a.revision,
+    v.state='not_yet_valued' AND v.config_generation=g.config_generation
+      AND NOT EXISTS(SELECT 1 FROM rate_dirty_hour d WHERE d.hour_number=s.hour_number)
+FROM summary_hour s LEFT JOIN valuation_hour v USING(kind,hour_number)
+LEFT JOIN attribution_hour a USING(kind,hour_number) CROSS JOIN valuation_state g WHERE s.kind=0";
 
 pub(crate) fn report(
     conn: &Connection,
