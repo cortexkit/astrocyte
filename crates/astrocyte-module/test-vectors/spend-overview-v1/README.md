@@ -13,6 +13,7 @@ Clients must not call `spend.overview` unless the manifest advertises
 | Sample | What it shows |
 |---|---|
 | `local_compare` | A daily model chart and an hourly ungrouped Compare carry original bucket bounds. The provider and Alfonso lists have no bucket timestamps; the unassigned Alfonso key is null. The previous cutoff excludes the previous window's buckets from changes, not from Compare. |
+| `paid_extras` | Two calls used $0.175 in subscription credit, including one estimated at $0.05. A third has no price and counts under null currency. Only current totals show this breakdown. It is not an extra charge. |
 | `empty_unmanaged` | An empty population has empty current and list rows, with neither a first date nor Compare. |
 | `fleet_paths` | A paired desktop gets a path chart and whole-period currency rows from two computers. An older peer is missing from every result. |
 | `null_compare` | An explicit null option is `malformed`. |

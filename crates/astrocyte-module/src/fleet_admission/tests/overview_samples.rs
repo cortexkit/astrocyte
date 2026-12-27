@@ -45,6 +45,67 @@ fn params() -> Value {
     })
 }
 
+async fn credit_case() -> Value {
+    use astrocyte_core::plan_credit::PlanCredit;
+    let state = test_state();
+    state.set_dispatch_now_for_test(NOW);
+    state.with_conn(|conn| {
+        let tx = conn.unchecked_transaction().unwrap();
+        for (reference, nanos, estimated) in [
+            ("confirmed", Some(125_000_000), false),
+            ("estimated", Some(50_000_000), true),
+            ("waiting", None, false),
+        ] {
+            let mut call: ingest::EventRecordRequest = serde_json::from_value(json!({
+                "producer":"broca", "producer_ref":reference, "model":"sample-model",
+                "provider":"openai", "occurred_at_ms":CURRENT + HOUR,
+                "charge_basis":"metered_api", "auth_selection":"fixture-route",
+                "measurements":[{"role":"input","unit":"token","kind":"billed",
+                    "source":"fixture","quantity_units":1000,"quantity_exponent":0}]
+            })).unwrap();
+            call.runner = Some("broca".into());
+            call.resolved_credential = Some("chatgpt:openai:sample".into());
+            call.plan_credit = PlanCredit::new(false, Some(true));
+            let id = ingest::record_event_in_tx(&tx, &call, NOW, ingest::DeliveryPath::Read).unwrap().event_id;
+            if let Some(amount) = nanos {
+                let price = json!({"credit_billing":{"price_is_estimated":estimated}}).to_string();
+                tx.execute("UPDATE usage_event SET pricing_generation=1,currency='USD' WHERE event_id=?1", [&id]).unwrap();
+                tx.execute("INSERT INTO priced_charge(event_key,role,unit,pricing_generation,outcome,charge_basis,basis_covered,currency,charge_nanos,rate_units,rate_exponent,floor_state,catalog_source,resolved_at_ms,catalog_entry,origin,recorded_at_ms)
+                    SELECT event_key,'input','token',1,'priced','metered_api',0,'USD',?2,?2,9,'none','fixture',?3,?4,'pricing_pass',?3 FROM usage_event WHERE event_id=?1",
+                    (&id, amount, NOW, price)).unwrap();
+            }
+        }
+        tx.commit().unwrap();
+        Ok(())
+    }).unwrap();
+    let mut route = ServingRoute::start_with(state, LOCAL_BOX).await;
+    route.bind(5, Principal::Direct, "local", None, false).await;
+    let mut request = params();
+    request.as_object_mut().unwrap().remove("compare_grain");
+    let case = capture(&mut route, 5, request, None).await;
+    route.finish().await;
+    let result = &case["reply"]["result"];
+    let totals = result["current"]["totals"].as_array().unwrap();
+    assert_eq!(totals.len(), 2);
+    for (currency, nanos, estimated, calls, estimated_calls, unpriced) in [
+        (json!("USD"), 175_000_000, 50_000_000, 2, 1, 0),
+        (json!(null), 0, 0, 1, 0, 1),
+    ] {
+        let total = totals
+            .iter()
+            .find(|t| t.get("currency") == Some(&currency))
+            .unwrap();
+        assert_eq!(total["total_nanos"], nanos);
+        assert_eq!(
+            total["paid_extras"],
+            json!({"nanos":nanos, "estimated_nanos":estimated,
+            "calls":calls, "estimated_calls":estimated_calls, "unpriced_calls":unpriced})
+        );
+    }
+    assert_eq!(result.to_string().matches("\"paid_extras\"").count(), 2);
+    case
+}
+
 async fn capture(
     route: &mut ServingRoute,
     channel: u16,
@@ -225,6 +286,7 @@ async fn cases() -> Value {
         samples[name] = capture(&mut route, 5, invalid, Some(code)).await;
     }
     route.finish().await;
+    samples["paid_extras"] = credit_case().await;
     samples
 }
 
