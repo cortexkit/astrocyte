@@ -641,6 +641,64 @@ fn budget_fleet_v1_record_without_media_round_trips_byte_identically() {
 
 #[cfg(test)]
 #[test]
+fn budget_fleet_paid_extras_duplicate_is_not_a_duplicate_spend() {
+    let old = include_str!("../../../../test-vectors/budget-fleet-v1.1/totals-record.json");
+    let subset =
+        r#"{"nanos":40,"estimated_nanos":0,"calls":1,"estimated_calls":0,"unpriced_calls":0}"#;
+    let repeated = old.replace(
+        "\"day\":",
+        &format!(r#""day_paid_extras":{subset},"month_paid_extras":{subset},"day_paid_extras":{subset},"day":"#),
+    );
+    let record = Record::decode(repeated.as_bytes()).unwrap();
+    let row = &record.scopes[&Scope::Overall];
+    assert!(record.has_invalid_paid_extras());
+    assert_eq!(row.day_paid_extras, None);
+    assert_eq!(row.month_paid_extras.unwrap().nanos, 40);
+    assert_eq!(row.day.unwrap().priced_nanos, 5_000_000_000);
+
+    let duplicate_scope = repeated.replace("\"scope\":", r#""scope":"overall","scope":"#);
+    assert!(Record::decode(duplicate_scope.as_bytes()).is_err());
+    let duplicate_day = repeated.replace(
+        "\"day\":",
+        r#""day":{"priced_nanos":1,"held_nanos":0,"estimated_nanos":0},"day":"#,
+    );
+    assert!(Record::decode(duplicate_day.as_bytes()).is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn budget_fleet_paid_extras_yield_to_spend_after_the_name_arrives() {
+    let bytes = include_bytes!("../../../../test-vectors/budget-fleet-v1.1/totals-record.json");
+    let mut record = Record::decode(bytes).unwrap();
+    record.name = None;
+    record
+        .scopes
+        .get_mut(&Scope::Overall)
+        .unwrap()
+        .day_paid_extras = Some(PaidExtras {
+        nanos: 1,
+        estimated_nanos: 0,
+        calls: 1,
+        estimated_calls: 0,
+        unpriced_calls: 0,
+    });
+    record.fit_paid_extras().unwrap();
+    assert!(record.scopes[&Scope::Overall].day_paid_extras.is_some());
+    // At publication the clock has moved back. We use a later write time
+    // and the freshly fetched name, leaving one byte too little for paid extras.
+    record.written_at_ms = i64::MAX;
+    record.name = Some(String::new());
+    let remaining = SIZE_LIMIT - encoded(&record).unwrap().len();
+    record.name = Some("x".repeat(remaining));
+    assert_eq!(record.encode(), Err(EncodeError::Oversize));
+    record.fit_paid_extras().unwrap();
+    let delivered = Record::decode(&record.encode().unwrap()).unwrap();
+    assert!(delivered.same_totals(&Record::decode(bytes).unwrap()));
+    assert_eq!(delivered.name, record.name);
+}
+
+#[cfg(test)]
+#[test]
 fn budget_fleet_paid_extras_change_publication_without_changing_spend() {
     let bytes = include_bytes!("../../../../test-vectors/budget-fleet-v1.1/totals-record.json");
     let old = Record::decode(bytes).unwrap();
