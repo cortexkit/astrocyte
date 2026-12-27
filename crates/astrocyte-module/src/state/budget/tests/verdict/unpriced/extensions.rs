@@ -4,6 +4,52 @@ mod model;
 
 const IDLE: i64 = 30 * 60_000;
 
+#[test]
+fn a_model_step_keeps_its_first_quote_across_a_restart_and_a_price_change() {
+    use crate::ops::budget_verdict_for_module_with_clock;
+
+    let ask = |state: &SharedState, mut params: Value, now| {
+        params["kind"] = json!("model");
+        params["credential_id"] = json!("apikey:example:one");
+        budget_verdict_for_module_with_clock(state, &params, "broca", || now).unwrap()
+    };
+    for (first, retry) in [(Some(DOLLAR), None), (None, Some(6 * DOLLAR))] {
+        let directory = tempfile::tempdir().unwrap();
+        let open = || {
+            let state = crate::state::leased_test_state(&directory);
+            limits(&state, json!({"overall":{"day_usd":5},"at_limit":"refuse"}));
+            crate::hydrate_startup(&state);
+            state.reconcile_budget_in_utc_for_test(NOW);
+            state
+        };
+        let state = open();
+        let placed = ask(&state, with_estimate("placement", DOLLAR), NOW);
+        let id = hold(&placed);
+        let granted = ask(&state, step("step-one", id, first), NOW + 1);
+        assert_eq!(hold(&granted), id);
+        assert!(state.flush_budget_mirror().unwrap());
+        drop(state);
+
+        let state = open();
+        let before = state.with_budget_ledger(|ledger, _, _| ledger.holds.clone());
+        assert_eq!(ask(&state, step("step-one", id, retry), NOW + 2), granted);
+        assert_eq!(
+            day(&state, NOW + 2)["held_nanos"],
+            DOLLAR + first.unwrap_or_default()
+        );
+        assert_eq!(
+            state.with_budget_ledger(|ledger, _, _| ledger.holds.clone()),
+            before
+        );
+        assert!(!state.flush_budget_mirror().unwrap());
+        // The same price is too high on a genuinely new step.
+        assert_eq!(
+            ask(&state, step("step-two", id, Some(6 * DOLLAR)), NOW + 3)["decision"],
+            "refuse"
+        );
+    }
+}
+
 pub(super) fn step(request_id: &str, id: &str, estimate: Option<i64>) -> Value {
     let mut params =
         estimate.map_or_else(|| unpriced(request_id), |n| with_estimate(request_id, n));
