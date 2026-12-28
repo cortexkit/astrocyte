@@ -159,7 +159,7 @@ fn main() -> Result<std::process::ExitCode, Box<dyn Error>> {
 }
 
 /// A stopped module has no serving connection. Ask the local service only
-/// after parsing a valid `restore --here --run` request.
+/// after parsing a valid restore command with `--run`.
 fn restore_run(id: &str) -> Option<Value> {
     use subc_client_rs::{ConsumerOptions, SubcConsumer};
 

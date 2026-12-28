@@ -59,6 +59,7 @@ cortexkit-bus-trait = { workspace = true }
 async-nats = { workspace = true }
 base64 = { workspace = true }
 futures-util = { workspace = true }
+fs2 = "0.4"
 subc-protocol = { workspace = true }
 cortexkit-claustrum-client = { workspace = true }
 subc-transport = { workspace = true }
@@ -86,6 +87,7 @@ tempfile = { version = "3", optional = true }
 # restoring a signal's default disposition otherwise needs libc calls.
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+rustix = { version = "1", features = ["fs"] }
 signal-hook = { version = "0.4", default-features = false }
 
 [dev-dependencies]

@@ -6,8 +6,15 @@ use serde_json::{json, Value};
 
 use crate::state::SharedState;
 
+mod exchange;
 mod stopped;
 pub use stopped::{command, open_read_only};
+
+const FIRST_PUBLIC_SCHEMA: u64 = 109;
+
+fn latest_schema() -> u64 {
+    u64::from(astrocyte_core::store::MIGRATIONS.last().unwrap().version)
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Refusal {
@@ -34,10 +41,10 @@ pub fn check_destination(conn: &Connection) -> Result<(), Refusal> {
             [],
             |r| r.get(0),
         )?;
+        let version = u64::from(version);
         // The first public version wrote 109. Do not treat unknown layouts as
         // empty, even if they have some of the same tables.
-        let latest = astrocyte_core::store::MIGRATIONS.last().unwrap().version;
-        if !(109..=latest).contains(&version) {
+        if !(FIRST_PUBLIC_SCHEMA..=latest_schema()).contains(&version) {
             return Err(rusqlite::Error::InvalidQuery);
         }
         let recorded: bool = conn.query_row(
@@ -56,7 +63,7 @@ pub fn check_destination(conn: &Connection) -> Result<(), Refusal> {
             [],
             |r| r.get(0),
         )?;
-        if recorded || version == 109 {
+        if recorded || version == FIRST_PUBLIC_SCHEMA {
             return Ok(recorded);
         }
         // An unreadable Voice and Media bill can be waiting for another read

@@ -98,7 +98,7 @@ fn stopped_here_requires_the_confirmed_step_and_store() {
 fn stopped_here_run_uses_the_service_path_and_never_treats_no_reply_as_an_empty_store() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("store.db");
-    let run = |body: Option<serde_json::Value>, code: &str| {
+    let run = |mut body: Option<serde_json::Value>, code: &str| {
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         let status = command(
@@ -107,7 +107,7 @@ fn stopped_here_run_uses_the_service_path_and_never_treats_no_reply_as_an_empty_
                 .map(OsString::from),
             |id| {
                 assert_eq!(id, "rr_1234");
-                body
+                body.take()
             },
             &mut stdout,
             &mut stderr,
@@ -146,16 +146,16 @@ fn stopped_here_run_uses_the_service_path_and_never_treats_no_reply_as_an_empty_
 }
 
 #[test]
-fn stopped_here_rejects_changes_and_bad_arguments_before_lookup() {
+fn stopped_here_rejects_bad_arguments_before_lookup() {
     for args in [
         vec![],
         vec!["--here", "--run"],
         vec!["--here", "--run", ""],
         vec!["--here", "--replace"],
         vec!["--here", "unexpected"],
-        vec!["folder", "--check"],
-        vec!["folder"],
-        vec!["--undo", "folder"],
+        vec!["folder", "--check", "--replace"],
+        vec!["folder", "--run", "one", "--replace"],
+        vec!["--undo", "folder", "--check"],
         vec!["--here", "--run", "one", "--run", "two"],
     ] {
         let mut out = Vec::new();

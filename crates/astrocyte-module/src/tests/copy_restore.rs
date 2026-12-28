@@ -176,6 +176,241 @@ fn evidence(state: &SharedState) -> Vec<Vec<SqlValue>> {
     .collect()
 }
 
+fn restore_command_run(store: &Path, handoff: Option<&Path>, undo: &Path) -> String {
+    use cortexkit_restore::{answer::Answer, folder::restore_json_sha256, plan::Plan};
+
+    let mut args = Vec::<std::ffi::OsString>::new();
+    let mut plan = Plan::default();
+    plan.backup.commit_hash = "1".repeat(64);
+    let mut step = json!({
+        "module":"astrocyte", "undo":undo, "storage":{
+            "module_id":"astrocyte", "storage_namespace":"default", "isolation":{"kind":"module"},
+            "backend":{"backend":"sqlite","path":store}
+        }
+    });
+    if let Some(handoff) = handoff {
+        args.push(handoff.as_os_str().to_owned());
+        step["phase"] = json!("place");
+        step["folder"] = json!(handoff);
+        step["document_sha256"] = json!(restore_json_sha256(handoff).unwrap());
+    } else {
+        args.extend(["--undo".into(), undo.as_os_str().to_owned()]);
+        step["phase"] = json!("undo");
+    }
+    args.extend(["--run".into(), "rr_1234".into(), "--json".into()]);
+    let reply = json!({
+        "op":"restore.run", "state":"running", "run":"rr_1234", "confirmed_at_ms":1,
+        "plan_sha256":plan.canonical_digest().unwrap(), "plan":plan, "step":step
+    });
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let status = astrocyte_module::restore_check::command(
+        args.into_iter(),
+        |id| {
+            assert_eq!(id, "rr_1234");
+            Some(reply.clone())
+        },
+        &mut stdout,
+        &mut stderr,
+    )
+    .unwrap();
+    assert!(stderr.is_empty());
+    let line = stdout
+        .rsplit(|byte| *byte == b'\n')
+        .find(|line| !line.is_empty())
+        .unwrap();
+    let answer: Answer = serde_json::from_slice(line).unwrap();
+    assert_eq!(status, std::process::ExitCode::SUCCESS, "{answer:?}");
+    answer.code
+}
+
+#[test]
+fn restore_command_old_handoff_migrates_on_first_start_and_undo_recovers_without_the_handoff() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().canonicalize().unwrap();
+    let data = path.join("data");
+    let store = data.join("store.db");
+    let handoff = path.join("handoff");
+    let source = handoff.join("entry").join("ledger.db");
+    let undo = path.join("undo");
+    subc_os::create_private_directory_exclusive(&undo).unwrap();
+    drop(start_at(&store));
+    let old_descriptor = storage_descriptor_at_store(store.to_str().unwrap());
+    let old = open_sqlite(&old_descriptor).unwrap();
+    old.with_conn_fenced(|_| Ok(())).unwrap();
+    let old_epoch = old.epoch();
+    drop(old);
+    let old_bytes = fs::read(&store).unwrap();
+    let lease = fs::read_dir(&data)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "lease"))
+        .unwrap();
+    let lease_epoch = || {
+        fs::read_to_string(&lease)
+            .unwrap()
+            .trim()
+            .parse::<u64>()
+            .unwrap()
+    };
+
+    let source_descriptor = storage_descriptor_at_store(source.to_str().unwrap());
+    for _ in 0..(old_epoch + 5) {
+        drop(cortexkit_store::acquire_store_lease(&source_descriptor).unwrap());
+    }
+    let new = open_sqlite(&source_descriptor).unwrap();
+    new.with_conn(|db| db.execute_batch("PRAGMA foreign_keys=OFF"))
+        .unwrap();
+    let latest = MIGRATIONS.last().unwrap().version;
+    let previous = MIGRATIONS.partition_point(|migration| migration.version < latest);
+    let prior = new
+        .migrate("astrocyte", &MIGRATIONS[..previous])
+        .unwrap()
+        .recorded;
+    assert!(prior < latest);
+    new.with_conn_fenced(|tx| {
+        tx.execute_batch(
+            "INSERT INTO budget_card(card_id,request_id,hold_request_id,scope,scope_id,
+                 period_kind,period_start_ms,limit_nanos,estimated_nanos,created_at_ms,
+                 sent_state,state,elicitation_id)
+             VALUES ('source','source','source','overall','overall','day',0,20,21,10,'sent','pending','old_id')",
+        )
+    }).unwrap();
+    let new_epoch = new.epoch();
+    drop(new);
+    // The entry must hold just the backed-up database, not the source's lease.
+    let exported_dir = handoff.join("exported");
+    fs::create_dir(&exported_dir).unwrap();
+    fs::copy(&source, exported_dir.join("ledger.db")).unwrap();
+    write_marker(
+        &handoff.join("restore.json"),
+        &json!({
+            "format":"engram-restore/v1", "module":"astrocyte", "run":"backup",
+            "entries":[{"id":"astrocyte/store", "path":"exported", "to":"store.db", "to_is":"file"}]
+        }),
+    );
+    assert_eq!(restore_command_run(&store, Some(&handoff), &undo), "placed");
+    let pending = Restored::take(&data).unwrap().unwrap();
+    assert_eq!(pending.handoff.undo.as_deref(), undo.to_str());
+    assert!(pending.handoff.entries[0].digest.is_none());
+    assert!(pending.handoff.entries[0].formats.is_empty());
+    assert!(
+        lease_epoch() < new_epoch,
+        "placement itself must not move or lower the lease"
+    );
+
+    let state = start_at(&store);
+    assert!(!data.join("restored.json").exists());
+    assert!(
+        lease_epoch() > new_epoch,
+        "the first open must catch up to the copied fence"
+    );
+    state
+        .with_conn(|conn| {
+            let version = conn
+                .query_row(
+                    "SELECT max(version) FROM cortexkit_schema_version WHERE namespace='astrocyte'",
+                    [],
+                    |row| row.get::<_, u32>(0),
+                )
+                .unwrap();
+            assert_eq!(version, latest);
+            let card = conn
+                .query_row(
+                    "SELECT state,elicitation_id FROM budget_card WHERE card_id='source'",
+                    [],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
+                )
+                .unwrap();
+            assert_eq!(card, ("abandoned".into(), None));
+            Ok(())
+        })
+        .unwrap();
+    drop(state);
+
+    let writer = rusqlite::Connection::open(&store).unwrap();
+    writer
+        .set_db_config(
+            rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+            true,
+        )
+        .unwrap();
+    writer
+        .execute_batch(
+            "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
+        INSERT INTO statement VALUES ('new','provider','a',0,1,'USD',2)",
+        )
+        .unwrap();
+    drop(writer);
+    let new_log = fs::read(data.join("store.db-wal")).unwrap();
+    assert!(!new_log.is_empty());
+    fs::remove_dir_all(&handoff).unwrap();
+    let placed_epoch = lease_epoch();
+    assert_eq!(restore_command_run(&store, None, &undo), "undone");
+    assert_eq!(fs::read(&store).unwrap(), old_bytes);
+    assert_eq!(
+        fs::read(undo.join("taken-back/store.db-wal")).unwrap(),
+        new_log
+    );
+    assert!(!data.join("store.db-wal").exists());
+    assert!(lease_epoch() > placed_epoch);
+
+    let old = start_at(&store);
+    assert!(lease_epoch() > old_epoch);
+    old.with_conn(|db| {
+        let count = db
+            .query_row("SELECT count(*) FROM statement", [], |row| {
+                row.get::<_, u32>(0)
+            })
+            .unwrap();
+        assert_eq!(count, 0);
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn restore_command_old_handoff_does_not_skip_the_first_start_integrity_check() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().canonicalize().unwrap();
+    let data = path.join("data");
+    let handoff = path.join("handoff");
+    let undo = path.join("undo");
+    subc_os::create_private_directory_exclusive(&undo).unwrap();
+    let source = path.join("source").join("store.db");
+    let store = data.join("store.db");
+    drop(start_source(&source));
+    let conn = rusqlite::Connection::open(&source).unwrap();
+    conn.execute_batch(
+        "PRAGMA ignore_check_constraints=ON;
+        CREATE TABLE broken (value INTEGER CHECK (value > 0));
+        INSERT INTO broken VALUES (-1);",
+    )
+    .unwrap();
+    drop(conn);
+    fs::create_dir_all(handoff.join("entry")).unwrap();
+    fs::copy(source, handoff.join("entry/ledger.db")).unwrap();
+    write_marker(
+        &handoff.join("restore.json"),
+        &json!({
+            "format":"engram-restore/v1", "module":"astrocyte",
+            "entries":[{"id":"astrocyte/store", "path":"entry", "to":"store.db", "to_is":"file"}]
+        }),
+    );
+    assert_eq!(restore_command_run(&store, Some(&handoff), &undo), "placed");
+    let failure = start_failure(&store);
+    assert!(
+        failure
+            .to_string()
+            .contains("check restored store integrity"),
+        "{failure}"
+    );
+    assert_refusal(&data, codes::FOLDER_UNREADABLE);
+    assert_eq!(restore_command_run(&store, None, &undo), "undone");
+    assert!(!store.exists());
+    assert!(undo.join("taken-back/store.db").is_file());
+}
+
 #[test]
 fn copy_restore_on_this_computer_retires_even_an_already_used_run_approval() {
     use astrocyte_core::budget_holds::{

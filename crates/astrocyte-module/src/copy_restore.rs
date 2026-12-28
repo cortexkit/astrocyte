@@ -1,4 +1,4 @@
-//! Apply a copy-restore instruction before any shared state reads the ledger.
+//! Finish taking over a restored ledger before any shared state reads it.
 
 use std::fmt::Display;
 use std::fs;
@@ -80,8 +80,8 @@ impl Restore {
         if let Some(&version) = entry.formats.get(STORE_FILE) {
             check_version("declared store schema in restored.json", version)?;
         }
-        // The restore command has already verified the handoff and placed the copy.
-        // Entry paths refer to its handoff folder, not this data folder.
+        // Entry paths refer to the handoff folder that held the files before
+        // placement, not this data folder.
         let meta = fs::symlink_metadata(store_path)
             .map_err(|error| Failure::invalid("inspect restored store file", error))?;
         let regular = meta.is_file();

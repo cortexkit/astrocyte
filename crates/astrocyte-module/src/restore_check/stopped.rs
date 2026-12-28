@@ -1,13 +1,12 @@
-//! Read the destination before a copy restore. The service, not this program,
-//! owns the file exchange and undo. Never open a writer to do the check.
+//! Dispatch stopped restore calls and answer the advisory `--here` check.
 
 use std::{ffi::OsString, fs, io, path::Path, process::ExitCode};
 
 use cortexkit_doctor::store::{Store, READ_PRAGMAS};
 use cortexkit_restore::{
-    answer::{codes, Answer, AnswerError, AnswerResult},
-    call::{Call, CallError},
-    run::{Phase, RestoreRunReply},
+    answer::{codes, Answer, AnswerError, AnswerResult, Progress},
+    call::Call,
+    run::{Phase, RestoreRunReply, Step},
 };
 use cortexkit_store::{Isolation, StorageBackend, StorageDescriptor};
 use rusqlite::{config::DbConfig, Connection, OpenFlags};
@@ -15,8 +14,8 @@ use rusqlite::{config::DbConfig, Connection, OpenFlags};
 use super::{check_destination, Refusal};
 use crate::config::DEFAULT_MODULE_ID;
 
-/// Use only inside `Store::read`, which checks for concurrent use and
-/// provides a URI that accounts for any uncheckpointed changes.
+/// Use with a URI that accounts for uncheckpointed changes, inside
+/// `Store::read` or with the writer's lease held.
 pub fn open_read_only(uri: &str) -> rusqlite::Result<Connection> {
     let conn = Connection::open_with_flags(
         uri,
@@ -51,13 +50,13 @@ fn inspect(path: &Path) -> Result<(), Refusal> {
     }
 }
 
-enum DestinationError {
+pub(super) enum DestinationError {
     Unconfirmed,
     Missing,
 }
 
 fn run_store(id: &str, reply: RestoreRunReply) -> Result<String, DestinationError> {
-    use DestinationError::{Missing, Unconfirmed};
+    use DestinationError::Unconfirmed;
 
     let (_, step) = reply
         .verify_step_for(id, DEFAULT_MODULE_ID)
@@ -65,6 +64,12 @@ fn run_store(id: &str, reply: RestoreRunReply) -> Result<String, DestinationErro
     if step.phase != Phase::Here {
         return Err(Unconfirmed);
     }
+    step_store(step)
+}
+
+pub(super) fn step_store(step: &Step) -> Result<String, DestinationError> {
+    use DestinationError::{Missing, Unconfirmed};
+
     let storage: StorageDescriptor =
         serde_json::from_value(step.storage.clone().ok_or(Missing)?).map_err(|_| Unconfirmed)?;
     // The service sends "default" here. The local writer uses "astrocyte"
@@ -88,28 +93,27 @@ fn run_store(id: &str, reply: RestoreRunReply) -> Result<String, DestinationErro
     }
 }
 
-/// Only the read-only destination check belongs to this program. The service
-/// places the copy and takes it back, so no folder argument is accepted here.
 pub fn command(
     args: impl Iterator<Item = OsString>,
-    lookup: impl FnOnce(&str) -> Option<serde_json::Value>,
+    mut lookup: impl FnMut(&str) -> Option<serde_json::Value>,
     out: &mut impl io::Write,
     err: &mut impl io::Write,
 ) -> Result<ExitCode, AnswerError> {
     let call = match Call::parse(args) {
-        Ok(call) if call.is_here() => call,
-        result => {
-            let error = result
-                .err()
-                .unwrap_or_else(|| CallError::new("this program only supports restore --here"));
+        Ok(call) => call,
+        Err(error) => {
             let _ = error.write_report(err);
             return Ok(ExitCode::from(2));
         }
     };
-    let answer = answer(call.run.as_deref(), |id| {
-        RestoreRunReply::from_value(lookup(id)?).ok()
-    });
-    Ok(if answer.write_to(out)? == 0 {
+    let lookup = |id: &str| RestoreRunReply::from_value(lookup(id)?).ok();
+    let mut progress = Progress::new(out, "bytes");
+    let answer = if call.is_here() {
+        answer(call.run.as_deref(), lookup)
+    } else {
+        super::exchange::command(call, lookup, &mut progress)?
+    };
+    Ok(if progress.write_answer(&answer)? == 0 {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
@@ -119,12 +123,6 @@ pub fn command(
 /// Answer `restore --here`. During a run, use only the destination the service
 /// returns for this restore ID. A failed lookup must not fall through to HOME.
 fn answer(id: Option<&str>, lookup: impl FnOnce(&str) -> Option<RestoreRunReply>) -> Answer {
-    let no_destination = || {
-        Answer::refused(
-            codes::NO_DESTINATION,
-            "The folder for spending records could not be located.",
-        )
-    };
     let store = match id {
         Some(id) => match lookup(id)
             .ok_or(DestinationError::Unconfirmed)
@@ -150,7 +148,20 @@ fn answer(id: Option<&str>, lookup: impl FnOnce(&str) -> Option<RestoreRunReply>
             AnswerResult::Nothing,
             "There are no spending records on this computer.",
         ),
-        Err(reason @ Refusal::SpendingHistoryHere) => Answer::refused(
+        Err(reason) => destination_refusal(reason),
+    }
+}
+
+pub(super) fn no_destination() -> Answer {
+    Answer::refused(
+        codes::NO_DESTINATION,
+        "The folder for spending records could not be located.",
+    )
+}
+
+pub(super) fn destination_refusal(reason: Refusal) -> Answer {
+    match reason {
+        Refusal::SpendingHistoryHere => Answer::refused(
             reason.code(),
             "A restore cannot replace the spending records on this computer.",
         )
@@ -160,7 +171,7 @@ fn answer(id: Option<&str>, lookup: impl FnOnce(&str) -> Option<RestoreRunReply>
                 .with_module(DEFAULT_MODULE_ID)
                 .into(),
         ),
-        Err(reason @ Refusal::HereUnreadable) => Answer::refused(
+        Refusal::HereUnreadable => Answer::refused(
             reason.code(),
             "The spending records on this computer could not be checked.",
         ),
