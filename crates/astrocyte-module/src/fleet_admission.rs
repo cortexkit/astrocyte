@@ -96,7 +96,7 @@ pub(super) fn refuse_computer_route(method: &str, route: &RouteBind) -> Option<H
 }
 
 pub(super) fn dispatch_share_read(state: &SharedState, params: Value) -> HandlerOutcome {
-    let outcome = tokio::task::block_in_place(|| ops::dispatch_share_read(state, params));
+    let outcome = tokio::task::block_in_place(|| ops::share_read::dispatch_routed(state, params));
     route_reply::from_dispatch(ops::OP_SHARE_READ, outcome)
 }
 
@@ -182,6 +182,7 @@ mod tests {
     mod overview_samples;
     mod phone_samples;
     mod route_bind_samples;
+    mod shared_credit;
 
     const LOCAL_BOX: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
     // The peer computer's fingerprint as Connected Devices stamps it on a

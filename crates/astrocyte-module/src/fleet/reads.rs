@@ -697,3 +697,32 @@ fn value(response: impl Serialize) -> OpResult {
     serde_json::to_value(response)
         .map_err(|error| ("internal".into(), format!("fleet reply: {error}")))
 }
+
+#[cfg(test)]
+#[test]
+fn shared_credit_share_detail_preserves_inner_decoder() {
+    use astrocyte_core::report::allowances::shared::CreditConflicts;
+
+    let computer = "00000000000000000000000000000001";
+    let state = crate::state::test_state();
+    state.identify_budget_computer(Some(computer.parse().unwrap()));
+    super::tests::seed_run(&state, "fixture", 20);
+    let mut figures = share_read::dispatch_routed(&state, json!({"v":1,"part":"runs_detail",
+        "now_ms":500,"key":{"computer":computer,"kind":"run","id":{"runner":"broca","run_id":"fixture"}}}))
+        .unwrap();
+    figures["extra"] = json!("ignored");
+    let conflicts = CreditConflicts::decode(
+        json!({"time_zone":"UTC","pairs":[["payer","1970-01"]]}),
+        None,
+    )
+    .unwrap();
+    let reply = json!({"figures":figures,"credit_hits":[]});
+    let decoded =
+        share_read::decode_figure_reply::<Detail>(reply.clone(), Some(&conflicts), None).unwrap();
+    assert_eq!(decoded.figures.row.key.computer, computer);
+    assert!(decoded.credit_hits.is_empty());
+
+    let mut invalid = reply;
+    invalid["figures"]["whole_pricing"] = Value::Null;
+    assert!(share_read::decode_figure_reply::<Detail>(invalid, Some(&conflicts), None).is_err());
+}

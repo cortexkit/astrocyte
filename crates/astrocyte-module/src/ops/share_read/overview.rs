@@ -1,24 +1,25 @@
 use astrocyte_core::report::overview::{
-    read_billed_parts, ListDimension, OverviewGrain, OverviewPart, Selection, SelectionRequest,
-    Split,
+    read_billed_parts, read_billed_parts_with_hits, ListDimension, OverviewGrain, OverviewPart,
+    Selection, SelectionRequest, Split,
 };
 
 use super::{
-    billing, closed_object, decode_members, json, malformed, map_report_error,
-    operation_params_schema, valuation_clock, Billing, Map, OpResult, Origin, Refusal, SharedState,
-    Value,
+    closed_object, decode_members, json, malformed, map_report_error, operation_params_schema,
+    refuse_unmanaged_credit, valuation_clock, wire_value, FigureCredit, FigureReply, Map, OpResult,
+    Origin, Refusal, SharedState, Value,
 };
 
 pub(super) struct Request {
     selection: Selection,
     now_ms: i64,
-    billing: Billing,
+    credit: FigureCredit,
 }
 
 impl Request {
     pub(super) fn decode(mut members: Map<String, Value>) -> Result<Self, Refusal> {
         let now_ms = valuation_clock(&mut members)?;
         let allowance = members.remove("allowance");
+        let conflicts = members.remove("credit_conflicts");
         if allowance.as_ref().is_some_and(|part| !part.is_object()) {
             return Err(malformed("allowance must be an object"));
         }
@@ -27,20 +28,32 @@ impl Request {
             return Err(malformed("overview requires where.origin"));
         }
         let selection = request.validate().map_err(map_report_error)?;
-        if selection.origin() == Origin::Unmanaged && allowance.is_some() {
-            return Err(malformed("allowance is not allowed with unmanaged origin"));
+        if selection.origin() == Origin::Unmanaged {
+            refuse_unmanaged_credit(&allowance, &conflicts)?;
         }
         Ok(Self {
             selection,
             now_ms,
-            billing: billing(allowance)?,
+            credit: FigureCredit::decode(allowance, conflicts)?,
         })
     }
 
-    pub(super) fn read(self, state: &SharedState) -> OpResult {
-        let reports = state.with_read_op(|conn| {
-            read_billed_parts(conn, &self.selection, self.now_ms, &self.billing)
-                .map_err(map_report_error)
+    pub(super) fn read(self, state: &SharedState, routed: bool) -> OpResult {
+        let (reports, hits) = state.with_read_op(|conn| {
+            if let Some(conflicts) = &self.credit.conflicts {
+                read_billed_parts_with_hits(
+                    conn,
+                    &self.selection,
+                    self.now_ms,
+                    &self.credit.billing,
+                    conflicts,
+                )
+                .map(|(reports, hits)| (reports, Some(hits)))
+            } else {
+                read_billed_parts(conn, &self.selection, self.now_ms, &self.credit.billing)
+                    .map(|reports| (reports, None))
+            }
+            .map_err(map_report_error)
         })?;
         let part = OverviewPart {
             selection: self.selection.request().clone(),
@@ -48,7 +61,19 @@ impl Request {
             reports,
         };
         let encoded = part.encode_compact().map_err(map_report_error)?;
-        Ok(json!({"overview_v1":encoded}))
+        let figures = json!({"overview_v1":encoded});
+        if let Some(credit_hits) = hits {
+            wire_value(
+                FigureReply {
+                    figures,
+                    credit_hits,
+                    row_hits: None,
+                },
+                routed,
+            )
+        } else {
+            Ok(figures)
+        }
     }
 }
 

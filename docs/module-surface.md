@@ -2442,6 +2442,8 @@ show the current requirements for `report` and `allowance_usage`.
 | `runs_detail` | V2 detail fields except `v` and `computers`, plus `now_ms` and optional `allowance`. The summary view takes neither page member. | The requested local detail variant; a key owned by another computer is `not_found`. |
 | `multiplier_hours` | `provider`, `interval_start_ms`, `interval_end_ms`, `snapshot_at_ms`, optional `cuts_ms`. | Local slices by account, payer, provider, model and UTC hour or cut, with a unique alias login when known, exact usage and fee figures, diagnostics, slice state (`dirty`, `pending`, `clean`) and the calls' caught-up time. |
 | `allowance_usage` | `keys` (1–64 distinct `{credential, unit}` entries), `time_zone`, `from_ms`, `to_ms` (1–14 whole local months, end exclusive) and the top-level scalar `origin: "cortexkit"`. | An object keyed by credential, with per-local-date `["YYYY-MM-DD", usage]` pairs for CortexKit usage only. Usage is an exact decimal string in the requested unit (`usd` is nanos). Keys with no usage have an empty array. |
+| `allowance_calendar` | `origin: "cortexkit"`, an IANA `time_zone`, and `spans` (1–16 sorted, nonoverlapping `{first, last}` month spans, inclusive). Only a single unbounded span may omit `first`. | `{periods:[{credential,first,last}]}`. Each interval is a maximal run of requested months with a positive locally recorded setting, even if its amount or unit changes. The reply contains neither setting amounts nor usage. |
+| `allowance_evidence` | `origin: "cortexkit"`, an IANA `time_zone`, `first` and `last` (1–14 whole months, inclusive), and `credentials` (1–64 distinct, nonempty recorded references). | `{months:[{month,entries}]}`. Every requested month has one entry for every requested credential, including ones with no usage. |
 
 The quota share's `same_key` is an opaque string of 32 lowercase hex digits.
 Computers compare it exactly, without changing its case. Older replies and
@@ -2467,6 +2469,35 @@ origin name or more than one origin is `invalid_filter`. For `unmanaged`, omit
 `allowance`. For either origin, a null allowance is `malformed`.
 The [Overview samples](../crates/astrocyte-module/test-vectors/spend-overview-v1/README.md)
 include the schema for this part's request, but not its private reply.
+
+For `allowance_calendar` and `allowance_evidence`, months are `YYYY-MM` with
+years from `0001` through `9999`. Evidence entries have `credential` and `state`.
+`unused` means no eligible metered call for that month; `missing` and `removed`
+distinguish no applicable setting from an explicit removal on a computer that
+made calls. An `active` entry also has decimal-string `amount`, `unit`, and
+`days`, a sparse array of `["YYYY-MM-DD", quantity]` pairs in the shared zone.
+Quantities are positive strings in the given unit, or integer nanos for `usd`.
+An active entry can have no matching quantities and return `days: []`. The
+caller uses a computer's evidence only if all its requested batches succeed.
+
+The four figure parts (`report`, `overview`, `runs_list`, `runs_detail`) keep
+their ordinary reply shapes when there are no disputes. If there are disputes,
+the asker adds `credit_conflicts:{time_zone,pairs}`. Each pair is
+`[credential,"YYYY-MM"]`, ordered by credential bytes and then month. The
+nonempty array is unique and contains at most 65,536 pairs. Any accompanying
+`allowance` must use the same zone and cannot give a fraction to a disputed
+pair. Unmanaged-only report and Overview shares refuse `credit_conflicts`;
+`runs_list` may still include Unmanaged usage at its recorded cost, without
+counting it as a witness.
+
+Only a share that requests `credit_conflicts` gets the closed reply envelope
+`{figures,credit_hits}`. `figures` keeps the part's ordinary format, and
+`credit_hits` lists zero-based pair indices witnessed by the returned figures.
+`runs_list` also requires `row_hits`, one hit array per candidate row in row
+order; its `credit_hits` covers the range totals. Every hit array may be empty
+and contains only unique, in-range integer indices. The same index may appear
+in separate arrays. Neither the peer envelope nor the recorded references it
+indexes go to apps.
 
 When the plan records of all computers together name two or more people for one
 account, each person's plan has its own fee. The same person's plans on several

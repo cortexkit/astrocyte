@@ -7,6 +7,7 @@ use subc_client_rs::HandlerOutcome;
 use subc_protocol::ErrorBody;
 
 const BODY_LIMIT: usize = subc_protocol::MAX_DELIVERED_FRAME_LEN - subc_protocol::HEADER_LEN;
+const OVERSIZE_MESSAGE: &str = "Read reply exceeds the frame limit; narrow the request";
 
 pub fn from_dispatch(method: &str, outcome: ops::OpResult) -> HandlerOutcome {
     match outcome {
@@ -32,12 +33,46 @@ pub fn from_dispatch(method: &str, outcome: ops::OpResult) -> HandlerOutcome {
 
 /// The body of a successful reply. It borrows `result`: `json!` would copy the
 /// whole reply into a second tree first.
+#[derive(Serialize)]
+struct Reply<'a, T: Serialize> {
+    result: &'a T,
+}
+
 fn encode(result: &impl Serialize) -> serde_json::Result<Vec<u8>> {
-    #[derive(Serialize)]
-    struct Reply<'a, T: Serialize> {
-        result: &'a T,
-    }
     serde_json::to_vec(&Reply { result })
+}
+
+pub(crate) fn oversize_read_refusal() -> (String, String) {
+    ("reply_too_large".into(), OVERSIZE_MESSAGE.into())
+}
+
+/// Bound the encoded body before copying a new share reply into JSON values.
+pub(crate) fn preflight_read_reply(result: &impl Serialize) -> Result<(), (String, String)> {
+    struct Room(usize);
+    impl std::io::Write for Room {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 = self
+                .0
+                .checked_sub(buf.len())
+                .ok_or(std::io::ErrorKind::WriteZero)?;
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    serde_json::to_writer(Room(BODY_LIMIT), &Reply { result }).map_err(|error| {
+        if error.io_error_kind() == Some(std::io::ErrorKind::WriteZero) {
+            oversize_read_refusal()
+        } else {
+            (
+                "internal".into(),
+                format!("cannot encode spending share: {error}"),
+            )
+        }
+    })
 }
 
 pub fn budget_malformed(field: &str) -> HandlerOutcome {
@@ -96,7 +131,7 @@ pub(crate) fn finish_with_limit(
     }
     HandlerOutcome::ErrorWithDetail {
         code: "reply_too_large".into(),
-        message: "Read reply exceeds the frame limit; narrow the request".into(),
+        message: OVERSIZE_MESSAGE.into(),
         detail,
     }
 }
@@ -142,6 +177,17 @@ mod tests {
             detail,
             json!({"reply_bytes": body.len(), "limit_bytes": limit, "rows": 2})
         );
+    }
+
+    #[test]
+    fn shared_credit_share_preflight_counts_the_result_envelope_and_escapes() {
+        // The result wrapper, string quotes and escaped newline take 15 bytes.
+        let mut result = "x".repeat(BODY_LIMIT - 15);
+        result.push('\n');
+        assert_eq!(encode(&result).unwrap().len(), BODY_LIMIT);
+        assert!(preflight_read_reply(&result).is_ok());
+        result.push('x');
+        assert_eq!(preflight_read_reply(&result), Err(oversize_read_refusal()));
     }
 
     /// Serializes as the name of the serializer that it is given.

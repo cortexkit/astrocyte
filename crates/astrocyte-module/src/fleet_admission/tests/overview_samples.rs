@@ -300,13 +300,24 @@ fn request_schemas() -> Value {
             .find(|item| item["name"] == name)
             .unwrap()["params"]
     };
-    let share = params(ops::OP_SHARE_READ)["oneOf"]
+    let mut share = params(ops::OP_SHARE_READ)["oneOf"]
         .as_array()
         .unwrap()
         .iter()
         .find(|part| part["properties"]["part"]["enum"] == json!(["overview"]))
-        .unwrap();
-    json!({"spend.overview":params(ops::OP_OVERVIEW), "spend.share.read":share})
+        .unwrap()
+        .clone();
+    share["properties"]
+        .as_object_mut()
+        .unwrap()
+        .remove("credit_conflicts");
+    share.as_object_mut().unwrap().remove("allOf");
+    let mut public = params(ops::OP_OVERVIEW).clone();
+    public["properties"]
+        .as_object_mut()
+        .unwrap()
+        .remove("credit_history");
+    json!({"spend.overview":public, "spend.share.read":share})
 }
 
 async fn artifacts() -> [(&'static str, String); 3] {

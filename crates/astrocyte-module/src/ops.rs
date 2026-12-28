@@ -2629,9 +2629,12 @@ mod tests {
                     "required",
                     "additionalProperties",
                     "items",
+                    "prefixItems",
                     "minItems",
                     "maxItems",
+                    "uniqueItems",
                     "description",
+                    "allOf",
                     "oneOf",
                     "not",
                 ]
@@ -2655,6 +2658,11 @@ mod tests {
                 != 1
             {
                 return Err("expected one matching alternative".into());
+            }
+        }
+        if let Some(shapes) = schema.get("allOf") {
+            for shape in shapes.as_array().unwrap() {
+                schema_accepts(shape, value)?;
             }
         }
         if let Some(types) = schema.get("type") {
@@ -2728,6 +2736,14 @@ mod tests {
                             return Err(format!("{value} is blank"));
                         }
                     }
+                    Some(share_read::MONTH_PATTERN) => {
+                        if text
+                            .parse::<astrocyte_core::report::allowances::shared::Month>()
+                            .is_err()
+                        {
+                            return Err(format!("{value} is not a canonical calendar month"));
+                        }
+                    }
                     _ => panic!("the schema checker does not understand the pattern {pattern}"),
                 }
             }
@@ -2774,9 +2790,27 @@ mod tests {
                 }
             }
         }
-        if let (Some(items), Some(elements)) = (schema.get("items"), value.as_array()) {
+        if let Some(elements) = value.as_array() {
+            if schema.get("uniqueItems") == Some(&Value::Bool(true)) {
+                let mut seen = std::collections::BTreeSet::new();
+                if elements
+                    .iter()
+                    .any(|element| !seen.insert(element.to_string()))
+                {
+                    return Err("array items are not distinct".into());
+                }
+            }
+            let prefix = schema
+                .get("prefixItems")
+                .map(|items| items.as_array().unwrap());
             for (index, element) in elements.iter().enumerate() {
-                schema_accepts(items, element).map_err(|error| format!("[{index}]: {error}"))?;
+                if let Some(items) = prefix
+                    .and_then(|items| items.get(index))
+                    .or_else(|| schema.get("items"))
+                {
+                    schema_accepts(items, element)
+                        .map_err(|error| format!("[{index}]: {error}"))?;
+                }
             }
         }
         Ok(())

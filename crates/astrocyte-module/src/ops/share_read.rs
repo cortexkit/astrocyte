@@ -11,7 +11,10 @@ use astrocyte_core::{
     multiplier::fleet::{read_multiplier_hours, MultiplierHoursRequest},
     quota_history::{quota_part, QuotaHistoryRequest},
     report::{
-        allowances::{AllowancePart, Billing, UsageRequest},
+        allowances::{
+            shared::{CalendarRequest, EvidenceRequest},
+            AllowancePart, Billing, UsageRequest,
+        },
         fleet, ReportRequest,
     },
     usage_origin::Origin,
@@ -19,9 +22,17 @@ use astrocyte_core::{
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
+mod credit;
 pub(super) mod overview;
 
+use credit::{
+    cortexkit_origin, history_read_error, malformed_history, refuse_unmanaged_credit, wire_value,
+    FigureCredit,
+};
+pub use credit::{decode_figure_reply, FigureReply};
+
 const VERSION: u64 = 1;
+pub(super) const MONTH_PATTERN: &str = "^(?!0000)[0-9]{4}-(0[1-9]|1[0-2])(?![\\s\\S])";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SharePart {
@@ -33,10 +44,12 @@ pub enum SharePart {
     AllowanceUsage,
     FirstRecorded,
     Overview,
+    AllowanceCalendar,
+    AllowanceEvidence,
 }
 
 impl SharePart {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 10] = [
         Self::Report,
         Self::Quota,
         Self::RunsList,
@@ -45,6 +58,8 @@ impl SharePart {
         Self::AllowanceUsage,
         Self::FirstRecorded,
         Self::Overview,
+        Self::AllowanceCalendar,
+        Self::AllowanceEvidence,
     ];
 
     const fn tag(self) -> &'static str {
@@ -57,12 +72,14 @@ impl SharePart {
             Self::AllowanceUsage => "allowance_usage",
             Self::FirstRecorded => "first_recorded",
             Self::Overview => "overview",
+            Self::AllowanceCalendar => "allowance_calendar",
+            Self::AllowanceEvidence => "allowance_evidence",
         }
     }
 }
 
 enum Request {
-    Report(ReportRequest, i64, Billing),
+    Report(ReportRequest, i64, FigureCredit),
     Quota(QuotaHistoryRequest),
     RunsList {
         request: ListRequest,
@@ -70,13 +87,15 @@ enum Request {
         position: Option<Position>,
         first_revision: Option<i64>,
         figures_only: bool,
-        billing: Billing,
+        credit: FigureCredit,
     },
-    RunsDetail(DetailRequest, i64, Billing),
+    RunsDetail(DetailRequest, i64, FigureCredit),
     MultiplierHours(MultiplierHoursRequest),
     AllowanceUsage(UsageRequest),
     FirstRecorded(FirstRecordedRequest),
     Overview(overview::Request),
+    AllowanceCalendar(CalendarRequest),
+    AllowanceEvidence(EvidenceRequest),
 }
 
 #[derive(Deserialize)]
@@ -153,6 +172,9 @@ fn decode(params: Value) -> Result<Request, Refusal> {
         .into_iter()
         .find(|part| part.tag() == tag)
         .ok_or_else(|| unsupported("unknown part"))?;
+    if members.contains_key("credit_history") {
+        return Err(malformed("credit_history is not a share member"));
+    }
 
     // Refuse an older share before interpreting any of its population-dependent fields.
     match part {
@@ -182,20 +204,25 @@ fn decode(params: Value) -> Result<Request, Refusal> {
         SharePart::Report => {
             let now = valuation_clock(&mut members)?;
             let allowance = members.remove("allowance");
+            let conflicts = members.remove("credit_conflicts");
             let request: ReportRequest = decode_members(members)?;
             let origin = request.origin().map_err(map_report_error)?;
-            if origin == Origin::Unmanaged && allowance.is_some() {
-                return Err(malformed("allowance is not allowed with unmanaged origin"));
+            if origin == Origin::Unmanaged {
+                refuse_unmanaged_credit(&allowance, &conflicts)?;
             }
             if allowance == Some(Value::Null) {
                 return Err(malformed("allowance must not be null"));
             }
-            Ok(Request::Report(request, now, billing(allowance)?))
+            Ok(Request::Report(
+                request,
+                now,
+                FigureCredit::decode(allowance, conflicts)?,
+            ))
         }
         SharePart::Quota => Ok(Request::Quota(decode_members(members)?)),
         SharePart::RunsList => {
             let now_ms = valuation_clock(&mut members)?;
-            let billing = billing(members.remove("allowance"))?;
+            let credit = FigureCredit::take(&mut members)?;
             let position = decode_member(&mut members, "position")?;
             let first_revision = decode_member(&mut members, "first_revision")?;
             let figures_only = match decode_member(&mut members, "figures_only")? {
@@ -213,12 +240,12 @@ fn decode(params: Value) -> Result<Request, Refusal> {
                 position,
                 first_revision,
                 figures_only,
-                billing,
+                credit,
             })
         }
         SharePart::RunsDetail => {
             let now = valuation_clock(&mut members)?;
-            let billing = billing(members.remove("allowance"))?;
+            let credit = FigureCredit::take(&mut members)?;
             members.insert("v".into(), json!(2));
             let request: DetailRequest = decode_members(members)?;
             if request.from_ms.is_some() != request.to_ms.is_some() {
@@ -234,7 +261,7 @@ fn decode(params: Value) -> Result<Request, Refusal> {
                     "invalid_request",
                 )));
             }
-            Ok(Request::RunsDetail(request, now, billing))
+            Ok(Request::RunsDetail(request, now, credit))
         }
         SharePart::MultiplierHours => {
             let request: MultiplierHoursRequest = decode_members(members)?;
@@ -248,14 +275,25 @@ fn decode(params: Value) -> Result<Request, Refusal> {
             Ok(Request::MultiplierHours(request))
         }
         SharePart::AllowanceUsage => {
-            if members.remove("origin").as_ref().and_then(Value::as_str)
-                != Some(Origin::CortexKit.as_str())
-            {
-                return Err(malformed("allowance_usage origin must be cortexkit"));
-            }
+            cortexkit_origin(&mut members, part.tag())?;
             let request: UsageRequest = decode_members(members)?;
             request.validate().map_err(malformed)?;
             Ok(Request::AllowanceUsage(request))
+        }
+        SharePart::AllowanceCalendar => {
+            cortexkit_origin(&mut members, part.tag())?;
+            let request =
+                CalendarRequest::decode(Value::Object(members)).map_err(malformed_history)?;
+            Ok(Request::AllowanceCalendar(request))
+        }
+        SharePart::AllowanceEvidence => {
+            cortexkit_origin(&mut members, part.tag())?;
+            let request = EvidenceRequest::decode(
+                Value::Object(members),
+                subc_protocol::MAX_DELIVERED_FRAME_LEN,
+            )
+            .map_err(malformed_history)?;
+            Ok(Request::AllowanceEvidence(request))
         }
         SharePart::FirstRecorded => Ok(Request::FirstRecorded(decode_members(members)?)),
         SharePart::Overview => overview::Request::decode(members).map(Request::Overview),
@@ -278,14 +316,42 @@ pub fn encode(part: SharePart, members: Value) -> OpResult {
     Ok(params)
 }
 
-/// Called only after route admission has established a computer peer. Normal
-/// operation dispatch cannot reach these collectors. The route reply adapter
-/// checks the encoded envelope (including its header) before sending it.
+/// In-process share for a locally owned run. There is no frame to send.
 pub fn dispatch_share_read(state: &SharedState, params: Value) -> OpResult {
+    read_share(state, params, false)
+}
+
+/// Route admission calls this handler only for a computer peer.
+pub fn dispatch_routed(state: &SharedState, params: Value) -> OpResult {
+    read_share(state, params, true)
+}
+
+fn read_share(state: &SharedState, params: Value, routed: bool) -> OpResult {
     match decode(params)? {
-        Request::Report(request, now, billing) => {
+        Request::Report(request, now, credit) => {
+            if let Some(conflicts) = credit.conflicts {
+                let (figures, credit_hits) = state.with_read_op(|conn| {
+                    fleet::read_billed_part_with_hits(
+                        conn,
+                        &request,
+                        now,
+                        &credit.billing,
+                        &conflicts,
+                    )
+                    .map_err(map_report_error)
+                })?;
+                return wire_value(
+                    FigureReply {
+                        figures,
+                        credit_hits,
+                        row_hits: None,
+                    },
+                    routed,
+                );
+            }
             let part = state.with_read_op(|conn| {
-                fleet::read_billed_part(conn, &request, now, &billing).map_err(map_report_error)
+                fleet::read_billed_part(conn, &request, now, &credit.billing)
+                    .map_err(map_report_error)
             })?;
             value(part)
         }
@@ -293,11 +359,21 @@ pub fn dispatch_share_read(state: &SharedState, params: Value) -> OpResult {
             origin: request.origin,
             first_recorded_ms: first_recorded::local(state, request.origin)?,
         }),
-        Request::Overview(request) => request.read(state),
+        Request::Overview(request) => request.read(state, routed),
         Request::AllowanceUsage(request) => {
             let part =
                 state.with_read_op(|conn| request.read_part(conn).map_err(map_report_error))?;
             value(part)
+        }
+        Request::AllowanceCalendar(request) => {
+            let part =
+                state.with_read_op(|conn| request.read_part(conn).map_err(history_read_error))?;
+            wire_value(part, routed)
+        }
+        Request::AllowanceEvidence(request) => {
+            let evidence =
+                state.with_read_op(|conn| request.read(conn).map_err(history_read_error))?;
+            wire_value(evidence.part(), routed)
         }
         Request::Quota(request) => {
             let part = state.with_read_op(|conn| {
@@ -311,13 +387,43 @@ pub fn dispatch_share_read(state: &SharedState, params: Value) -> OpResult {
             position,
             first_revision,
             figures_only,
-            billing,
+            credit,
         } => {
             let status = crate::run_status::snapshot(state, now_ms(), tokio::time::Instant::now());
             let computer = local_computer(state)?;
             let limit = usize::try_from(request.limit.unwrap_or(50)).map_err(|_| {
                 map_runs_error(astrocyte_core::runs::Error::Refusal("invalid_request"))
             })?;
+            let read = fleet_runs::Read {
+                computer: &computer,
+                position: position.as_ref(),
+                first_revision,
+                figures_only,
+                limit,
+            };
+            if let Some(conflicts) = credit.conflicts {
+                let (figures, credit_hits, row_hits) = state.with_read_op(|conn| {
+                    read::runs_part_with_hits(
+                        conn,
+                        &request,
+                        Some(&computer),
+                        status,
+                        now,
+                        read,
+                        &credit.billing,
+                        &conflicts,
+                    )
+                    .map_err(map_runs_error)
+                })?;
+                return wire_value(
+                    FigureReply {
+                        figures,
+                        credit_hits,
+                        row_hits: Some(row_hits),
+                    },
+                    routed,
+                );
+            }
             let part = state.with_read_op(|conn| {
                 read::runs_part(
                     conn,
@@ -325,20 +431,14 @@ pub fn dispatch_share_read(state: &SharedState, params: Value) -> OpResult {
                     Some(&computer),
                     status,
                     now,
-                    fleet_runs::Read {
-                        computer: &computer,
-                        position: position.as_ref(),
-                        first_revision,
-                        figures_only,
-                        limit,
-                    },
-                    &billing,
+                    read,
+                    &credit.billing,
                 )
                 .map_err(map_runs_error)
             })?;
             value(part)
         }
-        Request::RunsDetail(request, now, billing) => {
+        Request::RunsDetail(request, now, credit) => {
             let computer = local_computer(state)?;
             if request.key.computer != computer {
                 return Err(map_runs_error(astrocyte_core::runs::Error::Refusal(
@@ -346,9 +446,38 @@ pub fn dispatch_share_read(state: &SharedState, params: Value) -> OpResult {
                 )));
             }
             let status = crate::run_status::snapshot(state, now_ms(), tokio::time::Instant::now());
-            let detail = state.with_read_op(|conn| {
-                read::shared_detail(conn, &request, Some(&computer), status, now, &billing)
+            if let Some(conflicts) = credit.conflicts {
+                let (figures, credit_hits) = state.with_read_op(|conn| {
+                    read::shared_detail_with_hits(
+                        conn,
+                        &request,
+                        Some(&computer),
+                        status,
+                        now,
+                        &credit.billing,
+                        &conflicts,
+                    )
                     .map_err(map_runs_error)
+                })?;
+                return wire_value(
+                    FigureReply {
+                        figures,
+                        credit_hits,
+                        row_hits: None,
+                    },
+                    routed,
+                );
+            }
+            let detail = state.with_read_op(|conn| {
+                read::shared_detail(
+                    conn,
+                    &request,
+                    Some(&computer),
+                    status,
+                    now,
+                    &credit.billing,
+                )
+                .map_err(map_runs_error)
             })?;
             value(detail)
         }
@@ -448,6 +577,8 @@ pub(super) fn params_schema() -> Value {
             "origin": first_recorded::origin_schema()
         })), SharePart::FirstRecorded, &integer),
         part_schema(&overview, SharePart::Overview, &integer),
+        part_schema(&credit::calendar_schema(), SharePart::AllowanceCalendar, &integer),
+        part_schema(&credit::evidence_schema(), SharePart::AllowanceEvidence, &integer),
     ]})
 }
 
@@ -463,13 +594,18 @@ fn origin_and_allowance_schema(mut shape: Value, allowance: &Value) -> Value {
         "properties":{"where":{"required":["origin"],
             "properties":{"origin":{"enum":[["unmanaged"]]}}}}
     });
+    shape["allOf"] = json!([{"not":{
+        "required":["where","credit_conflicts"],
+        "properties":{"where":{"required":["origin"],
+            "properties":{"origin":{"enum":[["unmanaged"]]}}}}
+    }}]);
     shape
 }
 
 fn part_schema(public: &Value, part: SharePart, integer: &Value) -> Value {
     let mut shape = public.clone();
     let required = shape["required"].as_array_mut().unwrap();
-    required.retain(|name| name != "v");
+    required.retain(|name| name != "v" && name != "credit_history");
     required.extend([json!("v"), json!("part")]);
     if matches!(
         part,
@@ -477,9 +613,11 @@ fn part_schema(public: &Value, part: SharePart, integer: &Value) -> Value {
     ) {
         required.push(json!("now_ms"));
         shape["properties"]["now_ms"] = integer.clone();
+        shape["properties"]["credit_conflicts"] = credit::conflicts_schema();
     }
     let properties = shape["properties"].as_object_mut().unwrap();
     properties.remove("computers");
+    properties.remove("credit_history");
     properties.insert("v".into(), json!({"enum":[VERSION]}));
     properties.insert("part".into(), json!({"enum":[part.tag()]}));
     for property in properties.values_mut() {
@@ -503,6 +641,7 @@ mod tests {
 
     mod origin;
     mod overview;
+    mod shared_credit;
 
     const COMPUTER: &str = "00000000000000000000000000000001";
     const OTHER: &str = "00000000000000000000000000000002";
@@ -574,17 +713,19 @@ mod tests {
         parts.retain(|part| {
             let tag = &part["properties"]["part"]["enum"][0];
             tag != "allowance_usage"
+                && tag != "allowance_calendar"
+                && tag != "allowance_evidence"
                 && tag != "first_recorded"
                 && tag != "overview"
                 && part["properties"].get("view").is_none()
         });
         for part in parts {
-            part["properties"]
-                .as_object_mut()
-                .unwrap()
-                .remove("allowance");
+            let properties = part["properties"].as_object_mut().unwrap();
+            properties.remove("allowance");
+            properties.remove("credit_conflicts");
             if part["properties"]["part"]["enum"][0] == "report" {
                 part.as_object_mut().unwrap().remove("not");
+                part.as_object_mut().unwrap().remove("allOf");
                 part["required"]
                     .as_array_mut()
                     .unwrap()

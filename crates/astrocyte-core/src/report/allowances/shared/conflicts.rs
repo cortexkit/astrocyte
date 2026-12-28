@@ -2,8 +2,10 @@ use std::{collections::BTreeMap, sync::Arc};
 
 use chrono::{Months, NaiveDate};
 use chrono_tz::Tz;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
-use super::{Month, ReportError, MAX_PAIRS};
+use super::{decode_object, parse_zone, Error, Month, ReportError, MAX_PAIRS};
 use crate::report::allowances::{midnight, month_of, Billing};
 
 /// Disputed recorded keys and months, indexed in the order sent to readers.
@@ -23,6 +25,32 @@ struct Index {
 }
 
 impl CreditConflicts {
+    pub fn decode(value: Value, billing: Option<&Billing>) -> Result<Self, Error> {
+        if !value
+            .get("pairs")
+            .and_then(Value::as_array)
+            .is_some_and(|pairs| (1..=MAX_PAIRS).contains(&pairs.len()))
+        {
+            return Err(Error::Invalid("invalid credit conflict pairs"));
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Wire {
+            time_zone: String,
+            pairs: Vec<(String, Month)>,
+        }
+        let Wire { time_zone, pairs } = decode_object(value)?;
+        Self::new(
+            parse_zone(&time_zone)?,
+            pairs
+                .into_iter()
+                .map(|(key, month)| (key.into(), month))
+                .collect(),
+            billing,
+        )
+        .map_err(Error::Invalid)
+    }
+
     /// Validate the index without reordering it. Pass the billing from an
     /// allowance part only when the request actually supplied that part.
     pub fn new(
@@ -105,6 +133,27 @@ impl CreditConflicts {
             .and_then(|date| date.succ_opt())
             .ok_or(ReportError::Calendar)?;
         Ok((midnight(self.zone, *first)?, midnight(self.zone, after)?))
+    }
+}
+
+impl Serialize for CreditConflicts {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct Wire<'a> {
+            time_zone: &'static str,
+            pairs: Pairs<'a>,
+        }
+        struct Pairs<'a>(&'a [(Arc<str>, Month)]);
+        impl Serialize for Pairs<'_> {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                serializer.collect_seq(self.0.iter().map(|(key, month)| (key.as_ref(), month)))
+            }
+        }
+        Wire {
+            time_zone: self.zone.name(),
+            pairs: Pairs(self.pairs()),
+        }
+        .serialize(serializer)
     }
 }
 
