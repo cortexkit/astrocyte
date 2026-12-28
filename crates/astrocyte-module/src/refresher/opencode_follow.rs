@@ -417,6 +417,12 @@ impl Follower {
         cache.file = None;
     }
 
+    /// Windows doesn't let anyone move a database that is open here.
+    #[cfg(all(test, windows))]
+    pub(crate) fn let_go(&self) {
+        lock(&self.cache).close();
+    }
+
     /// Whether another read would go on where the last one stopped.
     pub(crate) fn reads_on(&self) -> bool {
         let cache = lock(&self.cache);

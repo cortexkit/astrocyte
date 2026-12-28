@@ -523,7 +523,8 @@ mod tests {
             (Reader::Kimi(KimiSource::at(root.join("kimi"))), "kimi/project/session/wire.jsonl", ""),
             (Reader::Gemini(GeminiSource::at(root.join("gemini"))), "gemini/proj/chats/session-test.jsonl", "{\"sessionId\":\"session\",\"projectHash\":\"project\",\"kind\":\"main\"}\n"),
         ] {
-            let path = root.join(relative);
+            // With the separators that a folder listing gives, also on Windows.
+            let path: std::path::PathBuf = root.join(relative).components().collect();
             let mut contents = format!("{header}{}", reader.record("one", 11));
             if large {
                 contents.push_str(&format!("{{\"type\":\"padding\",\"text\":\"{}\"}}\n", "x".repeat(131_072)));

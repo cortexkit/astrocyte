@@ -3,6 +3,8 @@
 # Windows CI runner converts LF to CRLF for text files by default).
 crates/*/tests/vectors/** -text
 crates/*/test-vectors/** -text
+crates/*/tests/fixtures/** -text
+crates/astrocyte-module/src/fleet/fixtures/** -text
 
 # Keep the recorded THALAMUS Pi folder byte-exact even if the generic rules change.
 crates/astrocyte-module/tests/vectors/thalamus-pi-session-folder-v1/** -text

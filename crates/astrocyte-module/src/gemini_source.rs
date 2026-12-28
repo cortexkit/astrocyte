@@ -756,7 +756,8 @@ mod tests {
     }
 
     fn write_file(root: &Path, relative: &str, contents: &str) -> PathBuf {
-        let path = root.join(relative);
+        // With the separators that a folder listing gives, also on Windows.
+        let path: PathBuf = root.join(relative).components().collect();
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, contents).unwrap();
         path
