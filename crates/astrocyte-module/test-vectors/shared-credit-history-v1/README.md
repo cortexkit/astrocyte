@@ -2,8 +2,8 @@
 
 These are synthetic app requests and replies from the served operations. The
 computer IDs, run IDs and recorded usage are fixtures, not authentic data.
-Each example includes the method and parameters; `paged-runs.json` contains
-both requests and replies in walk order.
+Each example includes the method and parameters; `paged-runs.json` and
+`disputed-runs.json` contain both requests and replies in walk order.
 
 | File | Purpose |
 | --- | --- |
@@ -12,7 +12,8 @@ both requests and replies in walk order.
 | `incomplete-computer.json` | An older computer cannot answer the calendar request, so it is excluded; the included computer still has zero billed cost and no warning. |
 | `multi-month-report.json` | A key changes units and then loses its credit. An unrelated credit still applies and disputes in January and February produce two month entries. |
 | `paged-runs.json` | One run per page, the same totals and empty warnings on both pages, and the same opt-in choice repeated with the returned cursor. |
-| `SHA256SUMS` | SHA-256 digests of the five JSON samples. |
+| `disputed-runs.json` | The same two pages, but one computer has no historical setting. The USD 0.012 recorded cost stays billed, and both pages repeat the warning for January. |
+| `SHA256SUMS` | SHA-256 digests of the six JSON samples. |
 
 The ignored `shared_credit_write_served_samples` test generates the samples
 and checksums using the real dispatch operations. The

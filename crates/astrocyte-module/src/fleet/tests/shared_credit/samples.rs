@@ -76,12 +76,14 @@ fn incomplete() -> Value {
     served(ops::OP_REPORT, params, result)
 }
 
-fn paged_runs() -> Value {
+fn paged_runs(disputed: bool) -> Value {
     let local = state(LOCAL);
     let peer = state(OWNER);
     for (who, at, run) in [(&local, AT + 5, "newer-run"), (&peer, AT, "older-run")] {
         who.reconcile_budget_in_utc_for_test(NOW);
-        setting(who, "2025-01", Some("0.01"), Some("usd"));
+        if !disputed || std::ptr::eq(who, &local) {
+            setting(who, "2025-01", Some("0.01"), Some("usd"));
+        }
         seed_run(who, run, at);
         seed_call(
             who,
@@ -108,17 +110,22 @@ fn paged_runs() -> Value {
     let second = read(next.clone());
     assert_eq!(second["rows"][0]["key"]["id"]["run_id"], "older-run");
     assert_eq!(first["totals"], second["totals"]);
+    let (cost, warnings) = if disputed {
+        (12_000_000, json!([{"month":"2025-01","keys":1}]))
+    } else {
+        (2_000_000, json!([]))
+    };
     assert_eq!(
         second["totals"]["cost"],
-        json!([{"currency":"USD","nanos":2_000_000}])
+        json!([{"currency":"USD","nanos":cost}])
     );
     for page in [&first, &second] {
-        assert_eq!(page["credit_warnings"], json!([]));
+        assert_eq!(page["credit_warnings"], warnings);
     }
     json!({"pages":[served(ops::OP_RUNS_LIST, params, first), served(ops::OP_RUNS_LIST, next, second)]})
 }
 
-fn samples() -> [(&'static str, String); 5] {
+fn samples() -> [(&'static str, String); 6] {
     let (params, result) = multi_month();
     [
         ("empty-report.json", empty()),
@@ -128,7 +135,8 @@ fn samples() -> [(&'static str, String); 5] {
             "multi-month-report.json",
             served(ops::OP_REPORT, params, result),
         ),
-        ("paged-runs.json", paged_runs()),
+        ("paged-runs.json", paged_runs(false)),
+        ("disputed-runs.json", paged_runs(true)),
     ]
     .map(|(name, value)| {
         (
