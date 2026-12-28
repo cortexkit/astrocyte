@@ -700,3 +700,157 @@ fn restore_command_refuses_a_link_at_the_handoff_or_undo_folder() {
     assert_eq!(tree(&fixture.data, Some(&fixture.lease)), old_data);
     assert!(tree(&undo, None).is_empty());
 }
+
+#[test]
+fn restore_command_check_and_place_refuse_either_leftover_stage() {
+    let fixture = Fixture::new();
+    let undo = Directory::private(files::resolve_named_folder(&fixture.undo).unwrap()).unwrap();
+    let names = StageNames::for_undo(&undo).unwrap();
+    for name in [names.marker, names.ledger] {
+        let stage = fixture.data.join(name);
+        fs::write(&stage, b"unfinished copy").unwrap();
+        let before = fixture.snapshot();
+        for phase in [Phase::Check, Phase::Place] {
+            let refusal = fixture.run(phase, None);
+            assert_eq!(refusal.code, "folder_unreadable");
+            assert_eq!(
+                refusal.sentence,
+                "Undo the interrupted placement before trying again."
+            );
+            assert_eq!(fixture.snapshot(), before);
+        }
+        fs::remove_file(stage).unwrap();
+    }
+}
+
+#[test]
+fn restore_command_manual_place_does_not_vouch_for_the_documents_run_id() {
+    let fixture = Fixture::new();
+    let mut document = fixture.document();
+    document["restore_run"] = json!(RUN);
+    fixture.write_document(document);
+    assert_eq!(fixture.manual(Phase::Place).code, "placed");
+    let restored = cortexkit_restore::folder::Restored::take(&fixture.data)
+        .unwrap()
+        .unwrap();
+    // Both facts would let the first start skip its integrity scan.
+    assert!(restored.handoff.entries[0].digest.is_some());
+    assert_eq!(restored.handoff.restore_run, None);
+}
+
+fn assert_old_store_has_its_log(fixture: &Fixture, original: &[u8]) {
+    if fs::read(&fixture.store).is_ok_and(|bytes| bytes == original) {
+        assert_eq!(fs::read(fixture.data.join("store.db-wal")).unwrap(), b"");
+    }
+}
+
+#[test]
+fn restore_command_old_ledger_moves_away_before_its_log() {
+    let fixture = Fixture::new();
+    fixture.old_files();
+    let original = fs::read(&fixture.store).unwrap();
+    let reply = fixture.service(Phase::Place);
+    let (answer, _) = fixture.execute(
+        fixture.call(Phase::Place, true),
+        |_| Some(reply.clone()),
+        u64::MAX,
+        |_| {
+            assert_old_store_has_its_log(&fixture, &original);
+            Ok(())
+        },
+    );
+    assert_eq!(answer.code, "placed");
+}
+
+#[test]
+fn restore_command_old_ledger_returns_after_its_log() {
+    let fixture = Fixture::new();
+    fixture.old_files();
+    let original = fs::read(&fixture.store).unwrap();
+    assert_eq!(fixture.run(Phase::Place, None).code, "placed");
+    let reply = fixture.service(Phase::Undo);
+    let (answer, _) = fixture.execute(
+        fixture.call(Phase::Undo, true),
+        |_| Some(reply.clone()),
+        u64::MAX,
+        |_| {
+            assert_old_store_has_its_log(&fixture, &original);
+            Ok(())
+        },
+    );
+    assert_eq!(answer.code, "undone");
+    assert_eq!(fs::read(&fixture.store).unwrap(), original);
+}
+
+#[test]
+fn restore_command_take_back_collision_moves_no_other_file() {
+    let fixture = Fixture::new();
+    assert_eq!(fixture.run(Phase::Place, None).code, "placed");
+    let partial = fixture.undo.join("taken-back.partial");
+    subc_os::create_private_directory_exclusive(&partial).unwrap();
+    fs::write(partial.join("store.db-wal"), b"already moved").unwrap();
+    fs::write(fixture.data.join("store.db-wal"), b"still here").unwrap();
+    let before = fixture.snapshot();
+    let refusal = fixture.run(Phase::Undo, None);
+    assert_eq!(refusal.code, "folder_unreadable");
+    assert_eq!(
+        refusal.sentence,
+        "store.db-wal already exists in both restore folders."
+    );
+    assert_eq!(fixture.snapshot(), before);
+}
+
+#[test]
+fn restore_command_undo_folder_cannot_contain_the_data_folder() {
+    let mut fixture = Fixture::new();
+    let nested = fixture.undo.join("data");
+    fs::rename(&fixture.data, &nested).unwrap();
+    fixture.lease = nested.join(fixture.lease.file_name().unwrap());
+    fixture.store = nested.join("store.db");
+    for store in [
+        fixture.store.clone(),
+        fixture.root.join("alias/undo/data/store.db"),
+    ] {
+        if store != fixture.store {
+            let alias = fixture.root.join("alias");
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&fixture.root, &alias).unwrap();
+            #[cfg(windows)]
+            {
+                let result = std::process::Command::new("cmd.exe")
+                    .args(["/d", "/c", "mklink", "/j"])
+                    .arg(&alias)
+                    .arg(&fixture.root)
+                    .output()
+                    .unwrap();
+                assert!(result.status.success(), "{result:?}");
+            }
+            // Do not walk the alias: it points back to the test's root.
+        }
+        fixture.store = store;
+        let before = tree(&fixture.undo, Some(&fixture.lease));
+        for phase in [Phase::Check, Phase::Place, Phase::Undo] {
+            let refusal = fixture.run(phase, None);
+            assert_eq!(refusal.code, "folder_unreadable");
+            assert_eq!(
+                refusal.sentence,
+                "The undo folder cannot contain the destination ledger."
+            );
+            assert_eq!(tree(&fixture.undo, Some(&fixture.lease)), before);
+        }
+    }
+}
+
+#[test]
+fn restore_command_place_leaves_a_nonempty_undo_folder_and_ledger_alone() {
+    let fixture = Fixture::new();
+    fs::write(fixture.undo.join("unrelated"), b"keep these bytes").unwrap();
+    let before = tree(&fixture.root, None);
+    let refusal = fixture.run(Phase::Place, None);
+    assert_eq!(refusal.code, "folder_unreadable");
+    assert_eq!(
+        refusal.sentence,
+        "A placement requires an empty undo folder."
+    );
+    assert_eq!(tree(&fixture.root, None), before);
+}
