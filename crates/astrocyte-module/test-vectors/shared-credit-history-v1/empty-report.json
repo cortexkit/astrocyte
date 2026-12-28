@@ -1,0 +1,96 @@
+{
+  "method": "spend.report",
+  "params": {
+    "computers": "fleet",
+    "credit_history": "shared",
+    "from_ms": 1736942400000,
+    "grain": "day",
+    "grouping": [
+      "model"
+    ],
+    "timezone": "UTC",
+    "to_ms": 1736942400001
+  },
+  "result": {
+    "computers": [
+      {
+        "computer": "dddddddddddddddddddddddddddddddd",
+        "included": true,
+        "ingest_freshness": {
+          "producers": [
+            {
+              "consumed_ordinal": null,
+              "high_water_ordinal": null,
+              "lag": null,
+              "last_success_ms": null,
+              "lineage": null,
+              "pending_known": 0,
+              "pending_unknown": true,
+              "source_key": "broca",
+              "source_module": "broca"
+            }
+          ],
+          "reason": "producer_relationship_state_unavailable",
+          "status": "unavailable"
+        },
+        "name": null,
+        "totals": []
+      },
+      {
+        "computer": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "included": true,
+        "ingest_freshness": {
+          "producers": [
+            {
+              "consumed_ordinal": null,
+              "high_water_ordinal": null,
+              "lag": null,
+              "last_success_ms": null,
+              "lineage": null,
+              "pending_known": 0,
+              "pending_unknown": true,
+              "source_key": "broca",
+              "source_module": "broca"
+            }
+          ],
+          "reason": "producer_relationship_state_unavailable",
+          "status": "unavailable"
+        },
+        "name": "Peer",
+        "totals": []
+      }
+    ],
+    "credit_warnings": [],
+    "ingest_freshness": {
+      "producers": [
+        {
+          "consumed_ordinal": null,
+          "high_water_ordinal": null,
+          "lag": null,
+          "last_success_ms": null,
+          "lineage": null,
+          "pending_known": 0,
+          "pending_unknown": true,
+          "source_key": "broca",
+          "source_module": "broca"
+        }
+      ],
+      "reason": "producer_relationship_state_unavailable",
+      "status": "unavailable"
+    },
+    "rate_staleness": {
+      "age_ms": null,
+      "as_of_ms": 1737028800000,
+      "measurements_total": 0,
+      "oldest_resolved_at_ms": null,
+      "priced_measurements": 0
+    },
+    "rows": [],
+    "totals": [],
+    "undated": {
+      "events_report_total": 0,
+      "events_undated": 0,
+      "reasons": {}
+    }
+  }
+}

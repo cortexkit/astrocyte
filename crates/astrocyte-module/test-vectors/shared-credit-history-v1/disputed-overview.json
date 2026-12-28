@@ -1,0 +1,121 @@
+{
+  "method": "spend.overview",
+  "params": {
+    "computers": "fleet",
+    "credit_history": "shared",
+    "current": {
+      "compare_to_ms": 1736942400001,
+      "from_ms": 1736942400000,
+      "to_ms": 1736942400001
+    },
+    "grain": "day",
+    "lists": [],
+    "previous": {
+      "compare_to_ms": 1736942400000,
+      "from_ms": 1736856000000,
+      "to_ms": 1736942400000
+    },
+    "split": "model",
+    "timezone": "UTC"
+  },
+  "result": {
+    "changes": {
+      "calls": {
+        "rows": [],
+        "unvalued": false
+      },
+      "deduced": {
+        "rows": [],
+        "unvalued": false
+      },
+      "list": {
+        "rows": [],
+        "unvalued": false
+      },
+      "paid": {
+        "rows": [],
+        "unvalued": false
+      },
+      "saved": {
+        "rows": [],
+        "unvalued": false
+      },
+      "tokens": {
+        "rows": [],
+        "unvalued": false
+      }
+    },
+    "computers": [
+      {
+        "computer": "dddddddddddddddddddddddddddddddd",
+        "included": true,
+        "name": null
+      },
+      {
+        "computer": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "included": true,
+        "name": "Peer"
+      }
+    ],
+    "credit_warnings": [
+      {
+        "keys": 1,
+        "month": "2025-01"
+      }
+    ],
+    "current": {
+      "rows": [
+        {
+          "bucket_end_ms": 1736985600000,
+          "bucket_start_ms": 1736899200000,
+          "currency": "USD",
+          "deduced": {
+            "nanos": 12000000,
+            "pending_days": 0
+          },
+          "events_total": 2,
+          "events_unpriced": 0,
+          "list_value": {
+            "nanos": 12000000,
+            "not_yet_valued_hours": 0,
+            "unvalued": {
+              "measurements": 0
+            }
+          },
+          "model": "sample-model",
+          "tokens": {
+            "input": 2000000
+          },
+          "total_nanos": 12000000
+        }
+      ],
+      "totals": [
+        {
+          "currency": "USD",
+          "deduced": {
+            "nanos": 12000000,
+            "pending_days": 0
+          },
+          "deduced_conflict_plans": 0,
+          "deduced_non_usd_plans": 0,
+          "deduced_unspread_nanos": 0,
+          "events_total": 2,
+          "events_unpriced": 0,
+          "list_value": {
+            "nanos": 12000000,
+            "not_yet_valued_hours": 0,
+            "unvalued": {
+              "measurements": 0
+            }
+          },
+          "tokens": {
+            "input": 2000000
+          },
+          "total_nanos": 12000000
+        }
+      ]
+    },
+    "first_recorded_ms": 1736942400000,
+    "lists": {}
+  }
+}

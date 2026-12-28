@@ -1,0 +1,174 @@
+use std::path::Path;
+
+use sha2::{Digest, Sha256};
+
+use super::super::allowance_vectors::{seed_call, Call};
+use super::readers::{list_params, multi_month, overview_params};
+use super::*;
+
+const DIR: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/test-vectors/shared-credit-history-v1"
+);
+
+fn served(method: &str, params: Value, result: Value) -> Value {
+    json!({"method":method,"params":params,"result":result})
+}
+
+fn empty() -> Value {
+    let local = state(LOCAL);
+    let peer = state(OWNER);
+    let daemon = serve_peer(OWNER, &peer);
+    daemon.install(&local);
+    let params = report_params();
+    let result = report(&local, params.clone()).unwrap();
+    assert_eq!(result["rows"], json!([]));
+    assert_eq!(result["credit_warnings"], json!([]));
+    assert_eq!(entry(&result, OWNER)["included"], true);
+    assert_eq!(daemon.requests().len(), 3);
+    served(ops::OP_REPORT, params, result)
+}
+
+fn disputed() -> Value {
+    let local = state(LOCAL);
+    seed(&local, true);
+    let peer = state(OWNER);
+    seed(&peer, false);
+    let daemon = serve_peer(OWNER, &peer);
+    daemon.install(&local);
+    let params = overview_params(AT, AT + 1);
+    let result =
+        ops::dispatch_with_clock(&local, ops::OP_OVERVIEW, params.clone(), || NOW).unwrap();
+    assert_eq!(
+        result["credit_warnings"],
+        json!([{"month":"2025-01","keys":1}])
+    );
+    assert_eq!(result["current"]["totals"][0]["total_nanos"], 12_000_000);
+    served(ops::OP_OVERVIEW, params, result)
+}
+
+fn incomplete() -> Value {
+    let local = state(LOCAL);
+    seed(&local, true);
+    let daemon = Daemon::start(|target, request| async move {
+        if open(&request) {
+            return Reply::Invalid;
+        }
+        if target == "callosum" {
+            return roster(vec![computer(
+                OWNER,
+                "older",
+                json!("Older peer"),
+                true,
+                true,
+            )]);
+        }
+        assert_eq!(request["params"]["part"], "allowance_calendar");
+        Reply::Refusal("malformed", "share_part_unsupported: unknown part")
+    });
+    daemon.install(&local);
+    let params = report_params();
+    let result = report(&local, params.clone()).unwrap();
+    assert_eq!(entry(&result, OWNER)["reason"], "older_build");
+    assert_eq!(result["totals"][0]["metered_nanos"], 0);
+    assert_eq!(result["credit_warnings"], json!([]));
+    assert_eq!(daemon.requests().len(), 2);
+    served(ops::OP_REPORT, params, result)
+}
+
+fn paged_runs() -> Value {
+    let local = state(LOCAL);
+    let peer = state(OWNER);
+    for (who, at, run) in [(&local, AT + 5, "newer-run"), (&peer, AT, "older-run")] {
+        who.reconcile_budget_in_utc_for_test(NOW);
+        setting(who, "2025-01", Some("0.01"), Some("usd"));
+        seed_run(who, run, at);
+        seed_call(
+            who,
+            false,
+            "broca",
+            "fixture-paid",
+            Call {
+                at: at + 1,
+                run: Some(run),
+                ..Call::default()
+            },
+        );
+    }
+    let daemon = serve_peer(OWNER, &peer);
+    daemon.install(&local);
+    let params = list_params(AT, AT + 10);
+    let read =
+        |params| ops::dispatch_with_clock(&local, ops::OP_RUNS_LIST, params, || NOW).unwrap();
+    let first = read(params.clone());
+    assert_eq!(first["rows"][0]["key"]["id"]["run_id"], "newer-run");
+    let mut next = params.clone();
+    assert!(first["next"].is_string());
+    next["after"] = first["next"].clone();
+    let second = read(next.clone());
+    assert_eq!(second["rows"][0]["key"]["id"]["run_id"], "older-run");
+    assert_eq!(first["totals"], second["totals"]);
+    assert_eq!(
+        second["totals"]["cost"],
+        json!([{"currency":"USD","nanos":2_000_000}])
+    );
+    for page in [&first, &second] {
+        assert_eq!(page["credit_warnings"], json!([]));
+    }
+    json!({"pages":[served(ops::OP_RUNS_LIST, params, first), served(ops::OP_RUNS_LIST, next, second)]})
+}
+
+fn samples() -> [(&'static str, String); 5] {
+    let (params, result) = multi_month();
+    [
+        ("empty-report.json", empty()),
+        ("disputed-overview.json", disputed()),
+        ("incomplete-computer.json", incomplete()),
+        (
+            "multi-month-report.json",
+            served(ops::OP_REPORT, params, result),
+        ),
+        ("paged-runs.json", paged_runs()),
+    ]
+    .map(|(name, value)| {
+        (
+            name,
+            format!("{}\n", serde_json::to_string_pretty(&value).unwrap()),
+        )
+    })
+}
+
+fn checksums(samples: &[(&str, String)]) -> String {
+    samples
+        .iter()
+        .map(|(name, bytes)| format!("{:x}  {name}\n", Sha256::digest(bytes)))
+        .collect()
+}
+
+#[test]
+fn shared_credit_served_samples_match_handlers() {
+    let samples = samples();
+    for (name, result) in &samples {
+        assert_eq!(
+            &std::fs::read_to_string(Path::new(DIR).join(name)).unwrap(),
+            result,
+            "{name}"
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(Path::new(DIR).join("SHA256SUMS")).unwrap(),
+        checksums(&samples)
+    );
+}
+
+#[test]
+#[ignore = "regenerates the shared monthly credit samples"]
+fn shared_credit_write_served_samples() {
+    let path = std::env::var_os("ASTROCYTE_SHARED_CREDIT_VECTOR_DIR");
+    let dir = path.as_deref().map_or_else(|| Path::new(DIR), Path::new);
+    let samples = samples();
+    for (name, result) in &samples {
+        std::fs::write(dir.join(name), result).unwrap();
+    }
+    std::fs::write(dir.join("SHA256SUMS"), checksums(&samples)).unwrap();
+}

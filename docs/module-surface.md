@@ -516,6 +516,10 @@ dropping a successful computer.
  partial reply is returned and the Tracker does not fall back to the previous
  calculation. A peer with invalid or oversized evidence is excluded instead.
 
+ See the [shared credit history samples](../crates/astrocyte-module/test-vectors/shared-credit-history-v1/README.md)
+ for exact served requests and replies using synthetic records, including a
+ dispute, an incomplete computer and a two-page Runs walk.
+
 ### Paid extras in served figures
 
 `paid_extras` is an optional object with `nanos`, `estimated_nanos`, `calls`,

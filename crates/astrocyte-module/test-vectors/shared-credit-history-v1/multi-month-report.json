@@ -1,0 +1,598 @@
+{
+  "method": "spend.report",
+  "params": {
+    "computers": "fleet",
+    "credit_history": "shared",
+    "from_ms": 1736942400000,
+    "grain": "day",
+    "grouping": [
+      "model"
+    ],
+    "timezone": "UTC",
+    "to_ms": 1740960000000
+  },
+  "result": {
+    "computers": [
+      {
+        "computer": "dddddddddddddddddddddddddddddddd",
+        "included": true,
+        "ingest_freshness": {
+          "producers": [
+            {
+              "consumed_ordinal": null,
+              "high_water_ordinal": null,
+              "lag": null,
+              "last_success_ms": null,
+              "lineage": null,
+              "pending_known": 0,
+              "pending_unknown": true,
+              "source_key": "broca",
+              "source_module": "broca"
+            }
+          ],
+          "reason": "producer_relationship_state_unavailable",
+          "status": "unavailable"
+        },
+        "name": null,
+        "totals": [
+          {
+            "allowance_credit": {
+              "currency": "USD",
+              "nanos": 25000000
+            },
+            "cost_sample_n": 9,
+            "currency": "USD",
+            "events_priced": 9,
+            "events_total": 10,
+            "events_unpriced": 1,
+            "list_value": {
+              "currency": "USD",
+              "nanos": 60000000,
+              "not_yet_valued_hours": 0,
+              "unvalued": {
+                "by_reason": {
+                  "no_rate": 1
+                },
+                "measurements": 1,
+                "tokens": 0
+              }
+            },
+            "metered_nanos": 35000000,
+            "tokens": {
+              "input": 10000000
+            },
+            "total_nanos": 35000000,
+            "units": [
+              {
+                "quantity": {
+                  "exponent": 0,
+                  "units": 1
+                },
+                "role": "requests",
+                "unit": "request"
+              }
+            ],
+            "zero_measurement_events": 0
+          }
+        ]
+      },
+      {
+        "computer": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "included": true,
+        "ingest_freshness": {
+          "producers": [
+            {
+              "consumed_ordinal": null,
+              "high_water_ordinal": null,
+              "lag": null,
+              "last_success_ms": null,
+              "lineage": null,
+              "pending_known": 0,
+              "pending_unknown": true,
+              "source_key": "broca",
+              "source_module": "broca"
+            }
+          ],
+          "reason": "producer_relationship_state_unavailable",
+          "status": "unavailable"
+        },
+        "name": "Peer",
+        "totals": [
+          {
+            "allowance_credit": {
+              "currency": "USD",
+              "nanos": 19000000
+            },
+            "cost_sample_n": 8,
+            "currency": "USD",
+            "events_priced": 8,
+            "events_total": 9,
+            "events_unpriced": 1,
+            "list_value": {
+              "currency": "USD",
+              "nanos": 54000000,
+              "not_yet_valued_hours": 0,
+              "unvalued": {
+                "by_reason": {
+                  "no_rate": 1
+                },
+                "measurements": 1,
+                "tokens": 0
+              }
+            },
+            "metered_nanos": 35000000,
+            "tokens": {
+              "input": 9000000
+            },
+            "total_nanos": 35000000,
+            "units": [
+              {
+                "quantity": {
+                  "exponent": 0,
+                  "units": 1
+                },
+                "role": "requests",
+                "unit": "request"
+              }
+            ],
+            "zero_measurement_events": 0
+          }
+        ]
+      }
+    ],
+    "credit_warnings": [
+      {
+        "keys": 1,
+        "month": "2025-01"
+      },
+      {
+        "keys": 2,
+        "month": "2025-02"
+      }
+    ],
+    "first_recorded_ms": 1736942400000,
+    "ingest_freshness": {
+      "producers": [
+        {
+          "consumed_ordinal": null,
+          "high_water_ordinal": null,
+          "lag": null,
+          "last_success_ms": null,
+          "lineage": null,
+          "pending_known": 0,
+          "pending_unknown": true,
+          "source_key": "broca",
+          "source_module": "broca"
+        }
+      ],
+      "reason": "producer_relationship_state_unavailable",
+      "status": "unavailable"
+    },
+    "rate_staleness": {
+      "age_ms": 3931200000,
+      "as_of_ms": 1740960000000,
+      "measurements_total": 21,
+      "oldest_resolved_at_ms": 1737028800000,
+      "priced_measurements": 19
+    },
+    "rows": [
+      {
+        "bucket_end_ms": 1736985600000,
+        "bucket_start_ms": 1736899200000,
+        "cost_sample_n": 2,
+        "currency": "USD",
+        "deduced": {
+          "currency": "USD",
+          "nanos": 2000000,
+          "pending_days": 0
+        },
+        "events_priced": 2,
+        "events_total": 2,
+        "events_unpriced": 0,
+        "list_value": {
+          "currency": "USD",
+          "nanos": 12000000,
+          "not_yet_valued_hours": 0,
+          "unvalued": {
+            "by_reason": {},
+            "measurements": 0,
+            "tokens": 0
+          }
+        },
+        "measurements_total": 2,
+        "metered_nanos": 2000000,
+        "model": "change-amount",
+        "tokens": {
+          "input": 2000000
+        },
+        "total_nanos": 2000000,
+        "units": [],
+        "unpriced_events_by_reason": {},
+        "unpriced_measurements_by_reason": {},
+        "zero_measurement_events": 0
+      },
+      {
+        "bucket_end_ms": 1736985600000,
+        "bucket_start_ms": 1736899200000,
+        "cost_sample_n": 0,
+        "currency": "USD",
+        "deduced": {
+          "currency": "USD",
+          "nanos": 6000000,
+          "pending_days": 0
+        },
+        "events_priced": 0,
+        "events_total": 2,
+        "events_unpriced": 2,
+        "list_value": {
+          "currency": "USD",
+          "nanos": 12000000,
+          "not_yet_valued_hours": 0,
+          "unvalued": {
+            "by_reason": {
+              "no_rate": 2
+            },
+            "measurements": 2,
+            "tokens": 0
+          }
+        },
+        "measurements_total": 4,
+        "metered_nanos": 6000000,
+        "model": "switch-unit",
+        "tokens": {
+          "input": 2000000
+        },
+        "total_nanos": 6000000,
+        "units": [
+          {
+            "quantity": {
+              "exponent": 0,
+              "units": 2
+            },
+            "role": "requests",
+            "unit": "request"
+          }
+        ],
+        "unpriced_events_by_reason": {
+          "not_yet_priced": 2
+        },
+        "unpriced_measurements_by_reason": {},
+        "zero_measurement_events": 0
+      },
+      {
+        "bucket_end_ms": 1736985600000,
+        "bucket_start_ms": 1736899200000,
+        "cost_sample_n": 2,
+        "currency": "USD",
+        "deduced": {
+          "currency": "USD",
+          "nanos": 12000000,
+          "pending_days": 0
+        },
+        "events_priced": 2,
+        "events_total": 2,
+        "events_unpriced": 0,
+        "list_value": {
+          "currency": "USD",
+          "nanos": 12000000,
+          "not_yet_valued_hours": 0,
+          "unvalued": {
+            "by_reason": {},
+            "measurements": 0,
+            "tokens": 0
+          }
+        },
+        "measurements_total": 2,
+        "metered_nanos": 12000000,
+        "model": "unit-conflict",
+        "tokens": {
+          "input": 2000000
+        },
+        "total_nanos": 12000000,
+        "units": [],
+        "unpriced_events_by_reason": {},
+        "unpriced_measurements_by_reason": {},
+        "zero_measurement_events": 0
+      },
+      {
+        "bucket_end_ms": 1738540800000,
+        "bucket_start_ms": 1738454400000,
+        "cost_sample_n": 2,
+        "currency": "USD",
+        "deduced": {
+          "currency": "USD",
+          "nanos": 12000000,
+          "pending_days": 0
+        },
+        "events_priced": 2,
+        "events_total": 2,
+        "events_unpriced": 0,
+        "list_value": {
+          "currency": "USD",
+          "nanos": 12000000,
+          "not_yet_valued_hours": 0,
+          "unvalued": {
+            "by_reason": {},
+            "measurements": 0,
+            "tokens": 0
+          }
+        },
+        "measurements_total": 2,
+        "metered_nanos": 12000000,
+        "model": "amount-conflict",
+        "tokens": {
+          "input": 2000000
+        },
+        "total_nanos": 12000000,
+        "units": [],
+        "unpriced_events_by_reason": {},
+        "unpriced_measurements_by_reason": {},
+        "zero_measurement_events": 0
+      },
+      {
+        "bucket_end_ms": 1738540800000,
+        "bucket_start_ms": 1738454400000,
+        "cost_sample_n": 2,
+        "currency": "USD",
+        "deduced": {
+          "currency": "USD",
+          "nanos": 0,
+          "pending_days": 0
+        },
+        "events_priced": 2,
+        "events_total": 2,
+        "events_unpriced": 0,
+        "list_value": {
+          "currency": "USD",
+          "nanos": 12000000,
+          "not_yet_valued_hours": 0,
+          "unvalued": {
+            "by_reason": {},
+            "measurements": 0,
+            "tokens": 0
+          }
+        },
+        "measurements_total": 2,
+        "metered_nanos": 0,
+        "model": "change-amount",
+        "tokens": {
+          "input": 2000000
+        },
+        "total_nanos": 0,
+        "units": [],
+        "unpriced_events_by_reason": {},
+        "unpriced_measurements_by_reason": {},
+        "zero_measurement_events": 0
+      },
+      {
+        "bucket_end_ms": 1738540800000,
+        "bucket_start_ms": 1738454400000,
+        "cost_sample_n": 1,
+        "currency": "USD",
+        "deduced": {
+          "currency": "USD",
+          "nanos": 0,
+          "pending_days": 0
+        },
+        "events_priced": 1,
+        "events_total": 1,
+        "events_unpriced": 0,
+        "list_value": {
+          "currency": "USD",
+          "nanos": 6000000,
+          "not_yet_valued_hours": 0,
+          "unvalued": {
+            "by_reason": {},
+            "measurements": 0,
+            "tokens": 0
+          }
+        },
+        "measurements_total": 1,
+        "metered_nanos": 0,
+        "model": "independent",
+        "tokens": {
+          "input": 1000000
+        },
+        "total_nanos": 0,
+        "units": [],
+        "unpriced_events_by_reason": {},
+        "unpriced_measurements_by_reason": {},
+        "zero_measurement_events": 0
+      },
+      {
+        "bucket_end_ms": 1738540800000,
+        "bucket_start_ms": 1738454400000,
+        "cost_sample_n": 2,
+        "currency": "USD",
+        "deduced": {
+          "currency": "USD",
+          "nanos": 2000000,
+          "pending_days": 0
+        },
+        "events_priced": 2,
+        "events_total": 2,
+        "events_unpriced": 0,
+        "list_value": {
+          "currency": "USD",
+          "nanos": 12000000,
+          "not_yet_valued_hours": 0,
+          "unvalued": {
+            "by_reason": {},
+            "measurements": 0,
+            "tokens": 0
+          }
+        },
+        "measurements_total": 2,
+        "metered_nanos": 2000000,
+        "model": "switch-unit",
+        "tokens": {
+          "input": 2000000
+        },
+        "total_nanos": 2000000,
+        "units": [],
+        "unpriced_events_by_reason": {},
+        "unpriced_measurements_by_reason": {},
+        "zero_measurement_events": 0
+      },
+      {
+        "bucket_end_ms": 1738540800000,
+        "bucket_start_ms": 1738454400000,
+        "cost_sample_n": 2,
+        "currency": "USD",
+        "deduced": {
+          "currency": "USD",
+          "nanos": 12000000,
+          "pending_days": 0
+        },
+        "events_priced": 2,
+        "events_total": 2,
+        "events_unpriced": 0,
+        "list_value": {
+          "currency": "USD",
+          "nanos": 12000000,
+          "not_yet_valued_hours": 0,
+          "unvalued": {
+            "by_reason": {},
+            "measurements": 0,
+            "tokens": 0
+          }
+        },
+        "measurements_total": 2,
+        "metered_nanos": 12000000,
+        "model": "unit-conflict",
+        "tokens": {
+          "input": 2000000
+        },
+        "total_nanos": 12000000,
+        "units": [],
+        "unpriced_events_by_reason": {},
+        "unpriced_measurements_by_reason": {},
+        "zero_measurement_events": 0
+      },
+      {
+        "bucket_end_ms": 1740960000000,
+        "bucket_start_ms": 1740873600000,
+        "cost_sample_n": 2,
+        "currency": "USD",
+        "deduced": {
+          "currency": "USD",
+          "nanos": 12000000,
+          "pending_days": 0
+        },
+        "events_priced": 2,
+        "events_total": 2,
+        "events_unpriced": 0,
+        "list_value": {
+          "currency": "USD",
+          "nanos": 12000000,
+          "not_yet_valued_hours": 0,
+          "unvalued": {
+            "by_reason": {},
+            "measurements": 0,
+            "tokens": 0
+          }
+        },
+        "measurements_total": 2,
+        "metered_nanos": 12000000,
+        "model": "change-amount",
+        "tokens": {
+          "input": 2000000
+        },
+        "total_nanos": 12000000,
+        "units": [],
+        "unpriced_events_by_reason": {},
+        "unpriced_measurements_by_reason": {},
+        "zero_measurement_events": 0
+      },
+      {
+        "bucket_end_ms": 1740960000000,
+        "bucket_start_ms": 1740873600000,
+        "cost_sample_n": 2,
+        "currency": "USD",
+        "deduced": {
+          "currency": "USD",
+          "nanos": 12000000,
+          "pending_days": 0
+        },
+        "events_priced": 2,
+        "events_total": 2,
+        "events_unpriced": 0,
+        "list_value": {
+          "currency": "USD",
+          "nanos": 12000000,
+          "not_yet_valued_hours": 0,
+          "unvalued": {
+            "by_reason": {},
+            "measurements": 0,
+            "tokens": 0
+          }
+        },
+        "measurements_total": 2,
+        "metered_nanos": 12000000,
+        "model": "switch-unit",
+        "tokens": {
+          "input": 2000000
+        },
+        "total_nanos": 12000000,
+        "units": [],
+        "unpriced_events_by_reason": {},
+        "unpriced_measurements_by_reason": {},
+        "zero_measurement_events": 0
+      }
+    ],
+    "totals": [
+      {
+        "allowance_credit": {
+          "currency": "USD",
+          "nanos": 44000000
+        },
+        "cost_sample_n": 17,
+        "currency": "USD",
+        "deduced": {
+          "currency": "USD",
+          "nanos": 70000000,
+          "pending_days": 0
+        },
+        "deduced_conflict_plans": 0,
+        "deduced_non_usd_plans": 0,
+        "deduced_unspread_nanos": 0,
+        "events_priced": 17,
+        "events_total": 19,
+        "events_unpriced": 2,
+        "list_value": {
+          "currency": "USD",
+          "nanos": 114000000,
+          "not_yet_valued_hours": 0,
+          "unvalued": {
+            "by_reason": {
+              "no_rate": 2
+            },
+            "measurements": 2,
+            "tokens": 0
+          }
+        },
+        "metered_nanos": 70000000,
+        "tokens": {
+          "input": 19000000
+        },
+        "total_nanos": 70000000,
+        "units": [
+          {
+            "quantity": {
+              "exponent": 0,
+              "units": 2
+            },
+            "role": "requests",
+            "unit": "request"
+          }
+        ],
+        "zero_measurement_events": 0
+      }
+    ],
+    "undated": {
+      "events_report_total": 19,
+      "events_undated": 0,
+      "reasons": {}
+    }
+  }
+}

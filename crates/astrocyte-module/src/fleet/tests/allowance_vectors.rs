@@ -17,28 +17,80 @@ pub(super) fn seed(state: &SharedState, allowance: bool) {
 }
 
 pub(super) fn seed_metered(state: &SharedState, allowance: bool, nanos: i64, producer: &str) {
+    seed_call(
+        state,
+        allowance,
+        producer,
+        &format!("fixture-call-{producer}"),
+        Call {
+            nanos,
+            ..Call::default()
+        },
+    );
+}
+
+pub(super) struct Call<'a> {
+    pub at: i64,
+    pub nanos: i64,
+    pub model: &'a str,
+    pub key: &'a str,
+    pub run: Option<&'a str>,
+    pub request: bool,
+}
+
+impl Default for Call<'_> {
+    fn default() -> Self {
+        Self {
+            at: AT,
+            nanos: 6_000_000,
+            model: "sample-model",
+            key: KEY,
+            run: None,
+            request: false,
+        }
+    }
+}
+
+pub(super) fn seed_call(
+    state: &SharedState,
+    allowance: bool,
+    producer: &str,
+    id: &str,
+    call: Call<'_>,
+) {
+    let recorded = NOW.max(call.at);
     state.ordered_write(|tx| {
         if allowance {
             tx.execute("INSERT INTO vault_allowance_history VALUES(?1,'2025-01','0.01','usd',?2)", (KEY, AT))
                 .unwrap();
         }
         let history = serde_json::from_value(json!({
-            "source":"fixture","provider_id":"anthropic","model_id":"sample-model","fact_prefix":"rate.",
+            "source":"fixture","provider_id":"anthropic","model_id":call.model,"fact_prefix":"rate.",
             "eras":[],"served_by_key":{"rate.input":[{"from_ms":0,"until_ms":null,"state":"value",
-                "value":{"state":"priced","units":nanos,"exponent":9,"currency":"USD","unit_provenance":{"kind":"stated"}}}]}
+                "value":{"state":"priced","units":call.nanos,"exponent":9,"currency":"USD","unit_provenance":{"kind":"stated"}}}]}
         })).unwrap();
-        let fetched = rate_era::fetched(history, "anthropic", "sample-model", None).unwrap();
+        let fetched = rate_era::fetched(history, "anthropic", call.model, None).unwrap();
         rate_era::publish(tx, &fetched, 1).unwrap();
         let mut event: ingest::EventRecordRequest = serde_json::from_value(json!({
-            "producer":producer,"producer_ref":format!("fixture-call-{producer}"),"provider":"anthropic","model":"sample-model",
-            "occurred_at_ms": AT,"charge_basis":"metered_api","auth_selection":"fixture-alias",
+            "producer":producer,"producer_ref":id,"provider":"anthropic","model":call.model,
+            "occurred_at_ms":call.at,"charge_basis":"metered_api","auth_selection":"fixture-alias",
+            "session":call.run,"run_ref":call.run,
             "measurements":[{"role":"input","unit":"token","kind":"billed","source":"fixture","quantity_units":1000000,"quantity_exponent":0}]
         })).unwrap();
-        event.resolved_credential = Some(KEY.into());
-        let id = ingest::record_event_in_tx(tx, &event, NOW, ingest::DeliveryPath::Read).unwrap().event_id;
+        if call.request {
+            event.measurements.push(ingest::MeasurementInput {
+                role: "requests".into(), unit: "request".into(), kind: "billed".into(), source: "fixture".into(),
+                quantity_units: Some(1), quantity_exponent: Some(0),
+            });
+        }
+        event.resolved_credential = Some(call.key.into());
+        let id = ingest::record_event_in_tx(tx, &event, recorded, ingest::DeliveryPath::Read).unwrap().event_id;
         tx.execute("UPDATE usage_event SET pricing_generation=1,currency='USD' WHERE event_id=?1", [&id]).unwrap();
         tx.execute("INSERT INTO priced_charge(event_key,role,unit,pricing_generation,outcome,charge_basis,basis_covered,currency,charge_nanos,rate_units,rate_exponent,floor_state,catalog_source,resolved_at_ms,catalog_entry,origin,recorded_at_ms)
-            SELECT event_key,'input','token',1,'priced','metered_api',0,'USD',?3,?3,9,'none','fixture',?2,'{}','pricing_pass',?2 FROM usage_event WHERE event_id=?1", (&id, NOW, nanos)).unwrap();
+            SELECT event_key,'input','token',1,'priced','metered_api',0,'USD',?3,?3,9,'none','fixture',?2,'{}','pricing_pass',?2 FROM usage_event WHERE event_id=?1", (&id, recorded, call.nanos)).unwrap();
+        if call.run.is_some() {
+            astrocyte_core::execution::drain_batch(tx)?;
+        }
         Ok(((), true))
     }).unwrap();
 }

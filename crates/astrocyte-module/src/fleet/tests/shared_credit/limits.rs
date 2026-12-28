@@ -42,6 +42,12 @@ fn shared_credit_rejects_the_union_before_any_evidence_request() {
 
 #[test]
 fn shared_credit_excludes_an_oversized_calendar_without_losing_healthy_figures() {
+    for byte_bound in [false, true] {
+        oversized_calendar(byte_bound);
+    }
+}
+
+fn oversized_calendar(byte_bound: bool) {
     let local = state(LOCAL);
     let healthy = state(OWNER);
     seed(&healthy, true);
@@ -60,9 +66,15 @@ fn shared_credit_excludes_an_oversized_calendar_without_losing_healthy_figures()
             let params = &request["params"];
             if target == "fed:other:astrocyte" {
                 assert_eq!(params["part"], "allowance_calendar");
-                return Reply::Result(
-                    json!({"periods":[{"credential":"long","first":"1900-01","last":"2000-01"}]}),
-                );
+                let period = if byte_bound {
+                    // This single interval has exactly 1,200 months. Counting
+                    // the encoded reference once per month exceeds the byte limit.
+                    let credential = "x".repeat(subc_protocol::MAX_DELIVERED_FRAME_LEN / 1200);
+                    json!({"credential":credential,"first":"1925-02","last":"2025-01"})
+                } else {
+                    json!({"credential":"long","first":"1900-01","last":"2000-01"})
+                };
+                return Reply::Result(json!({"periods":[period]}));
             }
             let params = params.clone();
             tokio::task::spawn_blocking(move || dispatch_share_read(&healthy, params))
@@ -77,6 +89,28 @@ fn shared_credit_excludes_an_oversized_calendar_without_losing_healthy_figures()
     assert_eq!(entry(&reply, OWNER)["included"], true);
     assert_eq!(reply["rows"][0]["metered_nanos"], 0);
     assert_eq!(reply["credit_warnings"], json!([]));
+}
+
+#[test]
+fn shared_credit_checks_local_month_bounds_before_asking_peers() {
+    let local = state(LOCAL);
+    setting(&local, "1925-01", Some("1"), Some("usd"));
+    let daemon = Daemon::start(|target, request| async move {
+        if open(&request) {
+            return Reply::Invalid;
+        }
+        assert_eq!(target, "callosum");
+        roster(vec![computer(OWNER, "owner", json!("Peer"), true, true)])
+    });
+    daemon.install(&local);
+    assert_eq!(
+        report(&local, unbounded()).unwrap_err(),
+        (
+            "credit_history_too_large".into(),
+            "The monthly credit history is too large to combine.".into()
+        )
+    );
+    assert_eq!(daemon.requests().len(), 1);
 }
 
 #[test]

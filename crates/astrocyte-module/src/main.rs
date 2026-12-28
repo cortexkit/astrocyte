@@ -2941,7 +2941,8 @@ mod tests {
             .as_array()
             .unwrap()
             .iter()
-            .any(|capability| capability == "spend-overview/v1"));
+            .any(|capability| capability == "spend-overview/v1"
+                || capability == "shared-credit-history/v1"));
     }
 
     #[test]

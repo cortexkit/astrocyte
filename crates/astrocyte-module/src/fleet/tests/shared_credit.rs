@@ -2,7 +2,10 @@ use super::allowance_vectors::{seed, AT, KEY, NOW};
 use super::*;
 
 mod limits;
+mod readers;
 mod retained;
+mod samples;
+mod walk;
 
 const DAY: i64 = 86_400_000;
 const JANUARY: i64 = 1_735_689_600_000;
@@ -27,11 +30,21 @@ pub(super) fn entry<'a>(reply: &'a Value, computer: &str) -> &'a Value {
 }
 
 fn setting(state: &SharedState, month: &str, amount: Option<&str>, unit: Option<&str>) {
+    set_credit(state, KEY, month, amount, unit);
+}
+
+fn set_credit(
+    state: &SharedState,
+    key: &str,
+    month: &str,
+    amount: Option<&str>,
+    unit: Option<&str>,
+) {
     state
         .with_conn(|conn| {
             conn.execute(
                 "INSERT INTO vault_allowance_history VALUES(?1,?2,?3,?4,?5)",
-                (KEY, month, amount, unit, NOW),
+                (key, month, amount, unit, NOW),
             )
             .unwrap();
             Ok(())
@@ -113,6 +126,20 @@ fn shared_credit_report_obeys_january_history_in_both_directions() {
             .get("credit_conflicts")
             .is_none());
     }
+
+    seed(&unused, false);
+    for (asking, peer, peer_id) in [(&spent, &unused, OWNER), (&unused, &spent, LOCAL)] {
+        let daemon = serve_peer(peer_id, peer);
+        daemon.install(asking);
+        let disputed = report(asking, report_params()).unwrap();
+        assert_eq!(disputed["rows"][0]["metered_nanos"], 12_000_000);
+        assert_eq!(disputed["rows"][0]["list_value"]["nanos"], 12_000_000);
+        assert_eq!(
+            disputed["credit_warnings"],
+            json!([{"month":"2025-01","keys":1}])
+        );
+        assert_eq!(entry(&disputed, peer_id)["included"], true);
+    }
 }
 
 #[test]
@@ -152,10 +179,16 @@ fn shared_credit_overview_witnesses_priced_usage_after_the_previous_cutoff() {
 
 #[test]
 fn shared_credit_discards_incomplete_evidence_but_keeps_it_when_figures_fail() {
-    for complete in [false, true] {
+    for (complete, retained) in [(false, false), (false, true), (true, false), (true, true)] {
         let local = state(LOCAL);
         seed(&local, true);
         local.reconcile_budget_in_utc_for_test(NOW);
+        if retained {
+            retained::retain(&local, json!([[14, "8"]]), NOW - 1);
+        }
+        // A complete, unused answer must replace the retained usage even if
+        // the computer goes away while serving figures.
+        let sends_conflict = !complete || !retained;
         local
             .with_conn(|conn| {
                 for index in 0..64 {
@@ -181,10 +214,10 @@ fn shared_credit_discards_incomplete_evidence_but_keeps_it_when_figures_fail() {
                 "allowance_evidence" => {
                     let credentials = part["credentials"].as_array().unwrap();
                     if credentials.len() == 1 && !complete {
-                        return Reply::Invalid;
+                        return Reply::Result(json!({"months":[]}));
                     }
                     let entries: Vec<_> = credentials.iter().map(|key| json!({
-                        "credential":key,"state":if key == KEY { "missing" } else { "unused" }
+                        "credential":key,"state":if key == KEY && sends_conflict { "missing" } else { "unused" }
                     })).collect();
                     Reply::Result(json!({"months":[{"month":"2025-01","entries":entries}]}))
                 }
@@ -195,13 +228,14 @@ fn shared_credit_discards_incomplete_evidence_but_keeps_it_when_figures_fail() {
         daemon.install(&local);
         let result = report(&local, report_params()).unwrap();
         assert_eq!(entry(&result, OWNER)["reason"], "error");
+        let disputed = if complete { sends_conflict } else { retained };
         assert_eq!(
             result["rows"][0]["metered_nanos"],
-            if complete { 6_000_000 } else { 0 }
+            if disputed { 6_000_000 } else { 0 }
         );
         assert_eq!(
             result["credit_warnings"],
-            if complete {
+            if disputed {
                 json!([{"month":"2025-01","keys":1}])
             } else {
                 json!([])
@@ -209,6 +243,56 @@ fn shared_credit_discards_incomplete_evidence_but_keeps_it_when_figures_fail() {
         );
         assert_eq!(daemon.requests().len(), if complete { 5 } else { 4 });
     }
+}
+
+#[test]
+fn shared_credit_serves_sixty_five_keys_across_fifteen_months() {
+    let local = state(LOCAL);
+    let peer = state(OWNER);
+    seed(&peer, false);
+    setting(&peer, "2023-11", Some("0.01"), Some("usd"));
+    for index in 0..64 {
+        set_credit(
+            &peer,
+            &format!("z-{index:02}"),
+            "2023-11",
+            Some("1"),
+            Some("usd"),
+        );
+    }
+    let daemon = serve_peer(OWNER, &peer);
+    daemon.install(&local);
+    let mut params = report_params();
+    params.as_object_mut().unwrap().remove("from_ms");
+    params.as_object_mut().unwrap().remove("to_ms");
+    let reply = report(&local, params).unwrap();
+    assert_eq!(entry(&reply, OWNER)["included"], true);
+    assert_eq!(reply["credit_warnings"], json!([]));
+    assert_eq!(reply["rows"][0]["metered_nanos"], 0);
+    assert_eq!(reply["totals"][0]["allowance_credit"]["nanos"], 6_000_000);
+    let requests = daemon.requests();
+    let batches: Vec<_> = requests
+        .iter()
+        .filter_map(|(_, request)| {
+            let part = &request["params"];
+            (part["part"] == "allowance_evidence").then(|| {
+                (
+                    part["first"].as_str().unwrap(),
+                    part["last"].as_str().unwrap(),
+                    part["credentials"].as_array().unwrap().len(),
+                )
+            })
+        })
+        .collect();
+    assert_eq!(
+        batches,
+        [
+            ("2023-11", "2024-12", 64),
+            ("2023-11", "2024-12", 1),
+            ("2025-01", "2025-01", 64),
+            ("2025-01", "2025-01", 1),
+        ]
+    );
 }
 
 #[test]
