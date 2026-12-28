@@ -707,7 +707,7 @@ fn shared_credit_share_detail_preserves_inner_decoder() {
     let state = crate::state::test_state();
     state.identify_budget_computer(Some(computer.parse().unwrap()));
     super::tests::seed_run(&state, "fixture", 20);
-    let mut figures = share_read::dispatch_routed(&state, json!({"v":1,"part":"runs_detail",
+    let mut figures = share_read::dispatch_share_read(&state, json!({"v":1,"part":"runs_detail",
         "now_ms":500,"key":{"computer":computer,"kind":"run","id":{"runner":"broca","run_id":"fixture"}}}))
         .unwrap();
     figures["extra"] = json!("ignored");

@@ -9,9 +9,21 @@ use astrocyte_core::{
     report::allowances::shared::{CalendarRequest, CreditConflicts, EvidenceRequest},
 };
 use serde_json::{json, Value};
+use subc_client_rs::HandlerOutcome;
 
 const DAY: i64 = 24 * HOUR;
 const FRAME: usize = subc_protocol::MAX_DELIVERED_FRAME_LEN;
+
+fn routed_value(state: &crate::state::SharedState, request: Value) -> crate::ops::OpResult {
+    match dispatch_routed(state, request) {
+        HandlerOutcome::Response(body) => {
+            let mut wrapper: Value = serde_json::from_slice(&body).unwrap();
+            Ok(wrapper.get_mut("result").unwrap().take())
+        }
+        HandlerOutcome::Error { code, message } => Err((code, message)),
+        _ => panic!("expected a share result or an ordinary refusal"),
+    }
+}
 
 fn calendar() -> Value {
     json!({"v":1,"part":"allowance_calendar","origin":"cortexkit","time_zone":"UTC",
@@ -31,6 +43,43 @@ fn part_members(mut request: Value) -> Value {
     request
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn shared_credit_share_published_month_pattern_matches_canonical_text() {
+    let schema = published_schema();
+    let evidence = schema["oneOf"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|part| part["properties"]["part"]["enum"] == json!(["allowance_evidence"]))
+        .unwrap();
+    let pattern = evidence["properties"]["first"]["pattern"].as_str().unwrap();
+    // The Linux CI checks already use Python 3. Run the published
+    // pattern as an unanchored search, as JSON Schema does.
+    let output = std::process::Command::new("python3")
+        .args([
+            "-c",
+            r#"
+import re, sys
+pattern = re.compile(sys.argv[1])
+for month in ['0001-01', '2026-02', '9999-12']:
+    assert pattern.search(month), repr(month)
+for month in ['0000-01', '10000-01', '2026-00', '2026-13', '2026-1', '26-01',
+              '2026-01-03', '+2026-01', ' 2026-01', '2026-01 ', '2026-01\n',
+              '\u0662\u0660\u0662\u0666-01']:
+    assert not pattern.search(month), repr(month)
+"#,
+            pattern,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 #[test]
 fn shared_credit_share_reads_calendar_and_all_seeded_evidence_days() {
     let state = fixture();
@@ -47,7 +96,7 @@ fn shared_credit_share_reads_calendar_and_all_seeded_evidence_days() {
             FROM usage_event WHERE event_id IN ('e1','e2');")
             .map_err(|error| error.to_string())
     }).unwrap();
-    let period_reply = dispatch_routed(&state, calendar()).unwrap();
+    let period_reply = routed_value(&state, calendar()).unwrap();
     assert_eq!(
         period_reply,
         json!({"periods":[{"credential":"payer","first":"1970-01","last":"1970-02"}]})
@@ -55,7 +104,7 @@ fn shared_credit_share_reads_calendar_and_all_seeded_evidence_days() {
     let calendar_request = CalendarRequest::decode(part_members(calendar())).unwrap();
     assert!(calendar_request.decode_part(period_reply).is_ok());
 
-    let evidence_reply = dispatch_routed(&state, evidence()).unwrap();
+    let evidence_reply = routed_value(&state, evidence()).unwrap();
     assert_eq!(
         evidence_reply,
         json!({"months":[{"month":"1970-01","entries":[
@@ -139,7 +188,7 @@ fn shared_credit_share_validates_history_request_shapes_and_bounds() {
     request["credentials"] = json!(["a".repeat(FRAME / 14)]);
     assert!(serde_json::to_vec(&request).unwrap().len() < FRAME);
     assert_eq!(
-        dispatch_routed(&state, request).unwrap_err(),
+        routed_value(&state, request).unwrap_err(),
         (
             "malformed".into(),
             "share read params: shared allowance request exceeds its size limit".into(),
@@ -158,7 +207,7 @@ fn bad_request(
         schema_valid,
         "{request}"
     );
-    assert_eq!(dispatch_routed(state, request).unwrap_err().0, "malformed");
+    assert_eq!(routed_value(state, request).unwrap_err().0, "malformed");
 }
 
 fn figures() -> [Value; 5] {
@@ -220,7 +269,7 @@ fn shared_credit_share_only_wraps_augmented_figures_and_reports_seeded_hits() {
     let schema = published_schema();
     let conflicts = conflicts();
     for mut request in figures() {
-        let legacy = dispatch_routed(&state, request.clone()).unwrap();
+        let legacy = routed_value(&state, request.clone()).unwrap();
         assert!(legacy.get("figures").is_none());
         assert!(legacy.get("credit_hits").is_none());
         request["credit_conflicts"] = conflicts.clone();
@@ -228,7 +277,7 @@ fn shared_credit_share_only_wraps_augmented_figures_and_reports_seeded_hits() {
             ops::tests::schema_accepts(&schema, &request).is_ok(),
             "{request}"
         );
-        let answer = dispatch_routed(&state, request.clone()).unwrap();
+        let answer = routed_value(&state, request.clone()).unwrap();
         assert_eq!(answer["figures"], legacy, "{}", request["part"]);
         assert_eq!(answer["credit_hits"], json!([1]), "{}", request["part"]);
         if request["part"] == "runs_list" {
@@ -238,7 +287,7 @@ fn shared_credit_share_only_wraps_augmented_figures_and_reports_seeded_hits() {
                 json!([{"currency":"USD","nanos":575}])
             );
             request["figures_only"] = json!(true);
-            let totals = dispatch_routed(&state, request).unwrap();
+            let totals = routed_value(&state, request).unwrap();
             assert_eq!(totals["credit_hits"], json!([1]));
             assert_eq!(totals["row_hits"], json!([]));
             assert_eq!(totals["figures"]["rows"], json!([]));
@@ -339,7 +388,7 @@ fn shared_credit_share_decoder_checks_hit_arrays_and_keeps_inner_figure_types() 
     seed_priced_calls(&state);
     let conflicts = CreditConflicts::decode(conflicts(), None).unwrap();
     let [_, _, mut request, _, _] = figures();
-    let legacy = dispatch_routed(&state, request.clone()).unwrap();
+    let legacy = routed_value(&state, request.clone()).unwrap();
     let row_count = Some((|part: &RunsPart| part.rows.len()) as fn(&RunsPart) -> usize);
     let legacy: FigureReply<RunsPart> = decode_figure_reply(legacy, None, row_count).unwrap();
     assert_eq!(legacy.figures.rows.len(), 1);
@@ -347,7 +396,7 @@ fn shared_credit_share_decoder_checks_hit_arrays_and_keeps_inner_figure_types() 
     assert_eq!(legacy.row_hits, None);
 
     request["credit_conflicts"] = json!(conflicts);
-    let response = dispatch_routed(&state, request).unwrap();
+    let response = routed_value(&state, request).unwrap();
     let decoded = decode_figure_reply(response.clone(), Some(&conflicts), row_count).unwrap();
     assert_eq!(decoded.figures.rows.len(), 1);
     assert_eq!(decoded.credit_hits, [1]);

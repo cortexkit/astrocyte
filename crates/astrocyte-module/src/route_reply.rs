@@ -42,19 +42,45 @@ fn encode(result: &impl Serialize) -> serde_json::Result<Vec<u8>> {
     serde_json::to_vec(&Reply { result })
 }
 
-pub(crate) fn oversize_read_refusal() -> (String, String) {
-    ("reply_too_large".into(), OVERSIZE_MESSAGE.into())
+#[derive(Debug)]
+pub(crate) struct OversizeRead {
+    reply_bytes: usize,
+    limit_bytes: usize,
 }
 
-/// Bound the encoded body before copying a new share reply into JSON values.
-pub(crate) fn preflight_read_reply(result: &impl Serialize) -> Result<(), (String, String)> {
-    struct Room(usize);
-    impl std::io::Write for Room {
+impl OversizeRead {
+    fn new(reply_bytes: usize, limit_bytes: usize) -> Option<Self> {
+        (reply_bytes > limit_bytes).then_some(Self {
+            reply_bytes,
+            limit_bytes,
+        })
+    }
+
+    pub(crate) fn into_outcome(self, rows: Option<usize>) -> HandlerOutcome {
+        let mut detail = json!({"reply_bytes":self.reply_bytes,"limit_bytes":self.limit_bytes});
+        if let Some(rows) = rows {
+            detail["rows"] = json!(rows);
+        }
+        HandlerOutcome::ErrorWithDetail {
+            code: "reply_too_large".into(),
+            message: OVERSIZE_MESSAGE.into(),
+            detail,
+        }
+    }
+}
+
+/// Count the full encoded reply without copying a new share into JSON values.
+pub(crate) fn preflight_read_reply(
+    result: &impl Serialize,
+) -> serde_json::Result<Option<OversizeRead>> {
+    #[derive(Default)]
+    struct Count(usize);
+    impl std::io::Write for Count {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
             self.0 = self
                 .0
-                .checked_sub(buf.len())
-                .ok_or(std::io::ErrorKind::WriteZero)?;
+                .checked_add(buf.len())
+                .ok_or_else(|| std::io::Error::other("reply byte count overflow"))?;
             Ok(buf.len())
         }
 
@@ -63,16 +89,9 @@ pub(crate) fn preflight_read_reply(result: &impl Serialize) -> Result<(), (Strin
         }
     }
 
-    serde_json::to_writer(Room(BODY_LIMIT), &Reply { result }).map_err(|error| {
-        if error.io_error_kind() == Some(std::io::ErrorKind::WriteZero) {
-            oversize_read_refusal()
-        } else {
-            (
-                "internal".into(),
-                format!("cannot encode spending share: {error}"),
-            )
-        }
-    })
+    let mut count = Count::default();
+    serde_json::to_writer(&mut count, &Reply { result })?;
+    Ok(OversizeRead::new(count.0, BODY_LIMIT))
 }
 
 pub fn budget_malformed(field: &str) -> HandlerOutcome {
@@ -114,26 +133,20 @@ pub(crate) fn finish_with_limit(
         } => error_len(ErrorBody::new(code, message).with_detail(detail.clone())),
         HandlerOutcome::Streamed => None,
     };
-    let Some(reply_bytes) = reply_bytes.filter(|bytes| *bytes > limit_bytes) else {
+    let Some(oversize) = reply_bytes.and_then(|bytes| OversizeRead::new(bytes, limit_bytes)) else {
         return outcome;
     };
 
-    let mut detail = json!({ "reply_bytes": reply_bytes, "limit_bytes": limit_bytes });
-    if let HandlerOutcome::Response(body) = outcome {
+    let rows = if let HandlerOutcome::Response(body) = outcome {
         // Only oversized replies need to be inspected. Skip row contents
         // rather than allocating a second copy of the report.
-        if let Ok(Envelope {
-            result: Rows { rows: Some(rows) },
-        }) = serde_json::from_slice(&body)
-        {
-            detail["rows"] = json!(rows.len());
-        }
-    }
-    HandlerOutcome::ErrorWithDetail {
-        code: "reply_too_large".into(),
-        message: OVERSIZE_MESSAGE.into(),
-        detail,
-    }
+        serde_json::from_slice::<Envelope>(&body)
+            .ok()
+            .and_then(|envelope| envelope.result.rows.map(|rows| rows.len()))
+    } else {
+        None
+    };
+    oversize.into_outcome(rows)
 }
 
 fn error_len(error: ErrorBody) -> Option<usize> {
@@ -185,9 +198,11 @@ mod tests {
         let mut result = "x".repeat(BODY_LIMIT - 15);
         result.push('\n');
         assert_eq!(encode(&result).unwrap().len(), BODY_LIMIT);
-        assert!(preflight_read_reply(&result).is_ok());
-        result.push('x');
-        assert_eq!(preflight_read_reply(&result), Err(oversize_read_refusal()));
+        assert!(preflight_read_reply(&result).unwrap().is_none());
+        result.push_str("more");
+        let oversize = preflight_read_reply(&result).unwrap().unwrap();
+        assert_eq!(oversize.reply_bytes, BODY_LIMIT + 4);
+        assert_eq!(oversize.limit_bytes, BODY_LIMIT);
     }
 
     /// Serializes as the name of the serializer that it is given.

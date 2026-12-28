@@ -7,8 +7,8 @@ use astrocyte_core::report::allowances::{
 use serde::{de::DeserializeOwned, Serialize};
 
 use super::{
-    billing, closed_object, json, malformed, map_report_error, value, Map, OpResult, Refusal,
-    Value, MONTH_PATTERN,
+    billing, closed_object, credit_history_too_large, json, malformed, map_report_error, value,
+    Map, Refusal, ShareError, ShareResult, Value, MONTH_PATTERN,
 };
 
 fn month_schema() -> Value {
@@ -68,7 +68,7 @@ pub(super) fn malformed_history(error: Error) -> Refusal {
 
 pub(super) fn history_read_error(error: Error) -> Refusal {
     match error {
-        Error::TooLarge => crate::route_reply::oversize_read_refusal(),
+        Error::TooLarge => credit_history_too_large(),
         other => malformed_history(other),
     }
 }
@@ -125,11 +125,15 @@ pub(super) fn cortexkit_origin(
     Ok(())
 }
 
-pub(super) fn wire_value(part: impl Serialize, routed: bool) -> OpResult {
+pub(super) fn wire_value(part: impl Serialize, routed: bool) -> ShareResult {
     if routed {
-        crate::route_reply::preflight_read_reply(&part)?;
+        if let Some(oversize) =
+            crate::route_reply::preflight_read_reply(&part).map_err(super::encoding_refusal)?
+        {
+            return Err(ShareError::Oversize(oversize));
+        }
     }
-    value(part)
+    Ok(value(part)?)
 }
 
 #[derive(Debug, Serialize)]

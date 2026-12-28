@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use serde_json::{json, Map, Value};
 use subc_protocol::scope::FederatedPeerClass;
 
-use super::{ops, refusal, route_reply, HandlerOutcome, Principal, RouteBind, RouteBindRequest};
+use super::{ops, refusal, HandlerOutcome, Principal, RouteBind, RouteBindRequest};
 use astrocyte_module::state::SharedState;
 
 fn is_callosum(principal: Option<&Principal>) -> bool {
@@ -96,8 +96,7 @@ pub(super) fn refuse_computer_route(method: &str, route: &RouteBind) -> Option<H
 }
 
 pub(super) fn dispatch_share_read(state: &SharedState, params: Value) -> HandlerOutcome {
-    let outcome = tokio::task::block_in_place(|| ops::share_read::dispatch_routed(state, params));
-    route_reply::from_dispatch(ops::OP_SHARE_READ, outcome)
+    tokio::task::block_in_place(|| ops::share_read::dispatch_routed(state, params))
 }
 
 fn requests_fleet(method: &str, params: &Value) -> bool {

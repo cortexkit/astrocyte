@@ -2479,6 +2479,9 @@ made calls. An `active` entry also has decimal-string `amount`, `unit`, and
 Quantities are positive strings in the given unit, or integer nanos for `usd`.
 An active entry can have no matching quantities and return `days: []`. The
 caller uses a computer's evidence only if all its requested batches succeed.
+A calendar with more than 4,096 intervals is refused with
+`credit_history_too_large`. A reply that exceeds the frame limit, regardless
+of interval count, uses `reply_too_large` with the exact encoded body size.
 
 The four figure parts (`report`, `overview`, `runs_list`, `runs_detail`) keep
 their ordinary reply shapes when there are no disputes. If there are disputes,

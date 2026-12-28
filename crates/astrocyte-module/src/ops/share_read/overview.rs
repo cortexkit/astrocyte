@@ -5,8 +5,8 @@ use astrocyte_core::report::overview::{
 
 use super::{
     closed_object, decode_members, json, malformed, map_report_error, operation_params_schema,
-    refuse_unmanaged_credit, valuation_clock, wire_value, FigureCredit, FigureReply, Map, OpResult,
-    Origin, Refusal, SharedState, Value,
+    refuse_unmanaged_credit, valuation_clock, wire_value, FigureCredit, FigureReply, Map, Origin,
+    Refusal, ShareResult, SharedState, Value,
 };
 
 pub(super) struct Request {
@@ -38,7 +38,7 @@ impl Request {
         })
     }
 
-    pub(super) fn read(self, state: &SharedState, routed: bool) -> OpResult {
+    pub(super) fn read(self, state: &SharedState, routed: bool) -> ShareResult {
         let (reports, hits) = state.with_read_op(|conn| {
             if let Some(conflicts) = &self.credit.conflicts {
                 read_billed_parts_with_hits(

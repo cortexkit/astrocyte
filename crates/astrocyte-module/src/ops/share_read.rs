@@ -4,7 +4,10 @@ use super::{
     closed_object, first_recorded, map_report_error, map_runs_error, operation_params_schema,
     OpResult,
 };
-use crate::state::{now_ms, SharedState};
+use crate::{
+    route_reply,
+    state::{now_ms, SharedState},
+};
 use astrocyte_core::{
     execution::read::{self, DetailRequest, ListRequest},
     fleet_runs::{self, Position},
@@ -21,6 +24,7 @@ use astrocyte_core::{
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+use subc_client_rs::HandlerOutcome;
 
 mod credit;
 pub(super) mod overview;
@@ -113,6 +117,26 @@ pub(crate) struct FirstRecordedPart {
 }
 
 type Refusal = (String, String);
+type ShareResult = Result<Value, ShareError>;
+
+enum ShareError {
+    Refusal(Refusal),
+    Oversize(route_reply::OversizeRead),
+}
+
+impl From<Refusal> for ShareError {
+    fn from(refusal: Refusal) -> Self {
+        Self::Refusal(refusal)
+    }
+}
+
+/// A history plan or calendar exceeded its bounds, independently of reply bytes.
+pub fn credit_history_too_large() -> Refusal {
+    (
+        "credit_history_too_large".into(),
+        "The monthly credit history is too large to combine.".into(),
+    )
+}
 
 fn malformed(message: impl std::fmt::Display) -> Refusal {
     ("malformed".into(), format!("share read params: {message}"))
@@ -318,15 +342,25 @@ pub fn encode(part: SharePart, members: Value) -> OpResult {
 
 /// In-process share for a locally owned run. There is no frame to send.
 pub fn dispatch_share_read(state: &SharedState, params: Value) -> OpResult {
-    read_share(state, params, false)
+    match read_share(state, params, false) {
+        Ok(result) => Ok(result),
+        Err(ShareError::Refusal(refusal)) => Err(refusal),
+        Err(ShareError::Oversize(_)) => unreachable!("in-process shares have no frame limit"),
+    }
 }
 
 /// Route admission calls this handler only for a computer peer.
-pub fn dispatch_routed(state: &SharedState, params: Value) -> OpResult {
-    read_share(state, params, true)
+pub fn dispatch_routed(state: &SharedState, params: Value) -> HandlerOutcome {
+    let result = match read_share(state, params, true) {
+        Ok(result) => Ok(result),
+        Err(ShareError::Refusal(refusal)) => Err(refusal),
+        // The new share envelopes have no top-level rows array.
+        Err(ShareError::Oversize(oversize)) => return oversize.into_outcome(None),
+    };
+    route_reply::from_dispatch(super::OP_SHARE_READ, result)
 }
 
-fn read_share(state: &SharedState, params: Value, routed: bool) -> OpResult {
+fn read_share(state: &SharedState, params: Value, routed: bool) -> ShareResult {
     match decode(params)? {
         Request::Report(request, now, credit) => {
             if let Some(conflicts) = credit.conflicts {
@@ -353,17 +387,17 @@ fn read_share(state: &SharedState, params: Value, routed: bool) -> OpResult {
                 fleet::read_billed_part(conn, &request, now, &credit.billing)
                     .map_err(map_report_error)
             })?;
-            value(part)
+            Ok(value(part)?)
         }
-        Request::FirstRecorded(request) => value(FirstRecordedPart {
+        Request::FirstRecorded(request) => Ok(value(FirstRecordedPart {
             origin: request.origin,
             first_recorded_ms: first_recorded::local(state, request.origin)?,
-        }),
+        })?),
         Request::Overview(request) => request.read(state, routed),
         Request::AllowanceUsage(request) => {
             let part =
                 state.with_read_op(|conn| request.read_part(conn).map_err(map_report_error))?;
-            value(part)
+            Ok(value(part)?)
         }
         Request::AllowanceCalendar(request) => {
             let part =
@@ -379,7 +413,7 @@ fn read_share(state: &SharedState, params: Value, routed: bool) -> OpResult {
             let part = state.with_read_op(|conn| {
                 quota_part(conn, &request).map_err(|error| (error.code().into(), error.message()))
             })?;
-            value(part)
+            Ok(value(part)?)
         }
         Request::RunsList {
             request,
@@ -436,14 +470,14 @@ fn read_share(state: &SharedState, params: Value, routed: bool) -> OpResult {
                 )
                 .map_err(map_runs_error)
             })?;
-            value(part)
+            Ok(value(part)?)
         }
         Request::RunsDetail(request, now, credit) => {
             let computer = local_computer(state)?;
             if request.key.computer != computer {
-                return Err(map_runs_error(astrocyte_core::runs::Error::Refusal(
-                    "not_found",
-                )));
+                return Err(
+                    map_runs_error(astrocyte_core::runs::Error::Refusal("not_found")).into(),
+                );
             }
             let status = crate::run_status::snapshot(state, now_ms(), tokio::time::Instant::now());
             if let Some(conflicts) = credit.conflicts {
@@ -479,7 +513,7 @@ fn read_share(state: &SharedState, params: Value, routed: bool) -> OpResult {
                 )
                 .map_err(map_runs_error)
             })?;
-            value(detail)
+            Ok(value(detail)?)
         }
         Request::MultiplierHours(request) => {
             let part = state.with_read_op(|conn| {
@@ -487,7 +521,7 @@ fn read_share(state: &SharedState, params: Value, routed: bool) -> OpResult {
                 read_multiplier_hours(conn, &request, caught_up_at_ms)
                     .map_err(|error| (error.code().into(), error.message()))
             })?;
-            value(part)
+            Ok(value(part)?)
         }
     }
 }
@@ -499,12 +533,14 @@ fn local_computer(state: &SharedState) -> Result<String, Refusal> {
 }
 
 fn value(part: impl Serialize) -> OpResult {
-    serde_json::to_value(part).map_err(|error| {
-        (
-            "internal".into(),
-            format!("cannot encode spending share: {error}"),
-        )
-    })
+    serde_json::to_value(part).map_err(encoding_refusal)
+}
+
+fn encoding_refusal(error: serde_json::Error) -> Refusal {
+    (
+        "internal".into(),
+        format!("cannot encode spending share: {error}"),
+    )
 }
 
 fn caught_up_at(conn: &rusqlite::Connection) -> Result<i64, Refusal> {
