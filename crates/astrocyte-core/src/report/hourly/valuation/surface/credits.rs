@@ -104,7 +104,7 @@ pub(super) fn ordinary(
                 }
                 if let Some((payer, &fraction)) = key
                     .2
-                    .as_ref()
+                    .as_deref()
                     .and_then(|payer| fractions.get_key_value(payer))
                 {
                     observe(key, member, date, payer, fraction, cell.recorded.cell.heads)?;

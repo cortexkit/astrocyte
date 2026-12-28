@@ -5,6 +5,7 @@ use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::super::{analytics, month_at, ReportRequest};
 use super::{decode_object, history, Error, Month, ReportError};
 
 #[cfg(test)]
@@ -57,6 +58,59 @@ fn serialize_credential<S: serde::Serializer>(
 }
 
 impl CalendarRequest {
+    /// An unbounded report or Runs read asks for history through the valuation month.
+    pub fn through(time_zone: Tz, now_ms: i64) -> Result<Self, Error> {
+        Self::new(
+            time_zone,
+            vec![MonthSpan {
+                first: None,
+                last: month_at_ms(time_zone, now_ms)?,
+            }],
+        )
+    }
+
+    pub fn for_report(request: &ReportRequest, time_zone: Tz, now_ms: i64) -> Result<Self, Error> {
+        let (parsed, _) = analytics::validate(request)?;
+        match parsed.range {
+            Some(span) => Self::for_spans(time_zone, [span]),
+            None => Self::through(time_zone, now_ms),
+        }
+    }
+
+    /// Convert normalized report bounds to whole months in the spending zone,
+    /// merging overlapping or adjacent months without filling gaps between slots.
+    pub fn for_spans(
+        time_zone: Tz,
+        spans: impl IntoIterator<Item = (i64, i64)>,
+    ) -> Result<Self, Error> {
+        let mut ranges = Vec::new();
+        for (from, to) in spans {
+            if from >= to {
+                return Err(ReportError::Calendar.into());
+            }
+            let start = month_at_ms(time_zone, from)?;
+            let end = month_at_ms(time_zone, to - 1)?;
+            // A rollback around midnight can reverse the local dates at the bounds.
+            ranges.push((start.min(end), start.max(end)));
+        }
+        ranges.sort_unstable();
+        let mut merged = Vec::<MonthSpan>::new();
+        for (first, last) in ranges {
+            if let Some(prior) = merged
+                .last_mut()
+                .filter(|prior| first <= prior.last || prior.last.next() == Some(first))
+            {
+                prior.last = prior.last.max(last);
+            } else {
+                merged.push(MonthSpan {
+                    first: Some(first),
+                    last,
+                });
+            }
+        }
+        Self::new(time_zone, merged)
+    }
+
     pub fn new(time_zone: Tz, spans: Vec<MonthSpan>) -> Result<Self, Error> {
         if !(1..=MAX_SPANS).contains(&spans.len())
             || spans.iter().any(|span| match span.first {
@@ -201,7 +255,7 @@ impl CalendarRequest {
         Ok(CalendarPart { periods })
     }
 
-    fn covers(&self, mut first: Month, last: Month) -> bool {
+    pub(super) fn covers(&self, mut first: Month, last: Month) -> bool {
         for span in &self.spans {
             if span.last < first {
                 continue;
@@ -216,4 +270,8 @@ impl CalendarRequest {
         }
         false
     }
+}
+
+fn month_at_ms(zone: Tz, at: i64) -> Result<Month, ReportError> {
+    Month::containing(month_at(zone, at)?).ok_or(ReportError::Calendar)
 }

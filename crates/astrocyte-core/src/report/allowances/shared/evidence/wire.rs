@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use chrono::{Datelike, NaiveDate};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -30,7 +32,7 @@ impl EvidenceRequest {
         for value in months {
             let MonthPart { month, entries } = decode_object(value)?;
             let position = self.month_index(month).ok_or(INVALID)?;
-            if ordered[position].is_some() || entries.len() != self.credentials.len() {
+            if ordered[position].is_some() || entries.len() != self.credentials().len() {
                 return Err(INVALID);
             }
             let mut states: Vec<Option<_>> = (0..entries.len()).map(|_| None).collect();
@@ -159,7 +161,7 @@ impl Serialize for MonthsPart<'_> {
 struct EntriesPart<'a> {
     month: Month,
     states: &'a [EvidenceState],
-    credentials: &'a [String],
+    credentials: &'a [Arc<str>],
 }
 
 impl Serialize for EntriesPart<'_> {

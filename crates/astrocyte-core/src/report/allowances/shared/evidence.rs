@@ -25,17 +25,18 @@ pub struct EvidenceRequest {
     time_zone: Tz,
     first: Month,
     last: Month,
-    #[serde(serialize_with = "serialize_credentials")]
-    credentials: Arc<[String]>,
+    credentials: Credentials,
     #[serde(skip)]
     month_count: usize,
 }
 
-fn serialize_credentials<S: serde::Serializer>(
-    values: &[String],
-    serializer: S,
-) -> Result<S::Ok, S::Error> {
-    values.serialize(serializer)
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct Credentials(Arc<[Arc<str>]>);
+
+impl Serialize for Credentials {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.0.iter().map(AsRef::<str>::as_ref))
+    }
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -62,6 +63,10 @@ impl Evidence {
     pub fn months(&self) -> impl Iterator<Item = (Month, &[EvidenceState])> + '_ {
         std::iter::successors(Some(self.request.first), |month| month.next())
             .zip(self.entries.iter().map(Vec::as_slice))
+    }
+
+    pub(super) fn states(&self, index: usize) -> &[EvidenceState] {
+        &self.entries[index]
     }
 }
 
@@ -98,13 +103,28 @@ impl EvidenceRequest {
                 .filter(|&length| length <= credential_byte_limit)
                 .ok_or(Error::TooLarge)?;
         }
-        Ok(Self {
+        Ok(Self::planned(
             time_zone,
             first,
             last,
-            credentials: credentials.into(),
-            month_count,
-        })
+            credentials.into_iter().map(Arc::from).collect(),
+        ))
+    }
+
+    /// From the planner, which has already checked the candidate and wire budgets.
+    pub(super) fn planned(
+        time_zone: Tz,
+        first: Month,
+        last: Month,
+        credentials: Vec<Arc<str>>,
+    ) -> Self {
+        Self {
+            time_zone,
+            first,
+            last,
+            credentials: Credentials(credentials.into()),
+            month_count: first.months_through(last).expect("planned evidence span"),
+        }
     }
 
     /// Decode the evidence-specific members after validating the common share members.
@@ -144,8 +164,8 @@ impl EvidenceRequest {
         self.last
     }
 
-    pub fn credentials(&self) -> &[String] {
-        &self.credentials
+    pub fn credentials(&self) -> &[Arc<str>] {
+        &self.credentials.0
     }
 
     pub fn read(&self, conn: &Connection) -> Result<Evidence, Error> {
@@ -161,12 +181,12 @@ impl EvidenceRequest {
     fn read_snapshot(&self, conn: &Connection) -> Result<Evidence, Error> {
         let mut cells: Vec<Vec<_>> = (0..self.month_count)
             .map(|_| {
-                (0..self.credentials.len())
+                (0..self.credentials().len())
                     .map(|_| Cell::default())
                     .collect()
             })
             .collect();
-        let credentials = serde_json::to_string(self.credentials())
+        let credentials = serde_json::to_string(&self.credentials)
             .map_err(|_| ReportError::Integrity("cannot encode shared allowance credentials"))?;
         self.read_settings(conn, &credentials, &mut cells)?;
         self.read_usage(conn, &credentials, &mut cells)?;
@@ -294,9 +314,9 @@ impl EvidenceRequest {
     }
 
     fn slots(&self) -> BTreeMap<&str, usize> {
-        self.credentials
+        self.credentials()
             .iter()
-            .map(String::as_str)
+            .map(AsRef::as_ref)
             .enumerate()
             .map(|(slot, credential)| (credential, slot))
             .collect()

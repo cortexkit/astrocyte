@@ -13,9 +13,13 @@ use super::{month_of, ReportError};
 mod calendar;
 mod evidence;
 mod history;
+mod plan;
+mod reduce;
 
 pub use calendar::{CalendarPart, CalendarRequest, MonthSpan, Period, MAX_PERIODS};
 pub use evidence::{Evidence, EvidenceRequest, EvidenceState};
+pub use plan::{EvidencePlan, RetainedUsage, MAX_MONTHS_PER_CREDENTIAL, MAX_PAIRS};
+pub use reduce::SharedBilling;
 
 #[derive(Debug)]
 pub enum Error {

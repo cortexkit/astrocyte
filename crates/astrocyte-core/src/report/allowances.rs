@@ -1,5 +1,6 @@
 //! Whole-month usage and the fractions applied by spend reports and Runs.
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use chrono::{DateTime, Datelike, Months, NaiveDate, Offset};
 use chrono_tz::Tz;
@@ -160,7 +161,7 @@ pub struct AllowancePart {
     fractions: BTreeMap<String, BTreeMap<String, [String; 2]>>,
 }
 
-type DayFractions = BTreeMap<String, BilledFraction>;
+type DayFractions = BTreeMap<Arc<str>, BilledFraction>;
 type BillingDay<'a> = (NaiveDate, &'a DayFractions);
 
 #[derive(Clone)]
@@ -192,6 +193,7 @@ impl Billing {
             if key.is_empty() || dates.is_empty() {
                 return Err("empty allowance key or dates");
             }
+            let key: Arc<str> = key.into();
             for (date, [billed, total]) in dates {
                 let date = date.parse().map_err(|_| "invalid allowance date")?;
                 let billed = billed.parse().map_err(|_| "invalid allowance numerator")?;
@@ -203,7 +205,7 @@ impl Billing {
                     .days
                     .entry(date)
                     .or_default()
-                    .insert(key.clone(), BilledFraction { billed, total })
+                    .insert(Arc::clone(&key), BilledFraction { billed, total })
                     .is_some()
                 {
                     return Err("duplicate allowance date");
@@ -217,10 +219,10 @@ impl Billing {
         if self.days.is_empty() {
             return None;
         }
-        let mut fractions = BTreeMap::<_, BTreeMap<_, _>>::new();
+        let mut fractions = BTreeMap::<&str, BTreeMap<_, _>>::new();
         for (date, keys) in &self.days {
             for (key, fraction) in keys {
-                fractions.entry(key.clone()).or_default().insert(
+                fractions.entry(key).or_default().insert(
                     date.to_string(),
                     [fraction.billed.to_string(), fraction.total.to_string()],
                 );
@@ -228,8 +230,33 @@ impl Billing {
         }
         Some(AllowancePart {
             time_zone: self.zone.name().into(),
-            fractions,
+            fractions: fractions
+                .into_iter()
+                .map(|(key, days)| (key.to_owned(), days))
+                .collect(),
         })
+    }
+
+    fn apply_month(
+        &mut self,
+        key: &Arc<str>,
+        amount: i128,
+        usage: impl IntoIterator<Item = (NaiveDate, i128)>,
+    ) -> Result<(), ReportError> {
+        let mut before = 0_i128;
+        for (day, quantity) in usage {
+            let fraction = billed_fraction(amount, before, quantity);
+            before = before
+                .checked_add(quantity)
+                .ok_or(ReportError::Arithmetic)?;
+            if fraction.billed < fraction.total {
+                self.days
+                    .entry(day)
+                    .or_default()
+                    .insert(Arc::clone(key), fraction);
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn in_zone(zone: Tz) -> Self {
@@ -268,7 +295,7 @@ impl Billing {
     pub(crate) fn keys(&self) -> BTreeSet<&str> {
         self.days
             .values()
-            .flat_map(|keys| keys.keys().map(String::as_str))
+            .flat_map(|keys| keys.keys().map(AsRef::as_ref))
             .collect()
     }
 
@@ -298,7 +325,7 @@ impl Billing {
             return Ok(self
                 .day(from)?
                 .into_iter()
-                .flat_map(|(_, keys)| keys.keys().map(String::as_str))
+                .flat_map(|(_, keys)| keys.keys().map(AsRef::as_ref))
                 .collect());
         }
         // An IANA offset is less than a day in either direction. Include every
@@ -312,7 +339,7 @@ impl Billing {
         Ok(self
             .days
             .range(first..=last)
-            .flat_map(|(_, keys)| keys.keys().map(String::as_str))
+            .flat_map(|(_, keys)| keys.keys().map(AsRef::as_ref))
             .collect())
     }
 }
@@ -626,20 +653,12 @@ impl Plan {
                 let Some(days) = usage.get(key) else {
                     continue;
                 };
-                let mut before = 0_i128;
-                for (&day, &quantity) in days.range(*month..end) {
-                    let fraction = billed_fraction(amount, before, quantity);
-                    before = before
-                        .checked_add(quantity)
-                        .ok_or(ReportError::Arithmetic)?;
-                    if fraction.billed < fraction.total {
-                        billing
-                            .days
-                            .entry(day)
-                            .or_default()
-                            .insert(key.clone(), fraction);
-                    }
-                }
+                billing.apply_month(
+                    &Arc::from(key.as_str()),
+                    amount,
+                    days.range(*month..end)
+                        .map(|(&day, &quantity)| (day, quantity)),
+                )?;
             }
         }
         Ok(billing)

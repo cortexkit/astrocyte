@@ -170,7 +170,7 @@ impl Billed {
                 continue;
             };
             let key: String = row.get(2)?;
-            let Some(&fraction) = fractions.get(&key) else {
+            let Some(&fraction) = fractions.get(key.as_str()) else {
                 continue;
             };
             calls.insert(
