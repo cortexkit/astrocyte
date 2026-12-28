@@ -13,6 +13,8 @@ use crate::allowance::{
 use crate::budget_periods::PeriodBounds;
 use crate::calendar::{local_date, local_midnight_ms};
 
+pub mod shared;
+
 const MAX_KEYS: usize = 64;
 const MAX_MONTHS: u32 = 14;
 

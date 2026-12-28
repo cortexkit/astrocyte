@@ -1,0 +1,219 @@
+use std::sync::Arc;
+
+use chrono_tz::Tz;
+use rusqlite::Connection;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use super::{decode_object, history, Error, Month, ReportError};
+
+#[cfg(test)]
+mod tests;
+
+pub const MAX_PERIODS: usize = 4096;
+const MAX_SPANS: usize = 16;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MonthSpan {
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_month"
+    )]
+    pub first: Option<Month>,
+    pub last: Month,
+}
+
+fn present_month<'de, D: serde::Deserializer<'de>>(decoder: D) -> Result<Option<Month>, D::Error> {
+    Month::deserialize(decoder).map(Some)
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct CalendarRequest {
+    #[serde(serialize_with = "super::serialize_zone")]
+    time_zone: Tz,
+    spans: Vec<MonthSpan>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct CalendarPart {
+    pub periods: Vec<Period>,
+}
+
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+pub struct Period {
+    #[serde(serialize_with = "serialize_credential")]
+    pub credential: Arc<str>,
+    pub first: Month,
+    pub last: Month,
+}
+
+fn serialize_credential<S: serde::Serializer>(
+    value: &str,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(value)
+}
+
+impl CalendarRequest {
+    pub fn new(time_zone: Tz, spans: Vec<MonthSpan>) -> Result<Self, Error> {
+        if !(1..=MAX_SPANS).contains(&spans.len())
+            || spans.iter().any(|span| match span.first {
+                Some(first) => first > span.last,
+                None => spans.len() != 1,
+            })
+            || spans
+                .windows(2)
+                .any(|pair| Some(pair[0].last) >= pair[1].first)
+        {
+            return Err(Error::Invalid("invalid shared allowance calendar spans"));
+        }
+        Ok(Self { time_zone, spans })
+    }
+
+    /// Decode the calendar-specific members after validating the common share members.
+    pub fn decode(value: Value) -> Result<Self, Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Wire {
+            time_zone: String,
+            spans: Vec<Value>,
+        }
+        let Wire { time_zone, spans } = decode_object(value)?;
+        if !(1..=MAX_SPANS).contains(&spans.len()) {
+            return Err(Error::Invalid("invalid shared allowance calendar spans"));
+        }
+        let spans = spans
+            .into_iter()
+            .map(decode_object)
+            .collect::<Result<_, _>>()?;
+        Self::new(super::parse_zone(&time_zone)?, spans)
+    }
+
+    pub fn time_zone(&self) -> Tz {
+        self.time_zone
+    }
+
+    pub fn spans(&self) -> &[MonthSpan] {
+        &self.spans
+    }
+
+    pub fn read_part(&self, conn: &Connection) -> Result<CalendarPart, Error> {
+        let last = self
+            .spans
+            .last()
+            .expect("validated spans are not empty")
+            .last;
+        let mut stmt = conn.prepare_cached(
+            "SELECT credential_id,effective_month,amount,unit,rowid FROM vault_allowance_history
+             WHERE effective_month<=?1 ORDER BY credential_id ASC,effective_month ASC,rowid DESC",
+        )?;
+        let mut periods = Vec::<Period>::new();
+        history::segments(stmt.query([last.to_string()])?, last, |row, end| {
+            let mut selected = self
+                .spans
+                .iter()
+                .filter_map(|span| {
+                    let first = row.first.max(span.first.unwrap_or(row.first));
+                    let last = end.min(span.last);
+                    (first <= last).then_some((first, last))
+                })
+                .peekable();
+            if selected.peek().is_none() || row.setting()?.is_none() {
+                return Ok(());
+            }
+            if row.credential.is_empty() {
+                return Err(ReportError::Integrity(
+                    "empty recorded allowance credential reference",
+                )
+                .into());
+            }
+            for (first, last) in selected {
+                if let Some(prior) = periods.last_mut().filter(|period| {
+                    period.credential == row.credential && period.last.next() == Some(first)
+                }) {
+                    prior.last = last;
+                } else {
+                    if periods.len() == MAX_PERIODS {
+                        return Err(Error::TooLarge);
+                    }
+                    periods.push(Period {
+                        credential: Arc::clone(&row.credential),
+                        first,
+                        last,
+                    });
+                }
+            }
+            Ok(())
+        })?;
+        Ok(CalendarPart { periods })
+    }
+
+    pub fn decode_part(&self, value: Value) -> Result<CalendarPart, Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Wire {
+            periods: Vec<Value>,
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct WirePeriod {
+            credential: String,
+            first: Month,
+            last: Month,
+        }
+        let Wire { periods } = decode_object(value)?;
+        if periods.len() > MAX_PERIODS {
+            return Err(Error::TooLarge);
+        }
+        let mut periods = periods
+            .into_iter()
+            .map(|value| {
+                let WirePeriod {
+                    credential,
+                    first,
+                    last,
+                } = decode_object(value)?;
+                if credential.is_empty() || first > last || !self.covers(first, last) {
+                    return Err(Error::Invalid("invalid shared allowance calendar period"));
+                }
+                Ok(Period {
+                    credential: Arc::from(credential),
+                    first,
+                    last,
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        periods.sort_unstable();
+        for at in 1..periods.len() {
+            let (before, after) = periods.split_at_mut(at);
+            let (prior, current) = (&before[at - 1], &mut after[0]);
+            if prior.credential == current.credential {
+                if current.first <= prior.last || prior.last.next() == Some(current.first) {
+                    return Err(Error::Invalid(
+                        "shared allowance calendar periods overlap or touch",
+                    ));
+                }
+                current.credential = Arc::clone(&prior.credential);
+            }
+        }
+        Ok(CalendarPart { periods })
+    }
+
+    fn covers(&self, mut first: Month, last: Month) -> bool {
+        for span in &self.spans {
+            if span.last < first {
+                continue;
+            }
+            if span.first.is_some_and(|start| start > first) {
+                return false;
+            }
+            if last <= span.last {
+                return true;
+            }
+            first = span.last.next().expect("last follows span end");
+        }
+        false
+    }
+}
