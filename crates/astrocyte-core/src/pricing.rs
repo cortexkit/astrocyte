@@ -28,7 +28,6 @@ use crate::money::{round_nano_num, MoneyError, NUMERATOR_SCALE};
 use crate::multiplier::{decode_rates, ModelResolution, UnreadableRate};
 use crate::valuation::{is_one_request, RateSelection, EVENT_ONE_REQUEST_SQL};
 
-pub(crate) mod first_price;
 mod time_window;
 
 pub use time_window::{
@@ -390,9 +389,8 @@ pub struct RepricePlan {
     /// The effective catalog mode, or `None` when no mode was recorded.
     /// A media fact's `speed_mode` takes precedence over the call mode.
     mode: Option<String>,
-    /// The instant of the model's first price, when that price counts for this
-    /// call although the catalog had no row for the model yet. See `first_price`.
-    first_price_ms: Option<i64>,
+    /// Whether the cached timeline had a price for the call when it was read.
+    had_dated_price: bool,
     targets: Vec<MeasurementPlan>,
     all_measurements: Vec<MeasurementPlan>,
     measurements_preserved: usize,
@@ -635,14 +633,14 @@ fn read_plan_in_tx(
     }
     let measurements_preserved = all_measurements.len() - targets.len();
     let charge_basis = corrected_basis.unwrap_or(event.4);
-    let first_price_ms = match (
+    let had_dated_price = match (
         crate::rate_era::catalog_identity(event.0.as_deref(), event.1.as_deref()),
         event.3,
     ) {
         (Some((provider, model)), Some(at_ms)) if charge_basis == ChargeBasis::MeteredApi => {
-            crate::rate_era::first_price_for(tx, provider, model, at_ms)?
+            crate::rate_era::has_dated_price(tx, provider, model, at_ms)?
         }
-        _ => None,
+        _ => false,
     };
     Ok(RepricePlan {
         basis_correction: corrected_basis.is_some(),
@@ -659,7 +657,7 @@ fn read_plan_in_tx(
         currency: event.5,
         pricing_generation: event.6,
         mode,
-        first_price_ms,
+        had_dated_price,
         targets,
         all_measurements,
         measurements_preserved,
@@ -759,18 +757,7 @@ fn resolve_reprice_with_catalog(
             None => unconfigured(plan),
         };
     };
-    let (mut read, mut named) = dated_read(catalog, provider, model, occurred_at_ms)?;
-    let mut first_price_ms = None;
-    if let Some(at_ms) = plan.first_price_ms.filter(|_| read.has_no_row()) {
-        let (later, later_name) = dated_read(catalog, provider, model, at_ms)?;
-        let priced_model = later_name.map_or(model, |(base, _)| base);
-        if matches!(&later, CatalogLookup::Resolved(snapshot) if !later.has_no_row()
-            && first_price::reply_places_call(snapshot, provider, priced_model, occurred_at_ms))
-        {
-            (read, named) = (later, later_name);
-            first_price_ms = Some(at_ms);
-        }
-    }
+    let (read, named) = dated_read(catalog, provider, model, occurred_at_ms)?;
     let named_plan;
     let (plan, model, evidence) = match named {
         Some((base, mode)) => {
@@ -809,7 +796,7 @@ fn resolve_reprice_with_catalog(
             Ok(window) => lookup(plan, &window)?,
         }
     };
-    if evidence.is_some() || first_price_ms.is_some() {
+    if let Some(evidence) = evidence {
         for measurement in &mut resolved.measurements {
             if let ChargeDecision::Priced { catalog_entry, .. }
             | ChargeDecision::Unpriced {
@@ -817,12 +804,7 @@ fn resolve_reprice_with_catalog(
                 ..
             } = &mut measurement.decision
             {
-                if let Some(evidence) = &evidence {
-                    catalog_entry["mode_name"] = evidence.clone();
-                }
-                if let Some(at_ms) = first_price_ms {
-                    catalog_entry["first_price_from_ms"] = json!(at_ms);
-                }
+                catalog_entry["mode_name"] = evidence.clone();
             }
         }
     }
@@ -1045,7 +1027,7 @@ pub fn commit_reprice_in_tx(
     // once every billed measurement has a current head (a row nothing supersedes),
     // which need not be true after pricing just the targets of this plan.
     dequeue_if_fully_headed(tx, &plan.event_id)?;
-    requeue_if_first_price_came(tx, plan, resolved)?;
+    requeue_if_dated_price_arrived(tx, plan, resolved)?;
     Ok(RepriceOutcome {
         event_id: plan.event_id.clone(),
         pricing_generation: u64::try_from(next_generation).unwrap(),
@@ -1054,10 +1036,10 @@ pub fn commit_reprice_in_tx(
     })
 }
 
-/// Queue a call again that was just refused for want of a row, if the model's
-/// first price was cached after the call's plan was read. Caching it looked for
-/// refused calls and could not find this one yet.
-fn requeue_if_first_price_came(
+/// A price for the call's time may arrive after the plan was read but before its
+/// refusal could be found by publication. Don't retry a refusal repeatedly when
+/// the same price was already cached before the read.
+fn requeue_if_dated_price_arrived(
     tx: &Transaction<'_>,
     plan: &RepricePlan,
     resolved: &ResolvedReprice,
@@ -1067,20 +1049,22 @@ fn requeue_if_first_price_came(
             measurement.decision,
             ChargeDecision::Unpriced {
                 reason: UnpricedReason::NoCatalogCoverage,
+                catalog_entry: None,
                 ..
             }
         )
     });
-    let (true, None, Some(provider), Some(model), Some(at_ms)) = (
+    let (true, false, ChargeBasis::MeteredApi, Some(provider), Some(model), Some(at_ms)) = (
         refused,
-        plan.first_price_ms,
+        plan.had_dated_price,
+        plan.charge_basis,
         plan.provider.as_deref(),
         plan.model.as_deref(),
         plan.occurred_at_ms,
     ) else {
         return Ok(());
     };
-    if crate::rate_era::first_price_for(tx, provider, model, at_ms)?.is_some() {
+    if crate::rate_era::has_dated_price(tx, provider, model, at_ms)? {
         execute_cached(
             tx,
             "INSERT OR IGNORE INTO pricing_pending(event_key) VALUES(?1)",

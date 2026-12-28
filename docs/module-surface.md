@@ -653,9 +653,8 @@ dropping a successful computer.
   provider that charges more in certain hours, the time of the call decides, as it
   does for recorded charges
   ([price windows](data-model.md#price-windows)). A call whose hours aren't known
-  counts under `no_rate`. The first price of a new model also counts for calls up to
-  three days before it, as in the ledger
-  ([first price](data-model.md#the-first-price-of-a-new-model)).
+  counts under `no_rate`. A price added to history changes list value only for
+  calls at times that price covers.
   Exact token line values are summed before one half-even rounding to nanodollars.
   Unit-billed measurements are valued per measurement, as they would be charged.
   Unusable positive measurements each count once under `no_rate`, `refused`,
@@ -873,9 +872,6 @@ dropping a successful computer.
   and `mode: "flex"` even though its charges use standard rates. If there is no
   non-standard mode, both members are omitted. A call priced from the base of
   its `<base>-<mode>` model name shows that mode as `requested`.
-  A charge at a new model's
-  [first price](data-model.md#the-first-price-of-a-new-model) names the time of that
-  price in `catalog_entry.first_price_from_ms`, which is later than the call.
   A Voice and Media call without vendor end-of-call totals, or a failed or
   cancelled job with known gaps in reported usage, shows `event.incomplete: true`.
   The Tracker declares `media-usage-incomplete/v1` to receive the job flag.
@@ -1888,9 +1884,7 @@ or `null` when unreported. State is `priced`, `covered`, `unpriced` or `pending`
 Only priced measurements carry amount and currency, and only unpriced
 measurements carry a reason from the ledger's closed set, including `no_rate`
 (the catalog's row for the model has no such rate), `no_catalog_coverage` (the
-catalog had no row for the model at the time of the call; a
-[first price](data-model.md#the-first-price-of-a-new-model) within three days
-replaces it), `rate_tiered` (the prompt is unknown, or it is above a
+catalog had no row for the model at the time of the call), `rate_tiered` (the prompt is unknown, or it is above a
 context threshold and the event can sum up several requests; one request above a
 threshold is priced at that tier), `rate_inherited`, and
 `stated_zero_requires_policy` (the provider states the rate as zero and none of
@@ -2591,9 +2585,8 @@ in `stop` mode.
    does not count when its stated quantity is exactly zero, because nothing at any
    rate is nothing. One without a stated quantity counts, and so does one that no
    pricing pass has examined yet. A hold uses the same test for its matched calls.
-   A call of a new model counts here until the catalog gives the model its
-   [first price](data-model.md#the-first-price-of-a-new-model); then its price is
-   added to the day and month of the call.
+   If a call is priced after the catalog adds a price for its time, the charge
+   counts toward the day and month of the call.
    `unknown_payer` lists API keys whose calls cost nothing here and count toward no
    limit, because nobody has said how the key is paid. Its rules follow this list.
    `media` is always present: it lists the rules, each as the media verdict's `rule`

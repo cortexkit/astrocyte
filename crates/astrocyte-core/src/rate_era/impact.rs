@@ -1,6 +1,4 @@
-//! A new rate can change the list value of an old call, but only where the
-//! dated answer differed. Use the same timeline as reports, including the
-//! intervals to which a model's first price applies.
+//! A new rate can affect old calls only where the dated answer differed.
 
 use super::*;
 
@@ -14,6 +12,13 @@ pub(super) struct Hours {
     lifetime: Option<(i64, i64)>,
 }
 
+#[derive(Default)]
+pub(super) struct Changes {
+    pub(super) hours: Hours,
+    /// Inclusive millisecond bounds; adjacent intervals can share one seek.
+    pub(super) rate_spans: Vec<(i64, i64)>,
+}
+
 impl Hours {
     pub(super) fn all() -> Self {
         Self {
@@ -21,22 +26,27 @@ impl Hours {
             lifetime: None,
         }
     }
+}
 
+impl Changes {
     pub(super) fn changed(
         stored: BTreeMap<String, Vec<HistorySegment>>,
         fetched: &FetchedModel,
     ) -> Result<Self, MultiplierError> {
-        // A name can redirect its whole history, and window definitions
-        // carry their own calendar rather than obeying segment boundaries.
-        if fetched.reference.is_some()
-            || stored.get(REQUESTED_MODE_FACT) != fetched.segments.get(REQUESTED_MODE_FACT)
-            || stored.get(TIME_WINDOWS_FACT) != fetched.segments.get(TIME_WINDOWS_FACT)
-        {
-            return Ok(Self::all());
+        // A referring name's rates come from its target. Changes to the target
+        // or the mode of the name are handled as a new timeline by publication.
+        if fetched.reference.is_some() {
+            return Ok(Self {
+                hours: Hours::all(),
+                rate_spans: Vec::new(),
+            });
         }
+        let windows_changed =
+            stored.get(TIME_WINDOWS_FACT) != fetched.segments.get(TIME_WINDOWS_FACT);
         let windows = window_definitions(&stored)?;
         let eras = |mut segments: BTreeMap<_, _>| {
             segments.remove(TIME_WINDOWS_FACT);
+            segments.remove(REQUESTED_MODE_FACT);
             ResolvedModel {
                 source: (fetched.provider.clone(), fetched.model.clone()),
                 reference: None,
@@ -48,7 +58,7 @@ impl Hours {
         };
         let before = eras(stored);
         let after = eras(fetched.segments.clone());
-        let mut hours = Self::default();
+        let mut changes = Self::default();
         let (mut i, mut j) = (0, 0);
         // Both timelines cover every instant. Compare each overlapping pair
         // once, including splits, joins, and the final open interval.
@@ -57,23 +67,43 @@ impl Hours {
             let (right, right_end, new) = &after[j];
             let until = left_end.iter().chain(right_end).min().copied();
             if old.facts != new.facts || old.withheld_facts != new.withheld_facts {
+                let start = *left.max(right);
+                let end = until.map_or(i64::MAX, |end| end - 1);
+                if refused_calls::has_own_price(new) {
+                    if let Some((_, last)) = changes
+                        .rate_spans
+                        .last_mut()
+                        .filter(|(_, last)| last.checked_add(1) == Some(start))
+                    {
+                        *last = end;
+                    } else {
+                        changes.rate_spans.push((start, end));
+                    }
+                }
                 let span = if lifetime_only(old, new) {
-                    &mut hours.lifetime
+                    &mut changes.hours.lifetime
                 } else {
-                    &mut hours.any
+                    &mut changes.hours.any
                 };
-                let first = left.max(right).div_euclid(HOUR_MS);
-                let last = until.map_or(i64::MAX, |end| end - 1).div_euclid(HOUR_MS);
+                let first = start.div_euclid(HOUR_MS);
+                let last = end.div_euclid(HOUR_MS);
                 *span = Some((span.map_or(first, |(start, _)| start), last));
             }
             if until.is_none() {
-                return Ok(hours);
+                // A window definition carries its own calendar. It can change
+                // list values without changing where the catalog has rate rows.
+                if windows_changed {
+                    changes.hours = Hours::all();
+                }
+                return Ok(changes);
             }
             i += usize::from(*left_end == until);
             j += usize::from(*right_end == until);
         }
     }
+}
 
+impl Hours {
     pub(super) fn queue(
         &self,
         conn: &Connection,

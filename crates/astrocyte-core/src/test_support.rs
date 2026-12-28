@@ -6,6 +6,34 @@ use rusqlite::Connection;
 use crate::ingest::MeasurementInput;
 use crate::store::{initialize_connection, MIGRATIONS};
 
+pub(crate) struct TempStoreDirectory(std::path::PathBuf);
+
+impl TempStoreDirectory {
+    pub(crate) fn new() -> Self {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "astrocyte-test-store-{}-{unique}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+
+    pub(crate) fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for TempStoreDirectory {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// A clock for the maintenance of hourly totals at which every hour of a test has
 /// ended: 2100-01-01T00:00Z.
 pub(crate) const AFTER_EVERY_HOUR_MS: i64 = 4_102_444_800_000;
@@ -62,12 +90,48 @@ pub(crate) fn add_pricing_schema_for_historical_report(conn: &Connection) {
     conn.execute_batch(
         "ALTER TABLE credential_subscription ADD COLUMN account_alias_at_open TEXT;
          ALTER TABLE vault_plan_history ADD COLUMN person_id TEXT;
+         ALTER TABLE rate_model ADD COLUMN refused_calls_due INTEGER NOT NULL DEFAULT 1;
+         ALTER TABLE rate_cache_state ADD COLUMN legacy_absent_through_charge_key INTEGER NOT NULL DEFAULT 0;
          CREATE INDEX IF NOT EXISTS usage_event_budget_occurred ON usage_event(occurred_at_ms)
              WHERE charge_basis='metered_api';",
     )
     .unwrap();
     crate::store::add_requested_mode_schema(conn).unwrap();
     add_media_purpose_schema(conn);
+}
+
+/// Cache dated rates on a historical schema that cannot mark a model for
+/// retrying calls whose original catalog read had no row.
+pub(crate) fn seed_historical_rates(conn: &Connection, model: &crate::rate_era::FetchedModel) {
+    use rusqlite::params;
+    assert!(model.reference.is_none());
+    conn.execute(
+        "INSERT INTO rate_model(provider,model,catalog_version) VALUES(?1,?2,1)",
+        params![model.provider, model.model],
+    )
+    .unwrap();
+    for (key, segments) in &model.segments {
+        for segment in segments {
+            conn.execute(
+                "INSERT INTO rate_era(provider,model,fact_key,from_ms,until_ms,segment)
+                 VALUES(?1,?2,?3,?4,?5,?6)",
+                params![
+                    model.provider,
+                    model.model,
+                    key,
+                    segment.from_ms,
+                    segment.until_ms,
+                    serde_json::to_string(segment).unwrap()
+                ],
+            )
+            .unwrap();
+        }
+    }
+    conn.execute(
+        "UPDATE rate_cache_state SET generation=generation+1 WHERE id=1",
+        [],
+    )
+    .unwrap();
 }
 
 pub(crate) fn measurement(role: &str, units: Option<i64>) -> MeasurementInput {
@@ -219,7 +283,7 @@ impl crate::catalog_client::CatalogConnection for TimelineCatalog {
             });
         }
         let at = request.at_ms.unwrap_or(i64::MAX);
-        let facts: serde_json::Map<_, _> = row
+        let current = row
             .and_then(serde_json::Value::as_object)
             .into_iter()
             .flatten()
@@ -230,9 +294,16 @@ impl crate::catalog_client::CatalogConnection for TimelineCatalog {
                         era["from_ms"].as_i64().unwrap() <= at
                             && era["until_ms"].as_i64().is_none_or(|until| at < until)
                     })
-                    .filter(|era| era["state"] == "value")
-                    .map(|era| (key.clone(), era["value"].clone()))
-            })
+                    .map(|era| (key, era))
+            });
+        let facts: serde_json::Map<_, _> = current
+            .clone()
+            .filter(|(_, era)| era["state"] == "value")
+            .map(|(key, era)| (key.clone(), era["value"].clone()))
+            .collect();
+        let withheld: Vec<_> = current
+            .filter(|(_, era)| era["state"] == "refused" && era["reason"] == "correction")
+            .map(|(key, _)| serde_json::json!({"model":name,"fact_key":key,"corrections":[]}))
             .collect();
         let aliased: Vec<_> = alias
             .map(|(name, target)| {
@@ -249,7 +320,7 @@ impl crate::catalog_client::CatalogConnection for TimelineCatalog {
             .collect();
         Ok(serde_json::from_value(serde_json::json!({
             "source":"synthetic","resolved_at_ms":at,"catalog_version":1,
-            "models":{(name):facts},"withheld":[],"uncertain":[],"fact_overrides":[],
+            "models":{(name):facts},"withheld":withheld,"uncertain":[],"fact_overrides":[],
             "aliased":aliased,"time_windows":windows,
         }))
         .unwrap())

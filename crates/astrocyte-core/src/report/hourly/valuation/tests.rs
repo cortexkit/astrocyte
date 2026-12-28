@@ -21,6 +21,10 @@ fn record_id(ledger: PlanLedger, identity: &str, effective_from_ms: i64) -> Plan
 }
 
 fn rate(conn: &Connection, model: &str, units: i64) {
+    publish(conn, &fixed_rates(model, units), 1).unwrap();
+}
+
+fn fixed_rates(model: &str, units: i64) -> crate::rate_era::FetchedModel {
     let history = serde_json::from_value(json!({
         "source":"synthetic", "provider_id":"provider", "model_id":model,
         "fact_prefix":"rate.", "eras":[], "served_by_key":{
@@ -28,7 +32,7 @@ fn rate(conn: &Connection, model: &str, units: i64) {
             "rate.output":[{"from_ms":0,"until_ms":null,"state":"value","value":{"state":"priced","units":units*2,"exponent":9,"currency":"USD","unit_provenance":{"kind":"stated"}}}]
         }
     })).unwrap();
-    publish(conn, &fetched(history, "provider", model, None).unwrap(), 1).unwrap();
+    fetched(history, "provider", model, None).unwrap()
 }
 
 #[allow(clippy::too_many_arguments)]

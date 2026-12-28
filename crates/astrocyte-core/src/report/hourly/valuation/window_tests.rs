@@ -169,7 +169,7 @@ fn old_hours_of_a_provider_with_windows_are_valued_again_after_the_update() {
     }
     crate::test_support::add_media_purpose_schema(&conn);
     let history = || window_history(OLLAMA.0, OLLAMA.1);
-    publish(
+    crate::test_support::seed_historical_rates(
         &conn,
         &crate::rate_era::FetchedModel {
             provider: OLLAMA.0.into(),
@@ -177,10 +177,8 @@ fn old_hours_of_a_provider_with_windows_are_valued_again_after_the_update() {
             reference: None,
             segments: history().served_by_key.unwrap(),
         },
-        1,
-    )
-    .unwrap();
-    rate(&conn, "ordinary", 1_000_000_000);
+    );
+    crate::test_support::seed_historical_rates(&conn, &fixed_rates("ordinary", 1_000_000_000));
     // Ollama Cloud's peak is 12:00 to 18:00 UTC on weekdays. The 28th is a Monday.
     let (peak, evening, other) = (
         september(28, 13 * 60),

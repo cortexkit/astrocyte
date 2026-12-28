@@ -378,9 +378,9 @@ its own time, also when another computer sends the figures: that computer values
 its calls itself before it adds them up. Days recorded before this keep their
 base-rate values. See [price windows](data-model.md#price-windows).
 
-A call made up to three days before a new model's first price is valued at that
-price, as in the ledger. Days recorded before this keep the tokens as unpriced. See
-[first price](data-model.md#the-first-price-of-a-new-model).
+List value uses only the price at the call's own time. If there is no price for
+that time, the tokens stay unpriced. See
+[prices the catalog adds later](data-model.md#prices-the-catalog-adds-later).
 
 Money uses checked integer arithmetic. API list numerators are summed before
 one half-even rounding of the row total. Independently displayed model lines

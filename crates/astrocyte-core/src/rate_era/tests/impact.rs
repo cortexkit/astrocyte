@@ -52,7 +52,7 @@ fn the_same_dated_answer_split_into_two_intervals_queues_nothing() {
 }
 
 #[test]
-fn the_first_price_reaches_earlier_calls_even_if_their_original_segment_was_absent() {
+fn a_price_correction_does_not_dirty_hours_that_precede_its_price() {
     let conn = conn();
     for hour in [0, 27, 28, 99, 100] {
         summary_cell(&conn, "p", "m", hour);
@@ -63,7 +63,7 @@ fn the_first_price_reaches_earlier_calls_even_if_their_original_segment_was_abse
             priced_era(100*HOUR, None, rate)
         ]})
     };
-    assert_eq!(refresh(&conn, history(100), history(120)), [28, 99, 100]);
+    assert_eq!(refresh(&conn, history(100), history(120)), [100]);
 }
 
 #[test]

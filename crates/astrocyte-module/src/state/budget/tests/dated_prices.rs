@@ -1,5 +1,4 @@
-//! A new model that is used before the Model Catalog knows it: its first price has
-//! to reach the spending of the day on which it was used.
+//! Spending limits and operator reprices use only the prices at the call's time.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -99,12 +98,16 @@ fn price_queue(state: &SharedState) -> usize {
 fn read_timelines(state: &SharedState) {
     let mut stage = MultiplierStage::new(None);
     stage.tick(state, false, NOW);
-    while stage.rates_behind() {
+    for _ in 0..10 {
+        if !stage.rates_behind() {
+            return;
+        }
         stage.fill_rates(state);
     }
+    panic!("the rate timelines did not settle");
 }
 
-/// Outcome, reason and `first_price_from_ms` of the current charge.
+/// Outcome, reason and nanodollars of the current charge.
 fn current_charge(state: &SharedState, id: &str) -> (String, Option<String>, Option<i64>) {
     let reply = dispatch(state, "spend.charge.explain", json!({"event_id":id})).unwrap();
     let charges = reply["measurements"][0]["charges"].as_array().unwrap();
@@ -115,76 +118,97 @@ fn current_charge(state: &SharedState, id: &str) -> (String, Option<String>, Opt
     (
         charge["outcome"].as_str().unwrap().into(),
         charge["unpriced_reason"].as_str().map(str::to_owned),
-        charge["catalog_entry"]["first_price_from_ms"].as_i64(),
+        charge["charge_nanos"].as_i64(),
     )
 }
 
 #[test]
-fn a_new_models_first_price_reaches_the_days_spending_in_the_limits() {
+fn limits_count_only_calls_at_or_after_their_dated_price() {
     let state = test_state();
     let first_ms = NOW - HOUR;
     let catalog = LearningCatalog::install(&state, first_ms);
-    let id = ingest(&state, "new-model", NOW - 2 * HOUR, "metered_api");
-    assert_eq!(price_queue(&state), 1);
+    let earlier = [
+        first_ms - 60_000,
+        first_ms - 24 * HOUR,
+        first_ms - 72 * HOUR,
+    ]
+    .map(|at| ingest(&state, &at.to_string(), at, "metered_api"));
+    let exact = ingest(&state, "at-start", first_ms, "metered_api");
+    assert_eq!(price_queue(&state), 4);
     read_timelines(&state);
     let unpriced = |status: &Value| status["unresolved_unmatched_metered_calls"].clone();
     let status = || {
         crate::ops::dispatch_with_clock(&state, "spend.limits.status", json!({}), || NOW).unwrap()
     };
-    let refused = Some("no_catalog_coverage".into());
-    assert_eq!(
-        current_charge(&state, &id),
-        ("unpriced".into(), refused, None)
-    );
+    let refused = ("unpriced".into(), Some("no_catalog_coverage".into()), None);
+    for id in earlier.iter().chain([&exact]) {
+        assert_eq!(current_charge(&state, id), refused);
+    }
     assert_eq!(
         reconcile_and_compare(&state).scopes[&Scope::Overall].day_nanos,
         0
     );
-    assert_eq!(unpriced(&status()), 1);
+    assert_eq!(unpriced(&status()), 3);
 
     // The catalog gets the model. Nothing is recorded or repriced by hand.
     catalog.known.store(true, Ordering::SeqCst);
     read_timelines(&state);
     assert_eq!(price_queue(&state), 1);
-    let priced = ("priced".into(), None, Some(first_ms));
-    assert_eq!(current_charge(&state, &id), priced);
-    // Only this hour was marked, and its kept total was read again.
+    for id in &earlier {
+        assert_eq!(current_charge(&state, id), refused);
+    }
+    assert_eq!(
+        current_charge(&state, &exact),
+        ("priced".into(), None, Some(PRICE))
+    );
     assert_eq!(
         reconcile_and_compare(&state).scopes[&Scope::Overall].day_nanos,
         i128::from(PRICE)
     );
-    assert_eq!(unpriced(&status()), 0);
+    assert_eq!(unpriced(&status()), 2);
     assert_eq!(price_queue(&state), 0);
 }
 
-/// An operator's reprice follows the same rule, and refuses an older call again.
 #[test]
-fn an_operators_reprice_gives_the_first_price_only_to_calls_of_the_three_days_before_it() {
+fn an_operators_reprice_leaves_calls_before_the_dated_price_unpriced() {
     let state = test_state();
     let first_ms = NOW - HOUR;
     let catalog = LearningCatalog::install(&state, first_ms);
-    let calls = [first_ms - 72 * HOUR, first_ms - 72 * HOUR - 1]
-        .map(|at| ingest(&state, &at.to_string(), at, "metered_api"));
+    let calls = [
+        first_ms - 72 * HOUR,
+        first_ms - 24 * HOUR,
+        first_ms - 60_000,
+        first_ms,
+    ]
+    .map(|at| ingest(&state, &at.to_string(), at, "metered_api"));
     price_queue(&state);
     catalog.known.store(true, Ordering::SeqCst);
     read_timelines(&state);
     for id in &calls {
         dispatch(&state, OP_EVENT_REPRICE, json!({"event_id":id})).unwrap();
     }
-    let [in_time, too_old] = calls.map(|id| current_charge(&state, &id));
-    assert_eq!(in_time, ("priced".into(), None, Some(first_ms)));
-    let refused = Some("no_catalog_coverage".into());
-    assert_eq!(too_old, ("unpriced".into(), refused, None));
+    let [day_three, day_one, minute_one, exact] = calls.map(|id| current_charge(&state, &id));
+    let refused = ("unpriced".into(), Some("no_catalog_coverage".into()), None);
+    assert_eq!(
+        [day_three, day_one, minute_one],
+        [refused.clone(), refused.clone(), refused]
+    );
+    assert_eq!(exact, ("priced".into(), None, Some(PRICE)));
 }
 
 /// The first pass over the rate timelines after the update looks at the calls that
 /// are already there. The timeline itself doesn't change then.
 #[test]
-fn the_first_rate_pass_of_an_updated_store_queues_the_recent_refusals_once() {
+fn a_rate_pass_retries_old_refusals_for_a_due_timeline_once() {
     let state = test_state();
     let now = now_ms();
-    let catalog = LearningCatalog::install(&state, now - HOUR);
-    let id = ingest(&state, "before-the-update", now - 2 * HOUR, "metered_api");
+    let catalog = LearningCatalog::install(&state, now - 28 * 24 * HOUR);
+    let id = ingest(
+        &state,
+        "before-the-update",
+        now - 21 * 24 * HOUR,
+        "metered_api",
+    );
     price_queue(&state);
     catalog.known.store(true, Ordering::SeqCst);
     read_timelines(&state);
@@ -197,9 +221,9 @@ fn the_first_rate_pass_of_an_updated_store_queues_the_recent_refusals_once() {
     assert_eq!(queue(forget), 1);
     read_timelines(&state);
     assert_eq!(queue(forget), 0);
-    queue("UPDATE rate_cache_state SET first_prices_applied=0");
+    queue("UPDATE rate_model SET refused_calls_due=1");
     read_timelines(&state);
     assert_eq!(price_queue(&state), 1);
-    let priced = ("priced".into(), None, Some(now - HOUR));
+    let priced = ("priced".into(), None, Some(PRICE));
     assert_eq!(current_charge(&state, &id), priced);
 }

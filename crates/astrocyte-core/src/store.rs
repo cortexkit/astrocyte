@@ -850,6 +850,8 @@ impl Drop for VmCounter<'_> {
 #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
 #[cfg(test)]
 mod tests {
+    use crate::test_support::TempStoreDirectory;
+
     include!("store_v58_tests.rs");
     include!("store_v59_tests.rs");
     include!("store_v66_tests.rs");
@@ -3925,7 +3927,6 @@ mod tests {
         }
     }
 
-    use std::path::{Path, PathBuf};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use cortexkit_store::open_sqlite;
@@ -4842,33 +4843,6 @@ mod tests {
             |row| row.get(0),
         )
         .unwrap()
-    }
-
-    struct TempStoreDirectory(PathBuf);
-
-    impl TempStoreDirectory {
-        fn new() -> Self {
-            let unique = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos();
-            let path = std::env::temp_dir().join(format!(
-                "astrocyte-v2-store-{}-{unique}",
-                std::process::id()
-            ));
-            std::fs::create_dir_all(&path).unwrap();
-            Self(path)
-        }
-
-        fn path(&self) -> &Path {
-            &self.0
-        }
-    }
-
-    impl Drop for TempStoreDirectory {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
     }
 
     #[test]

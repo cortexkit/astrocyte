@@ -535,10 +535,14 @@ CREATE TABLE media_entry_held (
     held_since_ms INTEGER NOT NULL
 ) STRICT, WITHOUT ROWID;
 
--- Whether the rule that a new model's first price counts for the calls shortly
--- before it was applied to the calls and list values that were already there.
--- The first pass over the rate timelines does that (rate_era/first_prices.rs).
-ALTER TABLE rate_cache_state ADD COLUMN first_prices_applied INTEGER NOT NULL DEFAULT 0;
+-- Retry no-row refusals once for already cached or newly read model timelines.
+-- A new catalog trust period can discard the timelines and make the names due again.
+ALTER TABLE rate_model ADD COLUMN refused_calls_due INTEGER NOT NULL DEFAULT 1;
+
+-- Heads up to this key were written before an empty reply and a missing rate in
+-- a served row were recorded separately.
+ALTER TABLE rate_cache_state ADD COLUMN legacy_absent_through_charge_key INTEGER NOT NULL DEFAULT 0;
+UPDATE rate_cache_state SET legacy_absent_through_charge_key=(SELECT COALESCE(MAX(charge_key),0) FROM priced_charge);
 
 -- Estimates of grants whose hold had expired unused when their request was asked
 -- again. SQLite keeps the default of an added column outside the rows, so no row is

@@ -51,8 +51,8 @@ fn cached_value(conn: &Connection, model: (&str, &str), at_ms: i64) -> (i128, Op
     input_value(&rates, at_ms)
 }
 
-/// The model's first price also counts for the three days before it. A call of
-/// these days has the hours of the definition in force at its own time.
+/// A definition can be in force before the catalog has a price for the model.
+/// Only calls with a price also get the hours of the definition at their time.
 #[test]
 fn a_recorded_history_brings_the_calendar_of_its_window_rates() {
     let conn = conn();
@@ -60,12 +60,7 @@ fn a_recorded_history_brings_the_calendar_of_its_window_rates() {
     let flash = ("deepseek", "deepseek-flash");
     let first_price = 1_789_057_672_364;
     for (at_ms, expected) in [
-        (first_price - 72 * HOUR_MS - 1, (0, Some("no_rate".into()))),
-        (first_price - 72 * HOUR_MS, (150_000_000, None)),
-        // 02:00 UTC on 8 and 10 September, before and after a new definition.
-        (SEPTEMBER_1_MS + (7 * 24 + 2) * HOUR_MS, (300_000_000, None)),
-        (SEPTEMBER_1_MS + (9 * 24 + 2) * HOUR_MS, (300_000_000, None)),
-        (first_price - 1, (150_000_000, None)),
+        (first_price - 1, (0, Some("no_rate".into()))),
         (first_price, (150_000_000, None)),
         (PEAK, (300_000_000, None)),
         (PEAK + 2 * HOUR_MS, (150_000_000, None)),

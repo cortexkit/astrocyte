@@ -13,12 +13,10 @@ use crate::catalog_client::{
     CatalogSnapshot,
 };
 use crate::multiplier::{self, ModelResolution, MultiplierError, RateState, ResolvedRates};
-use crate::pricing::first_price::{first_priced_ms, FirstPrice};
-
-mod first_prices;
 mod impact;
-pub use first_prices::apply_first_prices_once;
-pub(crate) use first_prices::first_price_for;
+mod refused_calls;
+pub(crate) use refused_calls::has_dated_price;
+pub use refused_calls::retry_refused_calls_if_due;
 
 type Model = (String, String);
 
@@ -371,32 +369,30 @@ pub fn publish(
             || provider.as_deref() != reference_provider
             || model.as_deref() != reference_model
     });
-    // Whether calls that were refused for want of a row may have a price now.
-    let (impact, first_priced) = if first_read_or_other_target {
-        let has_prices = first_priced_ms(&fetched.segments).is_some();
-        (
-            Some(impact::Hours::all()),
-            fetched.reference.is_some() || has_prices,
-        )
+    let (hours, newly_due, candidates) = if first_read_or_other_target {
+        (Some(impact::Hours::all()), true, Vec::new())
     } else {
         let stored = stored_segments(conn, &fetched.provider, &fetched.model)?;
-        let first_price = |segments: &BTreeMap<_, _>| {
-            let windows = window_definitions(segments)?;
-            let first = FirstPrice::of((&fetched.provider, &fetched.model), segments, &windows);
-            Ok::<_, MultiplierError>((first_priced_ms(segments), first))
-        };
         if stored == fetched.segments {
-            (None, false)
+            (None, false, Vec::new())
+        } else if stored.get(REQUESTED_MODE_FACT) != fetched.segments.get(REQUESTED_MODE_FACT) {
+            (Some(impact::Hours::all()), true, Vec::new())
         } else {
-            let first_priced = first_price(&stored)? != first_price(&fetched.segments)?;
-            (Some(impact::Hours::changed(stored, fetched)?), first_priced)
+            let changes = impact::Changes::changed(stored, fetched)?;
+            let candidates = refused_calls::for_publication(
+                conn,
+                (&fetched.provider, &fetched.model),
+                &changes.rate_spans,
+            )?;
+            (Some(changes.hours), false, candidates)
         }
     };
     conn.execute(
         "INSERT INTO rate_model(provider,model,catalog_version,reference_provider,reference_model) VALUES(?1,?2,?3,?4,?5)
          ON CONFLICT(provider,model) DO UPDATE SET catalog_version=excluded.catalog_version,
-         reference_provider=excluded.reference_provider,reference_model=excluded.reference_model,last_error=NULL",
-        params![fetched.provider, fetched.model, version, reference_provider, reference_model],
+         reference_provider=excluded.reference_provider,reference_model=excluded.reference_model,last_error=NULL,
+         refused_calls_due=CASE WHEN ?6 THEN 1 ELSE rate_model.refused_calls_due END",
+        params![fetched.provider, fetched.model, version, reference_provider, reference_model, newly_due],
     )?;
     if let Some(reference) = &fetched.reference {
         conn.execute(
@@ -404,7 +400,7 @@ pub fn publish(
             params![reference.provider_id, reference.model_id],
         )?;
     }
-    if let Some(hours) = &impact {
+    if let Some(hours) = &hours {
         conn.execute(
             "DELETE FROM rate_era WHERE provider=?1 AND model=?2",
             params![fetched.provider, fetched.model],
@@ -428,10 +424,8 @@ pub fn publish(
             [],
         )?;
     }
-    if first_priced {
-        first_prices::enqueue_first_priced(conn, &fetched.provider, &fetched.model)?;
-    }
-    Ok(impact.is_some())
+    refused_calls::enqueue(conn, candidates)?;
+    Ok(hours.is_some())
 }
 
 /// The definitions kept beside the rates, taken out of the segments.
@@ -629,30 +623,22 @@ struct ResolvedModel {
 }
 
 impl ResolvedModel {
-    /// What the catalog says for the calls of each period, from the beginning of
-    /// time. For calls that the first price counts for, that is what it says at
-    /// the time of that price.
+    /// What the catalog says for the calls of each period, from the beginning of time.
     fn eras(&self) -> Vec<(i64, Option<i64>, CatalogSnapshot)> {
-        let first = self.first_price();
         let mut boundaries = BTreeSet::from([i64::MIN]);
         for era in self.segments.values().flatten() {
             boundaries.insert(era.from_ms);
             boundaries.extend(era.until_ms);
         }
-        boundaries.extend(first.iter().flat_map(FirstPrice::boundaries));
         let boundaries: Vec<_> = boundaries.into_iter().collect();
         boundaries
             .iter()
             .enumerate()
             .map(|(index, from_ms)| {
-                let priced_at = first
-                    .as_ref()
-                    .and_then(|first| first.instant_for(*from_ms))
-                    .unwrap_or(*from_ms);
                 (
                     *from_ms,
                     boundaries.get(index + 1).copied(),
-                    snapshot_at(self, priced_at),
+                    snapshot_at(self, *from_ms),
                 )
             })
             .collect()

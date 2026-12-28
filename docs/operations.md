@@ -184,13 +184,11 @@ cause of an unpriced reason is fixed: a catalog that was not configured, a
 model the catalog has since added. The refresher reprices queued events by
 itself; this act is for one event now.
 
-A model that the catalog has since added gives the event a price in two cases:
-the catalog's record has a price for the event's own time, or the event is at most
-three days older than the model's
-[first price](data-model.md#the-first-price-of-a-new-model). The refresher finds
-such events itself. An older event has no price at any time: a reprice appends one
-more `no_catalog_coverage` row, and the event stays at no cost. Test:
-`an_operators_reprice_gives_the_first_price_only_to_calls_of_the_three_days_before_it`.
+A reprice uses only the catalog's price for the event's own time. If the catalog
+still has no row at that time, the reprice records `no_catalog_coverage` again.
+The refresher can also retry when the catalog
+[adds a price for that time](data-model.md#prices-the-catalog-adds-later). Test:
+`an_operators_reprice_leaves_calls_before_the_dated_price_unpriced`.
 
 Verify with `spend.charge.explain` or the head query in section 1: each
 measurement's charge marked `current: true` has the new outcome and origin

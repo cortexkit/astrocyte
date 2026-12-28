@@ -575,7 +575,7 @@ fn a_discovery_page_inserts_each_model_once_and_tells_whether_it_was_full() {
     assert_eq!(attempted(), ["m", "n"]);
 }
 
-mod first_prices;
 mod mode_names;
 mod price_windows;
+mod refused_calls;
 mod sign_in_names;
