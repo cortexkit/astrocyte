@@ -88,6 +88,17 @@ fn shared_calendar_bounds_rows_locally_and_as_received() {
 
 #[test]
 fn shared_calendar_rejects_noncanonical_spans_and_nonmaximal_reply_periods() {
+    let distinct = |count| {
+        let spans = (1..=count)
+            .map(|year| {
+                let month = format!("{:04}-01", 2000 + year);
+                json!({"first":month,"last":month})
+            })
+            .collect::<Vec<_>>();
+        CalendarRequest::decode(json!({"time_zone":"UTC","spans":spans}))
+    };
+    assert!(distinct(16).is_ok());
+    assert!(distinct(17).is_err());
     for spans in [
         json!([]),
         json!(vec![json!({"last":"2026-01"}); 17]),

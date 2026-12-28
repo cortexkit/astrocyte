@@ -11,6 +11,34 @@ fn request() -> EvidenceRequest {
 }
 
 #[test]
+fn shared_evidence_bounds_distinct_keys_and_exact_units() {
+    let make = |count| {
+        EvidenceRequest::new(
+            chrono_tz::UTC,
+            "2024-01".parse().unwrap(),
+            "2024-01".parse().unwrap(),
+            (0..count).map(|i| format!("key-{i}")).collect(),
+            usize::MAX,
+        )
+    };
+    assert!(make(64).is_ok());
+    assert!(make(65).is_err());
+    let req = make(1).unwrap();
+    let part = |value| {
+        json!({"months":[{"month":"2024-01","entries":[{
+            "credential":"key-0","state":"active","amount":"10","unit":"request",
+            "days":[["2024-01-31",value]]
+        }]}]})
+    };
+    let exact = part("0.000000001");
+    let evidence = req.decode_part(exact.clone()).unwrap();
+    assert_eq!(serde_json::to_value(evidence.part()).unwrap(), exact);
+    for bad in ["0.0000000001", "1.0000000000", "1e3", "-0.1"] {
+        assert!(req.decode_part(part(bad)).is_err(), "{bad}");
+    }
+}
+
+#[test]
 fn shared_evidence_request_checks_shape_and_encoded_byte_budget_before_reading() {
     use super::super::json_string_bytes;
 
