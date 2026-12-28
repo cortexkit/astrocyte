@@ -313,6 +313,7 @@ fn request_schemas() -> Value {
         .remove("credit_conflicts");
     share.as_object_mut().unwrap().remove("allOf");
     let mut public = params(ops::OP_OVERVIEW).clone();
+    public.as_object_mut().unwrap().remove("allOf");
     public["properties"]
         .as_object_mut()
         .unwrap()

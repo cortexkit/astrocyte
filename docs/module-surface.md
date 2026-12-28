@@ -125,9 +125,9 @@ Test: `every_operation_name_reaches_its_own_handler`.
  | `spend.limits.media_check` | read | `agent_id`, `project_id?` |
 | `spend.limits.events` | read | `after?` or `newest: true`, `limit?` |
 | `spend.limits.subscribe` | read, watch | none |
-| `spend.report` | read | `grouping` (string array), `grain`, `timezone`; optional paired `from_ms`/`to_ms`, `where`, `computers` |
+| `spend.report` | read | `grouping` (string array), `grain`, `timezone`; optional paired `from_ms`/`to_ms`, `where`, `computers`, `credit_history` |
 | `spend.first_recorded` | read | `computers?` (`this` or `fleet`), `origin?` (`cortexkit` or `unmanaged`) |
-| `spend.overview` | read | `timezone`, `current`, `previous`, `grain`, `split`, `lists`; optional `where`, `computers`, `compare_grain` |
+| `spend.overview` | read | `timezone`, `current`, `previous`, `grain`, `split`, `lists`; optional `where`, `computers`, `compare_grain`, `credit_history` |
 | `spend.share.read` | peer read | `v: 1`, `part` and fields per part (see §4.6) |
 | `spend.subscription.report` | read | none |
 | `spend.workclass.report` | read | none |
@@ -464,7 +464,7 @@ it knows about for shared allowances. An update, a restore, a timeout, a
 malformed reply or another discovery failure with no valid cached roster is
 transient. Peer reads run in parallel. Each batch has a three-second deadline
 including route open, except that `spend.overview` uses a single 15-second
-deadline across discovery and both batches. If a share reply is oversized, its
+deadline across discovery and all share phases. If a share reply is oversized, its
 computer is excluded with `reason: "error"`. If the merged fleet reply is
 oversized, the read refuses `reply_too_large` rather than truncating it or
 dropping a successful computer.
@@ -482,6 +482,29 @@ dropping a successful computer.
  list can also mean the computer shares nothing. The Tracker waits for two
  fresh, reachable empty listings at least two minutes apart before reporting
  `not_shared`. A failed discovery or offline listing restarts that wait.
+
+ ### Shared monthly credit history
+
+ `spend.report` and `spend.overview` accept `credit_history: "shared"` only with
+ `computers: "fleet"` and CortexKit origin (explicit or default). Omit the
+ member for the existing calculation and reply shape. Explicit `null`, other
+ values, this-computer reads and Unmanaged reads cannot opt in.
+
+ An opted-in reply always contains `credit_warnings`, an array sorted by the
+ asking Tracker's spending-calendar month. Each entry is `{month: "YYYY-MM",
+ keys: N}`, where `N` is the positive number of distinct disputed recorded key
+ references with priced metered usage in the selected figures. Those figures
+ keep the recorded charge without credit for the affected keys and months. For
+ Overview, either selected window can witness a dispute. A clean or empty
+ selection has `credit_warnings: []`. The array never identifies credentials,
+ accounts, calls, or computers, and does not change how unavailable computers
+ are reported.
+
+ If the local calendar, the combined history plan or a required outbound
+ request exceeds its size bounds, the read refuses `credit_history_too_large`
+ with the message "The monthly credit history is too large to combine." No
+ partial reply is returned and the Tracker does not fall back to the previous
+ calculation. A peer with invalid or oversized evidence is excluded instead.
 
 ### Paid extras in served figures
 

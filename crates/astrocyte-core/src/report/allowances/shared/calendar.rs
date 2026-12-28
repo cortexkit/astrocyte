@@ -6,8 +6,8 @@ use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::super::{analytics, month_at, ReportRequest};
-use super::{decode_object, history, Error, Month, ReportError};
+use super::super::{analytics, ReportRequest};
+use super::{decode_object, history, Error, EvidencePlan, Month, ReportError};
 
 #[cfg(test)]
 mod tests;
@@ -65,7 +65,7 @@ impl CalendarRequest {
             time_zone,
             vec![MonthSpan {
                 first: None,
-                last: month_at_ms(time_zone, now_ms)?,
+                last: Month::at_ms(time_zone, now_ms)?,
             }],
         )
     }
@@ -89,8 +89,8 @@ impl CalendarRequest {
             if from >= to {
                 return Err(ReportError::Calendar.into());
             }
-            let start = month_at_ms(time_zone, from)?;
-            let end = month_at_ms(time_zone, to - 1)?;
+            let start = Month::at_ms(time_zone, from)?;
+            let end = Month::at_ms(time_zone, to - 1)?;
             let mut first = start.min(end);
             let mut last = start.max(end);
             // Both ends can be in October even if the clock reached November
@@ -226,12 +226,30 @@ impl CalendarRequest {
     }
 
     pub fn decode_part(&self, value: Value) -> Result<CalendarPart, Error> {
+        self.decode_periods(value, None)
+    }
+
+    /// Validate one peer's plan before copying credential strings into shared references.
+    pub fn decode_part_bounded(
+        &self,
+        value: Value,
+        frame_limit: usize,
+        header_len: usize,
+    ) -> Result<CalendarPart, Error> {
+        self.decode_periods(value, Some((frame_limit, header_len)))
+    }
+
+    fn decode_periods(
+        &self,
+        value: Value,
+        bounds: Option<(usize, usize)>,
+    ) -> Result<CalendarPart, Error> {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Wire {
             periods: Vec<Value>,
         }
-        #[derive(Deserialize)]
+        #[derive(Deserialize, Eq, Ord, PartialEq, PartialOrd)]
         #[serde(deny_unknown_fields)]
         struct WirePeriod {
             credential: String,
@@ -242,37 +260,51 @@ impl CalendarRequest {
         if periods.len() > MAX_PERIODS {
             return Err(Error::TooLarge);
         }
-        let mut periods = periods
+        let mut periods: Vec<WirePeriod> = periods
             .into_iter()
-            .map(|value| {
-                let WirePeriod {
-                    credential,
-                    first,
-                    last,
-                } = decode_object(value)?;
-                if credential.is_empty() || first > last || !self.covers(first, last) {
-                    return Err(Error::Invalid("invalid shared allowance calendar period"));
-                }
-                Ok(Period {
-                    credential: Arc::from(credential),
-                    first,
-                    last,
-                })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+            .map(decode_object)
+            .collect::<Result<_, _>>()?;
         periods.sort_unstable();
-        for at in 1..periods.len() {
-            let (before, after) = periods.split_at_mut(at);
-            let (prior, current) = (&before[at - 1], &mut after[0]);
-            if prior.credential == current.credential {
-                if current.first <= prior.last || prior.last.next() == Some(current.first) {
-                    return Err(Error::Invalid(
-                        "shared allowance calendar periods overlap or touch",
-                    ));
-                }
-                current.credential = Arc::clone(&prior.credential);
+        if let Some((frame_limit, header_len)) = bounds {
+            EvidencePlan::check_periods(
+                self,
+                periods
+                    .iter()
+                    .map(|period| (period.credential.as_str(), period.first, period.last)),
+                frame_limit,
+                header_len,
+            )?;
+        } else {
+            if periods.iter().any(|period| {
+                period.credential.is_empty()
+                    || period.first > period.last
+                    || !self.covers(period.first, period.last)
+            }) {
+                return Err(Error::Invalid("invalid shared allowance calendar period"));
+            }
+            if periods.windows(2).any(|pair| {
+                pair[0].credential == pair[1].credential
+                    && (pair[1].first <= pair[0].last || pair[0].last.next() == Some(pair[1].first))
+            }) {
+                return Err(Error::Invalid(
+                    "shared allowance calendar periods overlap or touch",
+                ));
             }
         }
+        let mut key = Arc::<str>::from("");
+        let periods = periods
+            .into_iter()
+            .map(|period| {
+                if key.as_ref() != period.credential.as_str() {
+                    key = Arc::from(period.credential);
+                }
+                Period {
+                    credential: Arc::clone(&key),
+                    first: period.first,
+                    last: period.last,
+                }
+            })
+            .collect();
         Ok(CalendarPart { periods })
     }
 
@@ -291,8 +323,4 @@ impl CalendarRequest {
         }
         false
     }
-}
-
-fn month_at_ms(zone: Tz, at: i64) -> Result<Month, ReportError> {
-    Month::containing(month_at(zone, at)?).ok_or(ReportError::Calendar)
 }

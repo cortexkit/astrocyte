@@ -241,6 +241,54 @@ impl Billing {
         })
     }
 
+    /// A sparse wire view for size checks and remote requests. It borrows keys
+    /// and fractions rather than allocating the encoded day values in advance.
+    pub fn part_ref(&self) -> Option<impl Serialize + '_> {
+        #[derive(Serialize)]
+        struct Wire<'a> {
+            time_zone: &'static str,
+            fractions: BTreeMap<&'a str, Dates<'a>>,
+        }
+
+        #[derive(Default)]
+        struct Dates<'a>(Vec<(NaiveDate, &'a BilledFraction)>);
+        impl Serialize for Dates<'_> {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                serializer.collect_map(self.0.iter().map(|(date, fraction)| {
+                    (
+                        AsString(date),
+                        [AsString(fraction.billed), AsString(fraction.total)],
+                    )
+                }))
+            }
+        }
+
+        struct AsString<T>(T);
+        impl<T: std::fmt::Display> Serialize for AsString<T> {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                serializer.collect_str(&self.0)
+            }
+        }
+
+        if self.days.is_empty() {
+            return None;
+        }
+        let mut fractions = BTreeMap::<_, Dates<'_>>::new();
+        for (&date, keys) in &self.days {
+            for (key, fraction) in keys {
+                fractions
+                    .entry(key.as_ref())
+                    .or_default()
+                    .0
+                    .push((date, fraction));
+            }
+        }
+        Some(Wire {
+            time_zone: self.zone.name(),
+            fractions,
+        })
+    }
+
     fn apply_month(
         &mut self,
         key: &Arc<str>,

@@ -35,7 +35,7 @@ use credit::{
 };
 pub use credit::{decode_figure_reply, FigureReply};
 
-const VERSION: u64 = 1;
+pub(crate) const VERSION: u64 = 1;
 pub(super) const MONTH_PATTERN: &str = "^(?!0000)[0-9]{4}-(0[1-9]|1[0-2])(?![\\s\\S])";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,7 +66,7 @@ impl SharePart {
         Self::AllowanceEvidence,
     ];
 
-    const fn tag(self) -> &'static str {
+    pub(crate) const fn tag(self) -> &'static str {
         match self {
             Self::Report => "report",
             Self::Quota => "quota",

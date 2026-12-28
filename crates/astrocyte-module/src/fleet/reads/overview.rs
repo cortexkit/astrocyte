@@ -5,8 +5,8 @@ use serde::{de, Deserialize, Deserializer};
 use tokio::time::Instant;
 
 use super::{
-    json, map_report_error, share_read, value, BTreeMap, Billing, BillingRead, Failure, OpResult,
-    Origin, Reply, Selection, Session, SharePart, SharedState,
+    json, map_report_error, share_read, split_figure_replies, value, BTreeMap, Billing,
+    BillingRead, Failure, OpResult, Origin, Reply, Selection, Session, SharePart, SharedState,
 };
 
 const OVERVIEW_PEER_BUDGET: Duration = Duration::from_secs(15);
@@ -42,29 +42,57 @@ impl<'de> Deserialize<'de> for CompactOverview {
     }
 }
 
-pub(crate) fn read_overview(state: &SharedState, selection: &Selection, now: i64) -> OpResult {
+pub(crate) fn read_overview(
+    state: &SharedState,
+    selection: &Selection,
+    now: i64,
+    shared: bool,
+) -> OpResult {
     let deadline = Instant::now() + OVERVIEW_PEER_BUDGET;
     let session = Session::discover_with_deadline(state, Some(deadline))?;
-    let (billing, rejected) = match selection.origin() {
-        Origin::CortexKit => session.billing(state, now, BillingRead::Overview(selection))?,
-        Origin::Unmanaged => (Billing::default(), BTreeMap::new()),
-    };
-
     let mut params = value(selection.request())?;
     params["now_ms"] = json!(now);
-    if let Some(part) = billing.part() {
-        params["allowance"] = json!(part);
-    }
-    let share = share_read::encode(SharePart::Overview, params)?;
-    let (computers, peers) =
-        session.all_checked(share, rejected, |id, reply: &CompactOverview| {
-            overview::check_peer(selection, now, id, &reply.0)
-                .map_err(|error| Failure::Invalid(format!("overview share: {error:?}")))
+    let check = |id: &str, reply: &CompactOverview| {
+        overview::check_peer(selection, now, id, &reply.0)
+            .map_err(|error| Failure::Invalid(format!("overview share: {error:?}")))
+    };
+    let (computers, peers, local, warnings) = if shared {
+        let (credit, rejected) =
+            session.shared_credit(state, now, BillingRead::Overview(selection))?;
+        let share = share_read::encode(SharePart::Overview, params)?;
+        let (computers, peers) = session.all_shared_checked(&share, &credit, rejected, check)?;
+        let (peers, mut hits) = split_figure_replies(peers);
+        let (local, local_hits) = state.with_read_op(|conn| {
+            match &credit.conflicts {
+                Some(conflicts) => overview::read_billed_parts_with_hits(
+                    conn,
+                    selection,
+                    now,
+                    &credit.billing,
+                    conflicts,
+                ),
+                None => overview::read_billed_parts(conn, selection, now, &credit.billing)
+                    .map(|part| (part, Vec::new())),
+            }
+            .map_err(map_report_error)
         })?;
-
-    let local = state.with_read_op(|conn| {
-        overview::read_billed_parts(conn, selection, now, &billing).map_err(map_report_error)
-    })?;
+        hits.extend(local_hits);
+        (computers, peers, local, Some(credit.warnings(hits)))
+    } else {
+        let (billing, rejected) = match selection.origin() {
+            Origin::CortexKit => session.billing(state, now, BillingRead::Overview(selection))?,
+            Origin::Unmanaged => (Billing::default(), BTreeMap::new()),
+        };
+        if let Some(part) = billing.part() {
+            params["allowance"] = json!(part);
+        }
+        let share = share_read::encode(SharePart::Overview, params)?;
+        let (computers, peers) = session.all_checked(share, rejected, check)?;
+        let local = state.with_read_op(|conn| {
+            overview::read_billed_parts(conn, selection, now, &billing).map_err(map_report_error)
+        })?;
+        (computers, peers, local, None)
+    };
     let mut parts: BTreeMap<_, _> = peers
         .into_iter()
         .map(|(id, reply)| (id, reply.0.reports))
@@ -76,5 +104,6 @@ pub(crate) fn read_overview(state: &SharedState, selection: &Selection, now: i64
     value(Reply {
         response,
         computers,
+        credit_warnings: warnings,
     })
 }

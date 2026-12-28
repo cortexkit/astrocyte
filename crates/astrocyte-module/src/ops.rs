@@ -9,6 +9,7 @@ use astrocyte_core::report::ReportError;
 #[path = "../tests/support/analytics_vectors.rs"]
 mod analytics_vectors;
 pub(crate) mod computers_member;
+mod credit_history;
 pub(crate) mod decode;
 mod first_recorded;
 mod overview;
@@ -293,7 +294,7 @@ fn operation_params_schema(name: &str) -> Value {
         ),
         OP_BUDGET_RELEASE => closed_object(&["hold_id"], json!({"hold_id": string})),
         OP_BUDGET_WITHDRAW => closed_object(&["request_id"], json!({"request_id": request_id})),
-        OP_REPORT => closed_object(
+        OP_REPORT => credit_history::schema(closed_object(
             &["grouping", "grain", "timezone"],
             json!({
                 "grouping": {"type": "array", "items": string},
@@ -309,7 +310,7 @@ fn operation_params_schema(name: &str) -> Value {
                     "additionalProperties":{"type":"array","items":{"type":["string","null"]}}
                 },
             }),
-        ),
+        )),
         OP_EVENT_INGEST => closed_object(
             &["producer", "producer_ref"],
             json!({
@@ -1162,9 +1163,9 @@ fn op_media_check(state: &SharedState, params: Value, clock: impl FnOnce() -> i6
 }
 
 fn op_report(state: &SharedState, params: Value, clock: impl FnOnce() -> i64) -> OpResult {
-    let read = decode::report(params)?;
+    let (read, shared) = decode::report(params)?;
     if read.computers == Computers::Fleet {
-        return crate::fleet::read_report(state, read, clock());
+        return crate::fleet::read_report(state, read, clock(), shared);
     }
     state.public_projection().report(&read.request, clock())
 }

@@ -38,6 +38,7 @@ use crate::{
     state::{now_ms, SharedState},
 };
 
+mod credit;
 mod overview;
 pub(crate) use overview::read_overview;
 
@@ -53,12 +54,13 @@ pub(crate) fn read_report(
     state: &SharedState,
     read: ComputersRead<ReportRequest>,
     now: i64,
+    shared: bool,
 ) -> OpResult {
     let origin = read.request.origin().map_err(map_report_error)?;
     let mut params = Value::Object(members(read.params, Some(now))?);
     params["where"]["origin"] = json!([origin]);
     let share = share_read::encode(SharePart::Report, params)?;
-    Session::discover(state)?.report(state, &read.request, share, now)
+    Session::discover(state)?.report(state, &read.request, share, now, shared)
 }
 
 pub(crate) fn read_first_recorded(
@@ -322,15 +324,24 @@ impl Session {
     fn all_checked<T: DeserializeOwned>(
         &self,
         share: Value,
-        mut rejected: BTreeMap<String, Failure>,
+        rejected: BTreeMap<String, Failure>,
         check: impl Fn(&str, &T) -> RemoteReply<()>,
     ) -> Result<(Vec<Computer>, BTreeMap<String, T>)> {
-        let mut remotes = self.fetch(
+        let remotes = self.fetch(
             self.roster
                 .others(&self.local)
                 .filter(|id| !rejected.contains_key(*id))
                 .map(|id| (id.into(), share.clone())),
         )?;
+        Ok(self.collect_figures(remotes, rejected, check))
+    }
+
+    fn collect_figures<T>(
+        &self,
+        mut remotes: BTreeMap<String, RemoteReply<T>>,
+        mut rejected: BTreeMap<String, Failure>,
+        check: impl Fn(&str, &T) -> RemoteReply<()>,
+    ) -> (Vec<Computer>, BTreeMap<String, T>) {
         let mut parts = BTreeMap::new();
         let entries = self
             .roster
@@ -351,7 +362,7 @@ impl Session {
                 }
             })
             .collect();
-        Ok((entries, parts))
+        (entries, parts)
     }
 
     fn report(
@@ -360,21 +371,47 @@ impl Session {
         request: &ReportRequest,
         mut share: Value,
         now: i64,
+        shared: bool,
     ) -> OpResult {
-        let (billing, rejected) = match request.origin().map_err(map_report_error)? {
-            Origin::CortexKit => self.billing(state, now, BillingRead::Report(request))?,
-            Origin::Unmanaged => (Billing::default(), BTreeMap::new()),
+        let (entries, parts, warnings) = if shared {
+            let (credit, rejected) =
+                self.shared_credit(state, now, BillingRead::Report(request))?;
+            let (entries, peers) =
+                self.all_shared_checked(&share, &credit, rejected, |_, _| Ok(()))?;
+            let (mut parts, mut hits) = split_figure_replies(peers);
+            let (local, local_hits) = state.with_read_op(|conn| {
+                match &credit.conflicts {
+                    Some(conflicts) => report::read_billed_part_with_hits(
+                        conn,
+                        request,
+                        now,
+                        &credit.billing,
+                        conflicts,
+                    ),
+                    None => report::read_billed_part(conn, request, now, &credit.billing)
+                        .map(|part| (part, Vec::new())),
+                }
+                .map_err(map_report_error)
+            })?;
+            hits.extend(local_hits);
+            parts.insert(self.local.clone(), local);
+            (entries, parts, Some(credit.warnings(hits)))
+        } else {
+            let (billing, rejected) = match request.origin().map_err(map_report_error)? {
+                Origin::CortexKit => self.billing(state, now, BillingRead::Report(request))?,
+                Origin::Unmanaged => (Billing::default(), BTreeMap::new()),
+            };
+            if let Some(part) = billing.part() {
+                share["allowance"] = json!(part);
+            }
+            let (entries, mut parts) = self.all_except(share, rejected)?;
+            // Read only once peer I/O has finished so a peer can also take our reader.
+            let local = state.with_read_op(|conn| {
+                report::read_billed_part(conn, request, now, &billing).map_err(map_report_error)
+            })?;
+            parts.insert(self.local.clone(), local);
+            (entries, parts, None)
         };
-        if let Some(part) = billing.part() {
-            share["allowance"] = json!(part);
-        }
-        let (entries, mut parts) = self.all_except(share, rejected)?;
-        // Read only after every outbound call has completed. The callee can
-        // take its own reader even while it is asking this computer for a share.
-        let local = state.with_read_op(|conn| {
-            report::read_billed_part(conn, request, now, &billing).map_err(map_report_error)
-        })?;
-        parts.insert(self.local.clone(), local);
         let mut merged =
             report::merge(request, now, &self.local, parts).map_err(map_report_error)?;
         let computers = entries
@@ -387,6 +424,7 @@ impl Session {
         value(Reply {
             response: merged.report,
             computers,
+            credit_warnings: warnings,
         })
     }
 
@@ -490,6 +528,7 @@ impl Session {
         value(Reply {
             response: history,
             computers,
+            credit_warnings: None,
         })
     }
 
@@ -603,6 +642,7 @@ impl Session {
         value(Reply {
             response: detail,
             computers,
+            credit_warnings: None,
         })
     }
 
@@ -633,6 +673,22 @@ struct Reply<T, C> {
     #[serde(flatten)]
     response: T,
     computers: Vec<C>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    credit_warnings: Option<Vec<credit::CreditWarning>>,
+}
+
+fn split_figure_replies<T>(
+    replies: BTreeMap<String, share_read::FigureReply<T>>,
+) -> (BTreeMap<String, T>, BTreeSet<usize>) {
+    let mut hits = BTreeSet::new();
+    let parts = replies
+        .into_iter()
+        .map(|(id, reply)| {
+            hits.extend(reply.credit_hits);
+            (id, reply.figures)
+        })
+        .collect();
+    (parts, hits)
 }
 
 #[derive(Serialize)]

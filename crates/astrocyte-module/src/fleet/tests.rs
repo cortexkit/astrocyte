@@ -26,6 +26,8 @@ mod paid_extras_report;
 #[cfg(test)]
 mod runs_summary;
 #[cfg(test)]
+mod shared_credit;
+#[cfg(test)]
 mod synced_allowance;
 
 #[cfg(test)]
@@ -75,10 +77,19 @@ impl Daemon {
         F: Fn(String, Value) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Reply> + Send + 'static,
     {
+        Self::start_with_close(respond, |_| {})
+    }
+
+    fn start_with_close<F, Fut>(respond: F, closed: impl Fn(&str) + Send + Sync + 'static) -> Self
+    where
+        F: Fn(String, Value) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Reply> + Send + 'static,
+    {
         let (listener, path, connection) = test_support::fake_daemon("fleet", 11, 12);
         let requests = Arc::new(Mutex::new(Vec::new()));
         let received = requests.clone();
         let respond = Arc::new(respond);
+        let closed = Arc::new(closed);
         let (release, mut released) = tokio::sync::oneshot::channel();
         let task = std::thread::spawn(move || {
             tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
@@ -96,6 +107,7 @@ impl Daemon {
                             let daemon_ver = connection.daemon_ver.clone();
                             let received = received.clone();
                             let respond = respond.clone();
+                            let closed = closed.clone();
                             tasks.spawn(async move {
                                 authenticate_server(&mut stream, &key, &daemon_id, &daemon_ver, HANG_GUARD).await.ok()?;
                                 let mut target = String::new();
@@ -128,6 +140,7 @@ impl Daemon {
                                     write_frame(&mut stream, &reply).await.ok()?;
                                     stream.flush().await.ok()?;
                                 }
+                                closed(&target);
                                 Some(())
                             });
                         }

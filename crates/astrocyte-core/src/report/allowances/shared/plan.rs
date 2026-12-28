@@ -41,7 +41,16 @@ impl EvidencePlan {
         frame_limit: usize,
         header_len: usize,
     ) -> Result<(), Error> {
-        compile(calendar, [part], [], frame_limit, header_len).map(|_| ())
+        Self::check_periods(calendar, periods(part), frame_limit, header_len)
+    }
+
+    pub(super) fn check_periods<'a>(
+        calendar: &CalendarRequest,
+        periods: impl Iterator<Item = Candidate<'a>>,
+        frame_limit: usize,
+        header_len: usize,
+    ) -> Result<(), Error> {
+        compile(calendar, [periods], [], frame_limit, header_len).map(|_| ())
     }
 
     /// Combine the local and individually checked peer calendars with every
@@ -53,7 +62,13 @@ impl EvidencePlan {
         frame_limit: usize,
         header_len: usize,
     ) -> Result<Self, Error> {
-        let (keys, batches) = compile(calendar, calendars, retained, frame_limit, header_len)?;
+        let (keys, batches) = compile(
+            calendar,
+            calendars.into_iter().map(periods),
+            retained,
+            frame_limit,
+            header_len,
+        )?;
         let keys: Vec<Arc<str>> = keys.iter().map(|key| Arc::from(key.credential)).collect();
         let calendar_zone = calendar.time_zone();
         let requests = batches
@@ -83,6 +98,13 @@ impl EvidencePlan {
 }
 
 type Interval = (Month, Month);
+type Candidate<'a> = (&'a str, Month, Month);
+
+fn periods(part: &CalendarPart) -> impl Iterator<Item = Candidate<'_>> {
+    part.periods
+        .iter()
+        .map(|period| (period.credential.as_ref(), period.first, period.last))
+}
 
 struct Key<'a> {
     credential: &'a str,
@@ -90,41 +112,34 @@ struct Key<'a> {
     intervals: Vec<Interval>,
 }
 
-fn compile<'a>(
+fn compile<'a, P: Iterator<Item = Candidate<'a>>>(
     calendar: &CalendarRequest,
-    calendars: impl IntoIterator<Item = &'a CalendarPart>,
+    calendars: impl IntoIterator<Item = P>,
     retained: impl IntoIterator<Item = RetainedUsage<'a>>,
     frame_limit: usize,
     header_len: usize,
 ) -> Result<(Vec<Key<'a>>, Vec<Batch>), Error> {
     let mut candidates = BTreeMap::<&str, Vec<Interval>>::new();
-    for part in calendars {
-        if part.periods.len() > super::MAX_PERIODS {
+    for periods in calendars {
+        let mut periods: Vec<_> = periods.take(super::MAX_PERIODS + 1).collect();
+        if periods.len() > super::MAX_PERIODS {
             return Err(Error::TooLarge);
         }
-        let mut periods: Vec<_> = part.periods.iter().collect();
         periods.sort_unstable();
         let mut prior = None::<(&str, Month)>;
-        for period in periods {
-            let key = &*period.credential;
-            if key.is_empty()
-                || period.first > period.last
-                || !calendar.covers(period.first, period.last)
-            {
+        for (key, first, last) in periods {
+            if key.is_empty() || first > last || !calendar.covers(first, last) {
                 return Err(Error::Invalid("invalid shared allowance calendar period"));
             }
             if prior.is_some_and(|(key_before, end)| {
-                key == key_before && (period.first <= end || end.next() == Some(period.first))
+                key == key_before && (first <= end || end.next() == Some(first))
             }) {
                 return Err(Error::Invalid(
                     "shared allowance calendar periods overlap or touch",
                 ));
             }
-            candidates
-                .entry(key)
-                .or_default()
-                .push((period.first, period.last));
-            prior = Some((key, period.last));
+            candidates.entry(key).or_default().push((first, last));
+            prior = Some((key, last));
         }
     }
     for usage in retained {

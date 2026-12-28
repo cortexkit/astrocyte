@@ -8,7 +8,7 @@ use chrono_tz::Tz;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::{month_of, ReportError};
+use super::{month_at, month_of, ReportError};
 
 mod calendar;
 pub(super) mod conflicts;
@@ -47,6 +47,10 @@ impl From<rusqlite::Error> for Error {
 pub struct Month(NaiveDate);
 
 impl Month {
+    pub fn at_ms(zone: Tz, at: i64) -> Result<Self, ReportError> {
+        Self::containing(month_at(zone, at)?).ok_or(ReportError::Calendar)
+    }
+
     pub fn containing(date: NaiveDate) -> Option<Self> {
         (1..=9999)
             .contains(&date.year())

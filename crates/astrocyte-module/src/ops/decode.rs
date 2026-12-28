@@ -87,8 +87,14 @@ pub(super) fn media_check(params: Value) -> Result<MediaCheckRequest, Refusal> {
     typed(params, "media check")
 }
 
-pub(super) fn report(params: Value) -> Result<ComputersRead<ReportRequest>, Refusal> {
-    computers_member::decode(params, "malformed", "report params")
+pub(super) fn report(mut params: Value) -> Result<(ComputersRead<ReportRequest>, bool), Refusal> {
+    let shared = super::credit_history::take(&mut params, "malformed")?;
+    let read = computers_member::decode::<ReportRequest>(params, "malformed", "report params")?;
+    if shared {
+        let origin = read.request.origin().map_err(super::map_report_error)?;
+        super::credit_history::validate(read.computers, origin, "malformed")?;
+    }
+    Ok((read, shared))
 }
 
 #[derive(Deserialize)]

@@ -59,6 +59,26 @@ struct Received {
     received_at_ms: i64,
 }
 
+pub(crate) struct RetainedAllowanceUsage {
+    received: Arc<Received>,
+    days: Vec<Option<Days>>,
+}
+
+impl RetainedAllowanceUsage {
+    pub(crate) fn computer(&self) -> &str {
+        self.received.record.computer.as_str()
+    }
+
+    pub(crate) fn keys(&self) -> impl Iterator<Item = (&str, &Days)> {
+        self.received
+            .record
+            .allowance_usage
+            .keys()
+            .zip(&self.days)
+            .filter_map(|(key, days)| Some((key.as_str(), days.as_ref()?)))
+    }
+}
+
 struct Publication {
     written_at_ms: i64,
     published_at_ms: i64,
@@ -771,6 +791,44 @@ impl SharedState {
                         Some((id.to_owned(), days))
                     })
                     .collect()
+            })
+            .collect()
+    }
+
+    /// Keep the eligible records from a single instant. Borrow their keys so
+    /// planning can check the credential-byte limit before copying any text.
+    pub(crate) fn retained_allowance_usage(
+        &self,
+        periods: BudgetPeriods,
+    ) -> Vec<RetainedAllowanceUsage> {
+        let records: Vec<_> = {
+            let published = self
+                .0
+                .budget
+                .published
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            published
+                .fleet
+                .counted_remotes()
+                .filter(|(_, record)| {
+                    record.managed_usage && record.month_start_ms == periods.month.start_ms
+                })
+                .map(|(id, _)| Arc::clone(&published.fleet.remotes[id]))
+                .collect()
+        };
+        records
+            .into_iter()
+            .filter_map(|received| {
+                let days: Vec<_> = received
+                    .record
+                    .allowance_usage
+                    .values()
+                    .map(|row| row.decode_days().filter(|days| !days.is_empty()))
+                    .collect();
+                days.iter()
+                    .any(Option::is_some)
+                    .then_some(RetainedAllowanceUsage { received, days })
             })
             .collect()
     }

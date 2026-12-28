@@ -2,6 +2,7 @@ use std::sync::OnceLock;
 
 use tokio::runtime::Handle;
 
+use super::super::shared_credit;
 use super::*;
 use crate::fleet::reads::PAUSE_SESSION_CLOCK;
 
@@ -140,5 +141,99 @@ fn overview_fleet_deadline_leaves_other_reads_at_three_seconds() {
                 json!({"computer":OWNER,"name":"Peer","included":false,"reason":"timeout"})
             }
         );
+    }
+}
+
+#[test]
+fn shared_credit_deadline_excludes_only_the_stalled_peer() {
+    for (is_overview, stalled, advance, closed_count) in [
+        (false, "allowance_calendar", 1_600, 1),
+        (false, "allowance_evidence", 3_100, 2),
+        (true, "allowance_calendar", 5_100, 1),
+        (true, "allowance_evidence", 7_600, 2),
+    ] {
+        let local = state(LOCAL);
+        local.reconcile_budget_in_utc_for_test(NOW);
+        let healthy = state(OWNER);
+        seed(&healthy, true);
+        let stalled_peer = state(OTHER);
+        let clock = Clock::for_next_session();
+        let closed = Arc::new(tokio::sync::Notify::new());
+        let ready = closed.clone();
+        let count = AtomicUsize::new(0);
+        let daemon = Daemon::start_with_close(
+            move |target, request| {
+                let clock = clock.clone();
+                let healthy = healthy.clone();
+                let stalled_peer = stalled_peer.clone();
+                let ready = ready.clone();
+                async move {
+                    if open(&request) {
+                        return Reply::Invalid;
+                    }
+                    if target == "callosum" {
+                        return roster(vec![
+                            computer(OWNER, "owner", json!("Healthy"), true, true),
+                            computer(OTHER, "other", json!("Stalled"), true, true),
+                        ]);
+                    }
+                    let part = &request["params"];
+                    if target == "fed:other:astrocyte" {
+                        if part["part"] == stalled {
+                            tokio::time::timeout(HANG_GUARD, ready.notified())
+                                .await
+                                .unwrap();
+                            clock.advance_ms(advance).await;
+                            return Reply::Invalid;
+                        }
+                        assert_eq!(part["part"], "allowance_calendar");
+                        return Reply::Result(fixture::serve(stalled_peer, part.clone()).await);
+                    }
+                    let reply = fixture::serve(healthy, part.clone()).await;
+                    if is_overview && part["part"] == "overview" {
+                        // Six seconds exceeds one third of the original deadline.
+                        // A fast earlier phase leaves extra time for the figures.
+                        clock.advance_ms(6_000).await;
+                    }
+                    Reply::Result(reply)
+                }
+            },
+            move |target| {
+                if target == "fed:owner:astrocyte"
+                    && count.fetch_add(1, Ordering::SeqCst) + 1 == closed_count
+                {
+                    closed.notify_one();
+                }
+            },
+        );
+        daemon.install(&local);
+        let reply = if is_overview {
+            let mut input = params();
+            input["credit_history"] = json!("shared");
+            read(&local, input).unwrap()
+        } else {
+            shared_credit::report(&local, shared_credit::report_params()).unwrap()
+        };
+        assert_eq!(
+            shared_credit::entry(&reply, OTHER)["reason"],
+            "timeout",
+            "{is_overview}: {stalled}"
+        );
+        assert_eq!(
+            shared_credit::entry(&reply, OWNER)["included"],
+            true,
+            "{is_overview}: {stalled}"
+        );
+        assert_eq!(reply["credit_warnings"], json!([]));
+        let total = if is_overview {
+            &reply["current"]["totals"][0]
+        } else {
+            &reply["totals"][0]
+        };
+        assert_eq!(total["events_total"], 1);
+        assert_eq!(total["total_nanos"], 0);
+        if !is_overview {
+            assert_eq!(total["allowance_credit"]["nanos"], 6_000_000);
+        }
     }
 }

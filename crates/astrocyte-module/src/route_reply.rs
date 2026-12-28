@@ -6,7 +6,8 @@ use serde_json::json;
 use subc_client_rs::HandlerOutcome;
 use subc_protocol::ErrorBody;
 
-const BODY_LIMIT: usize = subc_protocol::MAX_DELIVERED_FRAME_LEN - subc_protocol::HEADER_LEN;
+pub(crate) const BODY_LIMIT: usize =
+    subc_protocol::MAX_DELIVERED_FRAME_LEN - subc_protocol::HEADER_LEN;
 const OVERSIZE_MESSAGE: &str = "Read reply exceeds the frame limit; narrow the request";
 
 pub fn from_dispatch(method: &str, outcome: ops::OpResult) -> HandlerOutcome {
@@ -73,6 +74,13 @@ impl OversizeRead {
 pub(crate) fn preflight_read_reply(
     result: &impl Serialize,
 ) -> serde_json::Result<Option<OversizeRead>> {
+    Ok(OversizeRead::new(
+        encoded_len(&Reply { result })?,
+        BODY_LIMIT,
+    ))
+}
+
+pub(crate) fn encoded_len(value: &impl Serialize) -> serde_json::Result<usize> {
     #[derive(Default)]
     struct Count(usize);
     impl std::io::Write for Count {
@@ -80,7 +88,7 @@ pub(crate) fn preflight_read_reply(
             self.0 = self
                 .0
                 .checked_add(buf.len())
-                .ok_or_else(|| std::io::Error::other("reply byte count overflow"))?;
+                .ok_or_else(|| std::io::Error::other("JSON byte count overflow"))?;
             Ok(buf.len())
         }
 
@@ -90,8 +98,8 @@ pub(crate) fn preflight_read_reply(
     }
 
     let mut count = Count::default();
-    serde_json::to_writer(&mut count, &Reply { result })?;
-    Ok(OversizeRead::new(count.0, BODY_LIMIT))
+    serde_json::to_writer(&mut count, value)?;
+    Ok(count.0)
 }
 
 pub fn budget_malformed(field: &str) -> HandlerOutcome {
