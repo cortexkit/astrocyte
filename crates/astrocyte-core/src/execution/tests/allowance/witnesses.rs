@@ -171,6 +171,75 @@ fn shared_credit_witnesses_report_uses_selected_priced_rows_only() {
 }
 
 #[test]
+fn shared_credit_witnesses_follow_both_midnights_in_one_hour() {
+    let conn = test_support::conn();
+    let zone = chrono_tz::America::St_Johns;
+    let start = 1_257_040_800_000_i64;
+    let end = start + HOUR;
+    // The local date is November 1 for one minute between two parts of October 31.
+    for (name, minute, price) in [("nov", 30, 7), ("oct", 31, 11)] {
+        paid(
+            &conn,
+            name,
+            Some("run"),
+            name,
+            start + minute * 60_000,
+            price,
+        );
+    }
+    let conflicts = CreditConflicts::new(
+        zone,
+        ["nov", "oct"]
+            .into_iter()
+            .flat_map(|key| {
+                ["2009-10", "2009-11"]
+                    .into_iter()
+                    .map(move |month| (key.into(), month.parse().unwrap()))
+            })
+            .collect(),
+        None,
+    )
+    .unwrap();
+    let billing = Billing::default();
+    for cached in [false, true] {
+        if cached {
+            rebuild_hours(&conn);
+        }
+        for group in ["provider", "workload"] {
+            let mut query = request(group, json!({}));
+            query.from_ms = Some(start);
+            query.to_ms = Some(end);
+            query.timezone = "UTC".into();
+            query.grain = "hour".into();
+            let (figures, hits) =
+                fleet::read_billed_part_with_hits(&conn, &query, end, &billing, &conflicts)
+                    .unwrap();
+            assert_eq!(hits, [1, 2], "{group}, cached={cached}");
+            assert_eq!(
+                json!(figures),
+                json!(fleet::read_billed_part(&conn, &query, end, &billing).unwrap())
+            );
+        }
+        let query = serde_json::from_value(json!({"v":2,"from_ms":start,"to_ms":end})).unwrap();
+        let walk = Walk::plan(&query, COMPUTER, []).unwrap();
+        let (figures, hits, row_hits) = read::runs_part_with_hits(
+            &conn,
+            &query,
+            Some(COMPUTER),
+            StatusSnapshot::default(),
+            end,
+            walk.reads().next().unwrap(),
+            &billing,
+            &conflicts,
+        )
+        .unwrap();
+        assert_eq!(hits, [1, 2]);
+        assert_eq!(row_hits, [vec![1, 2]]);
+        assert_eq!(json!(figures.totals.cost), usd(18));
+    }
+}
+
+#[test]
 fn shared_credit_witnesses_overview_keeps_previous_usage_after_comparison_cutoff() {
     let conn = test_support::conn();
     let utc_hour = |at: i64| at.div_euclid(HOUR) * HOUR;
