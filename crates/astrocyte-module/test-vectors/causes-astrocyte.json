@@ -353,6 +353,17 @@
       "about": "Extra for this step only"
     },
     {
+      "code": "images",
+      "as": "value",
+      "about": "{count} images",
+      "values": [
+        {
+          "name": "count",
+          "type": "count"
+        }
+      ]
+    },
+    {
       "code": "limit_amount",
       "as": "sentence",
       "about": "{scope} {period} limit is {limit}.",
@@ -475,6 +486,29 @@
           "name": "output",
           "type": "name"
         }
+      ],
+      "retired": true
+    },
+    {
+      "code": "make_images",
+      "as": "sentence",
+      "about": "Make {count} images?",
+      "values": [
+        {
+          "name": "count",
+          "type": "count"
+        }
+      ]
+    },
+    {
+      "code": "make_music",
+      "as": "sentence",
+      "about": "Make {count} pieces of music?",
+      "values": [
+        {
+          "name": "count",
+          "type": "count"
+        }
       ]
     },
     {
@@ -485,6 +519,28 @@
         {
           "name": "output",
           "type": "name"
+        }
+      ],
+      "retired": true
+    },
+    {
+      "code": "make_speech",
+      "as": "sentence",
+      "about": "Turn the text into speech?"
+    },
+    {
+      "code": "make_transcript",
+      "as": "sentence",
+      "about": "Write down what is said in the recording?"
+    },
+    {
+      "code": "make_videos",
+      "as": "sentence",
+      "about": "Make {count} videos?",
+      "values": [
+        {
+          "name": "count",
+          "type": "count"
         }
       ]
     },
@@ -548,6 +604,17 @@
       ]
     },
     {
+      "code": "media_length",
+      "as": "value",
+      "about": "{duration}",
+      "values": [
+        {
+          "name": "duration",
+          "type": "duration"
+        }
+      ]
+    },
+    {
       "code": "media_limit",
       "as": "label",
       "about": "{scope} {period} limit",
@@ -588,6 +655,21 @@
       ]
     },
     {
+      "code": "media_size",
+      "as": "value",
+      "about": "{width} × {height}",
+      "values": [
+        {
+          "name": "height",
+          "type": "count"
+        },
+        {
+          "name": "width",
+          "type": "count"
+        }
+      ]
+    },
+    {
       "code": "media_title",
       "as": "title",
       "about": "Allow spending for media?"
@@ -602,6 +684,17 @@
       "as": "label",
       "about": "Monthly limit",
       "retired": true
+    },
+    {
+      "code": "music_pieces",
+      "as": "value",
+      "about": "{count} pieces of music",
+      "values": [
+        {
+          "name": "count",
+          "type": "count"
+        }
+      ]
     },
     {
       "code": "need_approval",
@@ -814,10 +907,32 @@
       "about": "“Allow once” runs this search if the program that requested it is still waiting."
     },
     {
+      "code": "speech_clips",
+      "as": "value",
+      "about": "{count} speech clips",
+      "values": [
+        {
+          "name": "count",
+          "type": "count"
+        }
+      ]
+    },
+    {
       "code": "spending_limit",
       "as": "title",
       "about": "Spending limit",
       "retired": true
+    },
+    {
+      "code": "spoken_characters",
+      "as": "value",
+      "about": "{count} characters",
+      "values": [
+        {
+          "name": "count",
+          "type": "count"
+        }
+      ]
     },
     {
       "code": "step_above_limit",
@@ -916,6 +1031,28 @@
       "code": "tracker",
       "as": "label",
       "about": "Spending Tracker"
+    },
+    {
+      "code": "transcripts",
+      "as": "value",
+      "about": "{count} transcripts",
+      "values": [
+        {
+          "name": "count",
+          "type": "count"
+        }
+      ]
+    },
+    {
+      "code": "videos",
+      "as": "value",
+      "about": "{count} videos",
+      "values": [
+        {
+          "name": "count",
+          "type": "count"
+        }
+      ]
     }
   ]
 }

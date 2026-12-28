@@ -67,6 +67,9 @@ pub struct MediaDetails {
 #[derive(Clone, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
 pub struct RequestTerms {
     pub media: Option<MediaDetails>,
+    /// Display only, saved on a media card and never copied to a grant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_facts: Option<Box<serde_json::Value>>,
     /// `None` when the spender couldn't know the price. Its increment reserves
     /// zero, so this is the only record that the cost is unknown, not free.
     pub est_cost_nanos: Option<u64>,

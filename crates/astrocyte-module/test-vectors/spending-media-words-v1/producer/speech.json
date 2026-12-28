@@ -1,0 +1,23 @@
+{
+  "method": "budget.verdict",
+  "params": {
+    "agent_id": "fixture-alfonso",
+    "est_cost_nanos": 500,
+    "kind": "media",
+    "max_cost_nanos": 500,
+    "media": {
+      "kind": "speech",
+      "model": "fixture-model",
+      "output": "1 speech clip, 4 characters",
+      "output_facts": {
+        "characters": 4,
+        "count": 1,
+        "format": "audio/wav"
+      },
+      "provider": "fixture-provider",
+      "use": "alfonso"
+    },
+    "project_id": "fixture-project",
+    "request_id": "colliculus-00000000-0000-4000-8000-000000000001"
+  }
+}

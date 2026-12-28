@@ -55,11 +55,20 @@ fn pending_id(reply: &Value) -> &str {
 }
 
 async fn tick(state: &SharedState, peer: &Fake, now: i64) {
+    tick_with_capabilities(state, peer, full_capabilities(), now).await;
+}
+
+async fn tick_with_capabilities(
+    state: &SharedState,
+    peer: &Fake,
+    capabilities: Capabilities,
+    now: i64,
+) {
     let cards = state.pending_card_work(|| now);
     let abandoned = state.cards_to_take_back(now);
     state.take_back_cards(peer, abandoned, now).await;
     state
-        .poll_budget_cards(peer, full_capabilities(), cards, || now)
+        .poll_budget_cards(peer, capabilities, cards, || now)
         .await;
 }
 
@@ -125,11 +134,34 @@ pub(in crate::state::budget) fn full_capabilities() -> Capabilities {
 
 /// File the waiting cards and return the bodies that Approvals got.
 pub(in crate::state::budget) async fn filed(state: &SharedState, now: i64) -> Vec<Value> {
+    filed_with_capabilities(state, full_capabilities(), now).await
+}
+
+pub(in crate::state::budget) fn words_capabilities() -> Capabilities {
+    Capabilities {
+        words: true,
+        ..full_capabilities()
+    }
+}
+
+pub(in crate::state::budget) async fn filed_with_capabilities(
+    state: &SharedState,
+    capabilities: Capabilities,
+    now: i64,
+) -> Vec<Value> {
     let peer = Fake::default();
     while state.flush_budget_mirror().unwrap() {}
-    tick(state, &peer, now).await;
+    tick_with_capabilities(state, &peer, capabilities, now).await;
     let rows = peer.0.into_inner().unwrap();
     rows.filings
+}
+
+pub(in crate::state::budget) async fn approve_once_with_words(
+    state: &SharedState,
+    id: &str,
+    now: i64,
+) {
+    answer_once_with_capabilities(state, id, now, ALLOW, true, words_capabilities()).await;
 }
 
 /// Make a saved card one from before cards saved a balance.
@@ -159,12 +191,23 @@ fn change_saved(state: &SharedState, card: &str, change: &str) {
 }
 
 async fn answer_once(state: &SharedState, id: &str, now: i64, choice: &str, verified: bool) {
+    answer_once_with_capabilities(state, id, now, choice, verified, full_capabilities()).await;
+}
+
+async fn answer_once_with_capabilities(
+    state: &SharedState,
+    id: &str,
+    now: i64,
+    choice: &str,
+    verified: bool,
+    capabilities: Capabilities,
+) {
     let peer = Fake::default();
     state.flush_budget_mirror().unwrap();
-    tick(state, &peer, now).await;
+    tick_with_capabilities(state, &peer, capabilities, now).await;
     assert!(state.flush_budget_mirror().unwrap());
     peer.answer(id, "answered", Some(choice), verified);
-    tick(state, &peer, now).await;
+    tick_with_capabilities(state, &peer, capabilities, now).await;
 }
 
 #[derive(Default)]

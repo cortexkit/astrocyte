@@ -1,0 +1,24 @@
+{
+  "method": "budget.verdict",
+  "params": {
+    "agent_id": "fixture-alfonso",
+    "est_cost_nanos": 250,
+    "kind": "media",
+    "max_cost_nanos": 250,
+    "media": {
+      "kind": "image",
+      "model": "fixture-model",
+      "output": "2 images, 512x512, image/png",
+      "output_facts": {
+        "count": 2,
+        "format": "image/png",
+        "height": 512,
+        "width": 512
+      },
+      "provider": "fixture-provider",
+      "use": "alfonso"
+    },
+    "project_id": "fixture-project",
+    "request_id": "colliculus-00000000-0000-4000-8000-000000000001"
+  }
+}

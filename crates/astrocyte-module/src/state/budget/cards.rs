@@ -94,13 +94,22 @@ impl Capabilities {
     }
 }
 
-pub(super) fn finish_media_draft(card: &mut BudgetCard, context: CardContext) {
+pub(super) fn finish_media_draft(
+    card: &mut BudgetCard,
+    context: CardContext,
+    capabilities: Capabilities,
+) {
     // Keep the advertised presence requirement only for cards whose approval
     // passes a limit or an allowance, also when a rule asks each time anyway.
     // Filing and settlement use the saved flag.
     card.require_presence &=
         !(context.crossed_media.is_empty() && context.crossed_ordinary.is_empty());
     card.media_context = Some(context);
+    if capabilities.words && words::project(card).is_some() {
+        if let Some(request) = &mut card.filing_request {
+            request.format = CardFormat::Translatable;
+        }
+    }
 }
 
 pub(super) fn new_card(
@@ -430,12 +439,7 @@ fn describe_media(
         .filter(|&nanos| nanos > estimated_nanos)
         .map(display)
         .transpose()?;
-    let reason = match &context.rule {
-        Some(rule) if rule["default"] == true => "No allowance set.",
-        Some(rule) if rule["mode"] == "ask" => "A media rule requires approval.",
-        Some(_) => "This would exceed a media allowance.",
-        None => "This would exceed a spending limit.",
-    };
+    let (reason, _) = media_reason_text(context);
     params["title"] = json!(if original(card) {
         "Approve media spending"
     } else {
@@ -508,6 +512,15 @@ fn describe_media(
         params["no_answer"] = json!("The media request stays blocked without approval.");
     }
     Ok(())
+}
+
+fn media_reason_text(context: &CardContext) -> (&'static str, &'static str) {
+    match &context.rule {
+        Some(rule) if rule["default"] == true => ("No allowance set.", "no_allowance"),
+        Some(rule) if rule["mode"] == "ask" => ("A media rule requires approval.", "rule_asks"),
+        Some(_) => ("This would exceed a media allowance.", "exceeds_allowance"),
+        None => ("This would exceed a spending limit.", "exceeds_limit"),
+    }
 }
 
 fn media_approval_reason(context: &CardContext) -> &'static str {

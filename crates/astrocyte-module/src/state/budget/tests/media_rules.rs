@@ -11,6 +11,7 @@ const DOLLAR: u64 = 1_000_000_000;
 mod fleet;
 mod sign_in;
 mod vectors;
+mod words;
 pub(super) use fleet::{shared_zone_samples, zone_samples};
 
 fn settings(state: &SharedState, limits: Value) {

@@ -11,7 +11,7 @@ impl Published {
         &mut self,
         settings: &SpendLimits,
         mut request: Ask,
-        terms: RequestTerms,
+        mut terms: RequestTerms,
         spender: &str,
         now: i64,
     ) -> VerdictResult {
@@ -161,6 +161,20 @@ impl Published {
                 now,
             )
         };
+        // Only the card's copy of the terms carries display facts. A replacement
+        // question keeps the first facts, even if a retry supplies new ones.
+        terms.output_facts = match outgrown.as_ref() {
+            Some(card) => card
+                .media_context
+                .as_ref()
+                .and_then(|context| context.terms.output_facts.clone()),
+            None => request
+                .media
+                .as_ref()
+                .and_then(|media| media.output_facts.as_deref())
+                .and_then(|facts| serde_json::to_value(facts).ok())
+                .map(Box::new),
+        };
         let context = CardContext {
             terms,
             rule_id: media_approval
@@ -188,10 +202,8 @@ impl Published {
                 .collect(),
         };
         let reply = card_reply(&card, &context)?;
-        // Voice and Media sends an English output description, not its quantity
-        // and duration. Keep the whole question in English, not a mixture.
         card.filing_request = Some(cards::filing_request(&request, spender));
-        cards::finish_media_draft(&mut card, context);
+        cards::finish_media_draft(&mut card, context, capabilities);
         if let Some(outgrown) = outgrown {
             self.ledger.abandon_card(outgrown, now);
         }

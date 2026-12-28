@@ -1,0 +1,237 @@
+{
+  "args_digest": "example-card",
+  "dedup_key": "example-card",
+  "default": "deny",
+  "expires_in_ms": 86400000,
+  "facts": [
+    {
+      "label": "Output",
+      "value": "1 video, 4 s"
+    },
+    {
+      "label": "Provider",
+      "value": "example-provider"
+    },
+    {
+      "label": "Model",
+      "value": "example-model"
+    },
+    {
+      "label": "Cost",
+      "value": "$2.00"
+    },
+    {
+      "label": "Why approval is needed",
+      "value": "This would exceed a spending limit."
+    },
+    {
+      "label": "Project daily limit",
+      "value": "$1.00 limit, $1.00 left"
+    }
+  ],
+  "kind": "consent",
+  "late_execution": "execute",
+  "material_damage": true,
+  "no_answer": "The request stays blocked without approval.",
+  "on_expiry": "deny",
+  "options": [
+    {
+      "effect": "grant",
+      "id": "allow_once",
+      "label": "Allow once"
+    },
+    {
+      "effect": "decline",
+      "id": "deny",
+      "label": "Don't allow"
+    }
+  ],
+  "prompt": "Make 1 video, 4 s for $2.00? This would exceed a spending limit. Allow it once?",
+  "requester_ref": "example-card",
+  "require_presence": true,
+  "scope": {
+    "agent_id": "example-agent",
+    "media": {
+      "allowances": [],
+      "currency": "USD",
+      "est_cost_nanos": 2000000000,
+      "kind": "video",
+      "limits": [
+        {
+          "id": "example-project",
+          "limit_nanos": 1000000000,
+          "period": "day",
+          "remaining_nanos": 1000000000,
+          "resets_at_ms": 1767398400000,
+          "scope": "project",
+          "spent_nanos": 0
+        }
+      ],
+      "model": "example-model",
+      "output": "1 video, 4 s",
+      "provider": "example-provider",
+      "reason": "limit",
+      "use": "alfonso"
+    },
+    "project_id": "example-project",
+    "request_id": "video-question",
+    "spend_kind": "media"
+  },
+  "target": {
+    "kind": "spend",
+    "label": "Spending Tracker"
+  },
+  "title": "Allow spending for media?",
+  "urgency": "normal",
+  "words": {
+    "facts": [
+      {
+        "label": {
+          "code": "output",
+          "module": "astrocyte"
+        },
+        "value": {
+          "join": "commas",
+          "of": [
+            {
+              "code": "videos",
+              "module": "astrocyte",
+              "values": {
+                "count": 1
+              }
+            },
+            {
+              "code": "media_length",
+              "module": "astrocyte",
+              "values": {
+                "duration": 4000
+              }
+            }
+          ]
+        }
+      },
+      {
+        "label": {
+          "code": "provider",
+          "module": "astrocyte"
+        },
+        "value": "as_written"
+      },
+      {
+        "label": {
+          "code": "model",
+          "module": "astrocyte"
+        },
+        "value": "as_written"
+      },
+      {
+        "label": {
+          "code": "cost",
+          "module": "astrocyte"
+        },
+        "value": {
+          "code": "amount",
+          "module": "astrocyte",
+          "values": {
+            "amount": {
+              "currency": "USD",
+              "nanos": 2000000000
+            }
+          }
+        }
+      },
+      {
+        "label": {
+          "code": "need_approval",
+          "module": "astrocyte"
+        },
+        "value": {
+          "code": "exceeds_limit",
+          "module": "astrocyte"
+        }
+      },
+      {
+        "label": {
+          "code": "media_limit",
+          "module": "astrocyte",
+          "values": {
+            "period": "day",
+            "scope": "project"
+          }
+        },
+        "value": {
+          "code": "media_balance",
+          "module": "astrocyte",
+          "values": {
+            "left": {
+              "currency": "USD",
+              "nanos": 1000000000
+            },
+            "limit": {
+              "currency": "USD",
+              "nanos": 1000000000
+            }
+          }
+        }
+      }
+    ],
+    "no_answer": {
+      "code": "blocked_request",
+      "module": "astrocyte"
+    },
+    "options": {
+      "allow_once": {
+        "label": {
+          "code": "allow_once",
+          "module": "astrocyte"
+        }
+      },
+      "deny": {
+        "label": {
+          "code": "deny",
+          "module": "astrocyte"
+        }
+      }
+    },
+    "prompt": {
+      "join": "sentences",
+      "of": [
+        {
+          "code": "make_videos",
+          "module": "astrocyte",
+          "values": {
+            "count": 1
+          }
+        },
+        {
+          "code": "request_cost",
+          "module": "astrocyte",
+          "values": {
+            "amount": {
+              "currency": "USD",
+              "nanos": 2000000000
+            }
+          }
+        },
+        {
+          "code": "exceeds_limit",
+          "module": "astrocyte"
+        },
+        {
+          "code": "ask_once",
+          "module": "astrocyte"
+        }
+      ]
+    },
+    "target": {
+      "label": {
+        "code": "tracker",
+        "module": "astrocyte"
+      }
+    },
+    "title": {
+      "code": "media_title",
+      "module": "astrocyte"
+    }
+  }
+}

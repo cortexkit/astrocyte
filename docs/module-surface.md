@@ -2603,8 +2603,8 @@ The scope is display data; it does not grant permission. The `prompt` and
 New cards keep their English text. When Approvals supports both `card-words/v1`
 and `consent-get-by-key/v1`, the Tracker can also send `words` for translation.
 It supplies all the text or none. It saves the format with the question so a
-retry cannot change an existing card. Media output descriptions stay in English,
-so media cards stay entirely in English. A missing reply is not a rejection:
+retry cannot change an existing card. The English media output description stays
+in `facts` and `scope.media`. A missing reply is not a rejection:
 the Tracker looks up a translated filing by its original key before retrying it.
 Only a definite rejection before filing or a draft never sent can switch to
 English alone. The Tracker omits `no_answer` for services that do not support it.
@@ -2658,6 +2658,15 @@ English alone. The Tracker omits `no_answer` for services that do not support it
   gives the saved `kind`, `use`, `provider`, `model`, `output`,
   `est_cost_nanos`, optional `max_cost_nanos`, and `currency: "USD"`.
   Money is in integer USD nanodollars.
+
+A new media card can carry `words` when `media.output_facts` supplies enough
+information to describe the output. Images, videos and music need a count, and
+transcriptions need a duration. The card rounds durations up to whole seconds,
+as the English output description does. Unreadable facts are ignored. If the
+whole card cannot be translated, it stays in English. The first request's
+output facts stay with the card across retries and restarts. They do not change
+`scope.media`, the amount reserved, or what an approval allows. See the
+[filed examples](../crates/astrocyte-module/test-vectors/spending-media-words-v1/README.md).
 
 When the maximum is absent or equals the estimate, the prompt reads, for
 example, `Make one 10-second video for $1.12? No allowance set. Allow it once?`,

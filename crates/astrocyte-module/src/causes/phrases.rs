@@ -26,6 +26,7 @@ pub(super) fn definitions() -> Vec<PhraseDefinition> {
         )
     };
     let money = |name| ValueSpec::new(name, ValueType::Money);
+    let count = |name| ValueSpec::new(name, ValueType::Count);
     vec![
         PhraseDefinition::new(
             "add_with_reservation",
@@ -108,6 +109,7 @@ pub(super) fn definitions() -> Vec<PhraseDefinition> {
         ),
         PhraseDefinition::new("extra_run", As::LABEL, "Extra for this run only"),
         PhraseDefinition::new("extra_step", As::LABEL, "Extra for this step only"),
+        PhraseDefinition::new("images", As::VALUE, "{count} images").with_values([count("count")]),
         PhraseDefinition::new(
             "limit_amount",
             As::SENTENCE,
@@ -133,9 +135,23 @@ pub(super) fn definitions() -> Vec<PhraseDefinition> {
         )
         .with_values([money("limit"), period(), scope()]),
         PhraseDefinition::new("make_for", As::SENTENCE, "Make {output} for {amount}?")
-            .with_values([money("amount"), ValueSpec::new("output", ValueType::Name)]),
+            .with_values([money("amount"), ValueSpec::new("output", ValueType::Name)])
+            .retired(),
+        PhraseDefinition::new("make_images", As::SENTENCE, "Make {count} images?")
+            .with_values([count("count")]),
+        PhraseDefinition::new("make_music", As::SENTENCE, "Make {count} pieces of music?")
+            .with_values([count("count")]),
         PhraseDefinition::new("make_output", As::SENTENCE, "Make {output}?")
-            .with_values([ValueSpec::new("output", ValueType::Name)]),
+            .with_values([ValueSpec::new("output", ValueType::Name)])
+            .retired(),
+        PhraseDefinition::new("make_speech", As::SENTENCE, "Turn the text into speech?"),
+        PhraseDefinition::new(
+            "make_transcript",
+            As::SENTENCE,
+            "Write down what is said in the recording?",
+        ),
+        PhraseDefinition::new("make_videos", As::SENTENCE, "Make {count} videos?")
+            .with_values([count("count")]),
         PhraseDefinition::new(
             "media_allowance",
             As::LABEL,
@@ -150,6 +166,8 @@ pub(super) fn definitions() -> Vec<PhraseDefinition> {
             "Estimated {estimate}, {reserve} to reserve",
         )
         .with_values([money("estimate"), money("reserve")]),
+        PhraseDefinition::new("media_length", As::VALUE, "{duration}")
+            .with_values([ValueSpec::new("duration", ValueType::Duration)]),
         PhraseDefinition::new("media_limit", As::LABEL, "{scope} {period} limit")
             .with_values([period(), scope()]),
         PhraseDefinition::new(
@@ -158,9 +176,13 @@ pub(super) fn definitions() -> Vec<PhraseDefinition> {
             "Estimated cost {estimate}, {reserve} to reserve.",
         )
         .with_values([money("estimate"), money("reserve")]),
+        PhraseDefinition::new("media_size", As::VALUE, "{width} × {height}")
+            .with_values([count("width"), count("height")]),
         PhraseDefinition::new("media_title", As::TITLE, "Allow spending for media?"),
         PhraseDefinition::new("model", As::LABEL, "Model"),
         PhraseDefinition::new("monthly_limit", As::LABEL, "Monthly limit").retired(),
+        PhraseDefinition::new("music_pieces", As::VALUE, "{count} pieces of music")
+            .with_values([count("count")]),
         PhraseDefinition::new("need_approval", As::LABEL, "Why approval is needed"),
         PhraseDefinition::new("no_allowance", As::SENTENCE, "No allowance set."),
         PhraseDefinition::new("not_known", As::VALUE, "Not known"),
@@ -246,6 +268,10 @@ pub(super) fn definitions() -> Vec<PhraseDefinition> {
             "“Allow once” runs this search if the program that requested it is still waiting.",
         ),
         PhraseDefinition::new("spending_limit", As::TITLE, "Spending limit").retired(),
+        PhraseDefinition::new("speech_clips", As::VALUE, "{count} speech clips")
+            .with_values([count("count")]),
+        PhraseDefinition::new("spoken_characters", As::VALUE, "{count} characters")
+            .with_values([count("count")]),
         PhraseDefinition::new(
             "step_above_limit",
             As::SENTENCE,
@@ -286,5 +312,8 @@ pub(super) fn definitions() -> Vec<PhraseDefinition> {
         .with_values([money("extra")])
         .retired(),
         PhraseDefinition::new("tracker", As::LABEL, "Spending Tracker"),
+        PhraseDefinition::new("transcripts", As::VALUE, "{count} transcripts")
+            .with_values([count("count")]),
+        PhraseDefinition::new("videos", As::VALUE, "{count} videos").with_values([count("count")]),
     ]
 }

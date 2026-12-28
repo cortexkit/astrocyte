@@ -2,10 +2,13 @@
 
 use std::collections::BTreeMap;
 
-use astrocyte_core::budget_holds::store::{BudgetCard, CardBalance, CardWaitWording, RunQuestion};
+use astrocyte_core::budget_holds::{
+    store::{BudgetCard, CardBalance, CardContext, CardWaitWording, RunQuestion},
+    MediaDetails,
+};
 use cortexkit_causes::{Phrase, Text, Value as WordValue};
-use cortexkit_role_budget::MAX_NANOS;
-use serde::Serialize;
+use cortexkit_role_budget::{OutputFacts, MAX_NANOS};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::super::media;
@@ -19,8 +22,8 @@ pub(super) fn project(card: &BudgetCard) -> Option<Value> {
     if super::original(card) || request.run.is_damaged() {
         return None;
     }
-    if media::saved_card_media(card).ok()?.is_some() {
-        return None;
+    if let Some((context, media)) = media::saved_card_media(card).ok()? {
+        return media_words(card, context, media)?.checked_json();
     }
     ordinary_words(
         card,
@@ -211,6 +214,121 @@ impl OrdinaryLimit {
             ),
         }
     }
+}
+
+fn media_words(card: &BudgetCard, context: &CardContext, media: &MediaDetails) -> Option<Words> {
+    let output = OutputFacts::deserialize(context.terms.output_facts.as_deref()?).ok()?;
+    let (make, output) = media_output(&media.kind, output)?;
+    let estimate = context.terms.est_cost_nanos?;
+    let cost = money(estimate)?;
+    let (cost_sentence, cost_fact) = match context.terms.max_cost_nanos {
+        Some(max) if max > estimate => {
+            let values = [("estimate", cost), ("reserve", money(max)?)];
+            (
+                phrase("media_reservation", values.clone()),
+                phrase("media_cost", values),
+            )
+        }
+        _ => (amount("request_cost", cost.clone()), amount("amount", cost)),
+    };
+    let reason = bare(super::media_reason_text(context).1);
+    let mut facts = vec![
+        fact("output", output),
+        fact("provider", Text::AsWritten),
+        fact("model", Text::AsWritten),
+        fact("cost", cost_fact),
+        fact("need_approval", reason.clone()),
+    ];
+    for row in &context.crossed_media {
+        let scope = choice(
+            row["scope"].as_str()?,
+            &["overall", "project", "alfonso", "workspace"],
+        )?;
+        let kind = choice(
+            row["covers"].as_str()?,
+            &[
+                "media",
+                "image",
+                "video",
+                "speech",
+                "transcription",
+                "music",
+            ],
+        )?;
+        facts.push(media_balance(
+            phrase("media_allowance", [("media_scope", scope), ("kind", kind)]),
+            row,
+        )?);
+    }
+    for row in &context.crossed_ordinary {
+        let scope = scope(row["scope"].as_str()?)?;
+        let period = period(row["period"].as_str()?)?;
+        facts.push(media_balance(
+            phrase("media_limit", [("scope", scope), ("period", period)]),
+            row,
+        )?);
+    }
+    Some(Words::new(
+        bare("media_title"),
+        vec![make, cost_sentence, reason, bare("ask_once")],
+        facts,
+        one_time(),
+        card.explain_no_answer.then(|| bare("blocked_request")),
+    ))
+}
+
+fn media_balance(label: Text, row: &Value) -> Option<Fact> {
+    let balance = |member| money(media::saved_limit_amount(row, member)?);
+    Some(Fact {
+        label,
+        value: phrase(
+            "media_balance",
+            [
+                ("limit", balance("limit_nanos")?),
+                ("left", balance("remaining_nanos")?),
+            ],
+        ),
+    })
+}
+
+fn media_output(kind: &str, output: OutputFacts) -> Option<(Text, Text)> {
+    let count = |code, n| phrase(code, [("count", WordValue::count(n))]);
+    let (make, units) = match kind {
+        "image" => (count("make_images", output.count?), "images"),
+        "video" => (count("make_videos", output.count?), "videos"),
+        "music" => (count("make_music", output.count?), "music_pieces"),
+        "speech" => (bare("make_speech"), "speech_clips"),
+        "transcription" if output.duration_ms.is_some() => (bare("make_transcript"), "transcripts"),
+        _ => return None,
+    };
+    let mut parts = Vec::new();
+    if let Some(n) = output.count {
+        parts.push(count(units, n));
+    }
+    if let Some(ms) = output.duration_ms {
+        // The producer rounds the English description up to whole seconds.
+        let rounded_ms = ms.div_ceil(1000) * 1000;
+        parts.push(phrase(
+            "media_length",
+            [("duration", WordValue::duration(rounded_ms))],
+        ));
+    }
+    if let Some(n) = output.characters {
+        parts.push(count("spoken_characters", n));
+    }
+    if let (Some(width), Some(height)) = (output.width, output.height) {
+        parts.push(phrase(
+            "media_size",
+            [
+                ("width", WordValue::count(width)),
+                ("height", WordValue::count(height)),
+            ],
+        ));
+    }
+    if let Some(format) = output.format {
+        parts.push(Text::written(format));
+    }
+    (!parts.is_empty()).then(|| (make, Text::joined("commas", parts)))
 }
 
 fn ordinary_words(
