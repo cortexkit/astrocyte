@@ -10,6 +10,7 @@ mod approval_vectors;
 mod card_never;
 mod named_limits;
 mod run_estimate;
+mod switch_keys;
 mod withdrawal;
 
 const FIRST_OF_MONTH: i64 = 1_767_225_600_000;
