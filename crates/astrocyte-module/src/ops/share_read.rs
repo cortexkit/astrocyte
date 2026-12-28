@@ -473,47 +473,18 @@ fn read_share(state: &SharedState, params: Value, routed: bool) -> ShareResult {
             Ok(value(part)?)
         }
         Request::RunsDetail(request, now, credit) => {
-            let computer = local_computer(state)?;
-            if request.key.computer != computer {
-                return Err(
-                    map_runs_error(astrocyte_core::runs::Error::Refusal("not_found")).into(),
-                );
+            let reply = runs_detail_figures(
+                state,
+                &request,
+                now,
+                &credit.billing,
+                credit.conflicts.as_ref(),
+            )?;
+            if credit.conflicts.is_some() {
+                wire_value(reply, routed)
+            } else {
+                Ok(value(reply.figures)?)
             }
-            let status = crate::run_status::snapshot(state, now_ms(), tokio::time::Instant::now());
-            if let Some(conflicts) = credit.conflicts {
-                let (figures, credit_hits) = state.with_read_op(|conn| {
-                    read::shared_detail_with_hits(
-                        conn,
-                        &request,
-                        Some(&computer),
-                        status,
-                        now,
-                        &credit.billing,
-                        &conflicts,
-                    )
-                    .map_err(map_runs_error)
-                })?;
-                return wire_value(
-                    FigureReply {
-                        figures,
-                        credit_hits,
-                        row_hits: None,
-                    },
-                    routed,
-                );
-            }
-            let detail = state.with_read_op(|conn| {
-                read::shared_detail(
-                    conn,
-                    &request,
-                    Some(&computer),
-                    status,
-                    now,
-                    &credit.billing,
-                )
-                .map_err(map_runs_error)
-            })?;
-            Ok(value(detail)?)
         }
         Request::MultiplierHours(request) => {
             let part = state.with_read_op(|conn| {
@@ -524,6 +495,45 @@ fn read_share(state: &SharedState, params: Value, routed: bool) -> ShareResult {
             Ok(value(part)?)
         }
     }
+}
+
+/// A fleet reader can call this for a local run without encoding its daily
+/// credit fractions or disputed key-months for transport.
+pub(crate) fn runs_detail_figures(
+    state: &SharedState,
+    request: &DetailRequest,
+    now: i64,
+    billing: &Billing,
+    conflicts: Option<&astrocyte_core::report::allowances::shared::CreditConflicts>,
+) -> Result<FigureReply<read::DetailReply<fleet_runs::FleetRow>>, Refusal> {
+    let computer = local_computer(state)?;
+    if request.key.computer != computer {
+        return Err(map_runs_error(astrocyte_core::runs::Error::Refusal(
+            "not_found",
+        )));
+    }
+    let status = crate::run_status::snapshot(state, now_ms(), tokio::time::Instant::now());
+    let (figures, credit_hits) = state.with_read_op(|conn| {
+        match conflicts {
+            Some(conflicts) => read::shared_detail_with_hits(
+                conn,
+                request,
+                Some(&computer),
+                status,
+                now,
+                billing,
+                conflicts,
+            ),
+            None => read::shared_detail(conn, request, Some(&computer), status, now, billing)
+                .map(|figures| (figures, Vec::new())),
+        }
+        .map_err(map_runs_error)
+    })?;
+    Ok(FigureReply {
+        figures,
+        credit_hits,
+        row_hits: None,
+    })
 }
 
 fn local_computer(state: &SharedState) -> Result<String, Refusal> {
@@ -574,7 +584,8 @@ pub(super) fn params_schema() -> Value {
     let report = origin_and_allowance_schema(operation_params_schema(super::OP_REPORT), &allowance);
     let overview = origin_and_allowance_schema(overview::selection_schema(), &allowance);
     let quota = operation_params_schema(super::OP_QUOTA_HISTORY);
-    let runs = operation_params_schema(super::OP_RUNS_LIST);
+    let mut runs = operation_params_schema(super::OP_RUNS_LIST);
+    runs.as_object_mut().unwrap().remove("allOf");
     let mut detail = operation_params_schema(super::OP_RUNS_DETAIL);
     for form in detail["oneOf"].as_array_mut().unwrap() {
         form["properties"]["allowance"] = allowance.clone();

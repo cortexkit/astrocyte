@@ -28,6 +28,8 @@ mod runs_summary;
 #[cfg(test)]
 mod shared_credit;
 #[cfg(test)]
+mod shared_runs;
+#[cfg(test)]
 mod synced_allowance;
 
 #[cfg(test)]

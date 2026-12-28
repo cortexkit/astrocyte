@@ -21,6 +21,7 @@ pub(super) struct Credit {
 }
 
 type SharedFigures<T> = (Vec<Computer>, BTreeMap<String, share_read::FigureReply<T>>);
+type FigureReplies<T> = BTreeMap<String, RemoteReply<share_read::FigureReply<T>>>;
 
 fn read_error(error: Error) -> Refusal {
     match error {
@@ -236,6 +237,52 @@ impl Session {
         }
         Ok(self.collect_figures(replies, rejected, |id, reply| check(id, &reply.figures)))
     }
+
+    /// Runs list can give each computer different walk state. Preflight every
+    /// request, then share the common body and attach only the peer's own fields.
+    pub(super) fn fetch_shared_figures<T: DeserializeOwned>(
+        &self,
+        share: &Value,
+        credit: &Credit,
+        jobs: BTreeMap<String, serde_json::Map<String, Value>>,
+        row_count: Option<fn(&T) -> usize>,
+    ) -> Result<FigureReplies<T>> {
+        if jobs.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let body = credit.figure_body(share)?;
+        let jobs = jobs
+            .into_iter()
+            .map(|(id, extra)| Ok((id, figure_suffix(body.len(), &extra)?)))
+            .collect::<Result<Vec<_>>>()?;
+        let replies = round(&self.runtime, async {
+            let deadline = Instant::now() + client::COMPUTER_TIMEOUT;
+            client::fetch_decoded_jobs(
+                &self.access,
+                &self.roster,
+                jobs,
+                deadline,
+                |suffix| {
+                    let body = &body;
+                    iter::once_with(move || figure_with_suffix(body, suffix))
+                },
+                |_, reply| {
+                    share_read::decode_figure_reply(reply, credit.conflicts.as_ref(), row_count)
+                        .map_err(|error| Failure::Invalid(format!("share reply: {error}")))
+                },
+            )
+            .await
+        })?;
+        Ok(replies
+            .into_iter()
+            .map(|(id, reply)| {
+                (
+                    id,
+                    reply.map(|mut parts| parts.pop().expect("one figure reply")),
+                )
+            })
+            .collect())
+    }
 }
 
 #[derive(Serialize)]
@@ -273,6 +320,35 @@ fn body(params: impl Serialize) -> Result<Vec<u8>> {
         return Err(share_read::credit_history_too_large());
     }
     serde_json::to_vec(&request).map_err(encoding_error)
+}
+
+fn figure_suffix(base_len: usize, extra: &serde_json::Map<String, Value>) -> Result<Vec<u8>> {
+    if extra.is_empty() {
+        return Ok(Vec::new());
+    }
+    let suffix = serde_json::to_vec(extra)
+        .map_err(|error| ("internal".into(), format!("share request: {error}")))?;
+    if base_len
+        .checked_add(suffix.len() - 1)
+        .is_none_or(|len| len > BODY_LIMIT)
+    {
+        return Err(share_read::credit_history_too_large());
+    }
+    Ok(suffix)
+}
+
+fn figure_with_suffix(body: &[u8], suffix: Vec<u8>) -> Vec<u8> {
+    if suffix.is_empty() {
+        return body.to_vec();
+    }
+    // Both fragments come from the JSON encoder. Replace the params and
+    // request closing braces with the extra params members and new braces.
+    let mut result = Vec::with_capacity(body.len() + suffix.len() - 1);
+    result.extend_from_slice(&body[..body.len() - 2]);
+    result.push(b',');
+    result.extend_from_slice(&suffix[1..]);
+    result.push(b'}');
+    result
 }
 
 #[derive(Serialize)]

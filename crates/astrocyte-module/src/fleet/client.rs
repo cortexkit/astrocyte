@@ -129,6 +129,12 @@ impl FleetClient {
         *self.fixture.lock().unwrap() = Some(path);
     }
 
+    #[cfg(test)]
+    pub(super) fn expire_roster_for_test(&self) {
+        let mut cached = self.roster.try_lock().unwrap();
+        cached.as_mut().expect("a roster was cached").0 -= ROSTER_TTL;
+    }
+
     pub(crate) fn access(&self, state: &crate::state::SharedState) -> Option<PeerAccess> {
         #[cfg(any(test, feature = "test-support"))]
         if let Some(path) = self.fixture.lock().unwrap().clone() {
@@ -275,14 +281,36 @@ pub(super) async fn fetch_decoded<T>(
     deadline: Instant,
     decode: impl Fn(usize, Value) -> Result<T, Failure>,
 ) -> BTreeMap<String, Result<Vec<T>, Failure>> {
-    let decode = &decode;
     let jobs = computers.into_iter().map(|id| (id, ()));
-    fetch_parts(roster, jobs, deadline, |target, ()| {
+    fetch_decoded_jobs(
+        access,
+        roster,
+        jobs,
+        deadline,
+        |()| bodies.iter().cloned(),
+        decode,
+    )
+    .await
+}
+
+pub(super) async fn fetch_decoded_jobs<J, I, T>(
+    access: &PeerAccess,
+    roster: &Roster,
+    jobs: impl IntoIterator<Item = (String, J)>,
+    deadline: Instant,
+    bodies: impl Fn(J) -> I,
+    decode: impl Fn(usize, Value) -> Result<T, Failure>,
+) -> BTreeMap<String, Result<Vec<T>, Failure>>
+where
+    I: ExactSizeIterator<Item = Vec<u8>>,
+{
+    let decode = &decode;
+    fetch_parts(roster, jobs, deadline, |target, job| {
         exchange_parts(
             access,
             target,
             "fleet-spending",
-            bodies.iter().cloned(),
+            bodies(job),
             deadline,
             move |index, bytes| {
                 if bytes.len() > crate::route_reply::BODY_LIMIT {

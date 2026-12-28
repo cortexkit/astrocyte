@@ -247,18 +247,30 @@ pub(crate) fn require_runs_v2(params: &Value, method_params: &str) -> Result<(),
     }
 }
 
-pub(super) fn runs_list(params: Value) -> Result<ComputersRead<ListRequest>, Refusal> {
-    require_runs_v2(&params, "runs list v2 params")?;
-    computers_member::decode(params, "invalid_request", "runs list v2 params")
+pub(super) fn runs_list(params: Value) -> Result<(ComputersRead<ListRequest>, bool), Refusal> {
+    fleet_runs(params, "runs list v2 params")
 }
 
 pub(super) fn runs_rows(params: Value) -> Result<RowsRequest, Refusal> {
     typed_as(params, "invalid_request", "runs rows")
 }
 
-pub(super) fn runs_detail(params: Value) -> Result<ComputersRead<DetailRequest>, Refusal> {
-    require_runs_v2(&params, "runs detail v2 params")?;
-    computers_member::decode(params, "invalid_request", "runs detail v2 params")
+pub(super) fn runs_detail(params: Value) -> Result<(ComputersRead<DetailRequest>, bool), Refusal> {
+    fleet_runs(params, "runs detail v2 params")
+}
+
+fn fleet_runs<T: DeserializeOwned>(
+    mut params: Value,
+    label: &str,
+) -> Result<(ComputersRead<T>, bool), Refusal> {
+    const CODE: &str = "invalid_request";
+    require_runs_v2(&params, label)?;
+    let shared = super::credit_history::take(&mut params, CODE)?;
+    let read = computers_member::decode(params, CODE, label)?;
+    if shared {
+        super::credit_history::validate(read.computers, Origin::CortexKit, CODE)?;
+    }
+    Ok((read, shared))
 }
 
 pub(super) fn watermark(params: Value) -> Result<WatermarkRequest, Refusal> {

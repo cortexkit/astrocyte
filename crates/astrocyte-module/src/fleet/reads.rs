@@ -40,6 +40,7 @@ use crate::{
 
 mod credit;
 mod overview;
+mod runs;
 pub(crate) use overview::read_overview;
 
 #[cfg(test)]
@@ -106,20 +107,28 @@ pub(crate) fn list_runs(
     state: &SharedState,
     read: ComputersRead<ListRequest>,
     now: i64,
+    shared: bool,
 ) -> OpResult {
-    Session::discover(state)?.list(state, &read.request, members(read.params, Some(now))?, now)
+    Session::discover(state)?.list(
+        state,
+        &read.request,
+        members(read.params, Some(now))?,
+        now,
+        shared,
+    )
 }
 
 pub(crate) fn run_detail(
     state: &SharedState,
     read: ComputersRead<DetailRequest>,
     now: i64,
+    shared: bool,
 ) -> OpResult {
     let share = share_read::encode(
         SharePart::RunsDetail,
         members(read.params, Some(now))?.into(),
     )?;
-    Session::discover(state)?.detail(state, &read.request, share, now)
+    Session::discover(state)?.detail(state, &read.request, share, now, shared)
 }
 
 type Refusal = (String, String);
@@ -538,10 +547,14 @@ impl Session {
         request: &ListRequest,
         mut members: Map<String, Value>,
         now: i64,
+        shared: bool,
     ) -> OpResult {
         let walk =
             Walk::plan(request, &self.local, self.roster.runs_roster()).map_err(map_runs_error)?;
         members.remove("after");
+        if shared {
+            return self.shared_runs_list(state, request, members, now, walk);
+        }
         let (billing, rejected) = self.billing(state, now, BillingRead::Runs)?;
         if let Some(part) = billing.part() {
             members.insert("allowance".into(), json!(part));
@@ -603,6 +616,7 @@ impl Session {
         request: &DetailRequest,
         mut share: Value,
         now: i64,
+        shared: bool,
     ) -> OpResult {
         let owner = &request.key.computer;
         if owner != &self.local && !self.roster.computers.contains_key(owner) {
@@ -610,27 +624,55 @@ impl Session {
                 "not_found",
             )));
         }
-        let (billing, mut rejected) = self.billing(state, now, BillingRead::Runs)?;
+        let (credit, mut rejected) = if shared {
+            self.shared_credit(state, now, BillingRead::Runs)?
+        } else {
+            let (billing, rejected) = self.billing(state, now, BillingRead::Runs)?;
+            (
+                credit::Credit {
+                    billing,
+                    conflicts: None,
+                },
+                rejected,
+            )
+        };
         if let Some(failure) = rejected.remove(owner) {
             return Err(owner_unavailable(failure.reason()));
         }
-        if let Some(part) = billing.part() {
-            share["allowance"] = json!(part);
+        if !shared {
+            if let Some(part) = credit.billing.part() {
+                share["allowance"] = json!(part);
+            }
         }
-        let detail = if owner == &self.local {
-            // The local share handler already projects the owner's row onto
-            // fee-free figures. No remote share is needed for a local owner.
-            share_read::dispatch_share_read(state, share)?
+        let (detail, hits) = if owner == &self.local {
+            if shared {
+                let reply = share_read::runs_detail_figures(
+                    state,
+                    request,
+                    now,
+                    &credit.billing,
+                    credit.conflicts.as_ref(),
+                )?;
+                (value(reply.figures)?, reply.credit_hits)
+            } else {
+                (share_read::dispatch_share_read(state, share)?, Vec::new())
+            }
         } else {
+            if shared {
+                if let Some(unavailable) = self.roster.unavailable(owner) {
+                    return Err(owner_unavailable(unavailable.reason));
+                }
+            }
+            let credit = shared.then_some(&credit);
             match request.view {
                 Some(DetailView::Summary) => {
-                    self.owner_detail(owner, share, |detail: &DetailSummary| {
+                    self.owner_detail(owner, share, credit, |detail: &DetailSummary| {
                         detail.v == 2
                             && detail.row.key == request.key
                             && detail.whole_pricing.calls == detail.row.whole.usage.calls
                     })?
                 }
-                None => self.owner_detail(owner, share, |detail: &Detail| {
+                None => self.owner_detail(owner, share, credit, |detail: &Detail| {
                     detail.v == 2 && detail.row.key == request.key
                 })?,
             }
@@ -642,7 +684,7 @@ impl Session {
         value(Reply {
             response: detail,
             computers,
-            credit_warnings: None,
+            credit_warnings: shared.then(|| credit.warnings(hits.into_iter().collect())),
         })
     }
 
@@ -650,10 +692,32 @@ impl Session {
         &self,
         owner: &str,
         share: Value,
+        credit: Option<&credit::Credit>,
         valid: impl FnOnce(&T) -> bool,
-    ) -> OpResult {
-        match self.fetch([(owner.to_owned(), share)])?.remove(owner) {
-            Some(Ok(detail)) if valid(&detail) => value(detail),
+    ) -> Result<(Value, Vec<usize>)> {
+        let reply = if let Some(credit) = credit {
+            self.fetch_shared_figures(
+                &share,
+                credit,
+                [(owner.to_owned(), Map::new())].into(),
+                None,
+            )?
+            .remove(owner)
+        } else {
+            self.fetch([(owner.to_owned(), share)])?
+                .remove(owner)
+                .map(|reply| {
+                    reply.map(|figures| share_read::FigureReply {
+                        figures,
+                        credit_hits: Vec::new(),
+                        row_hits: None,
+                    })
+                })
+        };
+        match reply {
+            Some(Ok(reply)) if valid(&reply.figures) => {
+                Ok((value(reply.figures)?, reply.credit_hits))
+            }
             Some(Err(Failure::Module(error)))
                 if matches!(
                     error.code.as_str(),

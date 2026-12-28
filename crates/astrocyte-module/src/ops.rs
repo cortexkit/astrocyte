@@ -541,12 +541,12 @@ fn operation_params_schema(name: &str) -> Value {
             &["agent_id"],
             json!({"agent_id": string, "project_id": optional_string}),
         ),
-        OP_RUNS_LIST => closed_object(
+        OP_RUNS_LIST => credit_history::fleet_schema(closed_object(
             &["v", "from_ms", "to_ms"],
             json!({"v":{"enum":[2]},"from_ms":i64_value,"to_ms":i64_value,"limit":optional_u32,
                 "after":optional_string,"computers":computers_member::schema(),
                 "include_unmanaged":{"type":"boolean"},"where":runs_filters_schema(&string, &optional_string)}),
-        ),
+        )),
         OP_RUNS_ROWS => closed_object(
             &["v", "keys", "from_ms", "to_ms"],
             json!({"v":{"enum":[2]},"keys":{"type":"array","maxItems":200,"items":execution_key_schema()},
@@ -647,13 +647,16 @@ fn runs_detail_params_schema(i64_value: Value, optional_string: Value) -> Value 
     };
     let mut all = ranged(page.clone());
     all["view"] = summary["view"].clone();
-    let mut schema = closed_object(&["v", "key"], all);
+    let mut schema = credit_history::fleet_schema(closed_object(&["v", "key"], all));
     schema["oneOf"] = json!([
         closed_object(&["v", "key"], page.clone()),
         closed_object(&["v", "key", "from_ms", "to_ms"], ranged(page)),
         closed_object(&["v", "key", "view"], summary.clone()),
         closed_object(&["v", "key", "view", "from_ms", "to_ms"], ranged(summary))
     ]);
+    for form in schema["oneOf"].as_array_mut().unwrap() {
+        form["properties"]["credit_history"] = json!({"enum":["shared"]});
+    }
     schema
 }
 
@@ -686,10 +689,10 @@ pub(crate) fn map_runs_error(error: astrocyte_core::runs::Error) -> (String, Str
 }
 
 fn op_runs_list(state: &SharedState, params: Value, clock: impl FnOnce() -> i64) -> OpResult {
-    let read = decode::runs_list(params)?;
+    let (read, shared) = decode::runs_list(params)?;
     let now = clock();
     if read.computers == Computers::Fleet {
-        return crate::fleet::list_runs(state, read, now);
+        return crate::fleet::list_runs(state, read, now, shared);
     }
     let status = crate::run_status::snapshot(state, now, tokio::time::Instant::now());
     let computer = state.attested_computer();
@@ -730,10 +733,10 @@ fn op_runs_rows(state: &SharedState, params: Value, now: i64) -> OpResult {
 }
 
 fn op_runs_detail(state: &SharedState, params: Value, clock: impl FnOnce() -> i64) -> OpResult {
-    let read = decode::runs_detail(params)?;
+    let (read, shared) = decode::runs_detail(params)?;
     let now = clock();
     if read.computers == Computers::Fleet {
-        return crate::fleet::run_detail(state, read, now);
+        return crate::fleet::run_detail(state, read, now, shared);
     }
     let status = crate::run_status::snapshot(state, now, tokio::time::Instant::now());
     let computer = state.attested_computer();

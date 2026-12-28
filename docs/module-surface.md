@@ -138,9 +138,9 @@ Test: `every_operation_name_reaches_its_own_handler`.
 | `spend.multiplier.pace` | read | `quota_provider`, `from_ms`, `to_ms`, `plan?`, `pool?` |
 | `usage.cache.sessions` | read | `origin?`, `since_ms?`, `harness?`, `limit?` |
 | `usage.cache.steps` | read | `origin?`, `harness`, `session`, `limit?`, `after_cursor?` or `before_cursor?` |
-| `usage.runs.list` | read | `v: 2`, `from_ms`, `to_ms`, `where?`, `include_unmanaged?`, `limit?`, `after?`, `computers?` |
+| `usage.runs.list` | read | `v: 2`, `from_ms`, `to_ms`, `where?`, `include_unmanaged?`, `limit?`, `after?`, `computers?`, `credit_history?` |
 | `usage.runs.rows` | read | `v: 2`, `keys`, `from_ms`, `to_ms`, `where?`, `include_unmanaged?` |
-| `usage.runs.detail` | read | `v: 2`, `key`, `computers?`, `limit?`, `after?`; optional `from_ms` and `to_ms` together. `view: "summary"` replaces both page members. |
+| `usage.runs.detail` | read | `v: 2`, `key`, `computers?`, `credit_history?`, `limit?`, `after?`; optional `from_ms` and `to_ms` together. `view: "summary"` replaces both page members. |
 | `usage.runs.subscribe` | read, watch | `v: 2` |
 | `spend.quota.history` | read | `from_ms`, `to_ms`, `grain`, `quota_providers?`, `computers?` |
 | `usage.steps.subscribe` | read, watch | `harness?`, `session?` |
@@ -485,20 +485,30 @@ dropping a successful computer.
 
  ### Shared monthly credit history
 
- `spend.report` and `spend.overview` accept `credit_history: "shared"` only with
+ `spend.report`, `spend.overview`, `usage.runs.list` and `usage.runs.detail`
+ (including `view: "summary"`) accept `credit_history: "shared"` only with
  `computers: "fleet"` and CortexKit origin (explicit or default). Omit the
  member for the existing calculation and reply shape. Explicit `null`, other
- values, this-computer reads and Unmanaged reads cannot opt in.
+ values, this-computer reads and Unmanaged-only reads cannot opt in. Runs list
+ can still include Unmanaged usage with `include_unmanaged: true`. That usage
+ stays in the totals at its recorded cost, does not create run rows and does
+ not affect credit or warnings.
 
  An opted-in reply always contains `credit_warnings`, an array sorted by the
  asking Tracker's spending-calendar month. Each entry is `{month: "YYYY-MM",
  keys: N}`, where `N` is the positive number of distinct disputed recorded key
  references with priced metered usage in the selected figures. Those figures
  keep the recorded charge without credit for the affected keys and months. For
- Overview, either selected window can witness a dispute. A clean or empty
- selection has `credit_warnings: []`. The array never identifies credentials,
- accounts, calls, or computers, and does not change how unavailable computers
- are reported.
+ Overview, either selected window can witness a dispute. Runs detail uses the
+ whole run on every page and in the summary. Runs list uses the selected range
+ totals on every page, plus the whole figures of the runs returned on that page.
+ A clean or empty selection has `credit_warnings: []`. The array never
+ identifies credentials, accounts, calls, or computers, and does not change
+ how unavailable computers are reported.
+
+ Send the same `credit_history` choice on every page of a Runs walk. The cursor
+ does not remember it: each page uses its own request and the current cached
+ roster for credit, even when a newly paired computer is not part of the walk.
 
  If the local calendar, the combined history plan or a required outbound
  request exceeds its size bounds, the read refuses `credit_history_too_large`
