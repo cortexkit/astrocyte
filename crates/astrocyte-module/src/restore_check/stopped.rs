@@ -143,7 +143,7 @@ fn answer(id: Option<&str>, lookup: impl FnOnce(&str) -> Option<RestoreRunReply>
     if !path.is_absolute() {
         return no_destination();
     }
-    match inspect(path) {
+    match super::exchange::stopped_store(path).and_then(|path| inspect(&path)) {
         Ok(()) => Answer::new(
             AnswerResult::Nothing,
             "There are no spending records on this computer.",

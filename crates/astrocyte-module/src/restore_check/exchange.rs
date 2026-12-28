@@ -143,6 +143,20 @@ pub(super) fn command(
     )
 }
 
+pub(super) fn stopped_store(path: &Path) -> Result<PathBuf, Refusal> {
+    let data = files::resolve_data_folder(path.parent().ok_or(Refusal::HereUnreadable)?)
+        .map_err(|_| Refusal::HereUnreadable)?;
+    check_store_files(&data)?;
+    Ok(data.join(STORE_FILE))
+}
+
+fn check_store_files(data: &Path) -> Result<(), Refusal> {
+    for name in STORE_FILES {
+        files::regular(&data.join(name)).map_err(|_| Refusal::HereUnreadable)?;
+    }
+    Ok(())
+}
+
 fn execute(
     call: Call,
     mut lookup: impl FnMut(&str) -> Option<RestoreRunReply>,
@@ -230,19 +244,20 @@ fn perform(
     if !store.is_absolute() || store.file_name().is_none_or(|name| name != STORE_FILE) {
         return Err(Error::Refusal(Box::new(no_destination())));
     }
-    let data = files::absolute(store.parent().expect("absolute store has a parent"))?;
-    let argument = files::absolute(argument)?;
+    let data = files::resolve_data_folder(store.parent().expect("absolute store has a parent"))
+        .map_err(|_| Refusal::HereUnreadable)?;
+    let named_folder = files::resolve_named_folder(argument)?;
     let mut boundary = env.boundary;
     if phase == Phase::Undo {
-        let undo = Directory::private(argument)?;
+        let undo = Directory::private(named_folder)?;
         take_back(&data, &undo, &mut boundary)?;
         return Ok(Answer::new(AnswerResult::Undone, "The restore was undone."));
     }
 
-    let _handoff_dir = Directory::open(argument.clone())?;
-    let mut handoff = Handoff::open(&argument, DEFAULT_MODULE_ID)?;
-    let undo = locate_undo(&handoff, confirmation.as_ref(), run)?;
-    let undo = Directory::private(undo)?;
+    let _handoff_dir = Directory::open(named_folder.clone())?;
+    let mut handoff = Handoff::open(&named_folder, DEFAULT_MODULE_ID)?;
+    let undo_spelling = locate_undo(&handoff, confirmation.as_ref(), run)?;
+    let undo = Directory::private(files::resolve_named_folder(&undo_spelling)?)?;
     validate_folders(&data, &undo)?;
     require_empty(&undo)?;
     let mut source = ledger::Source::from_handoff(&handoff)?;
@@ -251,17 +266,12 @@ fn perform(
     // lease. `--replace` cannot authorize deleting spending records.
     let (data, _lease) = lock_destination(&data, &undo)?;
     require_empty(&undo)?;
+    check_store_files(&data.path)?;
     ledger::check_here(&data.path)?;
     let stages = StageNames::for_undo(&undo)?;
-    for name in STORE_FILES
-        .into_iter()
-        .chain([stages.ledger.as_str(), stages.marker.as_str()])
-    {
-        files::regular(&data.path.join(name)).map_err(|_| Refusal::HereUnreadable)?;
-    }
     stages.require_absent(&data)?;
 
-    handoff.undo = Some(path_text(&undo.path)?.to_owned());
+    handoff.undo = Some(path_text(&undo_spelling)?.to_owned());
     // Only the service can vouch for a run id. Keep manual placements on the
     // first start's full integrity check even if a document claims a run id.
     handoff.restore_run = run.map(str::to_owned);
@@ -299,7 +309,7 @@ fn perform(
         }
         boundary(Boundary::LedgerStaged)?;
         if let (Some(id), Some(before)) = (run, confirmation) {
-            if !confirmed(id, phase, &argument, lookup).is_ok_and(|after| after == before) {
+            if !confirmed(id, phase, argument, lookup).is_ok_and(|after| after == before) {
                 data.remove_stage(&stages.ledger)?;
                 return Err(run_unknown());
             }
@@ -311,7 +321,7 @@ fn perform(
             "The backup ledger was placed for the next start.",
         )
     };
-    answer.undo = Some(undo.path);
+    answer.undo = Some(undo_spelling);
     answer.needs_bytes = Some(needs);
     Ok(answer)
 }
@@ -340,7 +350,11 @@ fn locate_undo(
     } else {
         document_undo.ok_or_else(|| files::invalid("The handoff does not name an undo folder."))?
     };
-    Ok(files::absolute(undo)?)
+    Ok(if undo.is_absolute() {
+        undo.to_path_buf()
+    } else {
+        files::absolute(undo)?
+    })
 }
 
 fn path_text(path: &Path) -> io::Result<&str> {
@@ -384,15 +398,13 @@ fn validate_folders(data: &Path, undo: &Directory) -> Outcome<()> {
             files::invalid("The ledger and undo folder must be on the same volume.").into(),
         );
     }
-    let ancestor_path = ancestor.path.canonicalize()?;
-    let data = ancestor_path.join(
-        data.strip_prefix(&ancestor.path)
-            .expect("an ancestor was opened"),
-    );
-    if data.starts_with(undo.path.canonicalize()?) {
-        return Err(
-            files::invalid("The undo folder cannot contain the destination ledger.").into(),
-        );
+    let undo_identity = undo.identity()?;
+    for path in ancestor.path.ancestors().filter(|path| path.is_absolute()) {
+        if Directory::open(path.to_path_buf())?.identity()? == undo_identity {
+            return Err(
+                files::invalid("The undo folder cannot contain the destination ledger.").into(),
+            );
+        }
     }
     Ok(())
 }
@@ -434,9 +446,9 @@ struct StageNames {
 
 impl StageNames {
     fn for_undo(undo: &Directory) -> io::Result<Self> {
-        // An empty undo folder must not remove a staged file from another
-        // restore. Use the actual directory spelling, not the CLI spelling.
-        let key = Sha256::digest(undo.path.canonicalize()?.as_os_str().as_encoded_bytes());
+        // An empty undo folder must not remove another restore's staged
+        // file. Identify the folder independently of aliases used to name it.
+        let key = Sha256::digest(format!("{:?}", undo.identity()?));
         Ok(Self {
             ledger: format!(".astrocyte-restore-{key:x}.db.partial"),
             marker: format!(".astrocyte-restore-{key:x}.json.partial"),

@@ -22,7 +22,7 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().canonicalize().unwrap();
+        let root = temp.path().to_path_buf();
         let data = root.join("data");
         let handoff = root.join("handoff");
         let entry = handoff.join("entry");
@@ -659,6 +659,7 @@ fn restore_command_refuses_links_in_either_direction() {
     let log = fixture.data.join("store.db-wal");
     std::os::unix::fs::symlink(&linked, &log).unwrap();
     let before = fixture.snapshot();
+    assert_eq!(fixture.run(Phase::Check, None).code, "here_unreadable");
     assert_eq!(fixture.run(Phase::Place, None).code, "here_unreadable");
     assert_eq!(fixture.snapshot(), before);
     assert_eq!(fs::read_link(&log).unwrap(), linked);
@@ -671,4 +672,31 @@ fn restore_command_refuses_links_in_either_direction() {
     assert_eq!(tree(&fixture.data, Some(&fixture.lease)), before);
     assert_eq!(fs::read_link(&taken).unwrap(), fixture.data);
     assert_eq!(fs::read(linked).unwrap(), b"unrelated");
+}
+
+#[cfg(unix)]
+#[test]
+fn restore_command_refuses_a_link_at_the_handoff_or_undo_folder() {
+    let mut fixture = Fixture::new();
+    let old_data = tree(&fixture.data, Some(&fixture.lease));
+    let handoff = fixture.handoff.clone();
+    let handoff_link = fixture.root.join("handoff-link");
+    std::os::unix::fs::symlink(&handoff, &handoff_link).unwrap();
+    fixture.handoff = handoff_link.clone();
+    assert_eq!(fixture.manual(Phase::Check).code, "folder_unreadable");
+    assert_eq!(fixture.manual(Phase::Place).code, "folder_unreadable");
+    assert_eq!(&fs::read_link(handoff_link).unwrap(), &handoff);
+
+    fixture.handoff = handoff;
+    let undo = fixture.undo.clone();
+    let undo_link = fixture.root.join("undo-link");
+    std::os::unix::fs::symlink(&undo, &undo_link).unwrap();
+    fixture.undo = undo_link.clone();
+    fixture.write_document(fixture.document());
+    assert_eq!(fixture.manual(Phase::Check).code, "folder_unreadable");
+    assert_eq!(fixture.manual(Phase::Place).code, "folder_unreadable");
+    assert_eq!(fixture.manual(Phase::Undo).code, "folder_unreadable");
+    assert_eq!(fs::read_link(undo_link).unwrap(), undo);
+    assert_eq!(tree(&fixture.data, Some(&fixture.lease)), old_data);
+    assert!(tree(&undo, None).is_empty());
 }

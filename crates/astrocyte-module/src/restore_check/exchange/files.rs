@@ -19,6 +19,39 @@ pub(super) fn absolute(path: &Path) -> io::Result<PathBuf> {
     Ok(path)
 }
 
+/// A symlink above a named folder is part of the computer's layout. Resolve
+/// that layout, but require the named handoff or undo folder itself to be real.
+pub(super) fn resolve_named_folder(path: &Path) -> io::Result<PathBuf> {
+    let path = absolute(path)?;
+    if !metadata(&path)?.is_some_and(|meta| meta.is_dir()) {
+        return Err(invalid("The restore folder is not a directory."));
+    }
+    match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) => Ok(parent.canonicalize()?.join(name)),
+        _ => path.canonicalize(),
+    }
+}
+
+/// The live writer also follows a link used as the data folder itself. For a
+/// fresh install, resolve the existing part and leave the missing names alone.
+pub(super) fn resolve_data_folder(path: &Path) -> io::Result<PathBuf> {
+    let path = absolute(path)?;
+    for ancestor in path.ancestors().filter(|part| part.is_absolute()) {
+        match fs::symlink_metadata(ancestor) {
+            Ok(meta) if meta.is_dir() || is_link(&meta) => {
+                let resolved = ancestor.canonicalize()?;
+                Directory::open(resolved.clone())?;
+                let missing = path.strip_prefix(ancestor).expect("an ancestor was opened");
+                return Ok(resolved.join(missing));
+            }
+            Ok(_) => return Err(invalid("A restore folder is not a directory.")),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Err(invalid("No parent of the data folder could be found."))
+}
+
 pub(super) fn metadata(path: &Path) -> io::Result<Option<Metadata>> {
     match fs::symlink_metadata(path) {
         Ok(meta) if is_link(&meta) => Err(invalid("Restore paths must not be links.")),
@@ -98,6 +131,10 @@ impl Directory {
         Ok(u64::from(
             subc_os::retained_file_index(&self.handle)?.volume_serial,
         ))
+    }
+
+    pub fn identity(&self) -> io::Result<subc_os::RetainedFileIdentity> {
+        subc_os::retained_file_identity(&self.handle)
     }
 
     pub fn move_new(&self, name: &str, to: &Self, new_name: &str) -> io::Result<()> {

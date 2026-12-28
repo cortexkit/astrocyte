@@ -177,25 +177,38 @@ fn evidence(state: &SharedState) -> Vec<Vec<SqlValue>> {
 }
 
 fn restore_command_run(store: &Path, handoff: Option<&Path>, undo: &Path) -> String {
+    let phase = if handoff.is_some() { "place" } else { "undo" };
+    restore_call(store, handoff, undo, phase).code
+}
+
+fn restore_call(
+    store: &Path,
+    handoff: Option<&Path>,
+    undo: &Path,
+    phase: &str,
+) -> cortexkit_restore::answer::Answer {
     use cortexkit_restore::{answer::Answer, folder::restore_json_sha256, plan::Plan};
 
     let mut args = Vec::<std::ffi::OsString>::new();
     let mut plan = Plan::default();
     plan.backup.commit_hash = "1".repeat(64);
     let mut step = json!({
-        "module":"astrocyte", "undo":undo, "storage":{
+        "module":"astrocyte", "phase":phase, "undo":undo, "storage":{
             "module_id":"astrocyte", "storage_namespace":"default", "isolation":{"kind":"module"},
             "backend":{"backend":"sqlite","path":store}
         }
     });
     if let Some(handoff) = handoff {
         args.push(handoff.as_os_str().to_owned());
-        step["phase"] = json!("place");
+        if phase == "check" {
+            args.push("--check".into());
+        }
         step["folder"] = json!(handoff);
         step["document_sha256"] = json!(restore_json_sha256(handoff).unwrap());
+    } else if phase == "here" {
+        args.push("--here".into());
     } else {
         args.extend(["--undo".into(), undo.as_os_str().to_owned()]);
-        step["phase"] = json!("undo");
     }
     args.extend(["--run".into(), "rr_1234".into(), "--json".into()]);
     let reply = json!({
@@ -220,8 +233,133 @@ fn restore_command_run(store: &Path, handoff: Option<&Path>, undo: &Path) -> Str
         .find(|line| !line.is_empty())
         .unwrap();
     let answer: Answer = serde_json::from_slice(line).unwrap();
-    assert_eq!(status, std::process::ExitCode::SUCCESS, "{answer:?}");
-    answer.code
+    assert_eq!(
+        status,
+        std::process::ExitCode::from(u8::try_from(answer.result.exit_code()).unwrap()),
+        "{answer:?}"
+    );
+    answer
+}
+
+#[cfg(any(unix, windows))]
+fn directory_alias(target: &Path, alias: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, alias).unwrap();
+    #[cfg(windows)]
+    {
+        // A junction does not require the symlink privilege on Windows.
+        let output = std::process::Command::new("cmd.exe")
+            .args(["/d", "/c", "mklink", "/j"])
+            .arg(alias)
+            .arg(target)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    }
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn restore_command_follows_layout_aliases_but_keeps_service_spellings() {
+    for data_is_link in [false, true] {
+        // Use the temporary path as returned: on macOS it can itself name an
+        // ancestor through /var, before the aliases made by the test.
+        let root = tempfile::tempdir().unwrap();
+        let real = root.path().join("real-layout");
+        let layout = root.path().join("layout");
+        let data = real.join("data");
+        let physical_store = data.join("store.db");
+        let data_link = root.path().join("data-link");
+        let store = if data_is_link {
+            data_link.join("store.db")
+        } else {
+            layout.join("data/store.db")
+        };
+        let physical_undo = real.join("undo");
+        let undo = layout.join("undo");
+        let handoff = layout.join("handoff");
+        fs::create_dir_all(&real).unwrap();
+        subc_os::create_private_directory_exclusive(&physical_undo).unwrap();
+        drop(start_at(&physical_store));
+        let old_bytes = fs::read(&physical_store).unwrap();
+        directory_alias(&real, &layout);
+        if data_is_link {
+            directory_alias(&data, &data_link);
+        }
+
+        let source = real.join("source").join("store.db");
+        drop(start_source(&source));
+        fs::create_dir_all(handoff.join("entry")).unwrap();
+        let source_bytes = fs::read(source).unwrap();
+        fs::write(handoff.join("entry/ledger.db"), &source_bytes).unwrap();
+        write_marker(
+            &handoff.join("restore.json"),
+            &json!({
+                "format":"engram-restore/v1", "module":"astrocyte", "undo":undo,
+                "entries":[{"id":"astrocyte/store", "path":"entry", "to":"store.db", "to_is":"file"}]
+            }),
+        );
+
+        let descriptor = storage_descriptor_at_store(physical_store.to_str().unwrap());
+        let held = cortexkit_store::acquire_store_lease(&descriptor).unwrap();
+        assert_eq!(
+            restore_call(&store, Some(&handoff), &undo, "check").code,
+            "in_use"
+        );
+        drop(held);
+        assert_eq!(restore_call(&store, None, &undo, "here").code, "nothing");
+        let checked = restore_call(&store, Some(&handoff), &undo, "check");
+        assert_eq!(checked.code, "would_place");
+        assert_eq!(checked.undo.as_deref(), Some(undo.as_path()));
+        assert_eq!(fs::read(&physical_store).unwrap(), old_bytes);
+        let placed = restore_call(&store, Some(&handoff), &undo, "place");
+        assert_eq!(placed.code, "placed");
+        assert_eq!(placed.undo.as_deref(), Some(undo.as_path()));
+        assert_eq!(fs::read(&physical_store).unwrap(), source_bytes);
+        assert_eq!(fs::read(physical_undo.join("store.db")).unwrap(), old_bytes);
+        let marker = Restored::take(&data).unwrap().unwrap();
+        assert_eq!(marker.handoff.undo.as_deref(), undo.to_str());
+
+        let state = start_at(&store);
+        assert!(!data.join("restored.json").exists());
+        assert!(cards(&state)
+            .iter()
+            .any(|card| card.0 == "filed" && card.1 == "abandoned"));
+        drop(state);
+        let new_bytes = fs::read(&physical_store).unwrap();
+        assert_eq!(restore_command_run(&store, None, &undo), "undone");
+        assert_eq!(fs::read(&physical_store).unwrap(), old_bytes);
+        assert_eq!(
+            fs::read(physical_undo.join("taken-back/store.db")).unwrap(),
+            new_bytes
+        );
+        assert_eq!(
+            fs::read(handoff.join("entry/ledger.db")).unwrap(),
+            source_bytes
+        );
+        assert_eq!(restore_call(&store, None, &undo, "here").code, "nothing");
+
+        // A junction or symlink used as an ancestor is allowed, but the same
+        // object cannot be used as the named handoff or undo folder itself.
+        assert_eq!(
+            restore_call(&store, None, &layout, "undo").code,
+            "folder_unreadable"
+        );
+        #[cfg(unix)]
+        for alias in [&layout, &data_link]
+            .into_iter()
+            .filter(|path| path.is_symlink())
+        {
+            fs::remove_file(alias).unwrap();
+        }
+        #[cfg(windows)]
+        for alias in [&layout, &data_link]
+            .into_iter()
+            .filter(|path| path.is_dir())
+        {
+            fs::remove_dir(alias).unwrap();
+        }
+    }
 }
 
 #[test]
