@@ -1,5 +1,6 @@
 //! Attribute spend without changing summary_cell or valuation_cell report keys.
 use super::*;
+use crate::report::allowances::Adjustment;
 use crate::report::hourly::attribution::{
     decode_dictionary_tuple, Attribution, AttributionKey, Payload, ProjectedValue,
     ValuationProjection,
@@ -350,14 +351,14 @@ pub(crate) fn report(
     fold_range: bool,
     billing: &Billing,
 ) -> Result<SpendReport, ReportError> {
-    read(conn, raw, now, billing)?.finish(raw, now, fold_range)
+    read(conn, raw, now, billing.into())?.finish(raw, now, fold_range)
 }
 
 pub(in crate::report) fn read(
     conn: &Connection,
     raw: &ReportRequest,
     now: i64,
-    billing: &Billing,
+    billing: ReportBilling<'_>,
 ) -> Result<ReportRead, ReportError> {
     let request = Request::new(raw)?;
     let projected = project(conn, &request, std::slice::from_ref(raw), now, billing)?;
@@ -432,7 +433,7 @@ impl<'a> Batch<'a> {
         now: i64,
         billing: &Billing,
     ) -> Result<Vec<SpendReport>, ReportError> {
-        let read = project(conn, &self.common, self.requests, now, billing)?;
+        let read = project(conn, &self.common, self.requests, now, billing.into())?;
         let fees = read.inputs.fee_view(
             self.first(),
             now,
@@ -458,7 +459,7 @@ impl<'a> Batch<'a> {
         self,
         conn: &Connection,
         now: i64,
-        billing: &Billing,
+        billing: ReportBilling<'_>,
     ) -> Result<Vec<ReportPart>, ReportError> {
         let read = project(conn, &self.common, self.requests, now, billing)?;
         let fees = read.inputs.part_fees(conn)?;
@@ -488,7 +489,7 @@ fn project(
     request: &Request<'_>,
     projections: &[ReportRequest],
     now: i64,
-    billing: &Billing,
+    billing: ReportBilling<'_>,
 ) -> Result<ProjectionRead, ReportError> {
     #[cfg(test)]
     PROJECTION_READS.set(PROJECTION_READS.get() + 1);
@@ -627,32 +628,43 @@ fn project(
                 // Attributed cells intentionally do not keep the paying key.
                 // Resolve only the allowance calls from this part of the hour.
                 let mut stamps = None;
-                credits::base_calls(conn, (at, until), billing, request.parsed.origin, |call| {
-                    let stamps = match &stamps {
-                        Some(stamps) => stamps,
-                        None => stamps.insert(attribution::credit_stamps(conn, call.ledger)?),
-                    };
-                    let (tuple, _) = attribution::resolve(
-                        &mut live.resolver,
-                        conn,
-                        call.ledger,
-                        call.event,
-                        stamps,
-                    )?;
-                    let key = AttributionKey::new(&call.key, &tuple);
-                    if request.matches_population(&key) && request.attribution(&key) {
-                        for output in &mut outputs {
-                            output.credits.observe(
-                                bucket(output.grouping, bounds, &key),
-                                call.date,
-                                call.payer,
-                                call.fraction,
-                                call.event.priced_nanos,
-                            )?;
+                credits::base_calls(
+                    conn,
+                    (at, until),
+                    billing.projection,
+                    request.parsed.origin,
+                    |call| {
+                        let stamps = match &stamps {
+                            Some(stamps) => stamps,
+                            None => stamps.insert(attribution::credit_stamps(conn, call.ledger)?),
+                        };
+                        let (tuple, _) = attribution::resolve(
+                            &mut live.resolver,
+                            conn,
+                            call.ledger,
+                            call.event,
+                            stamps,
+                        )?;
+                        let key = AttributionKey::new(&call.key, &tuple);
+                        if request.matches_population(&key) && request.attribution(&key) {
+                            match call.adjustment {
+                                Adjustment::Conflict(index) => billing.hit(index),
+                                Adjustment::Discount(fraction) => {
+                                    for output in &mut outputs {
+                                        output.credits.observe(
+                                            bucket(output.grouping, bounds, &key),
+                                            call.date,
+                                            call.payer,
+                                            fraction,
+                                            call.event.priced_nanos,
+                                        )?;
+                                    }
+                                }
+                            }
                         }
-                    }
-                    Ok(())
-                })?;
+                        Ok(())
+                    },
+                )?;
                 let split;
                 let (selected, fetched) = if at == start && until == end {
                     (&cells, fetched)

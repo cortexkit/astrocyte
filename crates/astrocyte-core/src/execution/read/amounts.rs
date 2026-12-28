@@ -1,5 +1,5 @@
 use super::{
-    billed::{Billed, FreeCall},
+    billed::{Billed, FreeCall, PricedCall},
     detail::WholePricing,
     json_text,
     selection::Query,
@@ -581,12 +581,19 @@ impl Range {
                 Self::retain_attributed(valuer, request, &mut owners)?;
             }
             for (key, owner) in owners {
+                let call = match &free[&key] {
+                    PricedCall::Discount(call) => call,
+                    PricedCall::Conflict(index) => {
+                        billed.hit(*index);
+                        continue;
+                    }
+                };
                 let amount = match owner {
                     Owner::Execution => &mut self.executions,
                     Owner::Earlier(reason) => self.earlier.entry(reason).or_default(),
                     Owner::Unmanaged(harness) => self.unmanaged.entry(harness).or_default(),
                 };
-                free[&key].credit(&mut amount.credits)?;
+                call.credit(&mut amount.credits)?;
             }
         }
         Ok(())
@@ -1382,9 +1389,14 @@ fn row_values(
         )?;
     }
     for call in free.values() {
-        whole.credit(call)?;
-        if bounds.is_some_and(|(from, to)| (from..to).contains(&call.at)) {
-            ranged.credit(call)?;
+        match call {
+            PricedCall::Conflict(index) => billed.hit(*index),
+            PricedCall::Discount(call) => {
+                whole.credit(call)?;
+                if bounds.is_some_and(|(from, to)| (from..to).contains(&call.at)) {
+                    ranged.credit(call)?;
+                }
+            }
         }
     }
     Ok(RowValues {

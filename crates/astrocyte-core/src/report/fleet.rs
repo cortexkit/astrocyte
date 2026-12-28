@@ -660,6 +660,28 @@ pub fn read_billed_part(
     now_ms: i64,
     billing: &allowances::Billing,
 ) -> Result<ReportPart, ReportError> {
+    read_projected_part(conn, request, now_ms, billing.into())
+}
+
+/// Read the same figures and report the disputed pairs witnessed by selected rows.
+pub fn read_billed_part_with_hits(
+    conn: &Connection,
+    request: &ReportRequest,
+    now_ms: i64,
+    billing: &allowances::Billing,
+    conflicts: &allowances::shared::CreditConflicts,
+) -> Result<(ReportPart, Vec<usize>), ReportError> {
+    allowances::ReportBilling::collect(billing, conflicts, |projection| {
+        read_projected_part(conn, request, now_ms, projection)
+    })
+}
+
+pub(super) fn read_projected_part(
+    conn: &Connection,
+    request: &ReportRequest,
+    now_ms: i64,
+    billing: allowances::ReportBilling<'_>,
+) -> Result<ReportPart, ReportError> {
     let daily;
     let request = if request.grain == "range" {
         daily = ReportRequest {
@@ -686,7 +708,7 @@ pub fn read_billed_attribution_parts(
     now_ms: i64,
     billing: &allowances::Billing,
 ) -> Result<Vec<ReportPart>, ReportError> {
-    surface::attribution_report::Batch::new(requests)?.parts(conn, now_ms, billing)
+    surface::attribution_report::Batch::new(requests)?.parts(conn, now_ms, billing.into())
 }
 
 #[derive(Debug, Serialize)]

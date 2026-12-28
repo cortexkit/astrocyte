@@ -1,6 +1,9 @@
 use super::*;
 use crate::fleet_runs::FleetRow;
-use crate::report::{allowances::Billing, hourly::atoms};
+use crate::report::{
+    allowances::{shared::CreditConflicts, Billing},
+    hourly::atoms,
+};
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "snake_case")]
@@ -136,6 +139,42 @@ pub fn shared_detail(
     now_ms: i64,
     billing: &Billing,
 ) -> Result<DetailReply<FleetRow>, Error> {
+    shared_detail_projected(
+        conn,
+        request,
+        computer,
+        clock,
+        now_ms,
+        &mut Billed::from(billing),
+    )
+}
+
+/// Detail's hits cover the whole run, independently of the range or item page.
+pub fn shared_detail_with_hits(
+    conn: &Connection,
+    request: &DetailRequest,
+    computer: Option<&str>,
+    clock: StatusSnapshot,
+    now_ms: i64,
+    billing: &Billing,
+    conflicts: &CreditConflicts,
+) -> Result<(DetailReply<FleetRow>, Vec<usize>), Error> {
+    let mut billed = Billed::with_conflicts(billing, conflicts);
+    let figures = shared_detail_projected(conn, request, computer, clock, now_ms, &mut billed)?;
+    Ok((
+        figures,
+        billed.take_hits().expect("conflict reader collects hits"),
+    ))
+}
+
+fn shared_detail_projected(
+    conn: &Connection,
+    request: &DetailRequest,
+    computer: Option<&str>,
+    clock: StatusSnapshot,
+    now_ms: i64,
+    billed: &mut Billed,
+) -> Result<DetailReply<FleetRow>, Error> {
     reply(
         conn,
         request,
@@ -148,7 +187,7 @@ pub fn shared_detail(
                 valuer,
                 &candidate.identity,
                 bounds,
-                &mut Billed::from(billing),
+                billed,
                 Some(keys),
             )?;
             let pricing = values.whole_pricing;

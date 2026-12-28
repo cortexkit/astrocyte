@@ -15,7 +15,7 @@ use serde::Serialize;
 
 use super::{ReportError, SpendReport, SpendRow, SpendTotal};
 use amounts::{main_currency, Amounts};
-pub use calculation::{read_billed_parts, read_local, SlotReport};
+pub use calculation::{read_billed_parts, read_billed_parts_with_hits, read_local, SlotReport};
 use paths::{BucketGroups, PathChart};
 pub use peer::{check_peer, merge, OverviewPart};
 pub use projection::{project, project_fleet, Overview};

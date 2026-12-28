@@ -1,7 +1,7 @@
 //! Additive spend-report valuations from hourly caches and bounded hour reductions.
 use super::*;
 use crate::money::round_nano_num;
-use crate::report::allowances::Billing;
+use crate::report::allowances::{Billing, ReportBilling};
 use fees::{day_span, Allocation, DayMember, DayWeights, FeeDays, PoolDay, Weights, DAY_MS};
 use fleet::{ExactListValue, FeeSpan, PartFees, ReportPart, ShareRow, ShareTotal};
 
@@ -487,7 +487,7 @@ pub(crate) fn report(
     fold_range: bool,
     billing: &Billing,
 ) -> Result<SpendReport, ReportError> {
-    read(conn, request, now_ms, billing)?.finish(request, now_ms, fold_range)
+    read(conn, request, now_ms, billing.into())?.finish(request, now_ms, fold_range)
 }
 
 pub(in crate::report) struct ReportRead {
@@ -684,7 +684,7 @@ pub(in crate::report) fn read(
     conn: &Connection,
     request: &ReportRequest,
     now_ms: i64,
-    billing: &Billing,
+    billing: ReportBilling<'_>,
 ) -> Result<ReportRead, ReportError> {
     let parsed = ParsedReport::new(request)?;
     let projections = vec![OrdinaryProjection::new(request, parsed.grouping.clone())];
@@ -747,7 +747,7 @@ impl<'a> OrdinaryBatch<'a> {
     ) -> Result<Vec<SpendReport>, ReportError> {
         let first = self.projections[0].request;
         let requests: Vec<_> = self.projections.iter().map(|p| p.request).collect();
-        let read = project_ordinary(conn, &self.common, self.projections, now, billing)?;
+        let read = project_ordinary(conn, &self.common, self.projections, now, billing.into())?;
         let fees = read.inputs.fee_view(
             first,
             now,
@@ -773,7 +773,7 @@ impl<'a> OrdinaryBatch<'a> {
         self,
         conn: &Connection,
         now: i64,
-        billing: &Billing,
+        billing: ReportBilling<'_>,
     ) -> Result<Vec<ReportPart>, ReportError> {
         let requests: Vec<_> = self.projections.iter().map(|p| p.request).collect();
         let read = project_ordinary(conn, &self.common, self.projections, now, billing)?;
@@ -837,7 +837,7 @@ fn project_ordinary(
     parsed: &ParsedReport,
     mut projections: Vec<OrdinaryProjection<'_>>,
     now_ms: i64,
-    billing: &Billing,
+    billing: ReportBilling<'_>,
 ) -> Result<OrdinaryRead, ReportError> {
     // Read credit evidence in the pass that supplies the final rows. Bounded
     // charts always use valuation cells. Unbounded reports use recorded rows

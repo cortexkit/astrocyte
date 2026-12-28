@@ -23,9 +23,12 @@ mod refresh;
 mod selection;
 mod share;
 pub use amounts::{Figures, Totals};
-pub use detail::{detail, shared_detail, DetailReply, DetailRequest, DetailView, WholePricing};
+pub use detail::{
+    detail, shared_detail, shared_detail_with_hits, DetailReply, DetailRequest, DetailView,
+    WholePricing,
+};
 pub use refresh::{rows, RowsReply, RowsRequest, TotalsCache};
-pub use share::runs_part;
+pub use share::{runs_part, runs_part_with_hits, RunsPartHits};
 
 /// Store-scoped material for caching totals. The caller also keys on the
 /// requested range, filters and inclusion of unmanaged calls.

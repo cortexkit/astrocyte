@@ -410,9 +410,9 @@ impl Window {
         let plan = allowances::Plan::load(&tx, &request, chrono_tz::UTC, None).unwrap();
         let billing = plan.billing(plan.local_usage(&tx).unwrap(), []).unwrap();
         let read = if analytics::attribution_request(&request).unwrap() {
-            surface::attribution_report::read(&tx, &request, NOW, &billing)
+            surface::attribution_report::read(&tx, &request, NOW, (&billing).into())
         } else {
-            surface::read(&tx, &request, NOW, &billing)
+            surface::read(&tx, &request, NOW, (&billing).into())
         };
         read.unwrap().unrounded_usd(NOW).unwrap()
     }

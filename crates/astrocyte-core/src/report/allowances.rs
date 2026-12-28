@@ -14,7 +14,11 @@ use crate::allowance::{
 use crate::budget_periods::PeriodBounds;
 use crate::calendar::{local_date, local_midnight_ms};
 
+mod projection;
 pub mod shared;
+
+pub(super) use projection::ReportBilling;
+pub(crate) use projection::{Adjustment, Projection};
 
 const MAX_KEYS: usize = 64;
 const MAX_MONTHS: u32 = 14;
@@ -311,13 +315,7 @@ impl Billing {
         if self.days.is_empty() {
             return Ok(true);
         }
-        let first = DateTime::from_timestamp_millis(from).ok_or(ReportError::Calendar)?;
-        let last = DateTime::from_timestamp_millis(to - 1).ok_or(ReportError::Calendar)?;
-        // Even when the endpoints are on the same date, a clock change near
-        // midnight can visit another date in the middle of the hour.
-        Ok(first.with_timezone(&self.zone).offset().fix()
-            == last.with_timezone(&self.zone).offset().fix()
-            && local_date(from, self.zone) == local_date(to - 1, self.zone))
+        one_local_day(self.zone, from, to)
     }
 
     pub(super) fn interval_keys(&self, from: i64, to: i64) -> Result<BTreeSet<&str>, ReportError> {
@@ -328,20 +326,36 @@ impl Billing {
                 .flat_map(|(_, keys)| keys.keys().map(AsRef::as_ref))
                 .collect());
         }
-        // An IANA offset is less than a day in either direction. Include every
-        // possible local date, then look up each stored call's actual local date.
-        let first = local_date(from, chrono_tz::UTC)
-            .and_then(|date| date.pred_opt())
-            .ok_or(ReportError::Calendar)?;
-        let last = local_date(to - 1, chrono_tz::UTC)
-            .and_then(|date| date.succ_opt())
-            .ok_or(ReportError::Calendar)?;
+        let (first, last) = possible_local_dates(from, to)?;
         Ok(self
             .days
             .range(first..=last)
             .flat_map(|(_, keys)| keys.keys().map(AsRef::as_ref))
             .collect())
     }
+}
+
+fn one_local_day(zone: Tz, from: i64, to: i64) -> Result<bool, ReportError> {
+    let first = DateTime::from_timestamp_millis(from).ok_or(ReportError::Calendar)?;
+    let last = DateTime::from_timestamp_millis(to - 1).ok_or(ReportError::Calendar)?;
+    // Even when the endpoints are on the same date, a clock change near
+    // midnight can visit another date in the middle of the hour.
+    Ok(
+        first.with_timezone(&zone).offset().fix() == last.with_timezone(&zone).offset().fix()
+            && local_date(from, zone) == local_date(to - 1, zone),
+    )
+}
+
+fn possible_local_dates(from: i64, to: i64) -> Result<(NaiveDate, NaiveDate), ReportError> {
+    // An IANA offset is less than a day in either direction. Include every
+    // possible local date, then look up each stored call's actual local date.
+    let first = local_date(from, chrono_tz::UTC)
+        .and_then(|date| date.pred_opt())
+        .ok_or(ReportError::Calendar)?;
+    let last = local_date(to - 1, chrono_tz::UTC)
+        .and_then(|date| date.succ_opt())
+        .ok_or(ReportError::Calendar)?;
+    Ok((first, last))
 }
 
 /// List prices of the calls that an allowance pays for in part or in full, by local

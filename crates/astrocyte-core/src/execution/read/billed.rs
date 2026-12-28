@@ -6,7 +6,10 @@
 use super::{json_text, ReportError};
 use crate::{
     allowance::BilledFraction,
-    report::allowances::{first_month, month_at, Billing, Credits, Plan},
+    report::allowances::{
+        first_month, month_at, shared::CreditConflicts, Adjustment, Billing, Credits, Plan,
+        Projection,
+    },
 };
 use chrono::{Months, NaiveDate};
 use chrono_tz::Tz;
@@ -17,9 +20,21 @@ use std::collections::{BTreeMap, BTreeSet};
 #[derive(Clone)]
 pub(super) struct Billed {
     billing: Billing,
+    conflicts: Option<Conflicts>,
     /// How far this computer's own usage is read. None if another computer or the
     /// caller supplied every fraction.
     local: Option<Loaded>,
+}
+
+#[derive(Clone)]
+struct Conflicts {
+    index: CreditConflicts,
+    hits: BTreeSet<usize>,
+}
+
+pub(super) enum PricedCall {
+    Discount(FreeCall),
+    Conflict(usize),
 }
 
 #[derive(Clone)]
@@ -49,6 +64,7 @@ impl From<&Billing> for Billed {
     fn from(billing: &Billing) -> Self {
         Self {
             billing: billing.clone(),
+            conflicts: None,
             local: None,
         }
     }
@@ -58,12 +74,41 @@ impl Billed {
     pub(super) fn local(conn: &Connection, zone: Tz) -> Result<Self, ReportError> {
         Ok(Self {
             billing: Billing::in_zone(zone),
+            conflicts: None,
             local: Some(Loaded {
                 zone,
                 first: first_month(conn)?,
                 months: BTreeSet::new(),
             }),
         })
+    }
+
+    pub(super) fn with_conflicts(billing: &Billing, conflicts: &CreditConflicts) -> Self {
+        Self {
+            conflicts: Some(Conflicts {
+                index: conflicts.clone(),
+                hits: BTreeSet::new(),
+            }),
+            ..Self::from(billing)
+        }
+    }
+
+    pub(super) fn hit(&mut self, index: usize) {
+        if let Some(conflicts) = &mut self.conflicts {
+            conflicts.hits.insert(index);
+        }
+    }
+
+    pub(super) fn take_hits(&mut self) -> Option<Vec<usize>> {
+        let conflicts = self.conflicts.as_mut()?;
+        Some(std::mem::take(&mut conflicts.hits).into_iter().collect())
+    }
+
+    fn projection(&self) -> Projection<'_> {
+        Projection::new(
+            &self.billing,
+            self.conflicts.as_ref().map(|plan| &plan.index),
+        )
     }
 
     /// Read the usage of the local months that a range touches. A run can reach far
@@ -90,15 +135,15 @@ impl Billed {
         Ok(())
     }
 
-    /// The calls of a range that an allowance pays for, by event key.
+    /// Priced calls that can affect allowance credit or witness a dispute.
     pub(super) fn in_range(
         &mut self,
         conn: &Connection,
         from: i64,
         to: i64,
-    ) -> Result<BTreeMap<i64, FreeCall>, ReportError> {
+    ) -> Result<BTreeMap<i64, PricedCall>, ReportError> {
         self.load(conn, from, to)?;
-        let Some((from, to)) = self.billing.free_span(from, to)? else {
+        let Some((from, to)) = self.projection().span(from, to)? else {
             return Ok(BTreeMap::new());
         };
         self.calls(
@@ -106,24 +151,27 @@ impl Billed {
             "usage_event e INDEXED BY usage_event_budget_occurred
              WHERE e.occurred_at_ms>=? AND e.occurred_at_ms<?",
             vec![from.into(), to.into()],
+            (from, to),
         )
     }
 
-    /// Those of a run's calls that an allowance pays for. An undated call has no
-    /// day, so it stays at list price.
+    /// An undated call stays at list price and cannot witness a dispute.
     pub(super) fn of_run(
         &mut self,
         conn: &Connection,
         calls: &BTreeMap<i64, Option<i64>>,
-    ) -> Result<BTreeMap<i64, FreeCall>, ReportError> {
+    ) -> Result<BTreeMap<i64, PricedCall>, ReportError> {
         let dated = || calls.values().flatten().copied();
-        if let Some((first, last)) = dated().min().zip(dated().max()) {
-            self.load(conn, first, last.saturating_add(1))?;
-        }
+        let Some((first, last)) = dated().min().zip(dated().max()) else {
+            return Ok(BTreeMap::new());
+        };
+        let after = last.saturating_add(1);
+        self.load(conn, first, after)?;
+        let projection = self.projection();
         let mut free = BTreeSet::new();
         for (&key, at) in calls {
             if let Some(at) = at {
-                if self.billing.day(*at)?.is_some() {
+                if projection.day(*at)?.is_some() {
                     free.insert(key);
                 }
             }
@@ -135,6 +183,7 @@ impl Billed {
             conn,
             "usage_event e WHERE e.event_key IN (SELECT value FROM json_each(?))",
             vec![json_text(&free)?.into()],
+            (first, after),
         )
     }
 
@@ -143,8 +192,18 @@ impl Billed {
         conn: &Connection,
         source: &str,
         mut bindings: Vec<Value>,
-    ) -> Result<BTreeMap<i64, FreeCall>, ReportError> {
-        bindings.push(json_text(&self.billing.keys())?.into());
+        (from, to): (i64, i64),
+    ) -> Result<BTreeMap<i64, PricedCall>, ReportError> {
+        let projection = self.projection();
+        let keys = if self.conflicts.is_some() {
+            projection.interval_keys(from, to)?
+        } else {
+            self.billing.keys()
+        };
+        if keys.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        bindings.push(json_text(&keys)?.into());
         let managed = crate::usage_origin::columns_sql(
             crate::usage_origin::Origin::CortexKit,
             "e.producer",
@@ -166,24 +225,26 @@ impl Billed {
                 continue;
             };
             let at = row.get(1)?;
-            let Some((date, fractions)) = self.billing.day(at)? else {
+            let Some(day) = projection.day(at)? else {
                 continue;
             };
-            let key: String = row.get(2)?;
-            let Some(&fraction) = fractions.get(key.as_str()) else {
-                continue;
-            };
-            calls.insert(
-                row.get(0)?,
-                FreeCall {
+            let key = row.get_ref(2)?;
+            let key = key
+                .as_str()
+                .map_err(|_| ReportError::Integrity("invalid allowance key"))?;
+            let call = match day.lookup(key) {
+                Some(Adjustment::Conflict(index)) => PricedCall::Conflict(index),
+                Some(Adjustment::Discount(fraction)) => PricedCall::Discount(FreeCall {
                     at,
                     model: (row.get(3)?, row.get(4)?),
-                    date,
-                    key,
+                    date: day.date,
+                    key: key.to_owned(),
                     fraction,
                     list_nanos: list_nanos.into(),
-                },
-            );
+                }),
+                None => continue,
+            };
+            calls.insert(row.get(0)?, call);
         }
         Ok(calls)
     }

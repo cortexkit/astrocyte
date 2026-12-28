@@ -3,7 +3,7 @@ use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
 use super::super::{
-    allowances::Billing,
+    allowances::{shared::CreditConflicts, Billing, ReportBilling},
     fleet, read_billed_report,
     valuation::surface::{attribution_report::Batch, OrdinaryBatch},
     ReportError, ReportRequest, SpendReport,
@@ -46,10 +46,32 @@ pub fn read_billed_parts(
     now_ms: i64,
     billing: &Billing,
 ) -> Result<Vec<SlotReport<fleet::ReportPart>>, ReportError> {
+    read_projected_parts(conn, selection, now_ms, billing.into())
+}
+
+/// Collect witnesses across every selected slot before comparing or ranking them.
+pub fn read_billed_parts_with_hits(
+    conn: &Connection,
+    selection: &Selection,
+    now_ms: i64,
+    billing: &Billing,
+    conflicts: &CreditConflicts,
+) -> Result<(Vec<SlotReport<fleet::ReportPart>>, Vec<usize>), ReportError> {
+    ReportBilling::collect(billing, conflicts, |projection| {
+        read_projected_parts(conn, selection, now_ms, projection)
+    })
+}
+
+fn read_projected_parts(
+    conn: &Connection,
+    selection: &Selection,
+    now_ms: i64,
+    billing: ReportBilling<'_>,
+) -> Result<Vec<SlotReport<fleet::ReportPart>>, ReportError> {
     read_set(
         selection,
-        |request| fleet::read_billed_part(conn, request, now_ms, billing),
-        |requests| fleet::read_billed_attribution_parts(conn, requests, now_ms, billing),
+        |request| fleet::read_projected_part(conn, request, now_ms, billing),
+        |requests| Batch::new(requests)?.parts(conn, now_ms, billing),
         |requests| OrdinaryBatch::new(requests)?.parts(conn, now_ms, billing),
     )
 }
