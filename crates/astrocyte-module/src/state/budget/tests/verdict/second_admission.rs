@@ -3,6 +3,8 @@
 //! it uses, because the run ID leads to the first one.
 
 use super::*;
+
+mod memory_owner;
 use crate::refresher::{
     broca_source::{tests as model_runner, BROCA_SOURCE_KEY},
     drain_once,
