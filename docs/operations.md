@@ -324,3 +324,38 @@ newer store knew is gone:
 
 Spending limits don't count what is missing, here and on the person's other
 computers. So more can be spent this day and month than the limit says.
+
+## 9. Restoring from a backup, and taking it back
+
+`ck` restores the ledger through this program (`"how": "command"` in the release
+manifest). A restore stops before any change if this computer has spending records of
+its own, or if they can't be read. The check that decides runs after all modules have
+stopped. `--replace` can't override it.
+
+The program copies the ledger from the backup, checks it, and only then moves the old
+files into the undo folder. The first start takes the copy over: it updates the
+schema, retires spending cards that were open in the backup, and notes the last call
+of the backup in `restore_takeover`.
+
+Taking a restore back puts the old files in place again and moves the restored ledger
+into `taken-back/` in the undo folder. Spending recorded since the restore isn't
+lost: the undo leaves `undone.json` beside the store, and the next start counts those
+calls again that no source can offer a second time. These are the calls that a module
+sent once, such as memory work and web searches, and those of Third-Party Harnesses.
+All others are read again from their sources. Until this is done, spending limits
+answer that earlier charges are still being counted. What a person entered since the
+restore, such as statements and corrections, goes with it.
+
+If the ledger in `taken-back/` can't be read, the module says so in `ck health`, tries
+again at every start, and refuses another restore, because spending is missing here.
+Two causes need a person:
+
+- The undo folder is gone. Then the spending can't be counted any more. Stop the
+  module, delete `undone.json` and start it again.
+- The program was updated between the undo and the next start, so the ledger has an
+  older schema. Take the update back with `ck upgrade --undo`, which also puts the
+  store back, let the earlier version start once, and update again.
+
+Tests: `restore_command_real_first_start_and_refresher_carry_post_restore_calls_only_once`,
+`restore_undo_import_holds_limits_until_the_carried_calls_are_counted`,
+`restore_undo_import_failure_keeps_the_marker_and_releases_budget_readiness`.

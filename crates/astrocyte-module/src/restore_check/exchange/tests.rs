@@ -523,10 +523,11 @@ fn restore_command_refuses_unreadable_store_and_held_lease_without_changes() {
     let fixture = Fixture::new();
     let descriptor = storage_descriptor_at_store(fixture.store.to_str().unwrap());
     let lease = acquire_store_lease(&descriptor).unwrap();
-    let before = tree(&fixture.root, None);
+    // Windows lets nobody read the lease file while it is held.
+    let before = fixture.snapshot();
     assert_eq!(fixture.run(Phase::Check, None).code, "in_use");
     assert_eq!(fixture.run(Phase::Place, None).code, "in_use");
-    assert_eq!(tree(&fixture.root, None), before);
+    assert_eq!(fixture.snapshot(), before);
     drop(lease);
     fs::write(&fixture.store, b"unreadable store").unwrap();
     let before = fixture.snapshot();

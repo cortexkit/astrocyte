@@ -1464,10 +1464,12 @@ async fn copy_restore_hello_ack_quiets_a_manual_copy_but_not_an_ordinary_restart
 }
 
 #[test]
-fn copy_restore_release_advertises_copy_and_only_backs_up_the_ledger() {
+fn copy_restore_release_advertises_the_command_and_only_backs_up_the_ledger() {
     let manifest: Value =
         serde_json::from_str(include_str!("../../../../release-manifest.json")).unwrap();
-    assert_eq!(manifest["restore"], json!({"how":"copy"}));
+    // With `copy` nobody would ask again for spending records on this computer after
+    // the modules have stopped.
+    assert_eq!(manifest["restore"], json!({"how":"command", "copies":true}));
     assert_eq!(manifest["stores"].as_object().unwrap().len(), 1);
     assert!(manifest["stores"]["store.db"].is_u64());
     let catalog: Value = serde_json::from_str(include_str!("../../engram-catalog.json")).unwrap();

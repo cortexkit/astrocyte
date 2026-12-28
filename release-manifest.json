@@ -3,5 +3,5 @@
   "stores": {
     "store.db": 117
   },
-  "restore": {"how": "copy"}
+  "restore": {"how": "command", "copies": true}
 }
