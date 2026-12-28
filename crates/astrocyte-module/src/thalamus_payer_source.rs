@@ -25,6 +25,8 @@ use super::{
 };
 use crate::state::SharedState;
 
+#[path = "thalamus_payer_source/carry.rs"]
+pub(crate) mod carry;
 #[path = "thalamus_payer_reread.rs"]
 mod reread;
 

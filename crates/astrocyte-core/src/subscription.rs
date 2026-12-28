@@ -931,18 +931,26 @@ pub fn resolve_reprice(
     plan: &SubscriptionRepricePlan,
     catalog: &CatalogClient,
 ) -> Result<ResolvedSubscriptionReprice, SubscriptionError> {
-    resolve_reprice_with_catalog(plan, Some(catalog))
+    resolve_reprice_with_catalog(plan, Some(catalog), false)
 }
 
 pub fn resolve_reprice_without_catalog(
     plan: &SubscriptionRepricePlan,
 ) -> Result<ResolvedSubscriptionReprice, SubscriptionError> {
-    resolve_reprice_with_catalog(plan, None)
+    resolve_reprice_with_catalog(plan, None, false)
+}
+
+pub fn resolve_pricing_pass(
+    plan: &SubscriptionRepricePlan,
+    catalog: Option<&CatalogClient>,
+) -> Result<ResolvedSubscriptionReprice, SubscriptionError> {
+    resolve_reprice_with_catalog(plan, catalog, true)
 }
 
 fn resolve_reprice_with_catalog(
     plan: &SubscriptionRepricePlan,
     catalog: Option<&CatalogClient>,
+    pricing_pass: bool,
 ) -> Result<ResolvedSubscriptionReprice, SubscriptionError> {
     // Coverage wins before the catalog is consulted: a subscription in force at
     // the event's instant already answers what the charge was (zero, and the
@@ -952,14 +960,19 @@ fn resolve_reprice_with_catalog(
     // depend on a peer being up.
     let pricing = match (&plan.coverage, catalog) {
         (CoverageExpectation::Covered { currency, .. }, _) => {
-            pricing::resolve_subscription_coverage(&plan.pricing, currency)?
+            pricing::resolve_subscription_coverage(&plan.pricing, currency)
         }
         (CoverageExpectation::NotApplicable | CoverageExpectation::Missing, Some(catalog)) => {
-            pricing::resolve_reprice(&plan.pricing, catalog)?
+            pricing::resolve_reprice(&plan.pricing, catalog)
         }
         (CoverageExpectation::NotApplicable | CoverageExpectation::Missing, None) => {
-            pricing::resolve_reprice_without_catalog(&plan.pricing)?
+            pricing::resolve_reprice_without_catalog(&plan.pricing)
         }
+    };
+    let pricing = if pricing_pass {
+        pricing::resolve_carried_currency(&plan.pricing, pricing)?
+    } else {
+        pricing?
     };
     Ok(ResolvedSubscriptionReprice { pricing })
 }

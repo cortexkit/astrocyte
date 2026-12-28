@@ -1,7 +1,7 @@
 # Data model
 
 astrocyte keeps one SQLite ledger at `<data home>/cortexkit/astrocyte/store.db`.
-The schema is the `MIGRATIONS` chain in `crates/astrocyte-core/src/store.rs`, now at version 116.
+The schema is the `MIGRATIONS` chain in `crates/astrocyte-core/src/store.rs`, now at version 117.
 A schema change appends a migration; an applied
 migration is never edited. A binary refuses to serve a store whose schema is
 ahead of its own chain (test: `store_ahead_of_binary_refuses_startup_by_name`).
@@ -33,6 +33,7 @@ of one.
 | `budget_increment` | Each row records a granted placement or extension, its estimate in USD nanodollars and its sign-in. In `request_terms`, a null `est_cost_nanos` means the price was unknown and the grant reserves zero. On a new extension, `step_after_ms` excludes earlier bills and `prior_overrun_nanos` keeps the excess of matched spend over earlier estimates. Both are optional. | derived; pruned with the hold |
 | `budget_card` | Each row records a limit challenge, its bound grant terms and the card's delivery and answer state. | derived; updated and pruned |
 | `budget_clean_close` | One row for durable proof of a clean budget close. Migration 116 starts it without proof. | reserved for the budget startup and shutdown writes |
+| `restore_takeover` | One row marking the last call in the backup and when the restored ledger took over. An undo imports only calls recorded past that boundary. | empty unless the ledger took over after a restore |
 | `spend_limit_event` | Each row records the first refusal or pending decision for a scope, period and limit value, with a durable cursor. | derived; prunable |
 | `budget_hour_saved` | What the [spend limits](#spend-limit-totals) keep in memory for an hour with paid calls, as JSON, with the revisions of the hour it was read at (migration 110). | derived; saved every ten minutes and at a graceful stop, deleted by trigger when a link or an owner stamp of the hour's calls changes |
 | `budget_hour_saved_for` | The format, time zone with the version of its rules, and allowance units that every row of `budget_hour_saved` was computed for. | one row; replaced together with all saved hours |
@@ -742,7 +743,11 @@ has no row for its model at the time of the call. The catalog says that in two
 ways: it refuses the dated read of a model that it never saw, without identifying a
 history boundary, and its reply is empty for a model that it learned after the
 call. Both store no catalog source and no entry. Up to version 0.1.0 an empty reply
-was stored as `no_rate`; now `no_rate` means that a row exists without the rate.
+was stored as `no_rate`; now `no_rate` means that a row exists without a usable
+rate. A call carried after undoing a restore may already have a currency because
+it has a producer correction. If the catalog prices the call in another currency,
+the pass records `no_rate` and keeps `catalog_currency_mismatch` and the recorded
+currency in `catalog_entry` instead of pricing the call in the other currency.
 A new model's [first price](#the-first-price-of-a-new-model) can still count for
 such an event. Fusiform can extend its history
 backwards, so `catalog_pre_history` requires a status read in the pricing pass

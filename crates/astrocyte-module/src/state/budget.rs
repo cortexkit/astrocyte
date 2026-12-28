@@ -214,12 +214,20 @@ struct Published {
     allowances: allowance::Snapshot,
     media_prices: media::Prices,
     totals: Option<Arc<BudgetTotals>>,
+    undo_spending: UndoSpending,
     zone: BudgetTimezone,
     problem: Option<LimitProblem>,
     card_capabilities: Option<cards::Capabilities>,
     card_unavailable: bool,
     unresolved_unmatched_metered_calls: i64,
     last_status: Option<Arc<status::StatusBody>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UndoSpending {
+    Ready,
+    Importing,
+    RefreshTotals,
 }
 
 impl Published {
@@ -241,6 +249,7 @@ impl Published {
             allowances: allowance::Snapshot::default(),
             media_prices: media::Prices::default(),
             totals: None,
+            undo_spending: UndoSpending::Ready,
             zone,
             problem: None,
             card_capabilities: None,
@@ -254,6 +263,9 @@ impl Published {
     /// in the time zone in effect. They don't after midnight, or after a change of
     /// the time zone moved midnight, until the next pass has read the new day.
     fn current_totals(&self, now: i64) -> Option<&Arc<BudgetTotals>> {
+        if self.undo_spending != UndoSpending::Ready {
+            return None;
+        }
         let periods = BudgetPeriods::at(now, self.zone.zone())?;
         self.totals
             .as_ref()
@@ -441,6 +453,15 @@ impl BudgetState {
 }
 
 impl SharedState {
+    pub(super) fn await_undo_spending(&self) {
+        self.0.budget.published.write().unwrap().undo_spending = UndoSpending::Importing;
+    }
+
+    pub(crate) fn finish_undo_spending(&self) {
+        self.0.budget.published.write().unwrap().undo_spending = UndoSpending::RefreshTotals;
+        self.0.budget.wake();
+    }
+
     pub(crate) fn allowance_time_zone(&self) -> BudgetTimezone {
         self.0.budget.published.read().unwrap().zone
     }
@@ -775,6 +796,10 @@ impl SharedState {
         zone_override: Option<BudgetTimezone>,
         upkeep: Upkeep,
     ) {
+        // A pass that started during the import may not have seen its last
+        // commit. Only a pass started after import releases the gate.
+        let after_undo =
+            self.0.budget.published.read().unwrap().undo_spending == UndoSpending::RefreshTotals;
         let configured = self
             .0
             .desired
@@ -963,6 +988,9 @@ impl SharedState {
                 }
                 published.run_prices = run_prices;
                 published.totals = Some(Arc::new(spend.totals));
+                if after_undo {
+                    published.undo_spending = UndoSpending::Ready;
+                }
                 published.matched.replace_amounts(spend.matched);
                 published.allowances = allowances;
                 published.media_prices = prices;

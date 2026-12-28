@@ -114,6 +114,8 @@ struct Inner {
     tick_marks: crate::refresher::harness_drain::TickMarks,
     projection: RwLock<ProjectionSnapshot>,
     projection_degraded: RwLock<Option<String>>,
+    undo_import_folder: Mutex<Option<std::path::PathBuf>>,
+    undo_import_failure: OnceLock<String>,
     spend_last_attempt_ms: Mutex<Option<i64>>,
     multiplier_plan_refusal: Mutex<Option<String>>,
     multiplier_reopened_days: Mutex<BTreeSet<(String, String)>>,
@@ -474,6 +476,20 @@ impl SharedState {
             config,
             generation,
         );
+        state.with_conn(|conn| {
+            if let Some(data) = conn
+                .path()
+                .and_then(|path| std::path::Path::new(path).parent())
+            {
+                // Do not open the marker or source ledger at start. Even a failed
+                // presence check needs the refresher to report the problem.
+                if !matches!(crate::restore_check::pending_undo(data), Ok(false)) {
+                    *state.0.undo_import_folder.lock().unwrap() = Some(data.to_owned());
+                    state.await_undo_spending();
+                }
+            }
+            Ok(())
+        })?;
         if let Err(error) = state.with_conn(|conn| state.charge_basis_cache().load(conn)) {
             tracing::warn!(target: "charge_basis", %error, "could not load cached charge-basis facts");
         }
@@ -499,6 +515,8 @@ impl SharedState {
             budget: budget::BudgetState::new(config.spend_limits.configured_timezone()),
             crash: tokio::sync::watch::channel(None).0,
             starting_until: OnceLock::new(),
+            undo_import_folder: Mutex::new(None),
+            undo_import_failure: OnceLock::new(),
             desired: RwLock::new(DesiredSnapshot {
                 config,
                 generation,
@@ -548,6 +566,14 @@ impl SharedState {
             #[cfg(test)]
             interval_waits: std::sync::atomic::AtomicU64::new(0),
         }))
+    }
+
+    pub(crate) fn take_undo_import_folder(&self) -> Option<std::path::PathBuf> {
+        self.0.undo_import_folder.lock().unwrap().take()
+    }
+
+    pub(crate) fn note_undo_import_failure(&self, reason: String) {
+        let _ = self.0.undo_import_failure.set(reason);
     }
 
     /// A served read, run inside one read transaction on a pooled reader.
@@ -1659,6 +1685,11 @@ impl PublicProjection {
         let degraded_reason = match (degraded_reason, unread) {
             (Some(other), Some(unread)) => Some(format!("{other}; {unread}")),
             (other, unread) => other.or(unread),
+        };
+        let degraded_reason = match (degraded_reason, self.0 .0.undo_import_failure.get()) {
+            (Some(other), Some(undo)) => Some(format!("{other}; {undo}")),
+            (None, Some(undo)) => Some(undo.clone()),
+            (other, None) => other,
         };
         Health {
             status: if fails_work || (degraded_reason.is_some() && !self.0.is_starting()) {

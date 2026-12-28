@@ -831,3 +831,11 @@ ALTER TABLE budget_hold ADD COLUMN predecessor_summary TEXT;
 ALTER TABLE budget_event_link ADD COLUMN incarnation INTEGER;
 ALTER TABLE run_end_learned ADD COLUMN warm_checked INTEGER NOT NULL DEFAULT 0;
 "#;
+
+pub(in crate::store) const V117: &str = r#"
+CREATE TABLE restore_takeover (
+    id INTEGER PRIMARY KEY CHECK(id=1),
+    last_event_key INTEGER NOT NULL CHECK(last_event_key>=0),
+    taken_over_at_ms INTEGER NOT NULL
+) STRICT;
+"#;

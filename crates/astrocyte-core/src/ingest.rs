@@ -18,6 +18,7 @@ use crate::fact::{event_id, ChargeBasis};
 use crate::project_root;
 
 mod budget_stamp;
+pub mod carry;
 mod claude_cache_split;
 mod earlier_forms;
 pub use budget_stamp::EventOwner;
@@ -652,6 +653,26 @@ pub fn record_event_with_facts_in_tx(
     media: Option<&crate::media::MediaEvidence>,
     basis_inputs: Option<DecisionInputs<'_>>,
 ) -> Result<EventRecordOutcome, IngestError> {
+    record_event_with_intake_in_tx(
+        tx,
+        request,
+        recorded_at_ms,
+        delivery,
+        media,
+        basis_inputs,
+        None,
+    )
+}
+
+fn record_event_with_intake_in_tx(
+    tx: &Transaction<'_>,
+    request: &EventRecordRequest,
+    recorded_at_ms: i64,
+    delivery: DeliveryPath,
+    media: Option<&crate::media::MediaEvidence>,
+    basis_inputs: Option<DecisionInputs<'_>>,
+    carried: Option<&carry::RecordedFacts>,
+) -> Result<EventRecordOutcome, IngestError> {
     validate_event_request(request, recorded_at_ms)?;
     let folded = request
         .project_root
@@ -663,8 +684,10 @@ pub fn record_event_with_facts_in_tx(
         });
     let request = folded.as_ref().unwrap_or(request);
     // Payer reads can name a hold without supplying any owner fields.
-    let stamps_budget =
-        delivery == DeliveryPath::Pushed || media.is_some() || request.budget_request_id.is_some();
+    let stamps_budget = delivery == DeliveryPath::Pushed
+        || media.is_some()
+        || request.budget_request_id.is_some()
+        || carried.is_some();
 
     if let Some((stored_event_id, stored_event_key, mut stored_payload)) =
         load_event_payload(tx, request, media.is_some())?
@@ -735,9 +758,14 @@ pub fn record_event_with_facts_in_tx(
         .map(|inputs| decide_event(tx, request, inputs))
         .transpose()?
         .flatten();
-    let charge_basis = decision
-        .as_ref()
-        .map_or(request.charge_basis, |decision| decision.basis);
+    let charge_basis = carried.map_or_else(
+        || {
+            decision
+                .as_ref()
+                .map_or(request.charge_basis, |decision| decision.basis)
+        },
+        |facts| facts.basis,
+    );
     let local_event_id = insert_event(
         tx,
         request,
@@ -748,16 +776,30 @@ pub fn record_event_with_facts_in_tx(
     if let Some(decision) = &decision {
         record_decision_in_tx(tx, &local_event_id, request.charge_basis, decision)?;
     }
+    if let Some(facts) = carried {
+        facts.record_decision(tx, &local_event_id)?;
+    }
     if stamps_budget {
         budget_stamp::insert(tx, &local_event_id, request)?;
     }
     if let Some(caller) = media.and_then(|media| media.caller.as_ref()) {
         crate::media::insert_caller(tx, &local_event_id, caller)?;
     }
+    if carried.is_some_and(|facts| facts.media_job_incomplete) {
+        execute_cached(
+            tx,
+            "INSERT INTO media_job_incomplete(event_key)
+             SELECT event_key FROM usage_event WHERE event_id=?1",
+            [&local_event_id],
+        )?;
+    }
 
     let mut effects = PairEffects::default();
     let mut waiting_for_target = false;
-    if let Some(prior_event_ref) = request.prior_event_ref.as_deref() {
+    if let Some(at) = carried.and_then(|facts| facts.producer_settled_at) {
+        record_producer_settlement(tx, &local_event_id, at)?;
+        effects.transitions += 1;
+    } else if let Some(prior_event_ref) = request.prior_event_ref.as_deref() {
         let target = find_target_event(
             tx,
             &request.producer,
@@ -814,12 +856,18 @@ pub fn record_event_with_facts_in_tx(
     )?;
     record_step_detail(tx, &local_event_id, &request.step_detail)?;
     let modes = &request.step_detail;
-    if let Some(mode) = crate::catalog_client::stated_mode_condition(
-        modes
-            .served_mode
-            .as_deref()
-            .or(modes.requested_mode.as_deref()),
-    ) {
+    let mode = carried.map_or_else(
+        || {
+            crate::catalog_client::stated_mode_condition(
+                modes
+                    .served_mode
+                    .as_deref()
+                    .or(modes.requested_mode.as_deref()),
+            )
+        },
+        |facts| facts.effective_mode.as_deref(),
+    );
+    if let Some(mode) = mode {
         execute_cached(
             tx,
             "INSERT INTO event_requested_mode(event_key,mode)
@@ -1656,19 +1704,28 @@ fn settle_pair_against_measurements(
     }
 
     if qualifying {
-        execute_cached(
-            tx,
-            "INSERT INTO chargeability_transition (
-                 event_key,from_state,to_state,reason,resolved_by,occurred_at_ms
-             ) VALUES ((SELECT event_key FROM usage_event WHERE event_id=?1),'unresolved','billed','supplied_missing_quantity','later_record',?2)",
-            params![referring_event_id, detected_at_ms],
-        )?;
+        record_producer_settlement(tx, referring_event_id, detected_at_ms)?;
         return Ok(PairEffects {
             transitions: 1,
             evidence: 0,
         });
     }
     Ok(PairEffects::default())
+}
+
+fn record_producer_settlement(
+    tx: &Transaction<'_>,
+    event_id: &str,
+    at: i64,
+) -> rusqlite::Result<()> {
+    execute_cached(
+        tx,
+        "INSERT INTO chargeability_transition (
+             event_key,from_state,to_state,reason,resolved_by,occurred_at_ms
+         ) VALUES ((SELECT event_key FROM usage_event WHERE event_id=?1),'unresolved','billed','supplied_missing_quantity','later_record',?2)",
+        params![event_id, at],
+    )?;
+    Ok(())
 }
 
 fn decimal_json(units: i64, exponent: i32) -> Result<String, CanonError> {

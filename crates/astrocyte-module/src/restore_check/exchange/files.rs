@@ -7,7 +7,7 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-pub(super) fn invalid(message: impl Into<String>) -> io::Error {
+pub(in crate::restore_check) fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
 }
 
@@ -34,7 +34,7 @@ pub(super) fn resolve_named_folder(path: &Path) -> io::Result<PathBuf> {
 
 /// The live writer also follows a link used as the data folder itself. For a
 /// fresh install, resolve the existing part and leave the missing names alone.
-pub(super) fn resolve_data_folder(path: &Path) -> io::Result<PathBuf> {
+pub(in crate::restore_check) fn resolve_data_folder(path: &Path) -> io::Result<PathBuf> {
     let path = absolute(path)?;
     for ancestor in path.ancestors().filter(|part| part.is_absolute()) {
         match fs::symlink_metadata(ancestor) {
@@ -170,7 +170,7 @@ impl Directory {
     }
 }
 
-pub(super) fn open_file(path: &Path) -> io::Result<File> {
+pub(in crate::restore_check) fn open_file(path: &Path) -> io::Result<File> {
     subc_os::open_regular_nofollow_all(path).map_err(open_error)
 }
 

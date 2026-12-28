@@ -26,12 +26,15 @@ use super::{
 };
 use crate::config::DEFAULT_MODULE_ID;
 
-mod files;
+pub(super) mod files;
 mod ledger;
+pub(crate) use ledger::open_ledger;
 #[cfg(test)]
 mod tests;
 
 use files::Directory;
+
+use super::undone::{Undone, TAKEN_BACK, UNDONE_NAME};
 
 const STORE_FILE: &str = "store.db";
 // Restore the main database last; its side files must be back before it opens.
@@ -46,8 +49,8 @@ const STORE_FILES: [&str; 7] = [
 ];
 const EXCHANGED: &str = "exchanged.json";
 const EXCHANGED_STAGE: &str = "exchanged.json.partial";
-const TAKEN_BACK: &str = "taken-back";
 const TAKEN_BACK_STAGE: &str = "taken-back.partial";
+const UNDONE_STAGE: &str = "undone.json.partial";
 
 type Outcome<T> = Result<T, Error>;
 
@@ -118,6 +121,9 @@ enum Boundary {
     StageRemoved,
     MarkerStageRemoved,
     WitnessStageRemoved,
+    UndoneStageRemoved,
+    UndoneStaged,
+    UndonePublished,
 }
 
 struct Environment<D, S, B> {
@@ -146,6 +152,7 @@ pub(super) fn command(
 pub(super) fn stopped_store(path: &Path) -> Result<PathBuf, Refusal> {
     let data = files::resolve_data_folder(path.parent().ok_or(Refusal::HereUnreadable)?)
         .map_err(|_| Refusal::HereUnreadable)?;
+    super::check_pending(&data)?;
     check_store_files(&data)?;
     Ok(data.join(STORE_FILE))
 }
@@ -254,6 +261,8 @@ fn perform(
         return Ok(Answer::new(AnswerResult::Undone, "The restore was undone."));
     }
 
+    super::check_pending(&data)?;
+
     let _handoff_dir = Directory::open(named_folder.clone())?;
     let mut handoff = Handoff::open(&named_folder, DEFAULT_MODULE_ID)?;
     let undo_spelling = locate_undo(&handoff, confirmation.as_ref(), run)?;
@@ -265,6 +274,7 @@ fn perform(
     // Both the check and place must use the snapshot seen under the writer's
     // lease. `--replace` cannot authorize deleting spending records.
     let (data, _lease) = lock_destination(&data, &undo)?;
+    super::check_pending(&data.path)?;
     require_empty(&undo)?;
     check_store_files(&data.path)?;
     ledger::check_here(&data.path)?;
@@ -504,17 +514,23 @@ fn take_back(
 ) -> Outcome<()> {
     validate_folders(data, undo)?;
     let stages = StageNames::for_undo(undo)?;
-    if fs::read_dir(&undo.path)?.next().transpose()?.is_none() && !stages.exists(data)? {
+    let taken_back = undo.path.join(TAKEN_BACK);
+    let pending = matching_undo_marker(data, &taken_back)?;
+    if !pending
+        && fs::read_dir(&undo.path)?.next().transpose()?.is_none()
+        && !stages.exists(data)?
+        && files::regular(&data.join(UNDONE_STAGE))?.is_none()
+    {
         return Ok(());
     }
     let (data, _lease) = lock_destination(data, undo)?;
     let recovery = Recovery::read(undo)?;
     stages.exists(&data.path)?;
+    let pending = matching_undo_marker(&data.path, &taken_back)?;
+    files::regular(&data.path.join(UNDONE_STAGE))?;
     match recovery {
         Recovery::NotExchanged | Recovery::NewFilesAway => check_collisions(undo, &data)?,
         Recovery::TakeBack => {
-            // Spending recorded after first start stays in taken-back; undo
-            // does not yet carry it into the old ledger.
             take_new_files(&data, undo, boundary)?;
         }
     }
@@ -533,7 +549,32 @@ fn take_back(
     if undo.remove_stage(EXCHANGED_STAGE)? {
         boundary(Boundary::WitnessStageRemoved)?;
     }
+    if data.remove_stage(UNDONE_STAGE)? {
+        boundary(Boundary::UndoneStageRemoved)?;
+    }
+    if !pending
+        && files::regular(&taken_back.join(STORE_FILE))?.is_some()
+        && files::regular(&taken_back.join(RESTORED_NAME))?.is_none()
+    {
+        // The restored marker stays until the first start succeeds. A copy
+        // that never got that far has no new calls to count after undo.
+        let marker = serde_json::to_vec(&Undone::new(taken_back)).map_err(io::Error::from)?;
+        files::write_stage(&data.path.join(UNDONE_STAGE), &marker)?;
+        boundary(Boundary::UndoneStaged)?;
+        data.move_new(UNDONE_STAGE, &data, UNDONE_NAME)?;
+        boundary(Boundary::UndonePublished)?;
+    }
     Ok(())
+}
+
+fn matching_undo_marker(data: &Path, taken_back: &Path) -> io::Result<bool> {
+    let pending = super::pending_undo(data)?;
+    if pending && Undone::read(data)?.taken_back != taken_back {
+        return Err(files::invalid(
+            "The undo marker names a different taken-back folder.",
+        ));
+    }
+    Ok(pending)
 }
 
 enum Recovery {

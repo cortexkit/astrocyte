@@ -337,7 +337,10 @@ fn restore_command_follows_layout_aliases_but_keeps_service_spellings() {
             fs::read(handoff.join("entry/ledger.db")).unwrap(),
             source_bytes
         );
-        assert_eq!(restore_call(&store, None, &undo, "here").code, "nothing");
+        assert_eq!(
+            restore_call(&store, None, &undo, "here").code,
+            "spending_history_here"
+        );
 
         // A junction or symlink used as an ancestor is allowed, but the same
         // object cannot be used as the named handoff or undo folder itself.
@@ -360,6 +363,171 @@ fn restore_command_follows_layout_aliases_but_keeps_service_spellings() {
             fs::remove_dir(alias).unwrap();
         }
     }
+}
+
+#[test]
+fn copy_restore_first_start_cannot_serve_without_ack_and_retries_the_same_boundary() {
+    let root = tempfile::tempdir().unwrap();
+    let store = root.path().join("store.db");
+    let state = start_at(&store);
+    astrocyte_module::ops::dispatch(
+        &state,
+        "spend.event.ingest",
+        json!({
+            "producer":"magic-context", "producer_ref":"already-in-the-backup"
+        }),
+    )
+    .unwrap();
+    drop(state);
+    let path = root.path().join("restored.json");
+    let saved = root.path().join("marker-saved.json");
+    write_marker(&path, &marker());
+    let result = open_state_at_store_before_ack(store.to_str().unwrap(), || {
+        fs::rename(&path, &saved).unwrap();
+        fs::create_dir(&path).unwrap();
+    });
+    let error = result
+        .err()
+        .expect("a start that did not acknowledge the restore must not serve");
+    assert!(
+        error.to_string().contains("remove restore marker"),
+        "{error}"
+    );
+    let inspect = || {
+        rusqlite::Connection::open(&store)
+            .unwrap()
+            .query_row(
+                "SELECT last_event_key,(SELECT count(*) FROM usage_event),
+                    (SELECT count(*) FROM restore_takeover) FROM restore_takeover WHERE id=1",
+                [],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                    ))
+                },
+            )
+            .unwrap()
+    };
+    let before = inspect();
+    assert_eq!(before, (1, 1, 1));
+    fs::remove_dir(&path).unwrap();
+    fs::rename(&saved, &path).unwrap();
+    let state = start_at(&store);
+    assert_eq!(inspect(), before);
+    assert!(!path.exists());
+    astrocyte_module::ops::dispatch(
+        &state,
+        "spend.event.ingest",
+        json!({
+            "producer":"magic-context", "producer_ref":"after-takeover"
+        }),
+    )
+    .unwrap();
+    drop(state);
+    write_marker(&path, &marker());
+    drop(start_at(&store));
+    assert_eq!(inspect(), (2, 2, 1));
+}
+
+#[test]
+fn restore_command_real_first_start_and_refresher_carry_post_restore_calls_only_once() {
+    use std::{
+        sync::atomic::{AtomicBool, Ordering},
+        time::{Duration, Instant},
+    };
+
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("data");
+    let store = data.join("store.db");
+    let handoff = root.path().join("handoff");
+    let undo = root.path().join("undo");
+    let retry = root.path().join("retry");
+    for folder in [&undo, &retry] {
+        subc_os::create_private_directory_exclusive(folder).unwrap();
+    }
+    fs::create_dir_all(handoff.join("entry")).unwrap();
+    drop(start_at(&store));
+
+    let ingest = |state: &SharedState, producer: &str, reference: &str| {
+        astrocyte_module::ops::dispatch(state, "spend.event.ingest", json!({
+            "producer":producer,"producer_ref":reference,"occurred_at_ms": 1_798_400_000_000_i64,
+            "charge_basis":"metered_api","account_ref":"account","auth_selection":"key",
+            "budget_request_id":"request","owner":{"agent_id":"agent"},
+            "measurements":[{"role":"input","unit":"token","kind":"billed","source":"producer",
+                             "quantity_units":7,"quantity_exponent":0}]
+        })).unwrap();
+    };
+    let source = root.path().join("source/store.db");
+    let backup = start_at(&source);
+    ingest(&backup, "plexus", "backup");
+    drop(backup);
+    fs::copy(source, handoff.join("entry/ledger.db")).unwrap();
+    write_marker(
+        &handoff.join("restore.json"),
+        &json!({
+            "format":"engram-restore/v1", "module":"astrocyte",
+            "entries":[{"id":"astrocyte/store", "path":"entry", "to":"store.db", "to_is":"file"}]
+        }),
+    );
+    assert_eq!(restore_command_run(&store, Some(&handoff), &undo), "placed");
+    let restored = start_at(&store);
+    ingest(&restored, "magic-context", "memory");
+    ingest(&restored, "plexus", "search");
+    ingest(&restored, "broca", "runner");
+    ingest(&restored, "colliculus", "media");
+    ingest(&restored, "codex", "own-transcript");
+    drop(restored);
+
+    assert_eq!(restore_command_run(&store, None, &undo), "undone");
+    for phase in ["check", "place", "here"] {
+        let folder = (phase != "here").then_some(handoff.as_path());
+        assert_eq!(
+            restore_call(&store, folder, &retry, phase).code,
+            "spending_history_here"
+        );
+    }
+    let old = start_at(&store);
+    let verdict = astrocyte_module::ops::dispatch(&old, "restore.here", json!({})).unwrap();
+    assert_eq!(verdict["refused"]["code"], "spending_history_here");
+    let verify = |state: &SharedState, expected: &[&str]| {
+        state
+            .with_conn(|db| {
+                let mut query = db
+                    .prepare("SELECT producer_ref FROM usage_event ORDER BY producer_ref")
+                    .unwrap();
+                let calls = query
+                    .query_map([], |row| row.get::<_, String>(0))
+                    .unwrap()
+                    .collect::<Result<Vec<_>, _>>()
+                    .unwrap();
+                assert_eq!(calls, expected);
+                Ok(())
+            })
+            .unwrap();
+    };
+    verify(&old, &[]);
+    let refresh = |old: &Arc<SharedState>| {
+        let stop = Arc::new(AtomicBool::new(false));
+        let refresher =
+            astrocyte_module::start_refresher(Arc::clone(old), Arc::clone(&stop)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while data.join("undone.json").exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        stop.store(true, Ordering::Relaxed);
+        refresher.join().unwrap().unwrap();
+        assert!(!data.join("undone.json").exists());
+    };
+    refresh(&old);
+    verify(&old, &["memory", "search"]);
+    drop(old);
+    assert_eq!(restore_command_run(&store, None, &undo), "undone");
+    assert!(data.join("undone.json").exists());
+    let old = start_at(&store);
+    refresh(&old);
+    verify(&old, &["memory", "search"]);
 }
 
 #[test]

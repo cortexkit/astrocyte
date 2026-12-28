@@ -8,26 +8,40 @@ use crate::state::SharedState;
 
 mod exchange;
 mod stopped;
+mod undone;
+pub(crate) use exchange::open_ledger;
 pub use stopped::{command, open_read_only};
+pub(crate) use undone::{pending_undo, Undone, UNDONE_NAME};
 
 const FIRST_PUBLIC_SCHEMA: u64 = 109;
 
-fn latest_schema() -> u64 {
+pub(crate) fn latest_schema() -> u64 {
     u64::from(astrocyte_core::store::MIGRATIONS.last().unwrap().version)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Refusal {
     SpendingHistoryHere,
+    UndoSpendingPending,
     HereUnreadable,
 }
 
 impl Refusal {
     pub fn code(self) -> &'static str {
         match self {
-            Self::SpendingHistoryHere => crate::causes::Problem::SpendingHistoryHere.code(),
+            Self::SpendingHistoryHere | Self::UndoSpendingPending => {
+                crate::causes::Problem::SpendingHistoryHere.code()
+            }
             Self::HereUnreadable => "here_unreadable",
         }
+    }
+}
+
+fn check_pending(data: &std::path::Path) -> Result<(), Refusal> {
+    match pending_undo(data) {
+        Ok(false) => Ok(()),
+        Ok(true) => Err(Refusal::UndoSpendingPending),
+        Err(_) => Err(Refusal::HereUnreadable),
     }
 }
 
@@ -81,7 +95,14 @@ pub fn check_destination(conn: &Connection) -> Result<(), Refusal> {
 
 pub(crate) fn here(state: &SharedState) -> Value {
     let result = state
-        .with_read_op(|db| Ok(check_destination(db)))
+        .with_read_op(|db| {
+            let pending = db
+                .path()
+                .and_then(|path| std::path::Path::new(path).parent());
+            Ok(pending
+                .map_or(Ok(()), check_pending)
+                .and_then(|()| check_destination(db)))
+        })
         .unwrap_or(Err(Refusal::HereUnreadable));
     let result = result.and_then(|()| {
         // The verdict takes effect before its mirror reaches SQLite. Don't call

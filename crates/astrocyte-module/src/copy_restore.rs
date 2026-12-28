@@ -114,7 +114,7 @@ impl Restore {
             .map_err(|error| Failure::invalid("inspect restored store", error))?
     }
 
-    pub(super) fn retire_cards(&self, store: &SqliteStore) -> Result<(), Failure> {
+    pub(super) fn record_takeover(&self, store: &SqliteStore) -> Result<(), Failure> {
         // Elicitation IDs belong to the old runtime. Do not invent an answer or
         // touch holds and matches that are still needed to count late charges.
         store.with_conn(|conn| {
@@ -125,8 +125,17 @@ impl Restore {
                        (state='abandoned' AND answered_at_ms IS NULL AND elicitation_id IS NOT NULL)",
                 [],
             )?;
+            // The marker is removed before serving. A resumed takeover therefore
+            // records the same boundary, while a later restore replaces it.
+            tx.execute(
+                "INSERT INTO restore_takeover(id,last_event_key,taken_over_at_ms)
+                 VALUES (1,(SELECT coalesce(max(event_key),0) FROM usage_event),?1)
+                 ON CONFLICT(id) DO UPDATE SET last_event_key=excluded.last_event_key,
+                     taken_over_at_ms=excluded.taken_over_at_ms",
+                [crate::now_ms()],
+            )?;
             tx.commit()
-        }).map_err(|error| Failure::invalid("retire restored cards", error))
+        }).map_err(|error| Failure::invalid("record restored ledger takeover", error))
     }
 
     /// Removal acknowledges success. Wait until both the write and the initial

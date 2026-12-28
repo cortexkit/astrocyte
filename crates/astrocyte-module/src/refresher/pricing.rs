@@ -2,6 +2,7 @@
 
 use super::*;
 use astrocyte_core::pricing::{pending_events, PendingEvent, PendingRun, ScheduledEra};
+use rusqlite::OptionalExtension;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 /// How many events that already carry an uncovered charge head one pass may
@@ -153,6 +154,7 @@ pub(crate) struct PricingWalk {
     /// The last pass ended at one of its limits and got something done, so
     /// another pass now would get further.
     more: bool,
+    undo: Option<crate::restore_spending::AwaitPricing>,
 }
 
 /// Where the walk stands in the pricing queue.
@@ -293,7 +295,77 @@ impl PricingWalk {
             trust_epoch: 0,
             deferred_basis: deferred_basis::DeferredWalk::default(),
             more: false,
+            undo: None,
         }
+    }
+
+    pub(crate) fn begin_undo(
+        &mut self,
+        state: &SharedState,
+        undo: Option<crate::restore_spending::AwaitPricing>,
+    ) {
+        self.undo = undo;
+        self.finish_undo_if_ready(state);
+    }
+
+    pub(super) fn awaiting_undo(&self) -> bool {
+        self.undo.is_some()
+    }
+
+    pub(super) fn finish_undo(&mut self, state: &SharedState) {
+        if let Some(undo) = self.undo.take() {
+            undo.finish(state);
+        }
+    }
+
+    fn finish_undo_if_ready(&mut self, state: &SharedState) {
+        if self
+            .undo
+            .as_ref()
+            .is_some_and(|undo| undo.pending.is_empty())
+        {
+            self.finish_undo(state);
+        }
+    }
+
+    /// Only metered calls from the undo keep admission waiting. Give them a
+    /// bounded turn ahead of ordinary queue work and leave its cursor alone.
+    fn next_undo_group(
+        &mut self,
+        state: &SharedState,
+        wanted: usize,
+    ) -> Result<Vec<PendingEvent>, String> {
+        let Some(undo) = self.undo.as_mut() else {
+            return Ok(Vec::new());
+        };
+        state.with_conn(|conn| {
+            let mut query = conn
+                .prepare_cached(
+                    "SELECT e.event_id FROM pricing_pending p JOIN usage_event e USING(event_key)
+                 WHERE p.event_key=?1 AND e.charge_basis='metered_api'",
+                )
+                .map_err(|error| error.to_string())?;
+            let mut group = Vec::new();
+            let mut gone = Vec::new();
+            for &event_key in undo.pending.iter().rev().take(wanted) {
+                let id = query
+                    .query_row([event_key], |row| row.get(0))
+                    .optional()
+                    .map_err(|error| error.to_string())?;
+                if let Some(event_id) = id {
+                    group.push(PendingEvent {
+                        event_key,
+                        event_id,
+                    });
+                } else {
+                    gone.push(event_key);
+                }
+            }
+            for key in gone {
+                undo.pending.remove(&key);
+            }
+            Ok(group)
+        })
     }
 
     pub(super) fn has_more(&self) -> bool {
@@ -422,6 +494,7 @@ struct ResolvedEvent<'a> {
 enum EventResolutionError {
     NoMeasurementsToPrice,
     Failed(String),
+    CatalogUnavailable(String),
 }
 
 fn resolve_event<'a>(
@@ -451,10 +524,7 @@ fn resolve_event<'a>(
     }
     // Plan reading committed above; catalog resolution therefore never
     // runs while a SQLite transaction or store mutex is held.
-    let resolve = || match catalog {
-        Some(catalog) => astrocyte_core::subscription::resolve_reprice(&plan, catalog),
-        None => astrocyte_core::subscription::resolve_reprice_without_catalog(&plan),
-    };
+    let resolve = || astrocyte_core::subscription::resolve_pricing_pass(&plan, catalog);
     let mut resolved = resolve();
     if matches!(
         resolved,
@@ -473,7 +543,18 @@ fn resolve_event<'a>(
         resolved = resolve();
     }
     let resolved = resolved.map_err(|error| {
-        EventResolutionError::Failed(format!("{}: {}", error.code(), error.message()))
+        use astrocyte_core::{catalog_client::CatalogClientError, pricing::PricingError, subscription::SubscriptionError};
+        let detail = format!("{}: {}", error.code(), error.message());
+        if let SubscriptionError::Pricing(PricingError::Catalog(error)) = error {
+            let unavailable = error.is_retryable() || matches!(
+                error,
+                CatalogClientError::Call(call) if fusiform_protocol::RefusalKind::of(&call.code).is_retryable()
+            );
+            if unavailable {
+                return EventResolutionError::CatalogUnavailable(detail);
+            }
+        }
+        EventResolutionError::Failed(detail)
     })?;
     Ok(Some(ResolvedEvent {
         event_id,
@@ -530,6 +611,7 @@ struct PricedGroup {
     outcomes: Vec<(String, Result<PricingOutcome, String>)>,
     /// The window definitions the group's catalog reads served.
     scheduled_eras: Vec<ScheduledEra>,
+    catalog_unavailable: bool,
 }
 
 /// Price a group of events with one write transaction, and return each
@@ -564,6 +646,7 @@ fn price_event_group(
     let mut outcomes = Vec::with_capacity(event_ids.len());
     let mut resolved = Vec::with_capacity(event_ids.len());
     let mut nothing_to_price = Vec::new();
+    let mut catalog_unavailable = false;
     for event_id in event_ids {
         if stop.load(Ordering::Relaxed) {
             return None;
@@ -582,6 +665,10 @@ fn price_event_group(
             Err(EventResolutionError::Failed(error)) => {
                 outcomes.push((event_id.clone(), Err(error)))
             }
+            Err(EventResolutionError::CatalogUnavailable(error)) => {
+                catalog_unavailable = true;
+                outcomes.push((event_id.clone(), Err(error)));
+            }
         }
     }
     if stop.load(Ordering::Relaxed) {
@@ -597,6 +684,7 @@ fn price_event_group(
             attempted,
             outcomes,
             scheduled_eras,
+            catalog_unavailable,
         });
     }
     let committed = state.ordered_write(|tx| {
@@ -637,6 +725,7 @@ fn price_event_group(
         attempted,
         outcomes,
         scheduled_eras,
+        catalog_unavailable,
     })
 }
 
@@ -716,12 +805,16 @@ fn run_pricing_walk_with_clock(
 ) -> Result<PricingPass, String> {
     walk.more = false;
     if state.check_catalog_trust().is_some() {
+        walk.finish_undo(state);
         return Ok(PricingPass::default());
     }
     walk.follow_trust_epoch(state.catalog_trust().epoch());
     let catalog = state
         .catalog_client()
         .map(|catalog| catalog.for_pricing_pass());
+    if catalog.is_none() {
+        walk.finish_undo(state);
+    }
     let budget = walk.budget;
     let group_events = budget.group_events.max(1);
     let mut pass = PricingPass::default();
@@ -784,18 +877,32 @@ fn run_pricing_walk_with_clock(
             break;
         }
         let wanted = group_events.min(remaining);
-        let (selected, steps) = match state.with_conn(|conn| {
-            walk.queue
-                .next_group(conn, wanted)
-                .map_err(|error| format!("read pricing queue: {error}"))
-        }) {
+        let undo_group = walk.awaiting_undo();
+        let group = if undo_group {
+            walk.next_undo_group(state, wanted)
+                .map(|events| (events, 0))
+        } else {
+            state.with_conn(|conn| {
+                walk.queue
+                    .next_group(conn, wanted)
+                    .map_err(|error| format!("read pricing queue: {error}"))
+            })
+        };
+        let (selected, steps) = match group {
             Ok(selected) => selected,
             Err(error) => {
+                walk.finish_undo(state);
                 failures.push(error);
                 walk.remember_scheduled_eras(scheduled_eras);
                 return walk.finish(pass, failures);
             }
         };
+        if undo_group && selected.is_empty() {
+            // Some calls may already have been priced by an operator.
+            walk.finish_undo_if_ready(state);
+            taken += wanted;
+            continue;
+        }
         pass.queue_selection_steps += steps;
         let complete = selected.len() < wanted;
         let mut group: Vec<String> = selected
@@ -807,6 +914,7 @@ fn run_pricing_walk_with_clock(
         let Some(PricedGroup {
             attempted: processed,
             outcomes,
+            catalog_unavailable,
             ..
         }) = price_group(&group)
         else {
@@ -833,7 +941,16 @@ fn run_pricing_walk_with_clock(
             .iter()
             .take_while(|event| Some(&event.event_id) != first_untried)
         {
-            walk.queue.move_past(event.event_key);
+            if let Some(undo) = walk.undo.as_mut().filter(|_| undo_group) {
+                undo.pending.remove(&event.event_key);
+            } else {
+                walk.queue.move_past(event.event_key);
+            }
+        }
+        if catalog_unavailable || state.catalog_trust().waiting().is_some() {
+            walk.finish_undo(state);
+        } else {
+            walk.finish_undo_if_ready(state);
         }
         let interrupted = first_untried.is_some();
         group.truncate(processed);
@@ -843,7 +960,7 @@ fn run_pricing_walk_with_clock(
             break;
         }
         taken += selected.len();
-        if complete {
+        if complete && !undo_group {
             walk.queue.restart_backlog();
             reached_end = true;
             break;

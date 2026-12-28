@@ -788,6 +788,10 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 116,
         statements: migrations::v100_v119::V116,
     },
+    Migration {
+        version: 117,
+        statements: migrations::v100_v119::V117,
+    },
 ];
 
 #[cfg(test)]

@@ -161,9 +161,13 @@ pub(super) fn no_destination() -> Answer {
 
 pub(super) fn destination_refusal(reason: Refusal) -> Answer {
     match reason {
-        Refusal::SpendingHistoryHere => Answer::refused(
+        Refusal::SpendingHistoryHere | Refusal::UndoSpendingPending => Answer::refused(
             reason.code(),
-            "A restore cannot replace the spending records on this computer.",
+            if reason == Refusal::UndoSpendingPending {
+                "Spending from before an undo is still waiting to be counted."
+            } else {
+                "A restore cannot replace the spending records on this computer."
+            },
         )
         .with_causes(
             &crate::causes::Problem::SpendingHistoryHere

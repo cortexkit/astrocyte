@@ -893,6 +893,7 @@ fn run_loop_full_with_clock(
     let mut reconciler = QueueReconciler::new(QUEUE_RECONCILE_CHUNK, QUEUE_RECONCILE_TICK_BUDGET);
     let mut quota_retention = astrocyte_core::quota_retention::QuotaRetention::default();
     let mut pricing = PricingWalk::new(PricingBudget::PER_TICK);
+    pricing.begin_undo(&state, crate::restore_spending::run(&state, &stop));
     let mut summaries = astrocyte_core::report::SummaryMaintenance::default();
     let mut valuations = astrocyte_core::report::valuation::ValuationMaintenance::default();
     let mut vault = crate::vault_source::Stage::new(Arc::clone(&stop));
@@ -943,6 +944,9 @@ fn run_loop_full_with_clock(
             crate::quota_events::drain(&state, &stop);
             catalog_trust_wake_tick(&state);
             catalog_wake_tick(&state, &mut pending_catalog, &mut multiplier, &stop, false);
+            if pricing.awaiting_undo() && pending_catalog.is_none() {
+                continue_pricing(&state, &stop, &mut pricing);
+            }
             attribution_source::drain_all(&state, &stop, false);
             vault.between_ticks(&state, multiplier.plan_prices.as_deref(), current_time_ms());
             for source in &file_sources.harnesses {
@@ -1490,6 +1494,9 @@ fn run_iteration_all(
                 log_capacity_failed(&error);
             }
         }
+    }
+    if catalog_pending {
+        pricing.finish_undo(state);
     }
     if catalog_pending || stop.load(Ordering::Relaxed) {
         return failed;

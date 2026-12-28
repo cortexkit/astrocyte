@@ -204,55 +204,54 @@ fn uri(path: &Path, wal: bool) -> io::Result<String> {
     Ok(uri)
 }
 
-/// Doctor's advisory `Store::read` refuses when it finds a lease. For the
-/// deciding read we hold that lease ourselves. As in Doctor, do not open a
-/// journal that needs recovery or let SQLite create a WAL index on disk.
-pub(super) fn check_here(data: &Path) -> Result<(), Refusal> {
-    let inspect = || -> io::Result<Option<_>> {
-        let path = data.join(STORE_FILE);
-        let log = data.join("store.db-wal");
-        let journal = data.join("store.db-journal");
-        let wal = files::regular(&log)?;
-        let shm = files::regular(&data.join("store.db-shm"))?;
-        let rollback = files::regular(&journal)?;
-        let Some(db) = files::regular(&path)? else {
-            if wal.is_some() || shm.is_some() || rollback.is_some() {
-                return Err(files::invalid(
-                    "The ledger is missing but its side files remain.",
-                ));
-            }
-            return Ok(None);
-        };
-        if rollback.is_some_and(|meta| meta.len() != 0) {
-            let mut first = [0];
-            files::open_file(&journal)?.read_exact(&mut first)?;
-            if first != [0] {
-                return Err(files::invalid("The ledger has an unfinished journal."));
-            }
+/// Open a stopped ledger including its WAL. Do not recover a journal or let
+/// SQLite create a WAL index on disk.
+pub(crate) fn open_ledger(data: &Path) -> io::Result<Option<rusqlite::Connection>> {
+    files::Directory::open(data.to_path_buf())?;
+    let path = data.join(STORE_FILE);
+    let log = data.join("store.db-wal");
+    let journal = data.join("store.db-journal");
+    let wal = files::regular(&log)?;
+    let shm = files::regular(&data.join("store.db-shm"))?;
+    let rollback = files::regular(&journal)?;
+    let Some(db) = files::regular(&path)? else {
+        if wal.is_some() || shm.is_some() || rollback.is_some() {
+            return Err(files::invalid(
+                "The ledger is missing but its side files remain.",
+            ));
         }
-        let wal = wal.is_some_and(|meta| meta.len() != 0);
-        if wal {
-            if db.len() < 512 || shm.is_none() {
-                return Err(files::invalid(
-                    "The ledger's write-ahead log needs recovery.",
-                ));
-            }
-            let mut header = [0; 32];
-            files::open_file(&log)?.read_exact(&mut header)?;
-            let magic = u32::from_be_bytes(header[..4].try_into().unwrap());
-            let page = u32::from_be_bytes(header[8..12].try_into().unwrap());
-            if magic & !1 != 0x377f_0682
-                || !page.is_power_of_two()
-                || !(512..=65536).contains(&page)
-            {
-                return Err(files::invalid("The ledger's write-ahead log is damaged."));
-            }
-        }
-        let conn = open_read_only(&uri(&path, wal)?)
-            .map_err(|_| files::invalid("The destination ledger could not be read."))?;
-        Ok(Some(conn))
+        return Ok(None);
     };
-    let Some(db) = inspect().map_err(|_| Refusal::HereUnreadable)? else {
+    if rollback.is_some_and(|meta| meta.len() != 0) {
+        let mut first = [0];
+        files::open_file(&journal)?.read_exact(&mut first)?;
+        if first != [0] {
+            return Err(files::invalid("The ledger has an unfinished journal."));
+        }
+    }
+    let wal = wal.is_some_and(|meta| meta.len() != 0);
+    if wal {
+        if db.len() < 512 || shm.is_none() {
+            return Err(files::invalid(
+                "The ledger's write-ahead log needs recovery.",
+            ));
+        }
+        let mut header = [0; 32];
+        files::open_file(&log)?.read_exact(&mut header)?;
+        let magic = u32::from_be_bytes(header[..4].try_into().unwrap());
+        let page = u32::from_be_bytes(header[8..12].try_into().unwrap());
+        if magic & !1 != 0x377f_0682 || !page.is_power_of_two() || !(512..=65536).contains(&page) {
+            return Err(files::invalid("The ledger's write-ahead log is damaged."));
+        }
+    }
+    let conn = open_read_only(&uri(&path, wal)?).map_err(io::Error::other)?;
+    Ok(Some(conn))
+}
+
+/// Doctor's advisory read refuses when it finds a lease. For the deciding
+/// read we hold the writer's lease ourselves.
+pub(super) fn check_here(data: &Path) -> Result<(), Refusal> {
+    let Some(db) = open_ledger(data).map_err(|_| Refusal::HereUnreadable)? else {
         return Ok(());
     };
     let snapshot = db

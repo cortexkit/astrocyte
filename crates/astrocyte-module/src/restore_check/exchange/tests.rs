@@ -379,6 +379,37 @@ fn restore_command_undo_interruptions_never_take_old_files_back_as_new() {
             (place_stop == MarkerStaged).then_some(&empty),
         );
     }
+    for stop in [UndoneStaged, UndonePublished] {
+        let fixture = Fixture::new();
+        fixture.old_files();
+        let old = ledger_files(&fixture.data);
+        assert_eq!(fixture.run(Phase::Place, None).code, "placed");
+        // A successful first start has already acknowledged the restored ledger.
+        fs::remove_file(fixture.data.join("restored.json")).unwrap();
+        let new = ledger_files(&fixture.data);
+        assert_eq!(
+            fixture.run(Phase::Undo, Some(stop)).result,
+            AnswerResult::Refused
+        );
+        assert_eq!(ledger_files(&fixture.data), old);
+        assert_eq!(ledger_files(&fixture.undo.join("taken-back")), new);
+        let marker = fixture.data.join("undone.json");
+        assert_eq!(marker.exists(), stop == UndonePublished);
+        if stop == UndoneStaged {
+            let result = fixture.run(Phase::Undo, Some(UndoneStageRemoved));
+            assert_eq!(result.result, AnswerResult::Refused);
+        }
+        assert_eq!(fixture.run(Phase::Undo, None).code, "undone");
+        assert!(marker.is_file());
+        assert!(!fixture.data.join("undone.json.partial").exists());
+        let before = fixture.snapshot();
+        assert_eq!(fixture.run(Phase::Undo, None).code, "undone");
+        assert_eq!(fixture.snapshot(), before);
+        fs::remove_file(&marker).unwrap();
+        assert_eq!(fixture.run(Phase::Undo, None).code, "undone");
+        assert!(marker.is_file());
+        assert_eq!(fixture.snapshot(), before);
+    }
 }
 
 #[test]
@@ -402,6 +433,7 @@ fn restore_command_manual_check_place_and_undo_preserve_the_old_files() {
     assert_eq!(fixture.manual(Phase::Place).code, "placed");
     let new = ledger_files(&fixture.data);
     assert_eq!(fixture.manual(Phase::Undo).code, "undone");
+    assert!(!fixture.data.join("undone.json").exists());
     assert_eq!(tree(&fixture.undo.join("taken-back"), None), new);
     assert_eq!(
         fs::read(&fixture.store).unwrap(),
@@ -410,6 +442,25 @@ fn restore_command_manual_check_place_and_undo_preserve_the_old_files() {
             .unwrap()
             .as_slice()
     );
+}
+
+#[test]
+fn restore_command_undo_refuses_a_marker_for_another_folder_before_moving_files() {
+    let fixture = Fixture::new();
+    assert_eq!(fixture.run(Phase::Place, None).code, "placed");
+    let other = fixture.root.join("another-undo/taken-back");
+    fs::write(
+        fixture.data.join("undone.json"),
+        serde_json::to_vec(&Undone::new(other)).unwrap(),
+    )
+    .unwrap();
+    let before = fixture.snapshot();
+    let refusal = fixture.run(Phase::Undo, None);
+    assert_eq!(
+        refusal.sentence,
+        "The undo marker names a different taken-back folder."
+    );
+    assert_eq!(fixture.snapshot(), before);
 }
 
 #[test]

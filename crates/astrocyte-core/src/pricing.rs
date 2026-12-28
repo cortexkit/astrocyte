@@ -1014,18 +1014,11 @@ pub fn commit_reprice_in_tx(
         .checked_add(1)
         .and_then(|generation| i64::try_from(generation).ok())
         .ok_or(PricingError::Refused(PricingRefusal::Malformed))?;
-    let updated = execute_cached(
+    let updated = write_event_pricing_state(
         tx,
-        "UPDATE usage_event
-         SET currency=COALESCE(currency,?1),pricing_generation=?2,charge_basis=?5
-         WHERE event_id=?3 AND pricing_generation=?4",
-        params![
-            currency,
-            next_generation,
-            plan.event_id,
-            current_generation,
-            plan.charge_basis.as_str()
-        ],
+        &plan.event_id,
+        currency.as_deref(),
+        Some((current_generation, next_generation, plan.charge_basis)),
     )?;
     if updated != 1 {
         return Err(PricingError::Refused(PricingRefusal::PricingSuperseded));
@@ -2565,6 +2558,35 @@ fn head_id(measurement: &MeasurementPlan) -> Option<i64> {
         .map(|head| head.charge_key)
 }
 
+fn write_event_pricing_state(
+    tx: &Transaction<'_>,
+    event_id: &str,
+    currency: Option<&str>,
+    advance: Option<(i64, i64, ChargeBasis)>,
+) -> rusqlite::Result<usize> {
+    let (current, next, basis) = advance.map_or((None, None, None), |(current, next, basis)| {
+        (Some(current), Some(next), Some(basis.as_str()))
+    });
+    execute_cached(
+        tx,
+        "UPDATE usage_event SET currency=COALESCE(currency,?1),
+             pricing_generation=COALESCE(?2,pricing_generation), charge_basis=COALESCE(?5,charge_basis)
+         WHERE event_id=?3 AND (?4 IS NULL OR pricing_generation=?4)",
+        params![currency, next, event_id, current, basis],
+    )
+}
+
+/// A producer correction needs the call's original currency, even when the
+/// carried call has not yet been priced. Keep the pricing generation unchanged.
+pub fn establish_carried_currency_in_tx(
+    tx: &Transaction<'_>,
+    event_id: &str,
+    currency: &str,
+) -> rusqlite::Result<()> {
+    write_event_pricing_state(tx, event_id, Some(currency), None)?;
+    Ok(())
+}
+
 fn resolved_currency(
     current: Option<&str>,
     measurements: &[ResolvedMeasurement],
@@ -2589,6 +2611,39 @@ fn resolved_currency(
         }
     }
     Ok(resolved)
+}
+
+pub(crate) fn resolve_carried_currency(
+    plan: &RepricePlan,
+    resolved: Result<ResolvedReprice, PricingError>,
+) -> Result<ResolvedReprice, PricingError> {
+    if plan.pricing_generation != 0 || plan.currency.is_none() {
+        return resolved;
+    }
+    // The correction fixed this call's currency before its first price. Do not
+    // repeat a failed queue write or use the catalog's different currency.
+    let resolved = resolved.and_then(|resolved| {
+        resolved_currency(plan.currency.as_deref(), &resolved.measurements)?;
+        Ok(resolved)
+    });
+    if matches!(
+        resolved,
+        Err(PricingError::Refused(
+            PricingRefusal::CatalogCurrencyMismatch
+        ))
+    ) {
+        return Ok(unpriced_all(
+            plan,
+            UnpricedReason::NoRate,
+            None,
+            None,
+            Some(json!({
+                "reason": PricingRefusal::CatalogCurrencyMismatch.as_str(),
+                "recorded_currency": plan.currency,
+            })),
+        ));
+    }
+    resolved
 }
 
 fn parse_head_outcome(value: &str) -> rusqlite::Result<HeadOutcome> {

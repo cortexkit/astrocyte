@@ -343,11 +343,19 @@ fn open_state() -> Result<Arc<SharedState>, ModuleError> {
 }
 
 fn open_state_at_store(store_path: &str) -> Result<Arc<SharedState>, ModuleError> {
+    open_state_at_store_before_ack(store_path, || {})
+}
+
+fn open_state_at_store_before_ack(
+    store_path: &str,
+    before_ack: impl FnOnce(),
+) -> Result<Arc<SharedState>, ModuleError> {
     let restore = copy_restore::Restore::take(Path::new(store_path))?;
     let state = prepare_state_at_store(store_path, restore.as_ref())
         .map_err(|failure| failure.report(restore.as_ref()))?;
     astrocyte_module::backup_list::write_beside(Path::new(store_path));
     if let Some(restore) = restore {
+        before_ack();
         restore.done()?;
     }
     Ok(Arc::new(state))
@@ -382,7 +390,7 @@ fn prepare_state_at_store(
     );
     refuse_store_ahead_of_binary(&outcome).map_err(copy_restore::Failure::newer_store)?;
     if let Some(restore) = restore {
-        restore.retire_cards(&store)?;
+        restore.record_takeover(&store)?;
     }
     store
         .with_conn(|conn| astrocyte_core::issued_numbers::lift_to_clock(conn, now_ms()))
