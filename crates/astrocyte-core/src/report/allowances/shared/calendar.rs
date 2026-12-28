@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use chrono::{NaiveTime, TimeDelta, TimeZone};
 use chrono_tz::Tz;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
@@ -90,8 +91,28 @@ impl CalendarRequest {
             }
             let start = month_at_ms(time_zone, from)?;
             let end = month_at_ms(time_zone, to - 1)?;
-            // A rollback around midnight can reverse the local dates at the bounds.
-            ranges.push((start.min(end), start.max(end)));
+            let mut first = start.min(end);
+            let mut last = start.max(end);
+            // Both ends can be in October even if the clock reached November
+            // and then went back. Check the first instant of the next month
+            // and, for the reverse case, the last instant of the previous one.
+            if let Some(next) = last.next() {
+                let midnight = super::super::midnight(time_zone, next.start())?;
+                if (from..to).contains(&midnight) {
+                    last = next;
+                }
+            }
+            if let Some(previous) = first.previous() {
+                let before = first.start().and_time(NaiveTime::MIN) - TimeDelta::milliseconds(1);
+                if time_zone
+                    .from_local_datetime(&before)
+                    .latest()
+                    .is_some_and(|at| (from..to).contains(&at.timestamp_millis()))
+                {
+                    first = previous;
+                }
+            }
+            ranges.push((first, last));
         }
         ranges.sort_unstable();
         let mut merged = Vec::<MonthSpan>::new();

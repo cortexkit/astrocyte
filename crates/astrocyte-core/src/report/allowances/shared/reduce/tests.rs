@@ -301,8 +301,14 @@ fn shared_reducer_rejects_an_incomplete_set() {
             active("key", "usd", "1", json!([["2026-01-01","1"]]))
         ]}]),
     );
-    assert!(matches!(
-        plan.reduce(&[vec![response]], []),
-        Err(Error::Invalid(_))
-    ));
+    let march = evidence(
+        &plan.requests()[1],
+        json!([{"month":"2026-03","entries":[{"credential":"key","state":"unused"}]}]),
+    );
+    let mut batches = [vec![response, march]];
+    assert!(plan.reduce(&batches, []).is_ok());
+    batches[0].reverse();
+    assert!(matches!(plan.reduce(&batches, []), Err(Error::Invalid(_))));
+    batches[0].remove(0);
+    assert!(matches!(plan.reduce(&batches, []), Err(Error::Invalid(_))));
 }

@@ -55,6 +55,34 @@ fn report_calendar_uses_spending_zone_exclusive_end_and_future_windows() {
 }
 
 #[test]
+fn shared_credit_includes_the_month_between_repeated_midnights() {
+    // At 02:31 UTC St. John's went back to October, one minute into November.
+    let start = time("2009-11-01T02:00:00Z");
+    let zone = chrono_tz::America::St_Johns;
+    let window = |a, b| {
+        CalendarRequest::for_spans(zone, [(start + a * 60_000_i64, start + b * 60_000_i64)])
+            .unwrap()
+    };
+    for (a, b, first, last) in [
+        (0_i64, 60_i64, "2009-10", "2009-11"),
+        (30, 120, "2009-10", "2009-11"),
+        (0, 30, "2009-10", "2009-10"),
+        (30, 31, "2009-11", "2009-11"),
+        (31, 90, "2009-10", "2009-10"),
+        (90, 120, "2009-11", "2009-11"),
+    ] {
+        assert_eq!(
+            window(a, b).spans(),
+            [MonthSpan {
+                first: Some(month(first)),
+                last: month(last)
+            }],
+            "{a}..{b}"
+        );
+    }
+}
+
+#[test]
 fn overview_calendar_keeps_gaps_and_merges_months_shared_by_slots() {
     let calendar = CalendarRequest::for_spans(
         UTC,
