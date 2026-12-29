@@ -1,8 +1,10 @@
 use super::*;
 use crate::ops::{dispatch_with_clock, OP_LIMITS_MEDIA_CHECK, OP_LIMITS_STATUS, OP_VERDICT};
+use crate::state::CallDelivery;
 use astrocyte_core::allowance::Setting;
 use astrocyte_core::charge_basis::{VaultAllowance, VaultAnswer, VaultBasis};
 use astrocyte_core::fact::ChargeBasis;
+use astrocyte_core::ingest::EventRecordRequest;
 use astrocyte_core::plan_credit::PlanCredit;
 use cortexkit_role_budget::MAX_NANOS;
 use serde_json::Value;
@@ -70,7 +72,7 @@ fn call(
     state
         .ordered_write(|tx| {
             let id = state
-                .record_read_event_in_tx(tx, &event, recorded)
+                .record_call_in_tx(tx, &event, recorded, CallDelivery::Transcript)
                 .map_err(|error| format!("{error:?}"))?
                 .event_id;
             Ok((id, true))
@@ -136,7 +138,7 @@ fn budget_paid_extras_keep_the_attempt_payer_when_the_reservation_names_another_
     let id = state
         .ordered_write(|tx| {
             let id = state
-                .record_read_event_in_tx(tx, &event, NOW + 1)
+                .record_call_in_tx(tx, &event, NOW + 1, CallDelivery::Transcript)
                 .map_err(|e| format!("{e:?}"))?
                 .event_id;
             let linked: String = tx

@@ -130,10 +130,10 @@ impl Call {
         let id = state
             .ordered_write(|tx| {
                 let first = state
-                    .record_read_event_in_tx(tx, &event, at)
+                    .record_call_in_tx(tx, &event, at, CallDelivery::Transcript)
                     .map_err(|error| format!("{error:?}"))?;
                 let repeated = state
-                    .record_read_event_in_tx(tx, &event, at + 1)
+                    .record_call_in_tx(tx, &event, at + 1, CallDelivery::Transcript)
                     .map_err(|error| format!("{error:?}"))?;
                 assert_eq!(first.disposition, RecordDisposition::Recorded);
                 assert_eq!(repeated.disposition, RecordDisposition::ExactRedelivery);

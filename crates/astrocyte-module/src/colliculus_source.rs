@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use astrocyte_core::ingest::{DeliveryPath, RecordDisposition};
+use astrocyte_core::ingest::RecordDisposition;
 use cortexkit_role_media::usage::{
     self, UsageAckAnswer, UsageAckRequest, UsageEntry, UsageFeed, UsageReadRequest,
 };
@@ -26,7 +26,7 @@ use crate::refresher::{
     harness_drain::{self, WakeDrainOutcome},
     SetAsideRecord, SourceDrainError,
 };
-use crate::state::SharedState;
+use crate::state::{CallDelivery, CallRecordError, SharedState};
 
 #[path = "colliculus_source/held.rs"]
 mod held;
@@ -267,14 +267,15 @@ fn record_entry(
             tx,
             &event,
             now,
-            DeliveryPath::Read,
-            Some(&media),
-            astrocyte_core::media::charge_basis_sign_in_method(record),
+            CallDelivery::Media {
+                evidence: &media,
+                sign_in_method: astrocyte_core::media::charge_basis_sign_in_method(record),
+            },
         )
-        .map_err(|error| format!("record media event: {error:?}"))?;
-    state
-        .link_budget_event(tx, &outcome, event.budget_request_id.as_deref(), now)
-        .map_err(|error| format!("link media budget event: {error}"))?;
+        .map_err(|error| match error {
+            CallRecordError::Record(error) => format!("record media event: {error:?}"),
+            CallRecordError::Link(error) => format!("link media budget event: {error}"),
+        })?;
     Ok(Entry::Recorded(outcome.disposition))
 }
 

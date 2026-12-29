@@ -4,6 +4,7 @@ use crate::ops::{
     dispatch_with_clock, OP_ALLOWANCE_LEFT, OP_BUDGET_RELEASE, OP_LIMITS_STATUS, OP_VERDICT,
 };
 use crate::state::budget::allowance::ProviderUnits;
+use crate::state::CallDelivery;
 use astrocyte_core::allowance::{Setting, UNIT_SCALE};
 use astrocyte_core::catalog_client::{CatalogCallError, CatalogClient, CatalogConnection};
 use astrocyte_core::charge_basis::{VaultAllowance, VaultAnswer, VaultBasis};
@@ -71,7 +72,7 @@ pub(super) fn seed_call(state: &SharedState, key: &str, at: i64, units: i64, nan
     state
         .ordered_write(|tx| {
             let outcome = state
-                .record_read_event_in_tx(tx, &event, at)
+                .record_call_in_tx(tx, &event, at, CallDelivery::Transcript)
                 .map_err(|error| format!("{error:?}"))?;
             let id = &outcome.event_id;
             let price = || -> rusqlite::Result<()> {

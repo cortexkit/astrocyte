@@ -5,17 +5,20 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use astrocyte_core::budget_holds::store::{
-    BudgetCard, CardBalance, CardContext, CardFilingRequest, CardFormat, CardWaitWording, LimitKey,
+    BudgetCard, CardBalance, CardFilingRequest, CardFormat, CardWaitWording, LimitKey,
 };
 use astrocyte_core::budget_holds::{HoldOwner, MediaDetails};
-use cortexkit_role_budget::{SpendLimit, Verdict};
+use cortexkit_role_budget::{Mode, SpendLimit, Verdict};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use subc_client_rs::{CallError, RouteHandle, SubcConsumer};
 use subc_protocol::RouteTarget;
 use tokio::sync::Mutex as AsyncMutex;
 
-use super::{admission::Ask, mirror::limit_key, now_ms, BudgetPeriods, SharedState};
+pub(super) use super::media::names_limit;
+use super::{
+    admission::Ask, media::SavedMedia, mirror::limit_key, now_ms, BudgetPeriods, SharedState,
+};
 use crate::config::AtLimit;
 use crate::peer_exchange::{self, PeerAccess};
 
@@ -96,7 +99,7 @@ impl Capabilities {
 
 pub(super) fn finish_media_draft(
     card: &mut BudgetCard,
-    context: CardContext,
+    context: SavedMedia,
     capabilities: Capabilities,
 ) {
     // Keep the advertised presence requirement only for cards whose approval
@@ -104,7 +107,7 @@ pub(super) fn finish_media_draft(
     // Filing and settlement use the saved flag.
     card.require_presence &=
         !(context.crossed_media.is_empty() && context.crossed_ordinary.is_empty());
-    card.media_context = Some(context);
+    card.media_context = Some(context.into_storage());
     if capabilities.words && words::project(card).is_some() {
         if let Some(request) = &mut card.filing_request {
             request.format = CardFormat::Translatable;
@@ -219,37 +222,6 @@ pub(super) fn names_limits(
     })
 }
 
-/// Whether the saved rows have this limit, with the same amount and for the same day
-/// or month.
-pub(super) fn names_limit(named: &[Value], limit: &SpendLimit) -> bool {
-    let members = ["scope", "id", "period", "limit_nanos", "resets_at_ms"];
-    names_row(named, &json!(limit), &members)
-}
-
-/// Whether the saved rows have this media allowance, with the same amount and for the
-/// same day or month, or counted from the same start.
-pub(super) fn names_allowance(named: &[Value], allowance: &Value) -> bool {
-    let members = [
-        "rule_id",
-        "scope",
-        "id",
-        "covers",
-        "period",
-        "limit_nanos",
-        "resets_at_ms",
-        "since_ms",
-    ];
-    names_row(named, allowance, &members)
-}
-
-fn names_row(named: &[Value], row: &Value, members: &[&str]) -> bool {
-    named.iter().any(|named| {
-        members
-            .iter()
-            .all(|member| named.get(member) == row.get(member))
-    })
-}
-
 pub(super) fn refused(state: &str) -> bool {
     matches!(state, "denied" | "dismissed" | "timed_out")
 }
@@ -332,8 +304,13 @@ pub(super) fn filing(card: &BudgetCard) -> Result<Value, &'static str> {
             "The spend stays blocked while the limit is reached."
         });
     }
-    if let Some((context, media)) = media {
-        describe_media(card, context, media, &mut params)?;
+    if let Some(context) = media {
+        let media = context
+            .terms
+            .media
+            .as_ref()
+            .ok_or("Saved Fonso media card has no Fonso media details.")?;
+        describe_media(card, &context, media, &mut params)?;
     } else if let Some(question) = run_question(card) {
         text::describe_run(card, question, &mut params)?;
     } else if card.explain_no_answer
@@ -417,7 +394,7 @@ pub(super) fn damaged_saved_authority(card: &BudgetCard) -> bool {
 
 fn describe_media(
     card: &BudgetCard,
-    context: &CardContext,
+    context: &SavedMedia,
     media: &MediaDetails,
     params: &mut Value,
 ) -> Result<(), &'static str> {
@@ -465,38 +442,40 @@ fn describe_media(
         json!({"label":"Cost", "value":cost}),
         json!({"label":"Why approval is needed", "value":reason}),
     ];
-    for (limits, media) in [
-        (&context.crossed_media, true),
-        (&context.crossed_ordinary, false),
-    ] {
-        for limit in limits {
-            let scope = match limit["scope"].as_str() {
-                Some("alfonso") => "Fonso",
-                Some("project") => "Project",
-                Some("workspace") => "Workspace",
-                Some("sign_in") => "Sign-in",
-                _ => "Overall",
-            };
-            let label = if media {
-                let kind = limit["covers"].as_str().unwrap_or("media");
-                format!("{scope} {kind} allowance")
-            } else {
-                let period = limit["period"].as_str().unwrap_or("spending");
-                let period = match period {
-                    _ if original(card) => period,
-                    "day" | "month" => period_adjective(period),
-                    _ => return Err("Saved media card has an invalid spending period."),
-                };
-                format!("{scope} {period} limit")
-            };
-            let amount = |member| {
-                super::media::saved_limit_amount(limit, member)
-                    .map(usd)
-                    .ok_or("Saved media card has a limit without its amounts.")
-            };
-            let (cap, left) = (amount("limit_nanos")?, amount("remaining_nanos")?);
-            facts.push(json!({"label":label, "value":format!("{cap} limit, {left} left")}));
-        }
+    let scope_label = |scope: &str| match scope {
+        "alfonso" => "Fonso",
+        "project" => "Project",
+        "workspace" => "Workspace",
+        "sign_in" => "Sign-in",
+        _ => "Overall",
+    };
+    let mut crossing_fact = |label: String, cap, left| -> Result<(), &'static str> {
+        let (cap, left) = (display(cap)?, display(left)?);
+        facts.push(json!({"label":label, "value":format!("{cap} limit, {left} left")}));
+        Ok(())
+    };
+    for row in &context.crossed_media {
+        let scope = scope_label(row.scope.as_str());
+        let kind = row.covers.as_str();
+        crossing_fact(
+            format!("{scope} {kind} allowance"),
+            row.limit_nanos,
+            row.remaining_nanos,
+        )?;
+    }
+    for row in &context.crossed_ordinary {
+        let scope = scope_label(row.terms.scope.as_str());
+        let period = row.terms.period.as_str();
+        let period = match period {
+            _ if original(card) => period,
+            "day" | "month" => period_adjective(period),
+            _ => return Err("Saved media card has an invalid spending period."),
+        };
+        crossing_fact(
+            format!("{scope} {period} limit"),
+            row.terms.limit_nanos,
+            row.remaining_nanos,
+        )?;
     }
     params["facts"] = json!(facts);
     let scope = &mut params["scope"];
@@ -514,49 +493,58 @@ fn describe_media(
     Ok(())
 }
 
-fn media_reason_text(context: &CardContext) -> (&'static str, &'static str) {
+fn media_reason_text(context: &SavedMedia) -> (&'static str, &'static str) {
     match &context.rule {
-        Some(rule) if rule["default"] == true => ("No allowance set.", "no_allowance"),
-        Some(rule) if rule["mode"] == "ask" => ("A media rule requires approval.", "rule_asks"),
+        Some(rule) if rule.default == Some(true) => ("No allowance set.", "no_allowance"),
+        Some(rule) if rule.mode == Mode::Ask => ("A media rule requires approval.", "rule_asks"),
         Some(_) => ("This would exceed a media allowance.", "exceeds_allowance"),
         None => ("This would exceed a spending limit.", "exceeds_limit"),
     }
 }
 
-fn media_approval_reason(context: &CardContext) -> &'static str {
+fn media_approval_reason(context: &SavedMedia) -> &'static str {
     match (context.rule_id.as_deref(), context.rule.as_ref()) {
-        (None, Some(rule)) if rule["default"] == true => "default_ask",
-        (Some(_), Some(rule)) if rule["mode"] == "ask" => "rule_ask",
+        (None, Some(rule)) if rule.default == Some(true) => "default_ask",
+        (Some(_), Some(rule)) if rule.mode == Mode::Ask => "rule_ask",
         _ if !context.crossed_media.is_empty() => "allowance",
         _ => "limit",
     }
 }
 
-fn media_scope(context: &CardContext, media: &MediaDetails) -> Value {
+fn media_scope(context: &SavedMedia, media: &MediaDetails) -> Value {
     let allowances: Vec<_> = context
         .crossed_media
         .iter()
         .map(|row| {
             let mut allowance = json!({
-                "rule_id": row["rule_id"],
-                "scope": row["scope"],
-                "covers": row["covers"],
-                "period": row["period"],
-                "limit_nanos": row["limit_nanos"],
-                "remaining_nanos": row["remaining_nanos"],
+                "rule_id": row.rule_id,
+                "scope": row.scope,
+                "covers": row.covers,
+                "period": row.period,
+                "limit_nanos": row.limit_nanos,
+                "remaining_nanos": row.remaining_nanos,
             });
-            if let Some(id) = row.get("id") {
-                allowance["id"] = id.clone();
+            if let Some(id) = &row.id {
+                allowance["id"] = json!(id);
             }
             allowance
         })
         .collect();
-    let mut limits = context.crossed_ordinary.clone();
-    for limit in &mut limits {
-        if let Some(limit) = limit.as_object_mut() {
-            limit.remove("held_nanos");
-        }
-    }
+    let limits: Vec<_> = context
+        .crossed_ordinary
+        .iter()
+        .map(|row| {
+            let mut limit = json!({
+                "scope": row.terms.scope, "period": row.terms.period, "limit_nanos": row.terms.limit_nanos,
+                "spent_nanos": row.spent_nanos, "remaining_nanos": row.remaining_nanos,
+                "resets_at_ms": row.terms.resets_at_ms,
+            });
+            if let Some(id) = &row.terms.id {
+                limit["id"] = json!(id);
+            }
+            limit
+        })
+        .collect();
     let mut scope = json!({
         "kind": media.kind,
         "use": media.usage,
@@ -574,7 +562,7 @@ fn media_scope(context: &CardContext, media: &MediaDetails) -> Value {
     }
     if let Some((id, rule)) = context.rule_id.as_ref().zip(context.rule.as_ref()) {
         scope["rule_id"] = json!(id);
-        scope["rule"] = rule.clone();
+        scope["rule"] = json!(rule);
     }
     scope
 }

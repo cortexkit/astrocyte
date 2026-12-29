@@ -117,6 +117,49 @@ fn shared_session_owner_state_and_copy_cutoff_stay_in_the_declaring_store() {
 }
 
 #[test]
+fn declared_opencode_keeps_distinct_calls_even_with_local_fork_times() {
+    for layout in LAYOUTS {
+        let f = Fixture::new();
+        f.call(ONE, layout, "first", true, CREATED);
+        f.call(ONE, layout, "later-copy", true, CREATED + 5);
+        let conn = Connection::open(f.database(ONE)).unwrap();
+        conn.execute_batch(match layout {
+            Layout::V1 => {
+                "CREATE TABLE session(id TEXT PRIMARY KEY, time_created INTEGER);
+                UPDATE message SET session_id='forked' WHERE id='later-copy';"
+            }
+            Layout::V2 => {
+                "ALTER TABLE session_v2 ADD COLUMN time_created INTEGER;
+                UPDATE session_message SET session_id='forked' WHERE id='later-copy';"
+            }
+        })
+        .unwrap();
+        let sql = match layout {
+            Layout::V1 => "INSERT INTO session VALUES (?1,?2)",
+            Layout::V2 => "INSERT INTO session_v2(id,time_created) VALUES (?1,?2)",
+        };
+        for (session, created) in [("session", CREATED - 1), ("forked", CREATED + 1)] {
+            conn.execute(sql, params![session, created]).unwrap();
+        }
+        f.declare(vec![f.entry(ONE, false)]);
+        f.tick(T0);
+        assert_eq!(f.refs(), ["first", "later-copy"], "{layout:?}");
+        f.state.with_conn(|conn| {
+            for (reference, expected_session) in [("first", "session"), ("later-copy", "forked")] {
+                let id = astrocyte_core::fact::event_id("opencode", None, reference).unwrap();
+                let stored = conn.query_row(
+                    "SELECT session,quantity_units FROM usage_event JOIN measurement USING(event_key)
+                     WHERE event_id=?1 AND role='output'",
+                    [id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+                ).unwrap();
+                assert_eq!(stored, (expected_session.into(), 5));
+            }
+            Ok(())
+        }).unwrap();
+    }
+}
+
+#[test]
 fn watermark_get_waits_for_worker_store_while_other_stores_keep_recording() {
     let f = Fixture::new();
     let worker = f.worker_path();
@@ -638,6 +681,9 @@ fn opencode_payer_cache_split_records_lifetimes_and_prices_hour() {
         assert_eq!(f.payer_coverage_count("set_aside"), 0);
         assert_eq!(f.payer_coverage_count("cache_split_mismatch"), 0);
         f.state.with_conn(|conn| {
+            let id = astrocyte_core::fact::event_id("opencode", None, "split").unwrap();
+            let stored_id: String = conn.query_row("SELECT event_id FROM usage_event", [], |r| r.get(0)).unwrap();
+            assert_eq!(stored_id, id);
             let money = conn.prepare("SELECT unit,charge_nanos FROM priced_charge WHERE role='cache_write' ORDER BY unit").unwrap()
                 .query_map([], |r| Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?))).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
             assert_eq!(money, vec![("token_cache_1h".into(),22_000),("token_cache_5m".into(),0)]);
@@ -1220,7 +1266,11 @@ fn a_finished_opencode_1_part_is_not_read_again_for_the_same_look() {
         drains += 1;
         assert!(drains < 100, "the look never ended");
         let first = f.source.single_folder(|folder| folder.v1.is_at_rest());
-        assert_eq!(first, Some(true), "OpenCode 1 is read again in drain {drains}");
+        assert_eq!(
+            first,
+            Some(true),
+            "OpenCode 1 is read again in drain {drains}"
+        );
     }
     set_page_limits(None);
     assert!(drains > 2, "the look took {drains} drains");
@@ -1247,7 +1297,10 @@ fn a_clock_set_back_starts_the_look_over() {
     assert_eq!(read(T0, &["one"], false), (Some(T0), false, true));
     assert_eq!(read(T0 + 1, &["one", "two"], false), (Some(T0), true, true));
     let back = T0 - 1_000;
-    assert_eq!(read(back, &["one", "two"], false), (Some(back), false, true));
+    assert_eq!(
+        read(back, &["one", "two"], false),
+        (Some(back), false, true)
+    );
     // With one, it is read alone while the look goes on.
     let three = ["one", "two", "three"];
     assert_eq!(read(back + 1, &three, true), (Some(back), false, false));
@@ -1259,7 +1312,11 @@ fn a_clock_set_back_starts_the_look_over() {
     let mut read = |at, sessions: &[&str]| {
         folder.note_done(at, false, done(sessions));
         folder.begin_owed_look(at, true);
-        (folder.look.is_some(), folder.ended.is_empty(), folder.covered_from)
+        (
+            folder.look.is_some(),
+            folder.ended.is_empty(),
+            folder.covered_from,
+        )
     };
     let four = ["one", "two", "three", "four"];
     assert_eq!(read(back, &four), (false, false, Some(back)));
@@ -1848,7 +1905,10 @@ fn an_ended_session_clears_an_open_call_between_hourly_lookups() {
     let old = T0 - 2 * 86_400_000;
     f.shared_call("ending", "slow", false, old);
     store(&f.shared_database(), Layout::V2)
-        .execute("UPDATE session_message SET data=json_remove(data,'$.tokens') WHERE id='slow'", [])
+        .execute(
+            "UPDATE session_message SET data=json_remove(data,'$.tokens') WHERE id='slow'",
+            [],
+        )
         .unwrap();
     f.declare_shared(&[("ending", false)]);
     f.tick(T0);
@@ -2113,11 +2173,12 @@ fn ended_sessions_are_recorded_like_in_a_look_over_the_store() {
         }
     }
 
-    let ledger = |f: &Fixture| -> Vec<String> {
-        f.state
-            .with_conn(|conn| {
-                let mut lines = Vec::new();
-                for sql in [
+    let ledger =
+        |f: &Fixture| -> Vec<String> {
+            f.state
+                .with_conn(|conn| {
+                    let mut lines = Vec::new();
+                    for sql in [
                     "SELECT json_array(e.producer_ref,e.session,e.work_class,e.runner,e.provider,
                          e.model,e.occurred_at_ms,e.charge_basis,e.auth_selection,e.account_ref,
                          d.finish,m.role,m.source,m.quantity_units)
@@ -2130,10 +2191,10 @@ fn ended_sessions_are_recorded_like_in_a_look_over_the_store() {
                     let rows = statement.query_map([], |row| row.get::<_, String>(0)).unwrap();
                     lines.extend(rows.map(Result::unwrap));
                 }
-                Ok(lines)
-            })
-            .unwrap()
-    };
+                    Ok(lines)
+                })
+                .unwrap()
+        };
 
     set_page_limits(Some((7, 2_000)));
     let (mut copies, mut waits, mut set_aside) = (0, 0, 0);
@@ -2149,7 +2210,10 @@ fn ended_sessions_are_recorded_like_in_a_look_over_the_store() {
         let mut next_id = 0;
         let mut at = T0;
         for step in 0..200 {
-            assert!(step < 199, "seed {seed}: a watermark never covered every chat");
+            assert!(
+                step < 199,
+                "seed {seed}: a watermark never covered every chat"
+            );
             let ending = step >= 25;
             at += STEP;
             if !ending {
@@ -2276,8 +2340,15 @@ fn ended_sessions_are_recorded_like_in_a_look_over_the_store() {
             .flat_map(|chat| chat.rows.iter().filter(|row| row.billed))
             .map(|row| &row.id)
             .collect();
-        assert_eq!(stores[0].refs().iter().collect::<HashSet<_>>(), billed, "seed {seed}");
-        set_aside += expected.iter().filter(|line| line.contains("session_message:")).count();
+        assert_eq!(
+            stores[0].refs().iter().collect::<HashSet<_>>(),
+            billed,
+            "seed {seed}"
+        );
+        set_aside += expected
+            .iter()
+            .filter(|line| line.contains("session_message:"))
+            .count();
     }
     set_page_limits(None);
     assert!(copies > 0 && waits > 0 && set_aside > 0);

@@ -587,6 +587,12 @@ fn refresher_harness_sources() -> Vec<Arc<dyn harness_drain::HarnessSource>> {
     ]
 }
 
+fn refresher_harness_sources_with_media() -> Vec<Arc<dyn harness_drain::HarnessSource>> {
+    let mut sources = refresher_harness_sources();
+    sources.push(Arc::new(colliculus_source::ColliculusSource::new()));
+    sources
+}
+
 fn refresher_thalamus_payer_source() -> thalamus_payer_source::ThalamusPayerSource {
     #[cfg(any(test, feature = "test-support"))]
     let home = std::env::temp_dir().join(format!(
@@ -681,14 +687,12 @@ pub fn start_refresher_with_media(
     stop: Arc<AtomicBool>,
     process_started_at_ms: i64,
 ) -> Result<std::thread::JoinHandle<Result<(), String>>, String> {
-    let mut sources = refresher_harness_sources();
-    sources.push(Arc::new(colliculus_source::ColliculusSource::new()));
     spawn_refresher(
         state,
         stop,
         process_started_at_ms,
         refresher_opencode_source(),
-        sources,
+        refresher_harness_sources_with_media(),
     )
 }
 
@@ -1532,6 +1536,60 @@ mod tests {
     use astrocyte_core::catalog_client::CatalogCallError;
     use fusiform_protocol::{CatalogGetRequest, CatalogGetResponse};
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn registered_readers_have_unique_source_keys_and_expected_app_owners() {
+        use astrocyte_core::app_rules::{App, Source};
+        use std::collections::BTreeMap;
+
+        let files = FileSources {
+            opencode: Some(Arc::new(refresher_opencode_source())),
+            pi: Some(Arc::new(refresher_pi_source())),
+            claude_code: Some(Arc::new(refresher_claude_code_source())),
+            codex: Some(Arc::new(refresher_codex_source())),
+            harnesses: refresher_harness_sources_with_media(),
+        };
+        let producers = refresher_producers(&Arc::new(AtomicBool::new(false)));
+        let keys = producers
+            .iter()
+            .map(|producer| producer.source_key.as_str())
+            .chain(files.all().map(|reader| reader.source_key()));
+
+        let mut owners = BTreeMap::new();
+        for key in keys {
+            let source = Source::from_key(key).unwrap_or_else(|| panic!("undefined reader {key}"));
+            let owner = source.rules().app;
+            assert_eq!(
+                owner.is_none(),
+                matches!(key, "thalamus-payer" | "colliculus"),
+                "{key}"
+            );
+            assert!(
+                owners.insert(key, owner).is_none(),
+                "duplicate reader key {key}"
+            );
+        }
+        assert_eq!(
+            owners,
+            BTreeMap::from([
+                ("broca", Some(App::ModelRunner)),
+                ("claude-code", Some(App::ClaudeCode)),
+                ("claude-code-thalamus", Some(App::ClaudeCode)),
+                ("codex", Some(App::Codex)),
+                ("colliculus", None),
+                ("gemini", Some(App::Gemini)),
+                ("goose", Some(App::Goose)),
+                ("kimi", Some(App::Kimi)),
+                ("omp", Some(App::OhMyPi)),
+                ("opencode", Some(App::OpenCode)),
+                ("opencode-thalamus", Some(App::OpenCode)),
+                ("opencode-v2", Some(App::OpenCode)),
+                ("pi", Some(App::Pi)),
+                ("pi-thalamus", Some(App::Pi)),
+                ("thalamus-payer", None),
+            ])
+        );
+    }
 
     /// A producer that is always caught up and counts how often it is pulled,
     /// so a test can see whether a tick drained.

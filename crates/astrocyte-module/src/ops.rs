@@ -24,7 +24,7 @@ use serde_json::{json, Value};
 use subc_protocol::Principal;
 
 use crate::refresher::opencode_thalamus_source;
-use crate::state::{now_ms, SharedState};
+use crate::state::{now_ms, CallDelivery, SharedState};
 
 pub const OP_VERDICT: &str = "budget.verdict";
 pub const OP_BUDGET_RELEASE: &str = "budget.release";
@@ -896,20 +896,7 @@ fn op_event_ingest(state: &SharedState, params: Value) -> OpResult {
     state.ordered_op_write(|tx| {
         let recorded_at = now_ms();
         let outcome = state
-            .record_credential_event_in_tx(
-                tx,
-                &request,
-                recorded_at,
-                astrocyte_core::ingest::DeliveryPath::Pushed,
-            )
-            .map_err(map_ingest_error)?;
-        state
-            .link_budget_event(
-                tx,
-                &outcome,
-                request.budget_request_id.as_deref(),
-                recorded_at,
-            )
+            .record_call_in_tx(tx, &request, recorded_at, CallDelivery::Push)
             .map_err(|error| map_ingest_error(error.into()))?;
         Ok((json!(outcome), true))
     })

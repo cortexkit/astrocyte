@@ -678,6 +678,91 @@ fn media_failed_commit_acks_nothing_and_retries_the_page() {
 }
 
 #[test]
+fn media_link_failure_rolls_back_both_calls_and_leaves_page_for_retry() {
+    let state = test_state();
+    let mut config = state.desired_config();
+    config.spend_limits = serde_json::from_value(json!({"overall":{"day_usd":10}})).unwrap();
+    state.publish_desired(config, 1);
+    state.reconcile_budget_in_utc_for_test(1_000);
+    let held = crate::ops::budget_verdict_for_module_with_clock(
+        &state,
+        &json!({"request_id":"media-hold", "kind":"media", "est_cost_nanos":1_000_000}),
+        SOURCE_KEY,
+        || 1_000,
+    )
+    .unwrap();
+    assert!(held["hold_id"].is_string(), "{held}");
+
+    let stop = AtomicBool::new(false);
+    let first = Peer::start(fixed_page(vec![local_entry(1)]));
+    first
+        .source()
+        .drain_for_health(&state, 1_001, &stop)
+        .unwrap();
+    assert_eq!(cursor(&state).as_deref(), Some("1"));
+
+    let mut unlinked = vendor_entry(2);
+    unlinked["record"]["budget_request_id"] = json!("unknown-request");
+    let mut linked = vendor_entry(3);
+    linked["record"]["budget_request_id"] = json!("media-hold");
+    let peer = Peer::start(fixed_page(vec![unlinked, linked]));
+    let reader = peer.source();
+    state
+        .with_conn(|conn| {
+            conn.execute_batch(
+                "CREATE TRIGGER reject_media_link BEFORE INSERT ON budget_event_link BEGIN
+             SELECT CASE WHEN NOT EXISTS (
+                 SELECT 1 FROM usage_event e JOIN budget_event_stamp s ON s.event_id=e.event_key
+                 JOIN charge_basis_decision d USING(event_key)
+                 WHERE e.producer_ref='r-2' AND s.budget_request_id='unknown-request'
+             ) THEN RAISE(ABORT, 'first call was not recorded before the link') END;
+             SELECT RAISE(ABORT, 'injected media link failure');
+         END;",
+            )
+            .map_err(|error| error.to_string())
+        })
+        .unwrap();
+    let error = reader.drain_for_health(&state, 1_002, &stop).unwrap_err();
+    assert!(
+        format!("{error:?}").contains("link media budget event: injected media link failure"),
+        "{error:?}"
+    );
+
+    let page_rows = || {
+        [
+            "usage_event",
+            "budget_event_stamp",
+            "charge_basis_decision",
+            "budget_event_link",
+        ]
+        .map(|table| count(&state, table))
+    };
+    assert_eq!(page_rows(), [0, 0, 0, 0]);
+    assert_eq!(cursor(&state).as_deref(), Some("1"));
+    assert!(peer.calls("usage.ack").is_empty());
+
+    state
+        .with_conn(|conn| {
+            conn.execute_batch("DROP TRIGGER reject_media_link")
+                .map_err(|error| error.to_string())
+        })
+        .unwrap();
+    reader.drain_for_health(&state, 1_003, &stop).unwrap();
+    assert_eq!(page_rows(), [2, 2, 2, 1]);
+    assert_eq!(
+        count(&state, "budget_event_link l JOIN usage_event e ON e.event_key=l.event_id WHERE e.producer_ref='r-3' AND l.request_id='media-hold'"),
+        1
+    );
+    assert_eq!(cursor(&state).as_deref(), Some("3"));
+    let acks = peer.calls("usage.ack");
+    assert_eq!(acks.len(), 1);
+    assert_eq!(acks[0]["params"]["through_seq"], 3);
+    let reads = peer.calls("usage.read");
+    assert_eq!(reads[0]["params"]["after_seq"], 1);
+    assert_eq!(reads[1]["params"]["after_seq"], 1);
+}
+
+#[test]
 fn media_local_work_is_skipped_and_counted_once_under_redelivery() {
     let state = test_state();
     let local = local_entry(1);

@@ -15,8 +15,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use astrocyte_core::app_rules::{CopyPolicy, Source, TranscriptApp};
+#[cfg(test)]
 use astrocyte_core::fact::ChargeBasis;
 use astrocyte_core::ingest::{EventRecordRequest, StepDetail, PI_CACHE_WRITE};
+use astrocyte_core::transcript_call::TranscriptCall;
 #[cfg(test)]
 use astrocyte_readers::sessions::pi::{
     parse_pi_file, parse_pi_file_resumable, PI_PREFIX_WINDOW_BYTES,
@@ -1280,30 +1283,16 @@ pub(crate) fn map_message(record: PiUsageRecord) -> Result<EventRecordRequest, S
     .collect::<Result<Vec<_>, String>>()?;
     measurements.extend(cache_writes.map_err(|error| format!("Pi {error}"))?);
 
-    Ok(EventRecordRequest {
-        producer: PI_SOURCE_KEY.to_string(),
-        // Both response keys and the fallback composite are globally scoped,
-        // content-stable references. The fallback contains the entry id,
-        // recorded timestamp, resolved provider, model, input, normalized
-        // output, cache-read and cache-write counts. A process/session lineage
-        // would turn a Pi fork's copied call into a second event instead of one
-        // observation.
-        producer_lineage: None,
+    Ok(TranscriptCall {
+        app: TranscriptApp::Pi,
         producer_ref,
-        prior_event_ref: None,
-        harness: None,
         project_root: message.workspace_key,
         session: Some(message.session_id),
-        run_ref: None,
-        flow_ref: None,
-        runner: None,
         work_class: None,
         // `None` when the record carries no timestamp: the ledger keeps it
         // undated rather than dated by a guess.
         occurred_at_ms,
-        emitted_at_ms: None,
         terminal_status: None,
-        attempt_ordinal: None,
         vendor_request_id: None,
         provider: operation
             .as_ref()
@@ -1312,15 +1301,6 @@ pub(crate) fn map_message(record: PiUsageRecord) -> Result<EventRecordRequest, S
             })
             .map(astrocyte_core::opencode_provider::vendor),
         model: operation.map_or(Some(message.model_id), |operation| operation.model),
-        account_ref: None,
-        auth_selection: None,
-        resolved_credential: None,
-        plan_credit: None,
-        budget_request_id: None,
-        owner: None,
-        charge_basis_mapping_version: None,
-        charge_basis_overrides: None,
-        charge_basis: ChargeBasis::Unknown,
         measurements,
         // `stopReason` is kept beside the event for cache diagnostics; it is
         // not part of the event, so decoding it changes no ledger row.
@@ -1330,7 +1310,8 @@ pub(crate) fn map_message(record: PiUsageRecord) -> Result<EventRecordRequest, S
             message_id,
             ..Default::default()
         },
-    })
+    }
+    .into())
 }
 
 #[derive(Debug)]
@@ -1623,7 +1604,9 @@ fn record_calls_of_pass(
     } else {
         DrainMode::Fast
     };
-    let await_session_snapshot = source_key == super::pi_thalamus_source::SOURCE_KEY
+    let source = Source::from_key(source_key);
+    let copy_policy = source.map(|source| source.rules().copies);
+    let await_session_snapshot = source == Some(Source::PiThalamus)
         && super::thalamus_payer_join::snapshot_wait_enabled(state);
     let (save_files, calls_by_file) = end_marks
         .map(|marks| (marks.save, marks.calls_by_file))
@@ -1647,7 +1630,7 @@ fn record_calls_of_pass(
                 super::thalamus_payer_join::PayerReads::of(state),
             )?;
             let mut fork_copies = 0;
-            if source_key == PI_SOURCE_KEY {
+            if copy_policy == Some(CopyPolicy::RankedFork) {
                 let mut kept = Vec::with_capacity(payer.ready.len());
                 for request in std::mem::take(&mut payer.ready) {
                     if is_recorded_fork_copy(tx, &request)? {
@@ -2033,7 +2016,53 @@ mod tests {
             + "{\"type\":\"branch_summary\",\"id\":\"branch\",\"fromId\":\"assistant\",\"summary\":\"s\",\"usage\":{\"input\":40,\"output\":7}}\n"
             + "{\"type\":\"branch_summary\",\"id\":\"written-by-hand\",\"fromId\":\"assistant\",\"summary\":\"s\"}\n"
             + "{\"type\":\"usage\",\"kind\":\"subagent\",\"id\":\"own-transcript\",\"provider\":\"anthropic\",\"model\":\"claude-opus-5-5\",\"usage\":{\"input\":9,\"output\":9}}\n";
-        write_fixture(temp.path(), "project", &contents);
+        let path = write_fixture(temp.path(), "project", &contents);
+        let mapped = parse_pi_file_resumable(&path, None, PiPrefixCheck::Full)
+            .messages
+            .into_iter()
+            .map(|message| map_message(message).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(mapped.len(), 4);
+        for request in &mapped {
+            assert_eq!(request.producer, "pi");
+            assert_eq!(request.producer_lineage, None);
+            assert_eq!(request.session.as_deref(), Some("session"));
+            assert_eq!(request.project_root.as_deref(), Some("/repo"));
+            assert_eq!(request.charge_basis, ChargeBasis::Unknown);
+            assert_eq!(request.plan_credit, None);
+            assert_eq!(request.vendor_request_id, None);
+        }
+        assert_eq!(mapped[0].producer_ref, "pi:response:assistant");
+        assert_eq!(
+            mapped[0].step_detail,
+            StepDetail {
+                message_id: Some("entry-1".into()),
+                ..StepDetail::default()
+            }
+        );
+        let compact = &mapped[1];
+        assert_eq!(compact.producer_ref, "pi:operation:compact");
+        assert_eq!(compact.provider, None);
+        assert_eq!(compact.model, None);
+        assert_eq!(compact.step_detail, StepDetail::default());
+        assert_eq!(
+            compact.measurements,
+            [
+                ("input", "usage.input", 185_327),
+                ("output", "usage.output", 1_586),
+                ("reasoning", "usage.reasoning", 730),
+            ]
+            .map(
+                |(role, source, quantity)| astrocyte_core::ingest::MeasurementInput {
+                    role: role.into(),
+                    unit: "token".into(),
+                    kind: "billed".into(),
+                    source: source.into(),
+                    quantity_units: Some(quantity),
+                    quantity_exponent: Some(0),
+                }
+            )
+        );
         let source = PiSource::at(temp.path());
         let state = test_state();
         let outcome = source.drain(&state, 100, &NEVER_STOP).unwrap();
@@ -2661,17 +2690,19 @@ mod tests {
         let state = test_state();
         let result = PiSource::at(root).drain(&state, 100, &NEVER_STOP).unwrap();
         assert_eq!(result.observations_deduplicated, 1);
-        let owner: (String, String) = state
+        let id = astrocyte_core::fact::event_id("pi", None, "pi:response:shared").unwrap();
+        let owner: (String, String, i64) = state
             .with_conn(|conn| {
                 conn.query_row(
-                    "SELECT session, project_root FROM usage_event WHERE producer='pi'",
-                    [],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
+                    "SELECT session,project_root,quantity_units FROM usage_event
+                     JOIN measurement USING(event_key) WHERE event_id=?1 AND role='input'",
+                    [id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                 )
                 .map_err(|error| error.to_string())
             })
             .unwrap();
-        assert_eq!(owner, ("parent".into(), "/source".into()));
+        assert_eq!(owner, ("parent".into(), "/source".into(), 11));
     }
 
     #[test]

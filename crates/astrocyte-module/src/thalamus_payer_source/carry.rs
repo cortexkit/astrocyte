@@ -3,7 +3,7 @@
 use astrocyte_core::ingest::carry::RecordedCall;
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 
-use super::{call_references, mirror, sql, Record, RunLink};
+use super::{call_references, mirror, sql, Record, RunLink, ROWLESS_PRODUCER};
 
 pub(crate) struct Payer {
     record: Record,
@@ -24,7 +24,7 @@ impl Payer {
         let reference = &request.producer_ref;
         // A row-less call can have a payer even when the producer never supplied
         // a run link. A model fallback adds a numeric suffix to the attempt ID.
-        let rowless = request.producer == "thalamus-harness";
+        let rowless = request.producer == ROWLESS_PRODUCER;
         let base = reference.rsplit_once('#').map(|(base, _)| base);
         let mut payers = db.prepare_cached(
             "SELECT seq,attempt_id,harness,session,request_kind,step_ref,recorded_at_ms,

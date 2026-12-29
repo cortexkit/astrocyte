@@ -161,27 +161,7 @@ fn sentence(source_key: &str, hour: Counts) -> String {
 }
 
 /// The name a person knows a source by. A source without one shows its key.
-pub(crate) fn display_name(source_key: &str) -> &str {
-    match source_key {
-        "broca" => "Model Runner",
-        "claude-code" => "Claude Code",
-        "claude-code-thalamus" => "Claude Code in Third-Party Harnesses",
-        "codex" => "Codex",
-        "colliculus" => "Voice and Media",
-        "gemini" => "Gemini CLI",
-        "goose" => "Goose",
-        // Kimi CLI and its successor, Kimi Code.
-        "kimi" => "Kimi",
-        "omp" => "Oh My Pi",
-        "opencode" => "OpenCode",
-        "opencode-thalamus" => "OpenCode in Third-Party Harnesses",
-        "opencode-v2" => "OpenCode 2",
-        "pi" => "Pi",
-        "pi-thalamus" => "Pi in Third-Party Harnesses",
-        "thalamus-payer" => "Third-Party Harnesses",
-        key => key,
-    }
-}
+pub(crate) use astrocyte_core::app_rules::display_name;
 
 /// `1277` as `1,277`.
 fn grouped(number: u64) -> String {

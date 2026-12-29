@@ -22,6 +22,87 @@ const MINUTE: i64 = 60_000;
 const START: i64 = 1_000 * DAY_MS + HOUR_MS;
 const BOTH: [Layout; 2] = [Layout::V1, Layout::V2];
 
+#[test]
+fn opencode_mapper_keeps_the_compaction_identity_without_step_detail() {
+    use astrocyte_core::{fact::ChargeBasis, ingest::StepDetail};
+    use astrocyte_readers::{sessions::opencode::OpenCodeMessage, TokenBreakdown};
+
+    for (compaction, reference, work_class, detail) in [
+        (
+            false,
+            "msg_1",
+            "build",
+            StepDetail {
+                finish: Some("stop".into()),
+                message_id: Some("msg_1".into()),
+                ..StepDetail::default()
+            },
+        ),
+        (
+            true,
+            "compaction:msg_1",
+            "compaction",
+            StepDetail::default(),
+        ),
+    ] {
+        let request = super::opencode_calls::map_message(OpenCodeMessage {
+            rowid: 1,
+            id: "msg_1".into(),
+            session_id: "chat".into(),
+            updated_at_ms: 11,
+            occurred_at_ms: 10,
+            completed_at_ms: Some(11),
+            project_root: Some("/repo".into()),
+            compaction,
+            provider_id: Some("anthropic".into()),
+            model_id: Some("claude-sonnet-4".into()),
+            agent: Some("build".into()),
+            finish: Some("stop".into()),
+            tokens: TokenBreakdown {
+                input: Some(7),
+                output: Some(3),
+                cache_read: Some(0),
+                cache_write: None,
+                reasoning: Some(11),
+            },
+        })
+        .unwrap();
+        assert_eq!(request.producer, "opencode");
+        assert_eq!(request.producer_lineage, None);
+        assert_eq!(request.producer_ref, reference);
+        assert_eq!(request.session.as_deref(), Some("chat"));
+        assert_eq!(request.project_root.as_deref(), Some("/repo"));
+        assert_eq!(request.work_class.as_deref(), Some(work_class));
+        assert_eq!(request.occurred_at_ms, Some(10));
+        assert_eq!(request.terminal_status, None);
+        assert_eq!(request.vendor_request_id, None);
+        assert_eq!(request.provider.as_deref(), Some("anthropic"));
+        assert_eq!(request.model.as_deref(), Some("claude-sonnet-4"));
+        assert_eq!(request.charge_basis, ChargeBasis::Unknown);
+        assert_eq!(request.plan_credit, None);
+        assert_eq!(request.step_detail, detail);
+        assert_eq!(
+            request.measurements,
+            [
+                ("input", "usage.input", 7),
+                ("output", "usage.output", 3),
+                ("cache_read", "usage.cacheRead", 0),
+                ("reasoning", "usage.reasoning", 11),
+            ]
+            .map(
+                |(role, source, quantity)| astrocyte_core::ingest::MeasurementInput {
+                    role: role.into(),
+                    unit: "token".into(),
+                    kind: "billed".into(),
+                    source: source.into(),
+                    quantity_units: Some(quantity),
+                    quantity_exponent: Some(0),
+                }
+            )
+        );
+    }
+}
+
 struct World {
     layout: Layout,
     folder: tempfile::TempDir,

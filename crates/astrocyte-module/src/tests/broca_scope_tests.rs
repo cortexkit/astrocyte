@@ -150,6 +150,111 @@ fn broca_scope_drain_stamps_only_recorded_calls_and_guards_first_evidence() {
 }
 
 #[test]
+fn broca_exact_linked_replay_keeps_spending_and_recovers_scope_and_run_end() {
+    use crate::ops::{dispatch_with_clock, OP_REPORT};
+    use astrocyte_core::budget_holds::{HoldOwner, Increment};
+    use serde_json::json;
+
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("run-index.db");
+    create_store(&path, "replayed", 1);
+    let mut fact = stamped_segment("completed-segment", "segment-agent");
+    fact["terminal_reason"] = json!("completed");
+    add_segment(&path, 1, "completed-segment", &fact.to_string());
+
+    let state = test_state();
+    state.with_budget_ledger(|ledger, _, _| {
+        ledger
+            .holds
+            .place(
+                "fixture-hold".into(),
+                HoldOwner::default(),
+                Increment {
+                    request_id: "run-1".into(),
+                    estimated_nanos: 100,
+                    credential_id: None,
+                    granted_at_ms: 1,
+                },
+            )
+            .unwrap();
+    });
+    let reader = source(&path);
+    assert_eq!(
+        drain_once(&state, &reader, BROCA_SOURCE_KEY, PAGE_LIMIT, 2_000)
+            .unwrap()
+            .events_recorded,
+        1
+    );
+    let report = || {
+        dispatch_with_clock(&state, OP_REPORT,
+        json!({"grouping":["provider"], "grain":"day", "timezone":"UTC", "from_ms":0, "to_ms":86_400_000}),
+        || 86_400_000,
+    ).unwrap()
+    };
+    let mut first_report = report();
+    assert_eq!(first_report["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(count(&state, "budget_event_link"), 1);
+
+    // Keep the spending ledger but omit the scope and inferred end, as with
+    // history recorded before those facts were kept.
+    state
+        .with_conn(|conn| {
+            conn.execute_batch(
+                "DROP TRIGGER broca_scope_stamp_no_delete;
+         DELETE FROM broca_scope_stamp;
+         DELETE FROM run_end_learned;",
+            )
+            .map_err(|error| error.to_string())
+        })
+        .unwrap();
+    Connection::open(&path)
+        .unwrap()
+        .execute("UPDATE export_meta SET source_epoch=2", [])
+        .unwrap();
+
+    let (listener, problems) = crate::test_support::listen_to_problems();
+    let replay = drain_once(&state, &reader, BROCA_SOURCE_KEY, PAGE_LIMIT, 3_000).unwrap();
+    drop(listener);
+    let problems = problems.lock().unwrap();
+    assert!(problems.is_empty(), "{problems:?}");
+    assert_eq!(replay.events_recorded, 1);
+    assert_eq!(replay.quarantined_redeliveries, 0);
+    assert_eq!(
+        runtime(&state),
+        Some((Some("replayed:2".into()), Some(1), Some(3_000), 0))
+    );
+    assert_eq!(
+        count(
+            &state,
+            "broca_scope_stamp WHERE agent_id='segment-agent' AND call_kind='segment'"
+        ),
+        1
+    );
+    assert_eq!(
+        count(
+            &state,
+            "run_end_learned WHERE run_id='run-1' AND at_ms=1000 AND terminal='completed'"
+        ),
+        1
+    );
+    assert_eq!(count(&state, "usage_event"), 1);
+    assert_eq!(count(&state, "budget_event_link"), 1);
+    for table in ["redelivery_log", "rejected_delivery", "set_aside_record"] {
+        assert_eq!(count(&state, table), 0, "{table}");
+    }
+    assert_eq!(state.set_aside_watch().counted(BROCA_SOURCE_KEY), (0, 1));
+    let mut after_report = report();
+    assert_ne!(
+        after_report["ingest_freshness"],
+        first_report["ingest_freshness"]
+    );
+    for snapshot in [&mut first_report, &mut after_report] {
+        snapshot.as_object_mut().unwrap().remove("ingest_freshness");
+    }
+    assert_eq!(after_report, first_report);
+}
+
+#[test]
 fn broca_scope_backfill_resumes_by_fact_identity_and_is_idempotent() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("run-index.db");

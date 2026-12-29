@@ -2,6 +2,79 @@ const PAYER_COMPLETION_MS: i64 = 1_788_220_801_000;
 const OWNER_SESSION: &str = "ses_core_bound_conversation";
 
 #[test]
+fn declared_claude_keeps_the_first_payload_and_skips_gateway_requests() {
+    let f = Fixture::new();
+    let original = f.temp.path().join("original");
+    write_call(&original, "copied", true);
+    run_iteration_with_claude_code(
+        &f.state,
+        &[],
+        &ClaudeCodeSource::at(original.join("projects")),
+        &AtomicBool::new(false),
+    );
+    let gateway = serde_json::from_value(json!({
+        "producer": "thalamus", "producer_ref": "gateway", "session": "gateway-session",
+        "vendor_request_id": "overlap", "charge_basis": "unknown",
+    }))
+    .unwrap();
+    f.state
+        .ordered_write(|tx| {
+            astrocyte_core::ingest::record_event_in_tx(
+                tx,
+                &gateway,
+                100,
+                astrocyte_core::ingest::DeliveryPath::Read,
+            )
+            .unwrap();
+            Ok(((), true))
+        })
+        .unwrap();
+    for request in ["copied", "overlap", "new"] {
+        f.call(SESSION, request, true);
+    }
+    let copy = f
+        .config(SESSION)
+        .join("projects/encoded-cwd/session/subagents/copied.jsonl");
+    let changed = fs::read_to_string(&copy)
+        .unwrap()
+        .replace(r#""output_tokens":5"#, r#""output_tokens":99"#);
+    assert!(changed.contains(r#""output_tokens":99"#));
+    fs::write(copy, changed).unwrap();
+    f.declare(vec![f.owned_root(true)]);
+    f.tick(100);
+    assert_eq!(
+        f.event_sessions(),
+        [
+            ("copied".into(), SESSION.into()),
+            ("gateway".into(), "gateway-session".into()),
+            ("new".into(), OWNER_SESSION.into()),
+        ]
+    );
+    f.state
+        .with_conn(|conn| {
+            let id = astrocyte_core::fact::event_id("claude-code", None, "copied").unwrap();
+            let stored = conn.query_row(
+            "SELECT work_class,quantity_units FROM usage_event JOIN measurement USING(event_key)
+             WHERE event_id=?1 AND role='output'",
+            [id], |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, i64>(1)?)),
+        ).unwrap();
+            assert_eq!(stored, (None, 5));
+            let rejected: i64 = conn
+                .query_row("SELECT count(*) FROM rejected_delivery", [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(rejected, 0);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        f.acks()["read_through"],
+        json!([{"session":SESSION,"at_ms":100}])
+    );
+}
+
+#[test]
 fn claude_code_cache_hint_ttl_survives_thalamus_transcript_replacement() {
     use crate::refresher::thalamus_payer_source::ThalamusPayerSource;
     use crate::test_support::thalamus_payer::{insert_recorded_row, open_store};
@@ -1009,7 +1082,11 @@ fn moved_session_root_claude_defers_an_unconfirmed_first_open() {
     let mut root = f.root(SESSION, true);
     f.declare(vec![root.clone()]);
     let imported = cutoff_turn("copied-only");
-    fs::write(cutoff_path(&f), format!("{imported}{}", cutoff_turn("local"))).unwrap();
+    fs::write(
+        cutoff_path(&f),
+        format!("{imported}{}", cutoff_turn("local")),
+    )
+    .unwrap();
     let roots = f.roots.clone();
     crate::refresher::jsonl_schedule::after_next_stat(move || {
         replace_journal(&roots, r#"{"version":1,"roots":[]}"#);
@@ -1221,6 +1298,34 @@ impl Fixture {
             })
             .unwrap()
     }
+
+    fn hosted_payer_store(
+        &self,
+    ) -> (
+        rusqlite::Connection,
+        super::super::thalamus_payer_source::ThalamusPayerSource,
+    ) {
+        use super::super::thalamus_payer_source::ThalamusPayerSource;
+        use crate::test_support::thalamus_payer::open_store;
+
+        let home = fs::canonicalize(self.temp.path()).unwrap();
+        let store = open_store(&home);
+        store
+            .execute_batch(
+                "ALTER TABLE payer_record ADD COLUMN admission_id TEXT;
+                 ALTER TABLE payer_record ADD COLUMN turn_id TEXT;
+                 ALTER TABLE payer_record ADD COLUMN run_id TEXT;
+                 UPDATE payer_meta SET value='2' WHERE key='schema_version';",
+            )
+            .unwrap();
+        store
+            .execute(
+                "INSERT INTO payer_session VALUES ('claude-code',?1,'owner',0)",
+                [SESSION],
+            )
+            .unwrap();
+        (store, ThalamusPayerSource::from_data_home(home))
+    }
 }
 
 /// Nothing bills the advisor's answer apart from the response, so it waits for
@@ -1228,8 +1333,15 @@ impl Fixture {
 /// and hold are the response's.
 #[test]
 fn a_call_inside_a_hosted_response_is_paid_by_whoever_paid_for_the_response() {
+    use crate::test_support::thalamus_payer::insert_recorded_row;
+    use std::io::Write;
+
     let f = Fixture::new();
-    f.manage_payer_session();
+    let (store, payers) = f.hosted_payer_store();
+    let stop = AtomicBool::new(false);
+    payers
+        .drain_for_health(&f.state, PAYER_COMPLETION_MS, &stop)
+        .unwrap();
     f.advised_call("req");
     f.declare(vec![f.root(SESSION, true)]);
     f.tick(PAYER_COMPLETION_MS);
@@ -1237,21 +1349,113 @@ fn a_call_inside_a_hosted_response_is_paid_by_whoever_paid_for_the_response() {
     assert_eq!(f.state.payer_waiting().get(SOURCE_KEY), Some(&2));
     assert_eq!(f.acks()["read_through"], json!([]));
 
-    f.payer("req", "metered_api");
+    let mut config = f.state.desired_config();
+    config.spend_limits = serde_json::from_value(json!({"overall":{"day_usd":1}})).unwrap();
+    f.state.publish_desired(config, 1);
     f.state
-        .ordered_write(|tx| {
-            // The mirrored rows can't be changed, so take the guard off for the
-            // members that the helper leaves out.
-            tx.execute_batch(
-                "DROP TRIGGER IF EXISTS thalamus_payer_record_no_update;
-                 UPDATE thalamus_payer_record SET admission_id='hold',usage_json=
-                    '{\"service_tier_applied\":\"fast\",\"cache_write_5m_tokens\":40,\"cache_write_1h_tokens\":0}';",
+        .reconcile_budget_in_utc_for_test(PAYER_COMPLETION_MS);
+    let verdict = crate::ops::budget_verdict_for_module_with_clock(
+        &f.state,
+        &json!({"request_id":"hold", "kind":"model", "est_cost_nanos":1_000_000}),
+        "thalamus-harness",
+        || PAYER_COMPLETION_MS,
+    )
+    .unwrap();
+    assert!(verdict["hold_id"].is_string(), "{verdict}");
+
+    insert_recorded_row(
+        &store,
+        &json!({
+            "attempt_id":"attempt", "harness":"claude-code", "session":SESSION,
+            "request_kind":"main", "step_ref":"req", "recorded_at_ms":PAYER_COMPLETION_MS,
+            "provider":"anthropic", "model":"claude-opus-5", "charge_basis":"metered_api",
+            "auth_selection":"vault-login", "account_ref":"provider-account",
+            "usage_json":json!({"service_tier_applied":"fast","cache_write_5m_tokens":40,"cache_write_1h_tokens":0}).to_string(),
+        }),
+    );
+    store
+        .execute(
+            "UPDATE payer_record SET admission_id='hold',turn_id='turn-1'",
+            [],
+        )
+        .unwrap();
+    payers
+        .drain_for_health(&f.state, PAYER_COMPLETION_MS + 1, &stop)
+        .unwrap();
+
+    let position = || {
+        f.source
+            .cache
+            .lock()
+            .unwrap()
+            .resumes
+            .values()
+            .next()
+            .unwrap()
+            .state_snapshot()
+    };
+    let before = position();
+    // Grow the file so the failed pass has a new position to discard.
+    let transcript = f
+        .config(SESSION)
+        .join("projects/encoded-cwd/session/subagents/req.jsonl");
+    writeln!(fs::OpenOptions::new()
+        .append(true)
+        .open(transcript)
+        .unwrap())
+    .unwrap();
+    f.state
+        .with_conn(|conn| {
+            conn.execute_batch(
+                "CREATE TRIGGER reject_claude_link BEFORE INSERT ON budget_event_link BEGIN
+             SELECT RAISE(ABORT, 'injected Claude link failure');
+         END;",
             )
-            .unwrap();
-            Ok(((), true))
+            .map_err(|error| error.to_string())
         })
         .unwrap();
-    f.fast(PAYER_COMPLETION_MS + 1);
+    let error = f
+        .source
+        .drain_for_health(&f.state, PAYER_COMPLETION_MS + 2, &stop)
+        .unwrap_err();
+    assert!(
+        format!("{error:?}").contains("injected Claude link failure"),
+        "{error:?}"
+    );
+    assert!(f.events().is_empty());
+    assert_eq!(f.state.payer_waiting().get(SOURCE_KEY), Some(&2));
+    assert_eq!(position(), before);
+    assert_eq!(f.acks()["read_through"], json!([]));
+
+    let links = || {
+        f.state
+            .with_conn(|conn| {
+                Ok(conn
+                    .prepare(
+                        "SELECT e.producer_ref,l.request_id FROM budget_event_link l
+                        JOIN usage_event e ON e.event_key=l.event_id",
+                    )
+                    .unwrap()
+                    .query_map([], |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                    })
+                    .unwrap()
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .unwrap())
+            })
+            .unwrap()
+    };
+    assert!(links().is_empty());
+    f.state
+        .with_conn(|conn| {
+            conn.execute_batch("DROP TRIGGER reject_claude_link")
+                .map_err(|error| error.to_string())
+        })
+        .unwrap();
+    f.fast(PAYER_COMPLETION_MS + 3);
+    assert_eq!(f.state.payer_waiting().get(SOURCE_KEY), Some(&0));
+    assert_eq!(links(), [("req".into(), "hold".into())]);
+    assert_eq!(f.acks()["read_through"], json!([]));
     let paid = |reference: &str| {
         (
             reference.to_owned(),
@@ -1291,9 +1495,19 @@ fn a_call_inside_a_hosted_response_is_paid_by_whoever_paid_for_the_response() {
         })
         .unwrap();
 
-    f.tick(PAYER_COMPLETION_MS + 2);
+    f.tick(PAYER_COMPLETION_MS + 4);
     assert_eq!(f.events().len(), 2);
-    assert_eq!(f.acks()["read_through"][0]["session"], SESSION);
+    let turn = Some("thalamus:turn-1".to_owned());
+    assert_eq!(
+        f.turns(),
+        [("req".into(), turn.clone()), ("req:advisor:1".into(), turn)]
+    );
+    assert_eq!(links(), [("req".into(), "hold".into())]);
+    assert_ne!(position(), before);
+    assert_eq!(
+        f.acks()["read_through"],
+        json!([{"session":SESSION,"at_ms":PAYER_COMPLETION_MS + 4}])
+    );
 }
 
 #[test]
@@ -1410,30 +1624,64 @@ fn thalamus_payer_credit_joins_waiting_claude_calls_and_their_response_parts() {
         }).unwrap()
     };
     let included = |step, model, route, answer| {
-        json!([step,"subscription_included",model,route,answer,"oauth:anthropic:personal","provider-account","same-hold"])
+        json!([
+            step,
+            "subscription_included",
+            model,
+            route,
+            answer,
+            "oauth:anthropic:personal",
+            "provider-account",
+            "same-hold"
+        ])
     };
     let paid = |step, model, hold| {
-        json!([step,"metered_api",model,1,null,"oauth:anthropic:personal","provider-account",hold])
+        json!([
+            step,
+            "metered_api",
+            model,
+            1,
+            null,
+            "oauth:anthropic:personal",
+            "provider-account",
+            hold
+        ])
     };
-    let unknown = |step| json!([step,"unknown","claude-opus-5",null,null,null,null,null]);
-    assert_eq!(facts(&f.state), [
-        unknown("conflict"),
-        paid("equal", "claude-opus-5", Some("same-hold")),
-        included("included", "claude-opus-5", Some(1), Some(0)),
-        unknown("invalid"),
-        included("other-model", "claude-sonnet-4", None, None),
-        paid("paid", "claude-sonnet-4", Some("same-hold")),
-        paid("paid:advisor:1", "claude-fable-5", None),
-        paid("paid:advisor:2", "claude-sonnet-4", None),
-        paid("paid:compaction:1", "claude-opus-5", None),
-    ]);
-    f.state.with_conn(|conn| {
-        let count = |sql| conn.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
-        assert_eq!(count("SELECT COUNT(*) FROM thalamus_payer_record"), 7);
-        assert_eq!(count("SELECT COUNT(*) FROM set_aside_record"), 4);
-        assert_eq!(count("SELECT COUNT(*) FROM rejected_delivery"), 0);
-        Ok(())
-    }).unwrap();
+    let unknown = |step| {
+        json!([
+            step,
+            "unknown",
+            "claude-opus-5",
+            null,
+            null,
+            null,
+            null,
+            null
+        ])
+    };
+    assert_eq!(
+        facts(&f.state),
+        [
+            unknown("conflict"),
+            paid("equal", "claude-opus-5", Some("same-hold")),
+            included("included", "claude-opus-5", Some(1), Some(0)),
+            unknown("invalid"),
+            included("other-model", "claude-sonnet-4", None, None),
+            paid("paid", "claude-sonnet-4", Some("same-hold")),
+            paid("paid:advisor:1", "claude-fable-5", None),
+            paid("paid:advisor:2", "claude-sonnet-4", None),
+            paid("paid:compaction:1", "claude-opus-5", None),
+        ]
+    );
+    f.state
+        .with_conn(|conn| {
+            let count = |sql| conn.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+            assert_eq!(count("SELECT COUNT(*) FROM thalamus_payer_record"), 7);
+            assert_eq!(count("SELECT COUNT(*) FROM set_aside_record"), 4);
+            assert_eq!(count("SELECT COUNT(*) FROM rejected_delivery"), 0);
+            Ok(())
+        })
+        .unwrap();
 
     let raw = test_state();
     read(&raw, at + 1);
@@ -1443,7 +1691,9 @@ fn thalamus_payer_credit_joins_waiting_claude_calls_and_their_response_parts() {
     let raw_facts = facts(&raw);
     let paid = raw_facts.iter().find(|row| row[0] == "paid").unwrap();
     assert_eq!(paid, &unknown("paid"));
-    assert!(raw_facts.iter().all(|row| row[3].is_null() && row[4].is_null()));
+    assert!(raw_facts
+        .iter()
+        .all(|row| row[3].is_null() && row[4].is_null()));
 }
 
 /// Runs finds a call through the payer attempts that name it, and they name only
@@ -1451,30 +1701,14 @@ fn thalamus_payer_credit_joins_waiting_claude_calls_and_their_response_parts() {
 /// or long after.
 #[test]
 fn a_call_inside_a_hosted_response_is_in_the_responses_run() {
-    use crate::refresher::thalamus_payer_source::ThalamusPayerSource;
-    use crate::test_support::thalamus_payer::{insert_recorded_row, open_store};
+    use crate::test_support::thalamus_payer::insert_recorded_row;
 
     for link_first in [true, false] {
         let f = Fixture::new();
         f.advised_call("req");
         f.call(SESSION, "req_other", true);
         f.declare(vec![f.root(SESSION, true)]);
-        let home = fs::canonicalize(f.temp.path()).unwrap();
-        let store = open_store(&home);
-        store
-            .execute_batch(
-                "ALTER TABLE payer_record ADD COLUMN admission_id TEXT;
-                 ALTER TABLE payer_record ADD COLUMN turn_id TEXT;
-                 ALTER TABLE payer_record ADD COLUMN run_id TEXT;
-                 UPDATE payer_meta SET value='2' WHERE key='schema_version';",
-            )
-            .unwrap();
-        store
-            .execute(
-                "INSERT INTO payer_session VALUES ('claude-code',?1,'owner',0)",
-                [SESSION],
-            )
-            .unwrap();
+        let (store, payers) = f.hosted_payer_store();
         insert_recorded_row(
             &store,
             &json!({"attempt_id":"attempt","harness":"claude-code","session":SESSION,
@@ -1485,7 +1719,6 @@ fn a_call_inside_a_hosted_response_is_in_the_responses_run() {
         store
             .execute("UPDATE payer_record SET turn_id='turn-1'", [])
             .unwrap();
-        let payers = ThalamusPayerSource::from_data_home(home);
         let read_payers = || {
             payers
                 .drain_for_health(&f.state, PAYER_COMPLETION_MS, &AtomicBool::new(false))

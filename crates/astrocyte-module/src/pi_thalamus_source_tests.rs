@@ -614,14 +614,18 @@ fn done_pi_changed_usage_is_not_an_acknowledgeable_copy() {
         );
         f.state
             .with_conn(|conn| {
-                let input: i64 = conn
+                let id =
+                    astrocyte_core::fact::event_id("pi", None, "pi:response:pi-synthetic-response")
+                        .unwrap();
+                let stored: (String, i64) = conn
                     .query_row(
-                        "SELECT quantity_units FROM measurement WHERE role='input'",
-                        [],
-                        |row| row.get(0),
+                        "SELECT session,quantity_units FROM usage_event
+                         JOIN measurement USING(event_key) WHERE event_id=?1 AND role='input'",
+                        [id],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
                     )
                     .unwrap();
-                assert_eq!(input, 11);
+                assert_eq!(stored, ("core-conversation".into(), 11));
                 Ok(())
             })
             .unwrap();

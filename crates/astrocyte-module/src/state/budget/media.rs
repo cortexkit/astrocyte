@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use astrocyte_core::budget_holds::{
-    store::{BudgetCard, CardContext, MediaCharge},
+    store::{BudgetCard, MediaCharge},
     HoldOwner, MediaDetails, RequestTerms,
 };
 use cortexkit_role_budget::{
@@ -19,6 +19,9 @@ use super::{
 };
 use crate::config::{MediaAllowance, MediaRule, MediaRuleKind, MediaRuleMode, MediaRuleScope};
 
+mod saved;
+pub(super) use saved::{names_limit, SavedAllowance, SavedMedia, SavedOrdinary};
+
 pub(super) fn is_alfonso_card(card: &BudgetCard) -> bool {
     card.media_context
         .as_ref()
@@ -32,9 +35,7 @@ pub(super) fn saved_limit_amount(limit: &Value, member: &str) -> Option<i64> {
     limit[member].as_i64().filter(|nanos| *nanos >= 0)
 }
 
-pub(super) fn saved_card_media(
-    card: &BudgetCard,
-) -> Result<Option<(&CardContext, &MediaDetails)>, &'static str> {
+pub(super) fn saved_card_media(card: &BudgetCard) -> Result<Option<SavedMedia>, &'static str> {
     let valid_amount = |amount| u64::try_from(amount).is_ok_and(|amount| amount <= MAX_NANOS);
     if !valid_amount(card.estimated_nanos)
         || !valid_amount(card.counted_nanos)
@@ -49,14 +50,11 @@ pub(super) fn saved_card_media(
     {
         return Err("Saved budget card has an invalid amount.");
     }
-    let damaged = |limits: &[Value], members: [&str; 2]| {
-        limits.iter().any(|limit| {
-            members
-                .iter()
-                .any(|member| saved_limit_amount(limit, member).is_none())
-        })
-    };
-    if damaged(&card.further_limits, ["limit_nanos", "spent_nanos"]) {
+    if card.further_limits.iter().any(|limit| {
+        ["limit_nanos", "spent_nanos"]
+            .iter()
+            .any(|member| saved_limit_amount(limit, member).is_none())
+    }) {
         return Err("Saved budget card has a limit without its amounts.");
     }
     let Some(context) = &card.media_context else {
@@ -81,12 +79,6 @@ pub(super) fn saved_card_media(
     {
         return Err("Saved budget card has an invalid request cost.");
     }
-    if [&context.crossed_media, &context.crossed_ordinary]
-        .into_iter()
-        .any(|limits| damaged(limits, ["limit_nanos", "remaining_nanos"]))
-    {
-        return Err("Saved budget card has a limit without its amounts.");
-    }
     // Ordinary cards may save request costs too, but only Fonso media cards save rule or crossing details.
     let has_approval_context = context.rule.is_some()
         || context.rule_id.is_some()
@@ -94,7 +86,7 @@ pub(super) fn saved_card_media(
         || !context.crossed_ordinary.is_empty();
     match &terms.media {
         Some(media) if media.usage == "alfonso" && has_approval_context => {
-            Ok(Some((context, media)))
+            SavedMedia::read(context).map(Some)
         }
         Some(media) if media.usage == "alfonso" => Err("Saved Fonso media card has no limit."),
         _ if has_approval_context => Err("Saved Fonso media card has no Fonso media details."),

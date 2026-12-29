@@ -11,7 +11,6 @@
 //!
 //! The folders above a file say which layout it has.
 
-use super::forked_copies::CopyRule;
 use super::harness_drain::DrainMode;
 #[cfg(test)]
 use crate::refresher::harness_drain::files_below;
@@ -25,8 +24,11 @@ use std::sync::atomic::AtomicBool;
 
 use std::sync::Mutex;
 
+use astrocyte_core::app_rules::TranscriptApp;
+#[cfg(test)]
 use astrocyte_core::fact::ChargeBasis;
 use astrocyte_core::ingest::EventRecordRequest;
+use astrocyte_core::transcript_call::TranscriptCall;
 use astrocyte_readers::sessions::kimi::{
     try_parse_kimi_wire_resumable, KimiCall, KimiParseCounts, KimiResumePoint,
 };
@@ -277,7 +279,6 @@ impl KimiSource {
                 counts.skipped_lines()
             },
             KimiPoint::offset,
-            Some(CopyRule::MessageId),
             mode,
         )?;
         let empty = outcome.counts.code.empty_usage_records;
@@ -370,8 +371,7 @@ fn map_line(line: KimiLine) -> Result<EventRecordRequest, String> {
     }
 }
 
-/// A Kimi Code call. Its reference is unique only within the session, which is
-/// therefore its lineage.
+/// A Kimi Code call.
 fn map_code_call(reference: String, call: KimiCodeCall) -> Result<EventRecordRequest, String> {
     let usage = call.usage;
     let mut measurements = vec![
@@ -394,44 +394,27 @@ fn map_code_call(reference: String, call: KimiCodeCall) -> Result<EventRecordReq
         .filter(|_| usage.estimated)
         .map(|measurement| (measurement.role.clone(), measurement.unit.clone()))
         .collect();
-    Ok(EventRecordRequest {
-        producer: KIMI_SOURCE_KEY.to_string(),
-        producer_lineage: Some(call.session_id.clone()),
+    Ok(TranscriptCall {
+        app: TranscriptApp::Kimi,
         producer_ref: reference,
-        prior_event_ref: None,
-        harness: None,
         project_root: call.project_root,
         session: Some(call.session_id),
-        run_ref: None,
-        flow_ref: None,
-        runner: None,
         work_class: None,
         occurred_at_ms: Some(call.occurred_at_ms),
-        emitted_at_ms: None,
         terminal_status: None,
-        attempt_ordinal: None,
         vendor_request_id: None,
         provider: call.provider,
         model: call.model,
-        account_ref: None,
-        auth_selection: None,
-        resolved_credential: None,
-        plan_credit: None,
-        budget_request_id: None,
-        owner: None,
-        charge_basis_mapping_version: None,
-        charge_basis_overrides: None,
-        // The line names a login at most, not whether a plan or a key paid.
-        charge_basis: ChargeBasis::Unknown,
         measurements,
         step_detail: astrocyte_core::ingest::StepDetail {
-            // The line has no message id. `CopyRule::MessageId` therefore compares
+            // The line has no message id. The reader's copy check therefore compares
             // the counts of these calls.
             message_id: None,
             estimated_measurements,
             ..Default::default()
         },
-    })
+    }
+    .into())
 }
 
 fn map_call(call: KimiCall) -> Result<EventRecordRequest, String> {
@@ -460,50 +443,28 @@ fn map_call(call: KimiCall) -> Result<EventRecordRequest, String> {
         usage.output,
     )?);
 
-    Ok(EventRecordRequest {
-        producer: KIMI_SOURCE_KEY.to_string(),
-        // The session directory's id. `message_id` is an OpenAI-style
-        // completion id, unique per response on its own; the lineage keeps
-        // a copy of a session under another group directory on the same
-        // identity only if it is the same session. A fork copies the lines into
-        // a new session directory; `CopyRule::MessageId` skips those.
-        producer_lineage: Some(call.session_id.clone()),
+    Ok(TranscriptCall {
+        app: TranscriptApp::Kimi,
         producer_ref: call.message_id.clone(),
-        prior_event_ref: None,
-        harness: None,
         // A wire record carries no working directory.
         project_root: None,
         session: Some(call.session_id),
-        run_ref: None,
-        flow_ref: None,
-        runner: None,
         work_class: None,
         occurred_at_ms: call.occurred_at_ms,
-        emitted_at_ms: None,
         terminal_status: None,
-        attempt_ordinal: None,
         vendor_request_id: None,
         // A wire record names neither. The configured default model in
         // `~/.kimi/config.toml` is a current setting, not a statement about
         // a past response, so it is not read.
         provider: None,
         model: None,
-        account_ref: None,
-        auth_selection: None,
-        resolved_credential: None,
-        plan_credit: None,
-        budget_request_id: None,
-        owner: None,
-        charge_basis_mapping_version: None,
-        charge_basis_overrides: None,
-        // No wire record says how Kimi CLI authenticated.
-        charge_basis: ChargeBasis::Unknown,
         measurements,
         step_detail: astrocyte_core::ingest::StepDetail {
             message_id: Some(call.message_id),
             ..Default::default()
         },
-    })
+    }
+    .into())
 }
 
 #[cfg(test)]
@@ -756,6 +717,19 @@ mod tests {
         assert_eq!((outcome.rows_recorded, outcome.copies_skipped), (2, 0));
     }
 
+    #[test]
+    fn kimi_compares_a_known_message_reference_even_when_counts_differ() {
+        let temp = TempDir::new().unwrap();
+        write_file(temp.path(), WIRE, &status("chatcmpl-a", [7, 3, 0, 0]));
+        let state = test_state();
+        let source = KimiSource::at(temp.path());
+        assert_eq!(drain(&source, &state, 1).rows_recorded, 1);
+        write_file(temp.path(), FORK_WIRE, &status("chatcmpl-a", [7, 6, 0, 0]));
+        let outcome = drain(&source, &state, 2);
+        assert_eq!((outcome.rows_recorded, outcome.copies_skipped), (0, 1));
+        assert_eq!(recorded(&state), [1, 3, 1]);
+    }
+
     /// Copies recorded before copies were skipped come back unchanged.
     #[test]
     fn kimi_copies_already_recorded_stay_exact_redeliveries() {
@@ -802,7 +776,52 @@ mod tests {
     #[test]
     fn each_status_update_is_one_event_in_disjoint_roles() {
         let temp = TempDir::new().unwrap();
-        write_file(temp.path(), WIRE, &wire());
+        let path = write_file(temp.path(), WIRE, &wire());
+        let request = map_call(
+            astrocyte_readers::sessions::kimi::parse_kimi_wire_resumable(
+                &path,
+                None,
+                PrefixCheck::Full,
+            )
+            .calls
+            .remove(0),
+        )
+        .unwrap();
+        assert_eq!(request.producer, "kimi");
+        assert_eq!(request.producer_lineage.as_deref(), Some(SESSION));
+        assert_eq!(request.producer_ref, "chatcmpl-a");
+        assert_eq!(request.session.as_deref(), Some(SESSION));
+        assert_eq!(request.project_root, None);
+        assert_eq!(request.provider, None);
+        assert_eq!(request.model, None);
+        assert_eq!(request.charge_basis, ChargeBasis::Unknown);
+        assert_eq!(request.plan_credit, None);
+        assert_eq!(
+            request.step_detail,
+            astrocyte_core::ingest::StepDetail {
+                message_id: Some("chatcmpl-a".into()),
+                ..Default::default()
+            }
+        );
+        assert_eq!(
+            request.measurements,
+            [
+                ("input", "input_other", 1_862),
+                ("cache_read", "input_cache_read", 4_864),
+                ("cache_write", "input_cache_creation", 0),
+                ("output", "output", 12_591),
+            ]
+            .map(
+                |(role, source, quantity)| astrocyte_core::ingest::MeasurementInput {
+                    role: role.into(),
+                    unit: "token".into(),
+                    kind: "billed".into(),
+                    source: format!("token_usage.{source}"),
+                    quantity_units: Some(quantity),
+                    quantity_exponent: Some(0),
+                }
+            )
+        );
         let state = test_state();
         let outcome = drain(&KimiSource::at(temp.path()), &state, 0);
         assert_eq!((outcome.files_read, outcome.rows_recorded), (1, 2));

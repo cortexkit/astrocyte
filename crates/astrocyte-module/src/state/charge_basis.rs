@@ -4,6 +4,7 @@ use std::{
 };
 
 use astrocyte_core::{
+    broca::CallKind,
     charge_basis::{
         credential_sign_in_method, decide_next_call, paying_credential, vault_sign_in_method,
         ChargeBasisFacts, DecisionInputs, Deferral, DeferralCause, KeyUse, VaultAnswer, VaultBasis,
@@ -19,6 +20,31 @@ use astrocyte_core::{
 use rusqlite::Transaction;
 
 use super::SharedState;
+
+pub(crate) enum CallDelivery<'a> {
+    Push,
+    Transcript,
+    ModelRunner(CallKind),
+    Media {
+        evidence: &'a MediaEvidence,
+        sign_in_method: Option<&'a str>,
+    },
+}
+
+#[derive(Debug)]
+pub(crate) enum CallRecordError {
+    Record(IngestError),
+    Link(rusqlite::Error),
+}
+
+impl From<CallRecordError> for IngestError {
+    fn from(error: CallRecordError) -> Self {
+        match error {
+            CallRecordError::Record(error) => error,
+            CallRecordError::Link(error) => error.into(),
+        }
+    }
+}
 
 /// The sign-in method a call's charge-basis decision records, and whether the
 /// Model Catalog's rules may judge the call by it.
@@ -112,54 +138,60 @@ impl SharedState {
         );
     }
 
-    pub(crate) fn record_credential_event_in_tx(
-        &self,
-        tx: &Transaction<'_>,
-        event: &EventRecordRequest,
-        at: i64,
-        delivery: DeliveryPath,
-    ) -> Result<EventRecordOutcome, IngestError> {
-        let method = paying_credential(event).and_then(SignInMethod::of);
-        self.record_decided_call_in_tx(tx, event, at, delivery, None, method)
-    }
-
-    /// Records a call whose producer may state its own sign-in method. A
-    /// stated method is one the catalog can judge.
+    /// Record the call and link its hold in the caller's transaction.
     pub(crate) fn record_call_in_tx(
         &self,
         tx: &Transaction<'_>,
         event: &EventRecordRequest,
         at: i64,
-        delivery: DeliveryPath,
-        media: Option<&MediaEvidence>,
-        method: Option<&str>,
-    ) -> Result<EventRecordOutcome, IngestError> {
-        let method = method.map(|name| SignInMethod {
-            name,
-            catalog_judges: true,
-        });
-        self.record_decided_call_in_tx(tx, event, at, delivery, media, method)
-    }
-
-    fn record_decided_call_in_tx(
-        &self,
-        tx: &Transaction<'_>,
-        event: &EventRecordRequest,
-        at: i64,
-        delivery: DeliveryPath,
-        media: Option<&MediaEvidence>,
-        method: Option<SignInMethod<'_>>,
-    ) -> Result<EventRecordOutcome, IngestError> {
+        delivery: CallDelivery<'_>,
+    ) -> Result<EventRecordOutcome, CallRecordError> {
+        let credential = paying_credential(event);
+        let credential_method = || credential.and_then(SignInMethod::of);
+        let (path, media, method) = match delivery {
+            CallDelivery::Push => (DeliveryPath::Pushed, None, credential_method()),
+            CallDelivery::Transcript | CallDelivery::ModelRunner(_) => {
+                (DeliveryPath::Read, None, credential_method())
+            }
+            CallDelivery::Media {
+                evidence,
+                sign_in_method,
+            } => (
+                DeliveryPath::Read,
+                Some(evidence),
+                sign_in_method.map(|name| SignInMethod {
+                    name,
+                    catalog_judges: true,
+                }),
+            ),
+        };
         // Keep the producer's evidence, but do not infer a payer or basis for an
         // unmanaged call from the vault or the catalog.
-        if classify(&event.producer, event.runner.as_deref()) == Origin::Unmanaged {
-            return record_event_with_facts_in_tx(tx, event, at, delivery, media, None);
-        }
-        let credential = paying_credential(event);
-        let answer = credential.and_then(|id| self.vault_answer(id));
-        let judgement = self.judge(credential, answer, event.provider.as_deref(), method);
+        let judgement = if classify(&event.producer, event.runner.as_deref()) == Origin::Unmanaged {
+            None
+        } else {
+            let answer = credential.and_then(|id| self.vault_answer(id));
+            self.judge(credential, answer, event.provider.as_deref(), method)
+        };
         let inputs = judgement.as_ref().map(Judgement::inputs);
-        record_event_with_facts_in_tx(tx, event, at, delivery, media, inputs)
+        let outcome = record_event_with_facts_in_tx(tx, event, at, path, media, inputs)
+            .map_err(CallRecordError::Record)?;
+
+        // Model Runner steps can settle the run's hold if they name no request.
+        // A System One call runs beside the step and must not settle that hold.
+        let run_hold_request = match delivery {
+            CallDelivery::ModelRunner(CallKind::ModelAttempt | CallKind::Segment) => {
+                event.run_ref.as_deref()
+            }
+            CallDelivery::ModelRunner(CallKind::SystemOne)
+            | CallDelivery::Push
+            | CallDelivery::Transcript
+            | CallDelivery::Media { .. } => None,
+        };
+        let request_id = event.budget_request_id.as_deref().or(run_hold_request);
+        self.link_budget_event(tx, &outcome, request_id, at)
+            .map_err(CallRecordError::Link)?;
+        Ok(outcome)
     }
 
     /// Whether the vault holds `key`, and intake would decide right now that the
@@ -281,10 +313,10 @@ impl SharedState {
 
 #[cfg(test)]
 mod tests {
+    use super::CallDelivery;
     use astrocyte_core::catalog_client::CatalogCallError;
     use astrocyte_core::charge_basis::{VaultBasis, VaultBasisSource};
     use astrocyte_core::fact::ChargeBasis;
-    use astrocyte_core::ingest::DeliveryPath;
     use astrocyte_core::multiplier::PlanPriceSource;
     use fusiform_protocol::{PlanPricesRequest, PlanPricesResponse};
     use serde_json::json;
@@ -347,7 +379,7 @@ mod tests {
                     }))
                     .unwrap();
                     state
-                        .record_credential_event_in_tx(tx, &event, 1_000, DeliveryPath::Read)
+                        .record_call_in_tx(tx, &event, 1_000, CallDelivery::Transcript)
                         .map_err(|error| format!("{error:?}"))?;
                 }
                 Ok(((), true))
@@ -427,7 +459,7 @@ mod tests {
                     "auth_selection":selection, "occurred_at_ms":1000, "charge_basis":"unknown",
                 })).unwrap();
                 event.runner = runner.map(str::to_owned);
-                state.record_credential_event_in_tx(tx, &event, 1000, DeliveryPath::Read)
+                state.record_call_in_tx(tx, &event, 1000, CallDelivery::Transcript)
                     .map_err(|error| format!("{error:?}"))?;
             }
             Ok(((), true))

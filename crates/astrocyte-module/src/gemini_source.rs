@@ -18,8 +18,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::SystemTime;
 
+use astrocyte_core::app_rules::TranscriptApp;
+#[cfg(test)]
 use astrocyte_core::fact::ChargeBasis;
 use astrocyte_core::ingest::EventRecordRequest;
+use astrocyte_core::transcript_call::TranscriptCall;
 use astrocyte_readers::file_identity::{inode_of, same_identity};
 use astrocyte_readers::provider_identity::inferred_provider_from_model;
 #[cfg(test)]
@@ -675,44 +678,25 @@ fn map_call(call: GeminiCall) -> Result<EventRecordRequest, String> {
         .as_deref()
         .and_then(inferred_provider_from_model)
         .map(str::to_string);
-    Ok(EventRecordRequest {
-        producer: GEMINI_SOURCE_KEY.to_string(),
-        // The recording's `sessionId`, shared by every file that saves the
-        // same session, so a copy is an exact redelivery, not a new event.
-        producer_lineage: Some(call.session_id.clone()),
+    Ok(TranscriptCall {
+        app: TranscriptApp::Gemini,
         producer_ref: call.message_id.clone(),
-        prior_event_ref: None,
-        harness: None,
         // A chat recording names no working directory.
         project_root: None,
         session: Some(call.session_id),
-        run_ref: None,
-        flow_ref: None,
-        runner: None,
         work_class: None,
         occurred_at_ms: call.occurred_at_ms,
-        emitted_at_ms: None,
         terminal_status: None,
-        attempt_ordinal: None,
         vendor_request_id: None,
         provider,
         model: call.model,
-        account_ref: None,
-        auth_selection: None,
-        resolved_credential: None,
-        plan_credit: None,
-        budget_request_id: None,
-        owner: None,
-        charge_basis_mapping_version: None,
-        charge_basis_overrides: None,
-        // No recording says how Gemini CLI authenticated.
-        charge_basis: ChargeBasis::Unknown,
         measurements,
         step_detail: astrocyte_core::ingest::StepDetail {
             message_id: Some(call.message_id),
             ..Default::default()
         },
-    })
+    }
+    .into())
 }
 
 // Test fixtures use fixed prefix windows, small line counts and nonnegative ledger totals.
@@ -826,10 +810,46 @@ mod tests {
     #[test]
     fn each_token_message_is_one_event_in_disjoint_roles() {
         let temp = TempDir::new().unwrap();
-        write_file(
+        let path = write_file(
             temp.path(),
             DOC,
             &document(&[message("fc", [8075, 66, 6031, 23, 0])]),
+        );
+        let request = map_call(parse_gemini_json_document(&path).unwrap().calls.remove(0)).unwrap();
+        assert_eq!(request.producer, "gemini");
+        assert_eq!(request.producer_lineage.as_deref(), Some(SESSION));
+        assert_eq!(request.producer_ref, "fc");
+        assert_eq!(request.session.as_deref(), Some(SESSION));
+        assert_eq!(request.project_root, None);
+        assert_eq!(request.provider.as_deref(), Some("google"));
+        assert_eq!(request.model.as_deref(), Some("gemini-3-flash-preview"));
+        assert_eq!(request.charge_basis, ChargeBasis::Unknown);
+        assert_eq!(request.plan_credit, None);
+        assert_eq!(
+            request.step_detail,
+            astrocyte_core::ingest::StepDetail {
+                message_id: Some("fc".into()),
+                ..Default::default()
+            }
+        );
+        assert_eq!(
+            request.measurements,
+            [
+                ("input", "tokens.input-cached", 2_044),
+                ("cache_read", "tokens.cached", 6_031),
+                ("output", "tokens.output", 66),
+                ("reasoning", "tokens.thoughts", 23),
+            ]
+            .map(
+                |(role, source, quantity)| astrocyte_core::ingest::MeasurementInput {
+                    role: role.into(),
+                    unit: "token".into(),
+                    kind: "billed".into(),
+                    source: source.into(),
+                    quantity_units: Some(quantity),
+                    quantity_exponent: Some(0),
+                }
+            )
         );
         write_file(
             temp.path(),

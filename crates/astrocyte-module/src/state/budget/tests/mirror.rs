@@ -298,6 +298,55 @@ fn budget_matching_redelivery_never_creates_backfilled_links() {
 }
 
 #[test]
+fn budget_matching_link_snapshots_placement_terms_only_from_the_hold() {
+    use astrocyte_core::budget_holds::{MediaDetails, RequestTerms};
+
+    let terms = RequestTerms {
+        media: Some(MediaDetails {
+            kind: "speech".into(),
+            usage: "alfonso".into(),
+            provider: "fixture-provider".into(),
+            model: "fixture-model".into(),
+            output: "a greeting".into(),
+        }),
+        est_cost_nanos: Some(PRICE.try_into().unwrap()),
+        max_cost_nanos: None,
+        workspace_id: Some("workspace-at-placement".into()),
+        est_covers: None,
+        stack_media: false,
+        ..RequestTerms::default()
+    };
+    for (given, expected) in [
+        (None, (None, None)),
+        (
+            Some(terms),
+            (Some("speech".into()), Some("workspace-at-placement".into())),
+        ),
+    ] {
+        let state = test_state();
+        place(&state, NOW);
+        if let Some(terms) = given {
+            state.with_budget_ledger(|ledger, _, _| ledger.holds.set_terms(RUN, terms));
+        }
+        let id = pushed(&state, "placement", RUN);
+        assert_eq!(link(&state, &id), Some((RUN.into(), owner())));
+        let placed: (Option<String>, Option<String>) = state
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT l.media_kind,l.workspace_id FROM budget_event_link l
+             JOIN usage_event e ON e.event_key=l.event_id WHERE e.event_id=?1",
+                    [&id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .map_err(|error| error.to_string())
+            })
+            .unwrap();
+        assert_eq!(placed, expected);
+        assert_eq!(pushed(&state, "placement", RUN), id);
+    }
+}
+
+#[test]
 fn budget_matching_startup_reloads_holds_before_first_totals() {
     let directory = tempfile::tempdir().unwrap();
     let state = leased_test_state(&directory);

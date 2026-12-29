@@ -1,8 +1,14 @@
 use super::RunnerKind;
+use crate::app_rules::{App, ChatReference};
 use crate::report::ReportError;
 use rusqlite::{Connection, OptionalExtension};
 use serde::Serialize;
 use serde_json::Value;
+
+const MODEL_RUNNER_CHAT: &str = match App::ModelRunner.rules().chat {
+    Some(ChatReference::ModelRunner(name)) => name,
+    _ => panic!("Model Runner must have its own chat reference name"),
+};
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
 struct Chat {
@@ -31,7 +37,7 @@ impl References {
         match runner {
             RunnerKind::Broca => Self {
                 chat: text("session").or(header_session).map(|session| Chat {
-                    harness: "broca".into(),
+                    harness: MODEL_RUNNER_CHAT.into(),
                     session,
                 }),
                 system_mid: text("system_mid"),
@@ -45,10 +51,9 @@ impl References {
             RunnerKind::Thalamus => Self {
                 chat: text("harness")
                     .filter(|harness| {
-                        matches!(
-                            harness.as_str(),
-                            "opencode2" | "pi" | "claude-code" | "antigravity"
-                        )
+                        App::ALL.iter().any(|app| {
+                            matches!(app.rules().chat, Some(ChatReference::Thalamus(name)) if name == harness.as_str())
+                        })
                     })
                     .zip(text("session"))
                     .map(|(harness, session)| Chat { harness, session }),
@@ -107,15 +112,69 @@ fn broca_first_reply(conn: &Connection, run_id: &str) -> rusqlite::Result<Option
     // One attempt may report usage for several models. Their stored message
     // IDs must agree before the earliest attempt can supply an exact link.
     Ok(conn
-        .prepare_cached(
+        .prepare_cached(concat!(
             "SELECT CASE WHEN min(m.message_id)=max(m.message_id) THEN min(m.message_id) END
              FROM usage_event e INDEXED BY usage_event_run_time
              CROSS JOIN broca_attempt_detail a ON a.event_key=e.event_key
              CROSS JOIN step_message m ON m.event_key=e.event_key
-             WHERE e.run_ref=?1 AND e.producer='broca'
-             GROUP BY a.step_id,a.attempt ORDER BY a.step_id,a.attempt LIMIT 1",
-        )?
+             WHERE e.run_ref=?1 AND e.producer='",
+            app_sql!(producer ModelRunner),
+            "'\n             GROUP BY a.step_id,a.attempt ORDER BY a.step_id,a.attempt LIMIT 1",
+        ))?
         .query_row([run_id], |row| row.get(0))
         .optional()?
         .flatten())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn execution_chat_links_use_runner_specific_harness_names() {
+        for (harness, linked) in [
+            ("claude-code", true),
+            ("codex", false),
+            ("opencode", false),
+            ("opencode-v2", false),
+            ("opencode2", true),
+            ("pi", true),
+            ("gemini", false),
+            ("goose", false),
+            ("omp", false),
+            ("kimi", false),
+            ("antigravity", true),
+            ("broca", false),
+            ("thalamus-harness", false),
+            ("unknown-app", false),
+        ] {
+            let body = serde_json::to_vec(&json!({
+                "harness": harness, "session": "app-session", "host_session": "host-session",
+                "system_mid": "runner-system", "start_mid": "runner-start",
+                "start_message": "host-start", "first_reply": "host-reply"
+            }))
+            .unwrap();
+            let refs = References::from_body(&RunnerKind::Thalamus, &body, Some("header".into()));
+            let mut expected = json!({"start_mid": "host-start", "first_reply_mid": "host-reply"});
+            if linked {
+                expected["chat"] = json!({"harness": harness, "session": "app-session"});
+            }
+            assert_eq!(serde_json::to_value(refs).unwrap(), expected, "{harness}");
+            let runner = References::from_body(&RunnerKind::Broca, &body, Some("header".into()));
+            assert_eq!(
+                serde_json::to_value(runner).unwrap(),
+                json!({"chat": {"harness": "broca", "session": "app-session"},
+                    "system_mid": "runner-system", "start_mid": "runner-start"})
+            );
+        }
+        let body = br#"{"harness":"pi"}"#;
+        let host = References::from_body(&RunnerKind::Thalamus, body, Some("header".into()));
+        let runner = References::from_body(&RunnerKind::Broca, body, Some("header".into()));
+        assert_eq!(serde_json::to_value(host).unwrap(), json!({}));
+        assert_eq!(
+            serde_json::to_value(runner).unwrap(),
+            json!({"chat": {"harness": "broca", "session": "header"}})
+        );
+    }
 }

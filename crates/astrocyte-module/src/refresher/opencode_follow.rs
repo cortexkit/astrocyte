@@ -19,8 +19,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
+use astrocyte_core::app_rules::{CopyPolicy, Source};
 use astrocyte_core::fact::event_id;
-use astrocyte_core::ingest::{EventRecordRequest, RecordDisposition};
+use astrocyte_core::ingest::{EventRecordRequest, IngestError, RecordDisposition};
 use astrocyte_core::opencode_compaction;
 use astrocyte_readers::file_identity::{file_identity, same_identity};
 use astrocyte_readers::read_io;
@@ -39,7 +40,7 @@ use super::opencode_calls::{map_message, producer_ref};
 use super::opencode_position::{OpenRow, OpenRows, Position, HOUR_MS, OPEN_CAP, OPEN_DAYS_MS};
 use super::thalamus_payer_join::{self, Resolution, WaitQueue, WaitingCall};
 use super::{SetAsideRecord, SourceDrainError};
-use crate::state::SharedState;
+use crate::state::{CallDelivery, SharedState};
 
 /// What one page reads at most. OpenCode's write-ahead log grows while the read
 /// transaction is open, and pages also run between ticks, so each stays short.
@@ -77,6 +78,13 @@ impl StoreHome {
     /// declared store states where copied history ends instead.
     pub(crate) fn finds_copies(&self) -> bool {
         self.runtime_key().is_some()
+            && self
+                .copy_policy()
+                .is_none_or(|policy| policy == CopyPolicy::CreationTime)
+    }
+
+    fn copy_policy(&self) -> Option<CopyPolicy> {
+        Source::from_key(self.source_key()).map(|source| source.rules().copies)
     }
 
     /// The key set-aside evidence is filed under.
@@ -749,7 +757,11 @@ impl Follower {
     pub(crate) fn session_policy(&self, options: &ReadOptions<'_>, session: &str) -> SessionPolicy {
         SessionPolicy {
             settled: options.session_settled(session),
-            imported_through_seq: (options.imported_through)(session),
+            imported_through_seq: (options.imported_through)(session).filter(|_| {
+                self.home
+                    .copy_policy()
+                    .is_none_or(|policy| policy == CopyPolicy::DeclaredCutoff)
+            }),
             // thalamus-harness keeps a record of every request that such a
             // store's chats sent and who paid it, compactions included, and
             // `thalamus-payer` counts them from there.
@@ -1070,8 +1082,10 @@ impl Follower {
                     continue;
                 }
                 let result = state
-                    .record_read_event_in_tx(tx, request, now)
-                    .map_err(|error| format!("record an OpenCode call: {error:?}"))?;
+                    .record_call_in_tx(tx, request, now, CallDelivery::Transcript)
+                    .map_err(|error| {
+                        format!("record an OpenCode call: {:?}", IngestError::from(error))
+                    })?;
                 match result.disposition {
                     RecordDisposition::Recorded => {
                         outcome.recorded += 1;

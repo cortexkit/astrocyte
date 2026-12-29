@@ -170,3 +170,31 @@ fn thousands_are_grouped() {
         assert_eq!(grouped(number), text);
     }
 }
+#[test]
+fn set_aside_source_display_names_keep_saved_and_unknown_keys_distinct() {
+    for (key, name) in [
+        ("claude-code", "Claude Code"),
+        (
+            "claude-code-thalamus",
+            "Claude Code in Third-Party Harnesses",
+        ),
+        ("pi-thalamus", "Pi in Third-Party Harnesses"),
+        ("codex", "Codex"),
+        ("opencode", "OpenCode"),
+        ("opencode-thalamus", "OpenCode in Third-Party Harnesses"),
+        ("thalamus-payer", "Third-Party Harnesses"),
+        ("pi", "Pi"),
+        ("gemini", "Gemini CLI"),
+        ("goose", "Goose"),
+        ("omp", "Oh My Pi"),
+        ("kimi", "Kimi"),
+        ("broca", "Model Runner"),
+        ("colliculus", "Voice and Media"),
+        ("opencode-v2", "OpenCode 2"),
+        ("opencode2", "opencode2"),
+        ("antigravity", "antigravity"),
+        ("unknown-source", "unknown-source"),
+    ] {
+        assert_eq!(super::display_name(key), name);
+    }
+}

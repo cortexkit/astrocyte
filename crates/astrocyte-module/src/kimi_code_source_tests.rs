@@ -352,6 +352,116 @@ fn kimi_code_calls_with_different_counts_are_both_counted() {
     assert_eq!((outcome.rows_recorded, outcome.copies_skipped), (2, 0));
 }
 
+#[test]
+fn kimi_code_checks_every_counter_against_an_earlier_copy() {
+    let counts = [1, 2, 3, 4];
+    for (index, role) in ["input", "cache_read", "cache_write", "output"]
+        .into_iter()
+        .enumerate()
+    {
+        let home = Home::new();
+        let state = test_state();
+        let mut changed = counts;
+        changed[index] += 1;
+        home.agent("ses-1", "main", &[step(AT, counts)]);
+        let source = home.source();
+        assert_eq!(drain(&source, &state, LATER).rows_recorded, 1);
+        home.agent("ses-2", "main", &[step(AT, counts)]);
+        home.agent("ses-3", "main", &[step(AT, changed)]);
+        let outcome = drain(&source, &state, LATER + 1);
+        assert_eq!(
+            (outcome.rows_recorded, outcome.copies_skipped),
+            (1, 1),
+            "{role}"
+        );
+        let reference = format!("main:{AT}:1");
+        let expected = ["ses-1", "ses-3"]
+            .into_iter()
+            .zip([counts[index], changed[index]])
+            .map(|(session, quantity)| {
+                [
+                    json!(session),
+                    json!(&reference),
+                    json!(quantity),
+                    json!(
+                        astrocyte_core::fact::event_id("kimi", Some(session), &reference).unwrap()
+                    ),
+                ]
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            rows(
+                &state,
+                &format!(
+                    "SELECT session,producer_ref,quantity_units,event_id FROM usage_event
+             JOIN measurement USING(event_key) WHERE role='{role}' ORDER BY session"
+                )
+            ),
+            expected,
+            "{role}"
+        );
+    }
+}
+
+#[test]
+fn kimi_code_mapper_leaves_message_id_and_plan_credit_absent() {
+    let request = map_code_call(
+        "main:1790000000000:1".into(),
+        KimiCodeCall {
+            session_id: "ses-1".into(),
+            occurred_at_ms: AT,
+            provider: Some("kimi-code-plan-global".into()),
+            model: Some("k3.1-pro".into()),
+            project_root: Some("/work/p".into()),
+            usage: astrocyte_readers::sessions::kimi_code::KimiCodeUsage {
+                input: 10,
+                cache_read: Some(30),
+                cache_write: 40,
+                output: 20,
+                estimated: true,
+            },
+        },
+    )
+    .unwrap();
+    assert_eq!(request.producer, "kimi");
+    assert_eq!(request.producer_lineage.as_deref(), Some("ses-1"));
+    assert_eq!(request.producer_ref, "main:1790000000000:1");
+    assert_eq!(request.session.as_deref(), Some("ses-1"));
+    assert_eq!(request.project_root.as_deref(), Some("/work/p"));
+    assert_eq!(request.provider.as_deref(), Some("kimi-code-plan-global"));
+    assert_eq!(request.model.as_deref(), Some("k3.1-pro"));
+    assert_eq!(request.charge_basis, ChargeBasis::Unknown);
+    assert_eq!(request.plan_credit, None);
+    assert_eq!(
+        request.step_detail,
+        astrocyte_core::ingest::StepDetail {
+            estimated_measurements: ["input", "cache_write", "output", "cache_read"]
+                .map(|role| (role.into(), "token".into()))
+                .into(),
+            ..Default::default()
+        }
+    );
+    assert_eq!(
+        request.measurements,
+        [
+            ("input", "usage.inputOther", 10),
+            ("cache_write", "usage.inputCacheCreation", 40),
+            ("output", "usage.output", 20),
+            ("cache_read", "usage.inputCacheRead", 30),
+        ]
+        .map(
+            |(role, source, quantity)| astrocyte_core::ingest::MeasurementInput {
+                role: role.into(),
+                unit: "token".into(),
+                kind: "billed".into(),
+                source: source.into(),
+                quantity_units: Some(quantity),
+                quantity_exponent: Some(0),
+            }
+        )
+    );
+}
+
 /// A project that appears or changes after a call was recorded.
 #[test]
 fn the_recorded_project_of_a_kimi_code_call_stands() {

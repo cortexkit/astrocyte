@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use astrocyte_core::budget_holds::{
-    store::{BudgetCard, CardBalance, CardContext, CardWaitWording, RunQuestion},
+    store::{BudgetCard, CardBalance, CardWaitWording, RunQuestion},
     MediaDetails,
 };
 use cortexkit_causes::{Phrase, Text, Value as WordValue};
@@ -22,8 +22,8 @@ pub(super) fn project(card: &BudgetCard) -> Option<Value> {
     if super::original(card) || request.run.is_damaged() {
         return None;
     }
-    if let Some((context, media)) = media::saved_card_media(card).ok()? {
-        return media_words(card, context, media)?.checked_json();
+    if let Some(context) = media::saved_card_media(card).ok()? {
+        return media_words(card, &context, context.terms.media.as_ref()?)?.checked_json();
     }
     ordinary_words(
         card,
@@ -216,7 +216,11 @@ impl OrdinaryLimit {
     }
 }
 
-fn media_words(card: &BudgetCard, context: &CardContext, media: &MediaDetails) -> Option<Words> {
+fn media_words(
+    card: &BudgetCard,
+    context: &media::SavedMedia,
+    media: &MediaDetails,
+) -> Option<Words> {
     let output = OutputFacts::deserialize(context.terms.output_facts.as_deref()?).ok()?;
     let (make, output) = media_output(&media.kind, output)?;
     let estimate = context.terms.est_cost_nanos?;
@@ -241,11 +245,11 @@ fn media_words(card: &BudgetCard, context: &CardContext, media: &MediaDetails) -
     ];
     for row in &context.crossed_media {
         let scope = choice(
-            row["scope"].as_str()?,
+            row.scope.as_str(),
             &["overall", "project", "alfonso", "workspace"],
         )?;
         let kind = choice(
-            row["covers"].as_str()?,
+            row.covers.as_str(),
             &[
                 "media",
                 "image",
@@ -257,15 +261,17 @@ fn media_words(card: &BudgetCard, context: &CardContext, media: &MediaDetails) -
         )?;
         facts.push(media_balance(
             phrase("media_allowance", [("media_scope", scope), ("kind", kind)]),
-            row,
+            row.limit_nanos,
+            row.remaining_nanos,
         )?);
     }
     for row in &context.crossed_ordinary {
-        let scope = scope(row["scope"].as_str()?)?;
-        let period = period(row["period"].as_str()?)?;
+        let scope = scope(row.terms.scope.as_str())?;
+        let period = period(row.terms.period.as_str())?;
         facts.push(media_balance(
             phrase("media_limit", [("scope", scope), ("period", period)]),
-            row,
+            row.terms.limit_nanos,
+            row.remaining_nanos,
         )?);
     }
     Some(Words::new(
@@ -277,16 +283,12 @@ fn media_words(card: &BudgetCard, context: &CardContext, media: &MediaDetails) -
     ))
 }
 
-fn media_balance(label: Text, row: &Value) -> Option<Fact> {
-    let balance = |member| money(media::saved_limit_amount(row, member)?);
+fn media_balance(label: Text, limit: u64, remaining: u64) -> Option<Fact> {
     Some(Fact {
         label,
         value: phrase(
             "media_balance",
-            [
-                ("limit", balance("limit_nanos")?),
-                ("left", balance("remaining_nanos")?),
-            ],
+            [("limit", money(limit)?), ("left", money(remaining)?)],
         ),
     })
 }

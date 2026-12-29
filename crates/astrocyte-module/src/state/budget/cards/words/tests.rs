@@ -528,6 +528,32 @@ fn words_keep_the_entire_media_card_in_english() {
 }
 
 #[test]
+fn saved_media_status_rows_refile_the_base_approval_byte_for_byte() {
+    let expected = fixture("test-vectors/spending-media-words-v1/allowances.card.json");
+    let mut card = media_card(&expected);
+    card.filing_request.as_mut().unwrap().format = CardFormat::Translatable;
+    let context = card.media_context.as_mut().unwrap();
+    context.terms.output_facts = Some(Box::new(json!({"count":1,"duration_ms":2000})));
+    for row in &mut context.crossed_media {
+        // Earlier cards stored the whole allowance status, then projected only
+        // the shown terms into the filing. The one-off start was saved as well.
+        row["mode"] = json!("limit");
+        row["spent_nanos"] = json!(0);
+        row["priced_nanos"] = json!(0);
+        row["held_nanos"] = json!(0);
+        row["estimated_nanos"] = json!(0);
+        row["reached"] = json!(false);
+        row["since_ms"] = json!(1_767_312_000_000_i64);
+    }
+    let stored = serde_json::to_string(context).unwrap();
+    card.media_context = Some(serde_json::from_str(&stored).unwrap());
+    assert_eq!(
+        serde_json::to_vec(&filing(&card).unwrap()).unwrap(),
+        serde_json::to_vec(&expected).unwrap(),
+    );
+}
+
+#[test]
 fn words_do_not_turn_a_missing_period_into_a_monthly_limit() {
     let original = fixture("test-vectors/budget-media-v1.7/ordinary-limit-only.card.json");
     let mut card = media_card(&original);

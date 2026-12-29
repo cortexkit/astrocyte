@@ -1,6 +1,7 @@
 //! Facts for readers that provide their own words. The existing error code,
 //! message and health summary are still used by older readers.
 
+use astrocyte_core::app_rules::{display_name, Source};
 use cortexkit_causes::{Cause, CauseDefinition, CauseList, Group, Value, ValueSpec};
 
 mod phrases;
@@ -105,29 +106,21 @@ impl Problem {
     /// that runs an app is translated separately. Only recognized sources
     /// can supply a name; an unknown source might contain a private path.
     pub(crate) fn source(self, key: &str) -> Cause {
-        let cause = self.cause();
-        let program = match key {
-            "broca" | "colliculus" => return cause.with_value("module", Value::thing(key)),
-            "thalamus-payer" => {
-                return cause.with_value("module", Value::thing("thalamus-harness"))
-            }
-            "claude-code-thalamus" | "pi-thalamus" | "opencode-thalamus" => {
-                let id = key.trim_end_matches("-thalamus");
-                return cause
-                    .with_value(
-                        "program",
-                        Value::thing_named(id, crate::set_aside_watch::display_name(id)),
-                    )
-                    .with_value("module", Value::thing("thalamus-harness"));
-            }
-            "claude-code" | "pi" | "opencode" | "opencode-v2" | "codex" | "omp" | "goose"
-            | "gemini" | "kimi" => key,
-            _ => return cause,
+        let mut cause = self.cause();
+        let Some(source) = Source::from_key(key) else {
+            return cause;
         };
-        cause.with_value(
-            "program",
-            Value::thing_named(program, crate::set_aside_watch::display_name(program)),
-        )
+        let (program, module) = source.diagnostic_names();
+        if let Some(program) = program {
+            cause = cause.with_value(
+                "program",
+                Value::thing_named(program, display_name(program)),
+            );
+        }
+        if let Some(module) = module {
+            cause = cause.with_value("module", Value::thing(module));
+        }
+        cause
     }
 }
 

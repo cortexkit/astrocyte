@@ -10,10 +10,11 @@ use std::collections::VecDeque;
 use rusqlite::{params, Connection, OptionalExtension};
 
 use super::{
-    baseline_before, hydrate_step_estimates, origin_session_sql, reads_cache, step_producer,
-    steps_reply, undated_steps, CacheStep, Lead, SessionSql, StepRow, StepsQuery, ANTIGRAVITY,
-    CLAUDE_CODE, KIMI, MODEL_RUNNER, NEWEST, OMP, OPENCODE, PI,
+    baseline_before, hydrate_step_estimates, origin_session_sql, reads_cache, step_policy,
+    step_producer, steps_reply, undated_steps, CacheStep, Lead, SessionSql, StepRow, StepsQuery,
+    MODEL_RUNNER, NEWEST,
 };
+use crate::app_rules::StepPolicy;
 use crate::side_calls::side_call_sql;
 use crate::usage_origin::Origin;
 
@@ -64,18 +65,18 @@ const UNMANAGED_SIDE_CALLS_BY_REF_SQL: &str = file_step_by_ref_sql!(side_calls, 
 /// The statement that finds one step of `harness`, for the same harnesses and
 /// origins as [`origin_session_sql`].
 fn by_ref_sql(harness: &str, origin: Origin) -> Option<&'static str> {
-    match (harness, origin) {
-        (ANTIGRAVITY, Origin::CortexKit) => Some(PAYER_BY_REF_SQL),
-        (MODEL_RUNNER, Origin::CortexKit) => Some(ATTEMPT_BY_REF_SQL),
-        (ANTIGRAVITY | MODEL_RUNNER, Origin::Unmanaged) => None,
-        (CLAUDE_CODE | OPENCODE | KIMI | OMP | PI, Origin::CortexKit) => {
+    match (step_policy(harness), origin) {
+        (StepPolicy::PayerMain, Origin::CortexKit) => Some(PAYER_BY_REF_SQL),
+        (StepPolicy::WholeAttempts, Origin::CortexKit) => Some(ATTEMPT_BY_REF_SQL),
+        (StepPolicy::PayerMain | StepPolicy::WholeAttempts, Origin::Unmanaged) => None,
+        (StepPolicy::ExcludeSideCalls(_), Origin::CortexKit) => {
             Some(CORTEXKIT_SIDE_CALLS_BY_REF_SQL)
         }
-        (CLAUDE_CODE | OPENCODE | KIMI | OMP | PI, Origin::Unmanaged) => {
+        (StepPolicy::ExcludeSideCalls(_), Origin::Unmanaged) => {
             Some(UNMANAGED_SIDE_CALLS_BY_REF_SQL)
         }
-        (_, Origin::CortexKit) => Some(CORTEXKIT_BY_REF_SQL),
-        (_, Origin::Unmanaged) => Some(UNMANAGED_BY_REF_SQL),
+        (StepPolicy::All | StepPolicy::None, Origin::CortexKit) => Some(CORTEXKIT_BY_REF_SQL),
+        (StepPolicy::All | StepPolicy::None, Origin::Unmanaged) => Some(UNMANAGED_BY_REF_SQL),
     }
 }
 

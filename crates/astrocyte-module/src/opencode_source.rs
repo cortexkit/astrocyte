@@ -539,6 +539,29 @@ mod tests {
             assert_eq!(skipped.skipped_copies, 2, "{order}");
             assert_eq!(recorded(&state), [2, 26, 2, 2], "{order}");
 
+            let (session, references) = if order == "copy first" {
+                ("forked", ["msg-b1", "msg-b2"])
+            } else {
+                ("original", ["msg-a1", "msg-a2"])
+            };
+            state
+                .with_conn(|conn| {
+                    for reference in references {
+                        let id =
+                            astrocyte_core::fact::event_id("opencode", None, reference).unwrap();
+                        let stored = conn
+                            .query_row(
+                                "SELECT session,producer_ref FROM usage_event WHERE event_id=?1",
+                                [id],
+                                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                            )
+                            .unwrap();
+                        assert_eq!(stored, (session.into(), reference.into()), "{order}");
+                    }
+                    Ok(())
+                })
+                .unwrap();
+
             // Reading the whole store again gives the same two calls.
             forget_position(&state);
             let again = OpenCodeSource::at(&path)

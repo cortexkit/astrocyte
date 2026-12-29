@@ -161,6 +161,100 @@ fn price(state: &SharedState, fast: bool, tiered: bool) {
     crate::refresher::price_unpriced_events(state, 4000, &AtomicBool::new(false)).unwrap();
 }
 
+#[test]
+fn broca_admission_id_and_run_hold_selection() {
+    use crate::ops::{budget_verdict_for_module_with_clock, dispatch_with_clock, OP_LIMITS_STATUS};
+
+    const ESTIMATE: i64 = 10_000;
+    let attempt: Value = serde_json::from_str(include_str!(
+        "../../test-vectors/broca-fact-owners-v1/agent-attempt.json"
+    ))
+    .unwrap();
+    let segment: Value = serde_json::from_str(&stored_segment("segment")).unwrap();
+    let mut system_one = crate::wire_map::system_one_fixture();
+    system_one["occurred_at_ms"] = json!(1_000);
+
+    for (sample, admission, link) in [
+        (&attempt, None, Some("run-1")),
+        (&attempt, Some("unknown"), None),
+        (&segment, None, Some("run-1")),
+        (&segment, Some("unknown"), None),
+        (&system_one, None, None),
+        (
+            &system_one,
+            Some("system-admission"),
+            Some("system-admission"),
+        ),
+    ] {
+        let mut fact = sample.clone();
+        fact["run_id"] = json!("run-1");
+        if let Some(admission) = admission {
+            fact["admission_id"] = json!(admission);
+        }
+        let label = (sample["kind"].as_str().unwrap_or("segment"), admission);
+        let directory = TempDir::new().unwrap();
+        let path = directory.path().join("run-index.db");
+        create_store(&path, "admission", 1);
+        append_values(&path, &[fact]);
+
+        let state = test_state();
+        let mut config = state.desired_config();
+        config.spend_limits = serde_json::from_value(json!({"overall":{"day_usd":1}})).unwrap();
+        state.publish_desired(config, 1);
+        state.reconcile_budget_in_utc_for_test(1_000);
+        let place = |request| {
+            let reply = budget_verdict_for_module_with_clock(
+                &state,
+                &json!({"request_id":request,"kind":"model","est_cost_nanos":ESTIMATE}),
+                BROCA_SOURCE_KEY,
+                || 1_000,
+            )
+            .unwrap();
+            assert!(reply["hold_id"].is_string(), "{label:?}: {reply}");
+        };
+        place("run-1");
+        let explicit_hold = admission == Some("system-admission");
+        if explicit_hold {
+            place("system-admission");
+        }
+
+        assert_eq!(drain(&state, &path).events_recorded, 1, "{label:?}");
+        let recorded = read_rows(
+            &state,
+            "SELECT e.run_ref, s.budget_request_id, l.request_id, l.media_kind, l.workspace_id
+             FROM usage_event e LEFT JOIN budget_event_stamp s ON s.event_id=e.event_key
+             LEFT JOIN budget_event_link l ON l.event_id=e.event_key",
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        );
+        assert_eq!(
+            recorded,
+            [(
+                "run-1".to_owned(),
+                admission.map(str::to_owned),
+                link.map(str::to_owned),
+                None::<String>,
+                None::<String>
+            )],
+            "{label:?}"
+        );
+
+        price(&state, false, false);
+        state.reconcile_budget_in_utc_for_test(4_000);
+        let status = dispatch_with_clock(&state, OP_LIMITS_STATUS, json!({}), || 4_000).unwrap();
+        let day = &status["overall"]["day"];
+        assert!(
+            day["priced_nanos"].as_i64().unwrap() >= ESTIMATE,
+            "{label:?}: {day}"
+        );
+        let held = if explicit_hold || link.is_none() {
+            ESTIMATE
+        } else {
+            0
+        };
+        assert_eq!(day["held_nanos"], held, "{label:?}: {day}");
+    }
+}
+
 fn coverage(state: &SharedState) -> Value {
     crate::ops::dispatch(state, crate::ops::OP_LEDGER_COVERAGE, json!({})).unwrap()
 }

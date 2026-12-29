@@ -1,5 +1,6 @@
 //! Desired-configuration decoding for metering.
 
+use astrocyte_core::app_rules::APP_SOURCES;
 use astrocyte_core::canon::jcs_serialize;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -62,37 +63,8 @@ impl Settings {
     }
 }
 
-/// Every producer `harness_ingest.exclude` may name, by its `source_runtime`
-/// key: the local harness readers, BROCA's store and the media feed. A producer added
-/// later joins this list and is ingested unless the operator excludes it.
-pub(crate) const INGEST_SOURCES: [&str; 14] = [
-    "claude-code",
-    "claude-code-thalamus",
-    "pi-thalamus",
-    "codex",
-    "opencode",
-    "opencode-thalamus",
-    "thalamus-payer",
-    "pi",
-    "gemini",
-    "goose",
-    "omp",
-    "kimi",
-    "broca",
-    "colliculus",
-];
-
-/// The histories that AI apps keep themselves, also when CortexKit isn't used.
-const APP_SOURCES: [&str; 8] = [
-    "claude-code",
-    "codex",
-    "opencode",
-    "pi",
-    "gemini",
-    "goose",
-    "omp",
-    "kimi",
-];
+/// Every producer `harness_ingest.exclude` may name.
+pub(crate) use astrocyte_core::app_rules::INGEST_SOURCES;
 
 /// Which producers the refresher drains. `enabled: false` turns the apps' own
 /// histories off. CortexKit's calls are still read then, because spending limits
@@ -613,6 +585,59 @@ mod tests {
             "broca",
             "colliculus",
         ]));
+    }
+
+    #[test]
+    fn harness_ingest_keeps_the_ordered_settings_allowlist_and_app_gate() {
+        assert_eq!(
+            INGEST_SOURCES,
+            [
+                "claude-code",
+                "claude-code-thalamus",
+                "pi-thalamus",
+                "codex",
+                "opencode",
+                "opencode-thalamus",
+                "thalamus-payer",
+                "pi",
+                "gemini",
+                "goose",
+                "omp",
+                "kimi",
+                "broca",
+                "colliculus",
+            ]
+        );
+        assert_eq!(
+            APP_SOURCES,
+            [
+                "claude-code",
+                "codex",
+                "opencode",
+                "pi",
+                "gemini",
+                "goose",
+                "omp",
+                "kimi"
+            ]
+        );
+        for key in INGEST_SOURCES {
+            let settings = format!(r#"{{"enabled":true,"exclude":["{key}"]}}"#);
+            let ingest = decode(&with_ingest(&settings))
+                .unwrap()
+                .config
+                .harness_ingest;
+            assert!(!ingest.ingests(key), "{key}");
+        }
+        for key in ["opencode-v2", "opencode2", "antigravity", "unknown-source"] {
+            let settings = format!(r#"{{"enabled":true,"exclude":["{key}"]}}"#);
+            assert_eq!(
+                decode(&with_ingest(&settings)).unwrap_err(),
+                ConfigError::UnknownProducer(key.into())
+            );
+        }
+        let off = decode(&with_ingest(r#"{"enabled":false}"#)).unwrap();
+        assert!(off.config.harness_ingest.ingests("unknown-source"));
     }
 
     /// A typo in `exclude` must not leave the producer it meant running.

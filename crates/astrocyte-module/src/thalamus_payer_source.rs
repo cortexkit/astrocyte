@@ -9,11 +9,12 @@ use std::sync::{
 use std::time::{Duration, SystemTime};
 
 use astrocyte_core::{
+    app_rules::{App, PayerMain},
     attempt_usage::{decode_attempt_usage, decode_stopped_attempt_usage, StoppedAttemptUsage},
     budget_holds::{RunIdentity, RunSpender},
     claude_part,
     fact::{event_id, ChargeBasis},
-    ingest::{EventRecordRequest, StepDetail},
+    ingest::{EventRecordRequest, IngestError, StepDetail},
     opencode_provider,
     plan_credit::{self, PlanCredit},
     run_event::budget_ends,
@@ -24,7 +25,7 @@ use super::{
     harness_drain::{self, DrainMode, HarnessSource},
     read_marks, SetAsideRecord, SourceDrainError,
 };
-use crate::state::SharedState;
+use crate::state::{CallDelivery, SharedState};
 
 #[path = "thalamus_payer_source/carry.rs"]
 pub(crate) mod carry;
@@ -32,6 +33,9 @@ pub(crate) mod carry;
 mod reread;
 
 pub(crate) const SOURCE_KEY: &str = "thalamus-payer";
+// A payer row for a main request can point to an event from an app's session
+// transcript. Calls recorded by the payer reader itself all use one producer.
+const ROWLESS_PRODUCER: &str = App::Antigravity.rules().producer;
 const PAGE_LIMIT: i64 = 512;
 #[cfg(test)]
 thread_local! {
@@ -709,21 +713,21 @@ fn record_run_link(tx: &Transaction<'_>, record: &Record) -> Result<Option<RunId
 /// a row that can't be read.
 fn call_references<'a>(
     attempt: &str,
-    (harness, session): (&'a str, &'a str),
+    (harness, session): (&str, &'a str),
     kind: &str,
     step: Option<&str>,
     usage: Option<&str>,
     model: &str,
-) -> Vec<(&'a str, Option<&'a str>, String)> {
-    if !supported_harness(harness) {
+) -> Vec<(&'static str, Option<&'a str>, String)> {
+    let Some((producer, main)) = payer_harness(harness) else {
         return Vec::new();
-    }
-    let rowless = rowless_kind(harness, kind);
+    };
+    let rowless = records_own_call(main, kind);
     if kind == "main" && !rowless && main_usage(usage).is_ok() {
         // Pi and Claude can store the owner's session on the event, so the stable
         // producer step identifies the transcript call.
         return step
-            .map(|step| (harness, None, step.to_owned()))
+            .map(|step| (producer, None, step.to_owned()))
             .into_iter()
             .collect();
     }
@@ -735,7 +739,7 @@ fn call_references<'a>(
         (0..decoded.models.len())
             .map(|index| {
                 let reference = rowless_ref(attempt, decoded.by_model, index);
-                ("thalamus-harness", Some(session), reference)
+                (ROWLESS_PRODUCER, Some(session), reference)
             })
             .collect()
     })
@@ -799,13 +803,17 @@ pub(crate) fn link_part_to_run(
     Ok(())
 }
 
-fn supported_harness(harness: &str) -> bool {
-    matches!(harness, "claude-code" | "opencode" | "pi" | "antigravity")
+fn payer_harness(harness: &str) -> Option<(&'static str, PayerMain)> {
+    let rules = App::from_payer_name(harness)?.rules();
+    Some((rules.producer, rules.payer?.main))
 }
 
 fn rowless_kind(harness: &str, kind: &str) -> bool {
-    // Antigravity has no transcript, including for planner steps.
-    (harness == "antigravity" && kind == "main")
+    payer_harness(harness).is_some_and(|(_, main)| records_own_call(main, kind))
+}
+
+fn records_own_call(main: PayerMain, kind: &str) -> bool {
+    (main == PayerMain::Rowless && kind == "main")
         || matches!(
             kind,
             "keep_warm"
@@ -846,22 +854,16 @@ fn record_row(
     record: &Record,
     at: i64,
 ) -> Result<Option<String>, String> {
-    if !supported_harness(&record.harness) {
+    let Some((producer, main)) = payer_harness(&record.harness) else {
         return Ok(Some("unknown payer harness".into()));
-    }
-    let rowless = rowless_kind(&record.harness, &record.request_kind);
+    };
+    let rowless = records_own_call(main, &record.request_kind);
     if record.request_kind == "main" && !rowless {
         if let Err(reason) = main_usage(record.usage_json.as_deref()) {
             return Ok(Some(reason));
         }
         if let Some(step) = &record.step_ref {
             mark_conflicts(tx, &record.harness, &record.session, step, at)?;
-            let producer = match record.harness.as_str() {
-                "claude-code" => "claude-code",
-                "opencode" => "opencode",
-                "pi" => "pi",
-                _ => return Ok(Some("unknown payer harness".into())),
-            };
             // Transcript readers derive the event ID from the producer and step
             // reference with no lineage value. Probe that ID, not the producer's history.
             let id = event_id(producer, None, step)
@@ -914,7 +916,7 @@ fn record_row(
     let provider = opencode_provider::vendor(record.provider.clone());
     for (index, usage) in decoded.models.into_iter().enumerate() {
         let mut request = EventRecordRequest {
-            producer: "thalamus-harness".into(),
+            producer: ROWLESS_PRODUCER.into(),
             producer_lineage: Some(record.session.clone()),
             producer_ref: rowless_ref(&record.attempt_id, decoded.by_model, index),
             prior_event_ref: None,
@@ -949,8 +951,8 @@ fn record_row(
         };
         request.plan_credit = plan_credit::evidence_for_event(&request, record.plan_credit);
         state
-            .record_read_event_in_tx(tx, &request, at)
-            .map_err(|error| format!("record payer call: {error:?}"))?;
+            .record_call_in_tx(tx, &request, at, CallDelivery::Transcript)
+            .map_err(|error| format!("record payer call: {:?}", IngestError::from(error)))?;
     }
     Ok(None)
 }

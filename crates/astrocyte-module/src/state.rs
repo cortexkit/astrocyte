@@ -21,6 +21,7 @@ pub use budget::BudgetHandlerGuard;
 mod charge_basis;
 mod health_summary;
 pub use budget::BudgetLedger;
+pub(crate) use charge_basis::{CallDelivery, CallRecordError};
 mod read_pool;
 use read_pool::ReadPool;
 pub(crate) use read_pool::RefresherReads;

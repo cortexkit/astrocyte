@@ -13,6 +13,7 @@ mod copy_restore;
 mod named_limits;
 mod run_card;
 mod run_estimate;
+mod saved_terms;
 mod switch_keys;
 mod withdrawal;
 mod words_delivery;
@@ -387,8 +388,8 @@ impl ConsentPeer for Fake {
     }
 }
 
-fn media_approval_context(rule_id: Option<&str>, rule: Option<Value>) -> CardContext {
-    CardContext {
+fn media_approval_context(rule_id: Option<&str>, rule: Option<Value>) -> SavedMedia {
+    SavedMedia {
         terms: RequestTerms {
             media: None,
             est_cost_nanos: Some(0),
@@ -399,10 +400,27 @@ fn media_approval_context(rule_id: Option<&str>, rule: Option<Value>) -> CardCon
             ..RequestTerms::default()
         },
         rule_id: rule_id.map(str::to_owned),
-        rule,
+        rule: rule.map(|rule| serde_json::from_value(rule).unwrap()),
         crossed_media: vec![],
         crossed_ordinary: vec![],
     }
+}
+
+fn crossed_overall_allowance() -> crate::state::budget::media::SavedAllowance {
+    serde_json::from_value(
+        json!({"rule_id":"overall-video", "scope":"overall", "covers":"video",
+        "period":"once", "limit_nanos":ONE_DOLLAR, "remaining_nanos":0,
+        "since_ms":FIRST_OF_MONTH}),
+    )
+    .unwrap()
+}
+
+fn crossed_overall_limit() -> crate::state::budget::media::SavedOrdinary {
+    serde_json::from_value(
+        json!({"scope":"overall", "period":"day", "limit_nanos":ONE_DOLLAR,
+        "spent_nanos":ONE_DOLLAR, "remaining_nanos":0, "resets_at_ms":FIRST_OF_MONTH + 86_400_000}),
+    )
+    .unwrap()
 }
 
 #[test]
@@ -416,23 +434,24 @@ fn budget_media_card_reason_default_ask() {
 fn budget_media_card_reason_rule_ask_even_with_a_crossed_allowance() {
     let rule = json!({"scope":"project", "id":"project", "covers":"video", "mode":"ask"});
     let mut context = media_approval_context(Some("project-video"), Some(rule));
-    context.crossed_media = vec![json!({"rule_id":"overall-video"})];
+    context.crossed_media = vec![crossed_overall_allowance()];
     assert_eq!(media_approval_reason(&context), "rule_ask");
 }
 
 #[test]
 fn budget_media_card_reason_allowance() {
-    let rule = json!({"scope":"overall", "covers":"video", "mode":"limit"});
+    let rule = json!({"scope":"overall", "covers":"video", "mode":"limit", "period":"once",
+        "limit_nanos":ONE_DOLLAR, "spent_nanos":ONE_DOLLAR});
     let mut context = media_approval_context(Some("overall-video"), Some(rule));
-    context.crossed_media = vec![json!({"rule_id":"overall-video"})];
-    context.crossed_ordinary = vec![json!({"scope":"overall", "period":"day"})];
+    context.crossed_media = vec![crossed_overall_allowance()];
+    context.crossed_ordinary = vec![crossed_overall_limit()];
     assert_eq!(media_approval_reason(&context), "allowance");
 }
 
 #[test]
 fn budget_media_card_reason_limit() {
     let mut context = media_approval_context(None, None);
-    context.crossed_ordinary = vec![json!({"scope":"overall", "period":"day"})];
+    context.crossed_ordinary = vec![crossed_overall_limit()];
     assert_eq!(media_approval_reason(&context), "limit");
 }
 
