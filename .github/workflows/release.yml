@@ -155,8 +155,10 @@ jobs:
             # started here.
             runner: macos-15
             target: aarch64-apple-darwin
+          # Built on Apple silicon, because the steps for the notices and the app
+          # need it. `start-intel` starts it on an Intel Mac.
           - asset: ck-astrocyte-darwin-x64
-            runner: macos-15-intel
+            runner: macos-15
             target: x86_64-apple-darwin
           - asset: ck-astrocyte-linux-x64
             runner: ubuntu-latest
@@ -174,8 +176,7 @@ jobs:
           - asset: ck-astrocyte-windows-arm64
             runner: windows-11-arm
             target: aarch64-pc-windows-msvc
-    # The Intel Mac builds slowest.
-    timeout-minutes: 60
+    timeout-minutes: 30
     env:
       MACOS_SIGNING_AVAILABLE: >-
         ${{ secrets.DEVELOPER_ID_APPLICATION_CERTIFICATE_BASE64 != '' &&
@@ -396,12 +397,35 @@ jobs:
             ${{ matrix.asset }}.zip
             ${{ matrix.asset }}.zip.sha256
 
-  assets:
-    name: Keep the release's files together
-    needs: build
+  start-intel:
+    name: Start the finished app on an Intel Mac
+    needs: [verify, build]
     # GitHub skips a job when a job before its own `needs` was skipped, as the
     # gate is here, unless the condition says otherwise.
     if: ${{ !cancelled() && needs.build.result == 'success' }}
+    runs-on: macos-15-intel
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          name: ck-astrocyte-darwin-x64
+      - name: Compare the version and the causes
+        env:
+          RELEASE_VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          set -euo pipefail
+          shasum -a 256 -c ck-astrocyte-darwin-x64.zip.sha256
+          ditto -x -k ck-astrocyte-darwin-x64.zip app
+          program="app/Spending Tracker.app/Contents/MacOS/ck-astrocyte"
+          test "$(uname -m) $(lipo -archs "$program")" = "x86_64 x86_64"
+          test "$("$program" --version)" = "ck-astrocyte ${RELEASE_VERSION} (commit ${GITHUB_SHA})"
+          "$program" --causes | cmp crates/astrocyte-module/test-vectors/causes-astrocyte.json -
+
+  assets:
+    name: Keep the release's files together
+    needs: [build, start-intel]
+    if: ${{ !cancelled() && needs.build.result == 'success' && needs.start-intel.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:

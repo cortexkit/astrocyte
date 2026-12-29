@@ -60,11 +60,14 @@ class ReleaseChecks(unittest.TestCase):
 
     def test_a_tag_never_builds_and_a_build_never_publishes(self):
         workflow = (ROOT / ".github/workflows/release.yml").read_text()
-        jobs = dict(re.findall(r"(?ms)^  ([a-z]+):\n    name: .*?\n(.*?)(?=^  [a-z]+:\n    name: |\Z)", workflow))
-        self.assertEqual(sorted(jobs), ["assets", "build", "gate", "publish", "verify"])
+        jobs = dict(re.findall(r"(?ms)^  ([a-z-]+):\n    name: .*?\n(.*?)(?=^  [a-z-]+:\n    name: |\Z)", workflow))
+        self.assertEqual(sorted(jobs), ["assets", "build", "gate", "publish", "start-intel", "verify"])
         condition = {name: re.search(r"(?m)^    if: (.*)$", body)[1] for name, body in jobs.items()}
         self.assertIn("github.event_name == 'workflow_dispatch' && !inputs.rehearse_publishing", condition["build"])
         self.assertIn("needs.build.result == 'success'", condition["assets"])
+        # The Intel app is built on Apple silicon, so it counts only after a start on an Intel Mac.
+        self.assertIn("needs.start-intel.result == 'success'", condition["assets"])
+        self.assertIn("    runs-on: macos-15-intel\n", jobs["start-intel"])
         # A run that builds skips the gate, and publishing needs it.
         self.assertEqual(condition["gate"], "github.event_name == 'push' || inputs.rehearse_publishing")
         self.assertIn("needs.gate.result == 'success'", condition["publish"])
