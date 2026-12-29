@@ -1,7 +1,7 @@
 #[test]
 fn migration_116_preserves_legacy_facts_without_inventing_budget_proof() {
     let (_directory, store) = migration_store();
-    let (before, migration) = migration_parts(116);
+    let (before, _) = migration_parts(116);
     assert_eq!(store.migrate("astrocyte", before).unwrap().recorded, 115);
     store
         .with_conn(|conn| {
@@ -19,8 +19,9 @@ fn migration_116_preserves_legacy_facts_without_inventing_budget_proof() {
             )
         })
         .unwrap();
-    let outcome = migrate_store(&store).unwrap();
-    assert_eq!((outcome.applied, outcome.recorded), (1, migration.version));
+    let (through, _) = migration_parts(117);
+    let outcome = store.migrate("astrocyte", through).unwrap();
+    assert_eq!((outcome.applied, outcome.recorded), (1, 116));
     store
         .with_conn(|conn| {
             let holds = crate::budget_holds::store::load_holds(conn)?;

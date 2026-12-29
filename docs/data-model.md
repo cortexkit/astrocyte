@@ -1,7 +1,7 @@
 # Data model
 
 astrocyte keeps one SQLite ledger at `<data home>/cortexkit/astrocyte/store.db`.
-The schema is the `MIGRATIONS` chain in `crates/astrocyte-core/src/store.rs`, now at version 117.
+The schema is the `MIGRATIONS` chain in `crates/astrocyte-core/src/store.rs`, now at version 118.
 A schema change appends a migration; an applied
 migration is never edited. A binary refuses to serve a store whose schema is
 ahead of its own chain (test: `store_ahead_of_binary_refuses_startup_by_name`).
@@ -116,7 +116,7 @@ of one.
 | `quota_retention_cursor` | Each row records the exclusive end of the latest UTC hour thinned for one quota stream. Here and in `quota_reset_period`, `person_id` is empty for a whole account or a credential. | upsert with a completed stream-hour |
 | `attribution_fact` | Each row preserves one publisher's verbatim fact and indexed subject, parent, workload, task and project evidence. | insert only; corrections append with `supersedes` |
 | `job_fact` | Each row preserves a Prefrontal job fact, including its reported lifecycle and attribution in the original body. | insert only; corrections append with `supersedes` |
-| `job_fact_replay` | The singleton marks the start of the one-time opt-in replay for job facts. | insert once with the first replay page |
+| `job_fact_replay` | The singleton marks the start of a replay of Agent Coordination's owner facts from the first one. Migration 118 removes it where facts were set aside for their task name, so they are read once more. | insert with the first replay page |
 | `placement_fact` | Each row preserves entorhinal's dated project-to-workspace placement and verbatim fact. | insert only; corrections append with `supersedes` |
 | `attribution_cursor` | Each row checkpoints one publisher's read name, opaque cursor, through position and last committed read time. | upsert with a changed committed page |
 | `attribution_session_ref` | Each row files one session fact under the `session_ref` computed from its runner, harness and session, so resolution can find the fact by that name through an index. Migration 59 fills it in Rust for facts stored earlier, in the migration's own transaction. | insert only, beside its fact |

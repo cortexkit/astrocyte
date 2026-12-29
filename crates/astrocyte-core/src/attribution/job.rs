@@ -1,5 +1,5 @@
 //! Prefrontal's job lifecycle evidence is separate from call attribution.
-use super::{aside, named, sql, text, Action, Publisher, Subject};
+use super::{aside, named, sql, task_name, text, Action, Publisher, Subject};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -62,14 +62,10 @@ pub(super) fn action(conn: &Connection, id: &str, body: &Value) -> Result<Action
     {
         return Ok(Action::Aside("malformed_fact"));
     }
-    if !named(&fact.workload, 64, false) {
+    if !named(&fact.workload, 64, b"") {
         return Ok(Action::Aside("invalid_workload"));
     }
-    if fact
-        .task
-        .as_deref()
-        .is_some_and(|task| !named(task, 128, true))
-    {
+    if fact.task.as_deref().is_some_and(|task| !task_name(task)) {
         return Ok(Action::Aside("invalid_task"));
     }
     if let Some(previous) = &fact.supersedes {

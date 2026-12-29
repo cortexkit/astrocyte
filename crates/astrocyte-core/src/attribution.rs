@@ -189,16 +189,17 @@ struct Placement {
     recorded_at_ms: i64,
     supersedes: Option<String>,
 }
-fn named(value: &str, max: usize, dotted: bool) -> bool {
+fn named(value: &str, max: usize, extra: &[u8]) -> bool {
     !value.is_empty()
         && value.len() <= max
-        && value.split('.').all(|part| {
-            !part.is_empty()
-                && part
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+        && value.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || b"_-".contains(&b) || extra.contains(&b)
         })
-        && (dotted || !value.contains('.'))
+}
+fn task_name(task: &str) -> bool {
+    // A task can end in the package name of a persona, such as
+    // `prefrontal.session.@cortexkit/persona-session-chat`.
+    named(task, 128, b".@/") && task.split('.').all(|part| !part.is_empty())
 }
 enum Action {
     Known,
@@ -295,14 +296,10 @@ fn action(conn: &Connection, publisher: Publisher, body: &Value) -> Result<Actio
     if let Err(reason) = fact.subject.validate() {
         return Ok(Action::Aside(reason));
     }
-    if !named(&fact.workload, 64, false) {
+    if !named(&fact.workload, 64, b"") {
         return Ok(Action::Aside("invalid_workload"));
     }
-    if fact
-        .task
-        .as_deref()
-        .is_some_and(|task| !named(task, 128, true))
-    {
+    if fact.task.as_deref().is_some_and(|task| !task_name(task)) {
         return Ok(Action::Aside("invalid_task"));
     }
     if fact.alfonso.as_deref() == Some("")

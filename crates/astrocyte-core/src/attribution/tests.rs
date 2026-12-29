@@ -81,11 +81,34 @@ fn attribution_claude_roots_pair_bytes_match_pinned_checksum() {
 }
 
 #[test]
+fn attribution_takes_the_package_name_of_a_persona_in_a_task() {
+    let mut conn = conn();
+    let task = "prefrontal.session.@cortexkit/persona-session-chat";
+    let mut quick = fact("quick", session("broca", "broca", "quick-session-1"));
+    quick["workload"] = json!("session");
+    quick["task"] = json!(task);
+    // An earlier version set this fact aside. The evidence must not stop it.
+    aside(&conn, Publisher::Prefrontal, &quick, "invalid_task", 1).unwrap();
+    ingest(&mut conn, Publisher::Prefrontal, vec![quick]);
+    assert_eq!(
+        conn.query_row("SELECT body->>'task' FROM attribution_fact", [], |r| r
+            .get::<_, String>(
+            0
+        ))
+        .unwrap(),
+        task
+    );
+    assert_eq!(count(&conn, "set_aside_record"), 1);
+}
+
+#[test]
 fn attribution_validation_names_and_missing_subject_runner_are_set_aside() {
     for (field, value, reason) in [
         ("workload", json!("Uppercase"), "invalid_workload"),
         ("workload", json!("x".repeat(65)), "invalid_workload"),
         ("task", json!("core..build"), "invalid_task"),
+        ("task", json!("core build"), "invalid_task"),
+        ("workload", json!("@cortexkit/persona"), "invalid_workload"),
         ("task", json!("x".repeat(129)), "invalid_task"),
     ] {
         let mut conn = conn();

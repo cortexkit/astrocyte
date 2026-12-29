@@ -839,3 +839,12 @@ CREATE TABLE restore_takeover (
     taken_over_at_ms INTEGER NOT NULL
 ) STRICT;
 "#;
+
+/// Up to here a task with a package name in it cost the call its whole owner
+/// fact. Without the marker the publisher's facts are read from the start again.
+pub(in crate::store) const V118: &str = r#"
+DELETE FROM job_fact_replay WHERE EXISTS (
+    SELECT 1 FROM set_aside_record
+    WHERE source_key='attribution/prefrontal-core' AND reason='invalid_task'
+);
+"#;

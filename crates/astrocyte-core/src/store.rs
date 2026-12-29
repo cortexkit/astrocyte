@@ -792,6 +792,10 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 117,
         statements: migrations::v100_v119::V117,
     },
+    Migration {
+        version: 118,
+        statements: migrations::v100_v119::V118,
+    },
 ];
 
 #[cfg(test)]
@@ -887,6 +891,7 @@ mod tests {
     include!("store/v113_tests.rs");
     include!("store/v114_tests.rs");
     include!("store/v116_tests.rs");
+    include!("store/v118_tests.rs");
 
     #[test]
     fn vm_counter_measures_transaction_before_connection_closes() {
