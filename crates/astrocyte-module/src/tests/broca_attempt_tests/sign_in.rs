@@ -162,7 +162,7 @@ fn broca_plan_credit_bills_and_limits_the_stated_older_sign_in_without_rejudging
 #[test]
 fn broca_plan_credit_replays_producer_sign_in_samples() {
     let vectors =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/vectors/broca-credit-signin-v1-pretag");
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/vectors/broca-credit-signin-v1");
     for (sample, expected_payer, paid) in [
         ("both", "chatgpt:openai:a", true),
         ("custom", "example-older-name", true),

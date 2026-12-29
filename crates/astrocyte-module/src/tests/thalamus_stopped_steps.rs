@@ -535,7 +535,7 @@ fn thalamus_payer_credit_replays_producer_sign_in_preview() {
         .join("cortexkit/thalamus-harness/payer/payer.db");
     drop(replay.db);
     let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/vectors/payer-sign-in-v1-preview/payer.db");
+        .join("tests/vectors/payer-sign-in-v1-preview2/payer.db");
     fs::copy(fixture, &payer_path).unwrap();
     let replay = Replay {
         db: Connection::open(payer_path).unwrap(),
@@ -566,16 +566,11 @@ fn thalamus_payer_credit_replays_producer_sign_in_preview() {
         ]
     );
     assert_eq!(replay.column("SELECT producer_ref FROM usage_event JOIN plan_credit USING(event_key) ORDER BY producer_ref"), [
-        "preview-message-2", "preview-message-3"
+        "preview-message-1", "preview-message-2", "preview-message-3", "preview-message-4"
     ]);
-    // Main transcript rows may not carry ordinary token counts in the payer
-    // store. These two preview rows are set aside independently of sign-in.
-    assert_eq!(
-        replay.column(
-            "SELECT identity FROM thalamus_payer_coverage WHERE kind='set_aside' ORDER BY identity"
-        ),
-        ["preview-both", "preview-older-name"]
-    );
+    assert!(replay
+        .column("SELECT identity FROM thalamus_payer_coverage WHERE kind='set_aside'")
+        .is_empty());
 }
 
 #[test]
