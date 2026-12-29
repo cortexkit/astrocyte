@@ -200,7 +200,9 @@ fn decode(params: Value) -> Result<Request, Refusal> {
         return Err(malformed("credit_history is not a share member"));
     }
 
-    // Refuse an older share before interpreting any of its population-dependent fields.
+    // Refuse an older share before interpreting any of its population-dependent
+    // fields. Not with `unsupported`: the asker is the older one here, and it
+    // would tell the person that this computer needs an update.
     match part {
         SharePart::Report
             if members
@@ -208,10 +210,10 @@ fn decode(params: Value) -> Result<Request, Refusal> {
                 .and_then(|filters| filters.get("origin"))
                 .is_none() =>
         {
-            return Err(unsupported("report requires where.origin"));
+            return Err(malformed("report requires where.origin"));
         }
         SharePart::AllowanceUsage if !members.contains_key("origin") => {
-            return Err(unsupported("allowance_usage requires origin"));
+            return Err(malformed("allowance_usage requires origin"));
         }
         _ => {}
     }
@@ -845,10 +847,7 @@ mod tests {
                 let (code, message) = dispatch_share_read(&state, case.params).unwrap_err();
                 assert_eq!(code, "malformed", "{}", case.name);
                 if legacy_report {
-                    assert_eq!(
-                        message,
-                        "share_part_unsupported: report requires where.origin"
-                    );
+                    assert_eq!(message, "share read params: report requires where.origin");
                 } else {
                     assert_eq!(
                         message.starts_with("share_part_unsupported"),

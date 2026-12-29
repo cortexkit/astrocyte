@@ -50,13 +50,17 @@ impl Failure {
                 "unknown_method" => Reason::OlderBuild,
                 "malformed"
                     if error.message.starts_with("share_part_unsupported")
+                        // This version sends no member that its own reader
+                        // refuses, so the peer is the older one.
                         || error
                             .message
-                            .starts_with("share read params: unknown field `allowance`")
-                        || error
-                            .message
-                            .starts_with("share read params: unknown field `origin`") =>
+                            .starts_with("share read params: unknown field `") =>
                 {
+                    Reason::OlderBuild
+                }
+                // Versions that don't separate CortexKit's own usage from other
+                // usage refuse `where.origin` this way.
+                "invalid_grouping" if error.message == "unknown grouping dimension 'origin'" => {
                     Reason::OlderBuild
                 }
                 _ => Reason::Error,

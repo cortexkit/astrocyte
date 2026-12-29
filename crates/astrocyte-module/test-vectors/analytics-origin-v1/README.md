@@ -7,9 +7,9 @@ has no eligible usage. No real usage, sign-ins or charges are included.
 
 | File | Contents | SHA-256 |
 |---|---|---|
-| `cases.json` | Public and peer params with selected result fields (JSON pointers) or exact refusal code and message | `9c16cbbd7f7270b51fb0e152785cab686cd10052b9019a6426c61c7fadd78137` |
+| `cases.json` | Public and peer params with selected result fields (JSON pointers) or exact refusal code and message | `4038e0db5720a494d0591eb75e3de25483a290d2b56d2fe989f5f91e66506ca6` |
 
 The original `report` and `report-null-bound` requests in the pinned
 [`share-read-v1`](../share-read-v1/README.md) set are refused by current peers
-with `share_part_unsupported: report requires where.origin`. The null-bound
+with `share read params: report requires where.origin`. The null-bound
 case with an explicit origin still reaches the check for a top-level null.

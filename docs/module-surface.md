@@ -494,7 +494,7 @@ dropping a successful computer.
 | `offline` | The roster reports it unreachable, or the peer or its module is unavailable (`fed_peer_away` or `unknown_module`). |
 | `busy` | The peer refused `fed_busy`. |
 | `timeout` | The computer's deadline passed. |
-| `older_build` | The peer refused `unknown_method` or `malformed` with a message starting `share_part_unsupported`. |
+| `older_build` | The peer refused `unknown_method`, `malformed` with a message starting `share_part_unsupported`, a share member that its version doesn't know, or `invalid_grouping` for `where.origin`. |
 | `error` | The peer replied with undecodable data or another error, including `reply_too_large` or `not_permitted`, or it refused `fed_not_exposed` while Connected Devices doesn't know its modules yet. |
 
  `modules_known: false` means the list is not ready. Without that field an empty
@@ -2500,9 +2500,11 @@ Computers compare it exactly, without changing its case. Older replies and
 windows without proof omit it; account and person windows never send it.
 
 A report share without `where.origin` is refused with `malformed` and the
-message `share_part_unsupported: report requires where.origin`. An older peer
-that refuses `origin` in a report share with `invalid_grouping` is unavailable
-with reason `error`. There is no unfiltered retry. An unmanaged report does not
+message `share read params: report requires where.origin`. Its sender has the
+older version, so the refusal must not start with `share_part_unsupported`,
+which the sender would take for an older peer. A peer that refuses `origin` in a
+report share with `invalid_grouping` is unavailable with reason `older_build`.
+There is no unfiltered retry. An unmanaged report does not
 ask for allowance usage, and an unmanaged share with `allowance` is `malformed`
 with the message `share read params: allowance is not allowed with unmanaged origin`.
 
@@ -2564,8 +2566,8 @@ For CortexKit fleet reports and Runs, the asker uses its allowance history to as
 each computer for the whole months needed to price the selected rows. A computer
 that doesn't answer is excluded, as it is after a failed report read: its rows
 are left out and it is listed as unavailable. If an allowance share omits
-`origin`, it is refused with `share_part_unsupported`; a value other than the
-scalar `"cortexkit"` is `malformed`. An older peer that refuses the field as
+`origin`, or names a value other than the scalar `"cortexkit"`, it is refused with
+`malformed`. An older peer that refuses the field as
 unknown is unavailable with reason `older_build`, without an unfiltered retry.
 Only totals marked `managed_usage: true` count for a report or Runs when an answer
 is missing, in the same current month and unit. A live answer replaces the synced

@@ -66,7 +66,7 @@ fn fleet_report_counts_managed_allowance_usage_even_when_the_figure_read_fails()
                     params["allowance"]["fractions"][KEY]["2025-01-15"],
                     json!(["6000000", "16000000"])
                 );
-                Reply::Refusal("invalid_grouping", "unknown grouping dimension 'origin'")
+                Reply::Refusal("unexpected", "other")
             }
         });
         daemon.install(&local);

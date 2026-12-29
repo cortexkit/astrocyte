@@ -433,6 +433,28 @@ fn fleet_reason_table_and_share_revocation_with_a_cached_roster() {
                 "malformed",
                 "no share_part_unsupported at the start",
             ),
+            (
+                "no-member",
+                "malformed",
+                "share read params: unknown field `credit_conflicts`, expected one of `grouping`, `grain`",
+            ),
+            (
+                "no-origin",
+                "invalid_grouping",
+                "unknown grouping dimension 'origin'",
+            ),
+            (
+                "grouping",
+                "invalid_grouping",
+                "unknown grouping dimension 'color'",
+            ),
+            // What this version answers to an older one's report share. The
+            // older one runs the same rule and must not name this computer.
+            (
+                "newer",
+                "malformed",
+                "share read params: report requires where.origin",
+            ),
             ("large", "reply_too_large", "too large"),
             ("denied", "not_permitted", "denied"),
             ("odd", "unexpected", "other"),
@@ -507,6 +529,10 @@ fn fleet_reason_table_and_share_revocation_with_a_cached_roster() {
             ("unknown", "older_build"),
             ("prefix", "older_build"),
             ("malformed", "error"),
+            ("no-member", "older_build"),
+            ("no-origin", "older_build"),
+            ("grouping", "error"),
+            ("newer", "error"),
             ("large", "error"),
             ("denied", "error"),
             ("odd", "error"),
