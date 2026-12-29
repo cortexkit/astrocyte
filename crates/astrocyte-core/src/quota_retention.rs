@@ -253,8 +253,19 @@ fn thin(tx: &Transaction<'_>, stream: Stream, from: i64, cutoff: i64) -> Result<
             )
             .optional()?;
         let delete_before = cap.map_or(last, |at| at + 1);
+        // Other computers match a key by the ID in its readings. Keep each reading
+        // whose ID differs from the kept last one, so that an hour in which the
+        // key was replaced doesn't look like an hour with one key.
+        let one_key = if kind.credential() {
+            format!(
+                "same_key IS (SELECT l.same_key FROM {table} l WHERE l.provider=?1
+                 AND l.{column}=?2 AND l.pool_key=?3 AND l.fetched_at_instant=?8)"
+            )
+        } else {
+            "?8 IS NOT NULL".to_owned()
+        };
         tx.prepare_cached(&format!(
-            "DELETE {range}
+            "DELETE {range} AND {one_key}
              AND NOT EXISTS (SELECT 1 FROM quota_reset_period
                              WHERE credential=?7 AND provider=?1 AND identity=?2 AND quota_reset_period.person_id=?6 AND pool_key=?3
                                AND first_fetched={table}.fetched_at_instant)"
@@ -266,7 +277,8 @@ fn thin(tx: &Transaction<'_>, stream: Stream, from: i64, cutoff: i64) -> Result<
             first,
             delete_before,
             person,
-            kind.credential()
+            kind.credential(),
+            last
         ])?;
         cap.map_or(hour_end, |at| at + 1)
     };

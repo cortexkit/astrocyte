@@ -758,10 +758,17 @@ fn vault_plan_that_waits_looks_at_each_call_once() {
 }
 
 /// A call names either the sign-in or the account of the plan, and it can name an
-/// account that the sign-in had before.
+/// account that the sign-in had before. Pi records the provider under a name of
+/// its own.
 #[test]
 fn vault_plan_opens_for_a_call_that_names_only_one_of_its_names() {
-    for (sign_in, account) in [("oauth:login", "elsewhere"), ("", "acct"), ("", "earlier")] {
+    for (provider, sign_in, account) in [
+        ("openai", "oauth:login", "elsewhere"),
+        ("openai", "", "acct"),
+        ("openai", "", "earlier"),
+        ("openai-codex", "oauth:login", "acct"),
+        ("openai-codex", "", "earlier"),
+    ] {
         let state = test_state();
         let prices = Prices(vec![("pro_200", 20_000)]);
         let mut stage = stage();
@@ -770,9 +777,13 @@ fn vault_plan_opens_for_a_call_that_names_only_one_of_its_names() {
         let earlier = decode_listing(earlier, 51);
         stage.apply(&state, vec![earlier], Some(&prices), 51);
         stage.apply(&state, vec![snapshot("pro_200", 100)], Some(&prices), 101);
-        ingest_other(&state, "openai", sign_in, account, 200);
+        ingest_other(&state, provider, sign_in, account, 200);
         stage.tick(&state, Some(&prices), 30_101);
-        assert_eq!(rows(&state).len(), 1, "{sign_in:?} {account:?}");
+        assert_eq!(
+            rows(&state).len(),
+            1,
+            "{provider:?} {sign_in:?} {account:?}"
+        );
         assert_eq!(rows(&state)[0].1, 200);
     }
 }

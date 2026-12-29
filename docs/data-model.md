@@ -831,8 +831,9 @@ and starts again from the beginning after a restart.
 
 For each account or credential stream, retention keeps every quota reading
 until its UTC hour has been over for more than 30 days. It then keeps the last
-reading of that hour and every reading referenced by `quota_reset_period` as a
-period's first reading. The refresher thins older hours in small transactions
+reading of that hour, every reading referenced by `quota_reset_period` as a
+period's first reading, and every reading whose `same_key` differs from the last
+one's, so thinning can't hide that a key was replaced. The refresher thins older hours in small transactions
 on full ticks; a late reading inserted behind the stream's cursor is left as
 is. Older quota-history buckets therefore count retained readings and show the
 peak among them, and a multiplier recompute uses the same thinned history.
@@ -2016,10 +2017,13 @@ Test: `step_hosts_upgrade_118_to_119_matches_a_new_store`.
 Pi, Oh My Pi, OpenCode and Goose record a subscription's sign-in as a provider of
 its own, such as `openai-codex`, while the Vault names the plan's vendor. A
 call's plan is looked for under the recorded name first, then under the vendor's,
-with the same names as for prices (`sign_in_names.rs`). Migration 124 only
-advances `pricing_selection_state.plan_generation`, so calls that had found no
-plan are looked at once more after the update. Test:
-`a_call_under_a_sign_in_name_finds_the_plan_of_its_vendor_in_every_reader`.
+with the same names as for prices (`sign_in_names.rs`), and the Vault's plan starts with
+the first call under any of them. Migration 124 advances
+`pricing_selection_state.plan_generation`, so calls that had found no plan are
+looked at once more after the update, and marks the hours that hold such calls
+for a new valuation. Tests:
+`a_call_under_a_sign_in_name_finds_the_plan_of_its_vendor_in_every_reader`,
+`an_hour_valued_before_step_124_gets_the_plan_of_the_vendor`.
 
 ## Schema 123: proof for matching quota keys across computers
 

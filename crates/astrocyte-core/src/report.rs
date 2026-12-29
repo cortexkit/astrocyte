@@ -31,7 +31,7 @@ use crate::fact::{ChargeBasis, Measurement, UsageEvent};
 use crate::media;
 use crate::paid_extras::{PaidExtraError, PaidExtras, PaidExtrasSum};
 use crate::store::{read_sql_integer, sql_integer};
-use crate::subscription::{recurring_cost_nanos, PlanLedger, SubscriptionPeriod};
+use crate::subscription::{recurring_cost_nanos, PlanFilter, PlanLedger, SubscriptionPeriod};
 use crate::usage_origin::{self, Origin};
 
 const INGEST_FRESHNESS_REASON: &str = "producer_relationship_state_unavailable";
@@ -1936,12 +1936,18 @@ impl<'a> SubscriptionIndex<'a> {
         index
     }
 
-    fn find(&self, provider: &str, account: &str, instant_ms: i64) -> Option<&'a SubscriptionView> {
+    fn find(
+        &self,
+        provider: &str,
+        account: &str,
+        instant_ms: i64,
+        filter: PlanFilter,
+    ) -> Option<&'a SubscriptionView> {
         self.plans(provider, account).find_map(|entries| {
             let position = entries
                 .partition_point(|entry| entry.latest_end_ms.is_some_and(|end| end <= instant_ms));
             let plan = entries.get(position)?.plan;
-            (plan.effective_from_ms <= instant_ms).then_some(plan)
+            (plan.effective_from_ms <= instant_ms && filter.accepts(&plan)).then_some(plan)
         })
     }
 
@@ -2004,13 +2010,10 @@ impl<'a> SubscriptionMatches<'a> {
             account,
             payer,
             |ledger, key, filter| {
-                Ok::<_, std::convert::Infallible>(
-                    match ledger {
-                        PlanLedger::Account => self.accounts.find(provider, key, at),
-                        PlanLedger::Credential => self.credentials.find(provider, key, at),
-                    }
-                    .filter(|plan| filter.accepts(plan)),
-                )
+                Ok::<_, std::convert::Infallible>(match ledger {
+                    PlanLedger::Account => self.accounts.find(provider, key, at, filter),
+                    PlanLedger::Credential => self.credentials.find(provider, key, at, filter),
+                })
             },
             |payer, account| Ok(self.aliases.hand_accounts(payer, account)),
             |account| Ok(self.aliases.credentials(provider, account)),
@@ -2046,7 +2049,7 @@ impl<'a> SubscriptionMatches<'a> {
                     }),
                 |account| {
                     self.accounts
-                        .find(provider, account, plan.effective_from_ms)
+                        .find(provider, account, plan.effective_from_ms, PlanFilter::Hand)
                 },
             ),
         })
@@ -2079,7 +2082,10 @@ impl<'a> SubscriptionMatches<'a> {
         // An exact account plan still wins; otherwise the cell is safe only
         // when the only possible Vault payer is the one the account already
         // matches.
-        if self.accounts.find(provider, account, start).is_some()
+        if self
+            .accounts
+            .find(provider, account, start, PlanFilter::Any)
+            .is_some()
             && !self.accounts.has_boundary(provider, account, (start, end))
         {
             return false;
@@ -4177,13 +4183,17 @@ mod tests {
         ] {
             assert_eq!(
                 index
-                    .find("provider", "account", instant)
+                    .find("provider", "account", instant, PlanFilter::Any)
                     .map(|plan| plan.recurring_cost_minor),
                 expected
             );
         }
-        assert!(index.find("other", "account", 15).is_none());
-        assert!(index.find("provider", "other", 15).is_none());
+        assert!(index
+            .find("other", "account", 15, PlanFilter::Any)
+            .is_none());
+        assert!(index
+            .find("provider", "other", 15, PlanFilter::Any)
+            .is_none());
     }
 
     #[test]

@@ -1,6 +1,8 @@
 use super::*;
 use crate::sign_in_names::plan_providers;
-use crate::subscription::{match_plan, vault_fee_is_shadowed, MatchPlan, PlanLedger, PlanMatch};
+use crate::subscription::{
+    match_plan, vault_fee_is_shadowed, MatchPlan, PlanFilter, PlanLedger, PlanMatch,
+};
 
 #[derive(Clone, Debug)]
 pub struct PlanRecord {
@@ -150,9 +152,7 @@ impl PlanBook {
             account,
             payer,
             |ledger, key, filter| {
-                let mut records = self
-                    .active(ledger, provider, key, at)
-                    .filter(|record| filter.accepts(record));
+                let mut records = self.active(ledger, provider, key, at, filter);
                 let first = records.next();
                 // The ledger guard normally prevents overlaps. If it was
                 // bypassed, valuation must not assign either record's fee.
@@ -183,6 +183,7 @@ impl PlanBook {
                 &record.id.provider,
                 account,
                 record.start(),
+                PlanFilter::Hand,
             )
             .next()
         })
@@ -213,17 +214,19 @@ impl PlanBook {
         provider: &str,
         identity: &str,
         at: i64,
+        filter: PlanFilter,
     ) -> impl Iterator<Item = &PlanRecord> {
-        // Only the first name with a plan in force counts: the same plan can
-        // stand under the vendor's name as well.
+        let accepted = move |record: &PlanRecord| record.in_force(at) && filter.accepts(&record);
+        // Only the first name with such a plan counts: the same plan can stand
+        // under the vendor's name as well.
         plan_providers(provider)
             .map(|provider| (ledger, provider.to_owned(), identity.to_owned()))
             .filter_map(|key| self.by_identity.get(&key))
-            .find(|plans| plans.iter().any(|index| self.records[*index].in_force(at)))
+            .find(|plans| plans.iter().any(|index| accepted(&self.records[*index])))
             .into_iter()
             .flatten()
             .map(|index| &self.records[*index])
-            .filter(move |record| record.in_force(at))
+            .filter(move |record| accepted(record))
     }
 
     pub(super) fn possible_credentials<'a>(
@@ -234,7 +237,7 @@ impl PlanBook {
         account: Option<&str>,
     ) -> impl Iterator<Item = &'a PlanRecord> + 'a {
         let exact_account = account.is_some_and(|id| {
-            self.active(PlanLedger::Account, provider, id, from)
+            self.active(PlanLedger::Account, provider, id, from, PlanFilter::Any)
                 .any(|record| record.until_ms.is_none_or(|until| last < until))
         });
         let accountless = account.is_none();
@@ -257,7 +260,7 @@ impl PlanBook {
     ) -> impl Iterator<Item = &'a PlanRecord> + 'a {
         let account = account.filter(|id| {
             !self
-                .active(PlanLedger::Account, provider, id, from)
+                .active(PlanLedger::Account, provider, id, from, PlanFilter::Any)
                 .any(|record| record.until_ms.is_none_or(|until| last < until))
         });
         account

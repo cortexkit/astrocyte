@@ -5,6 +5,7 @@ use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::sign_in_names::{call_providers, plan_providers};
 use crate::subscription::{
     self, CloseSubscriptionRequest, PlanLedger, SetSubscriptionRequest, SubscriptionPeriod,
 };
@@ -614,7 +615,7 @@ pub fn first_call_arrived(
         let account = call.get_ref(3)?.as_str_or_null()?;
         *seen = call.get(0)?;
         if waiting.iter().any(|plan| {
-            provider == Some(plan.provider.as_str())
+            provider.is_some_and(|name| plan_providers(name).any(|name| name == plan.provider))
                 && (sign_in.is_some_and(|name| plan.sign_ins.contains(name))
                     || account.is_some_and(|name| plan.accounts.contains(name)))
         }) {
@@ -631,19 +632,26 @@ fn first_account_call(
     key: &str,
     plan: &VaultPlan,
 ) -> rusqlite::Result<Option<i64>> {
-    conn.query_row(
+    let mut statement = conn.prepare_cached(
         "SELECT min(first_call) FROM (
-             SELECT min(occurred_at_ms) AS first_call FROM usage_event WHERE provider=?1
+             SELECT min(occurred_at_ms) AS first_call FROM usage_event WHERE provider=?4
                AND (COALESCE(resolved_credential,auth_selection)=?2 OR account_ref=?3)
              UNION ALL
              SELECT min(e.occurred_at_ms) FROM vault_plan_history h CROSS JOIN usage_event e
-               ON e.provider=?1 AND e.account_ref=h.account_id
+               ON e.provider=?4 AND e.account_ref=h.account_id
              WHERE (h.provider=?1 OR h.provider IS NULL) AND h.credential_id=?2 AND h.source<>'config'
                AND h.account_id IS NOT NULL
          )",
-        params![provider, key, plan.account_id],
-        |row| row.get(0),
-    )
+    )?;
+    let mut first = None;
+    for name in call_providers(provider) {
+        let call: Option<i64> = statement
+            .query_row(params![provider, key, plan.account_id, name], |row| {
+                row.get(0)
+            })?;
+        first = first.into_iter().chain(call).min();
+    }
+    Ok(first)
 }
 
 /// The first call paid with one of these sign-ins. In a shared account the
@@ -659,10 +667,12 @@ fn first_paid_call(
          WHERE provider=?1 AND COALESCE(resolved_credential,auth_selection)=?2",
     )?;
     let mut first = None;
-    for sign_in in sign_ins {
-        let call: Option<i64> =
-            statement.query_row(params![provider, sign_in], |row| row.get(0))?;
-        first = first.into_iter().chain(call).min();
+    for name in call_providers(provider) {
+        for sign_in in sign_ins {
+            let call: Option<i64> =
+                statement.query_row(params![name, sign_in], |row| row.get(0))?;
+            first = first.into_iter().chain(call).min();
+        }
     }
     Ok(first)
 }

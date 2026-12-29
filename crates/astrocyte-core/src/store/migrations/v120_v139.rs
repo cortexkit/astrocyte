@@ -83,7 +83,14 @@ ALTER TABLE credential_window_sample ADD COLUMN same_key TEXT;
 "#;
 
 // Calls recorded under a sign-in's own name, such as `openai-codex`, now find the
-// plan of its vendor. Look once more for a plan for each call that had none.
+// plan of its vendor. Look once more for a plan for each call that had none, and
+// value the hours with such calls again.
 pub(in crate::store) const V124: &str = r#"
 UPDATE pricing_selection_state SET plan_generation=plan_generation+1 WHERE id=1;
+UPDATE valuation_hour SET state='dirty',revision=revision+1
+WHERE (kind,hour_number) IN (
+    SELECT kind,hour_number FROM summary_cell WHERE provider IN (
+        SELECT value_id FROM summary_value WHERE value IN (
+            'openai-codex','chatgpt_codex','kimi-coding','kimi-code','kimi-for-coding',
+            'xai-oauth','google-antigravity','antigravity','google-gemini-cli')));
 "#;

@@ -40,7 +40,8 @@ fn a_call_under_a_sign_in_name_finds_the_plan_of_its_vendor_in_every_reader() {
             ('own','openai-codex','by hand',10000,'USD',2,'month',5,NULL,NULL);
          INSERT INTO credential_subscription(credential_ref,provider,plan_name,recurring_cost_minor,
             currency,amount_exponent,period,effective_from_ms,operator)
-         VALUES ('antigravity:work','google','google/pro',2000,'USD',2,'month',5,'vault');
+         VALUES ('antigravity:work','google','google/pro',2000,'USD',2,'month',5,'vault'),
+            ('antigravity:work','google-antigravity','by hand',1000,'USD',2,'month',5,NULL);
          INSERT INTO vault_plan_history(credential_id,provider,account_id,source,effective_from_ms,observed_at_ms)
          VALUES ('antigravity:work','google','google-account','detected',5,5);",
     )
@@ -70,9 +71,22 @@ fn a_call_under_a_sign_in_name_finds_the_plan_of_its_vendor_in_every_reader() {
             ),
             Some(("google", "antigravity:work")),
         ),
+        // For a call that names its account, only the Vault's plan of a sign-in counts.
+        (
+            (
+                "google-antigravity",
+                Some("google-account"),
+                Some("antigravity:work"),
+            ),
+            Some(("google", "antigravity:work")),
+        ),
         (
             ("google-antigravity", Some("google-account"), None),
             Some(("google", "antigravity:work")),
+        ),
+        (
+            ("google-antigravity", None, Some("antigravity:work")),
+            Some(("google-antigravity", "antigravity:work")),
         ),
         (("openai-codex", Some("other"), None), None),
         (("elsewhere", Some("shared"), None), None),

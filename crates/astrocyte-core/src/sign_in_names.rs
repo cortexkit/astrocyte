@@ -36,6 +36,18 @@ pub(crate) fn plan_providers(recorded: &str) -> impl Iterator<Item = &str> {
     std::iter::once(recorded).chain((vendor != recorded).then_some(vendor))
 }
 
+/// The names under which the calls of a vendor's plan can be recorded: the vendor's
+/// own, then those that apps give to its sign-in. The reverse of
+/// [`plan_providers`].
+pub(crate) fn call_providers(vendor: &str) -> impl Iterator<Item = &str> {
+    std::iter::once(vendor).chain(
+        SIGN_INS
+            .iter()
+            .filter(move |(_, provider)| *provider == vendor)
+            .map(|(name, _)| *name),
+    )
+}
+
 /// The catalog's provider and model for a call that names a sign-in. `None` when
 /// the catalog has the recorded names themselves.
 pub(crate) fn catalog_model(provider: &str, model: &str) -> Option<(String, String)> {

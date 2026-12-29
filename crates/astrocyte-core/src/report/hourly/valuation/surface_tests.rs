@@ -1235,3 +1235,31 @@ fn valuation_and_pending_fees_do_not_see_the_payer_of_an_accounts_calls() {
     assert_eq!(reports(&conn), valued);
     assert_eq!(drain(&mut conn), Vec::<i64>::new());
 }
+
+/// Before step 124 an hour with a call under a sign-in's own name was valued without
+/// the plan of the vendor. Its charge isn't looked at again, because the call's
+/// charge basis is unknown.
+#[test]
+fn an_hour_valued_before_step_124_gets_the_plan_of_the_vendor() {
+    let mut conn = conn();
+    plan(&conn, PlanLedger::Account, "openai", "pool", 0, None);
+    let mut call: ingest::EventRecordRequest = serde_json::from_value(serde_json::json!({
+        "producer":"pi", "producer_ref":"call", "provider":"openai-codex",
+        "account_ref":"pool", "occurred_at_ms":100, "charge_basis":"unknown",
+        "measurements":[{"role":"input", "unit":"token", "kind":"billed",
+            "source":"fixture", "quantity_units":1, "quantity_exponent":0}]
+    }))
+    .unwrap();
+    call.runner = Some("thalamus".into());
+    ingest::record_event(&mut conn, &call, 150).unwrap();
+    ready(&mut conn);
+    conn.execute_batch("UPDATE valuation_cell SET plan='none',plan_account=NULL,plan_record=NULL;")
+        .unwrap();
+    let request = request(&["plan"], 0, DAY_MS);
+    assert_eq!(report(&conn, &request)["rows"][0]["plan"], "none");
+
+    let (_, step) = crate::store::migration_parts(124);
+    conn.execute_batch(step.statements).unwrap();
+    assert_eq!(drain(&mut conn).len(), 1);
+    assert_eq!(report(&conn, &request)["rows"][0]["plan"], "openai");
+}

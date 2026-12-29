@@ -525,7 +525,12 @@ dropping a successful computer.
  identifies credentials, accounts, calls, or computers, and does not change
  how unavailable computers are reported.
 
- Send the same `credit_history` choice on every page of a Runs walk. The cursor
+ The Tracker reads each computer's credit history before its figures. A call that
+a computer records in between is in the figures but not in the history, so its
+cost can be credited beyond the month's amount. The next read is right again;
+recorded charges and spending limits don't use this figure.
+
+Send the same `credit_history` choice on every page of a Runs walk. The cursor
  does not remember it: each page uses its own request and the current cached
  roster for credit, even when a newly paired computer is not part of the walk.
 

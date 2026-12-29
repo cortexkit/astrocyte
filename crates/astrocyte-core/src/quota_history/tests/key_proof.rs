@@ -103,3 +103,50 @@ fn quota_history_key_proof_does_not_rescan_history_outside_the_range() {
         "100 to 10,000 old and future readings: {small} -> {large} VM instructions"
     );
 }
+
+/// Two computers have the same key, and one of them had another key for a while in
+/// the same hour. Thinning that hour must not make its readings look like one key.
+#[test]
+fn quota_history_key_proof_survives_thinning() {
+    use std::sync::atomic::AtomicBool;
+
+    let (a, b) = (conn(), conn());
+    for (at, key) in [(0, KEY), (1, OLD), (2, KEY), (3, KEY)] {
+        key_sample(&a, at, Some(key), PERIOD_ONE);
+    }
+    key_sample(&b, 4, Some(KEY), PERIOD_ONE);
+    let request = request(0, HOUR_MS, "hour");
+    let samples = |conn: &Connection| {
+        quota_part(conn, &request).unwrap().windows[0]
+            .window
+            .buckets[0]
+            .samples
+    };
+    let computers = || {
+        let parts = [("a", &a), ("b", &b)].map(|(name, conn)| {
+            let part = quota_part(conn, &request).unwrap();
+            (name, part)
+        });
+        crate::fleet_quota::merge(parts)
+            .windows
+            .iter()
+            .map(|window| window.computer.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        (samples(&a), computers()),
+        (4, vec!["a".into(), "b".into()])
+    );
+    crate::quota_retention::QuotaRetention::default()
+        .tick(32 * DAY_MS, &AtomicBool::new(false), |walk, now| {
+            let tx = a.unchecked_transaction()?;
+            let batch = walk.batch_in_tx(&tx, now)?;
+            tx.commit()?;
+            Ok::<_, rusqlite::Error>(batch)
+        })
+        .unwrap();
+    assert_eq!(
+        (samples(&a), computers()),
+        (3, vec!["a".into(), "b".into()])
+    );
+}
