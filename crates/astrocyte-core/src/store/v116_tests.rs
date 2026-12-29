@@ -68,5 +68,6 @@ fn migration_116_preserves_legacy_facts_without_inventing_budget_proof() {
             Ok(())
         })
         .unwrap();
-    assert_eq!(migrate_store(&store).unwrap().applied, 0);
+    let again = store.migrate("astrocyte", through).unwrap();
+    assert_eq!(again.applied, 0);
 }
