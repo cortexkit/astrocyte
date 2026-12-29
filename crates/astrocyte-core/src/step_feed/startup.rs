@@ -1,7 +1,7 @@
 //! Start at the current chats and a matching live position, not at the first
 //! step the computer still remembers. The caller owns the read snapshot.
 
-use super::{encode_cursor, refused, through, FeedError, FEED_WINDOW_MS};
+use super::{bars, encode_cursor, refused, through, BarVersion, FeedError, FEED_WINDOW_MS};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -16,6 +16,8 @@ pub const MAX_BARS: u32 = 10_000;
 pub struct Request {
     pub sessions: Vec<String>,
     pub limit: Option<u32>,
+    #[serde(default)]
+    pub version: BarVersion,
 }
 
 #[derive(Debug, Serialize)]
@@ -179,6 +181,8 @@ pub fn read(conn: &Connection, now_ms: i64, request: Request) -> Result<Snapshot
     let mut body = conn.prepare_cached(BODY)?;
     let mut preferred = conn.prepare_cached(PREFERRED)?;
     let mut multiple = conn.prepare_cached(MULTIPLE_HOSTS)?;
+    let mut projection =
+        (request.version == BarVersion::V2).then(|| bars::FeedProjection::new(conn, now_ms));
     let mut sessions = Vec::with_capacity(request.sessions.len());
     for session in request.sessions {
         let switched = multiple.exists(params![hosts, session])?;
@@ -271,6 +275,9 @@ pub fn read(conn: &Connection, now_ms: i64, request: Request) -> Result<Snapshot
                 continue;
             }
             validity.include(at, committed);
+            if let Some(projection) = &mut projection {
+                projection.apply(&mut row)?;
+            }
             row.retain(|name, _| {
                 matches!(
                     name.as_str(),
@@ -282,7 +289,7 @@ pub fn read(conn: &Connection, now_ms: i64, request: Request) -> Result<Snapshot
                         | "cache_read"
                         | "estimated"
                         | "verdict"
-                )
+                ) || (request.version == BarVersion::V2 && bars::FIELDS.contains(&name.as_str()))
             });
             row.insert("order".into(), json!(order));
             steps.push(Value::Object(row));
@@ -328,6 +335,7 @@ mod tests {
         Request {
             sessions: vec!["current".into(), "empty".into()],
             limit: None,
+            version: BarVersion::V1,
         }
     }
 
@@ -397,7 +405,7 @@ mod tests {
                 NOW,
                 Request {
                     sessions: vec![],
-                    limit: None
+                    ..selection()
                 }
             )
             .unwrap()

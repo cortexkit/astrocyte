@@ -2,7 +2,7 @@
 
 use crate::store::{execute_cached, query_row_cached};
 use cortexkit_usage_steps::{cause::rewrite_cause, Cause, StepRow, StepSource, Verdict};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, CachedStatement, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -10,6 +10,10 @@ use crate::store::{read_sql_integer, sql_integer};
 
 pub const EVIDENCE_WINDOW_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 const PRUNE_BATCH: i64 = 1_000;
+
+pub(crate) fn retained_from(now_ms: i64) -> i64 {
+    now_ms.saturating_sub(EVIDENCE_WINDOW_MS)
+}
 
 /// Facts available only on the non-replayed runner event. Omission is unknown.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -107,7 +111,7 @@ pub(crate) fn hydrate(
             params![
                 row["harness"].as_str(),
                 row["step_ref"].as_str(),
-                now_ms.saturating_sub(EVIDENCE_WINDOW_MS)
+                retained_from(now_ms)
             ],
             |row| {
                 Ok((
@@ -143,11 +147,90 @@ pub(crate) fn apply_map_facts(
     Ok(())
 }
 
+macro_rules! latest_cause_sql {
+    ($column:literal, $harness:literal, $step:literal) => {
+        concat!(
+            "(SELECT ",
+            $column,
+            " FROM step_cause WHERE harness=",
+            $harness,
+            " AND step_ref=",
+            $step,
+            " ORDER BY cause_key DESC LIMIT 1)"
+        )
+    };
+}
+pub(crate) use latest_cause_sql;
+
+const CAUSE_SQL: &str = concat!("SELECT ", latest_cause_sql!("cause", "?1", "?2"));
+
 pub fn cause(conn: &Connection, harness: &str, step_ref: &str) -> rusqlite::Result<Option<Cause>> {
-    let cause: Option<String> = conn.prepare_cached(
-        "SELECT cause FROM step_cause WHERE harness=?1 AND step_ref=?2 ORDER BY cause_key DESC LIMIT 1",
-    )?.query_row(params![harness, step_ref], |row| row.get(0)).optional()?.flatten();
+    let mut statement = conn.prepare_cached(CAUSE_SQL)?;
+    read_cause(&mut statement, harness, step_ref)
+}
+
+fn read_cause(
+    statement: &mut rusqlite::Statement<'_>,
+    harness: &str,
+    step_ref: &str,
+) -> rusqlite::Result<Option<Cause>> {
+    let cause: Option<String> =
+        statement.query_row(params![harness, step_ref], |row| row.get(0))?;
     Ok(cause.as_deref().map(Cause::from_wire))
+}
+
+/// A small page needs the cause, and reads only one piece of evidence when
+/// that cause explains a view change.
+pub(crate) struct BarFacts<'conn> {
+    conn: &'conn Connection,
+    causes: Option<CachedStatement<'conn>>,
+    versions: Option<CachedStatement<'conn>>,
+    retained_from: i64,
+}
+
+impl<'conn> BarFacts<'conn> {
+    pub(crate) fn new(conn: &'conn Connection, now_ms: i64) -> Self {
+        Self {
+            conn,
+            causes: None,
+            versions: None,
+            retained_from: retained_from(now_ms),
+        }
+    }
+
+    pub(crate) fn read(
+        &mut self,
+        harness: &str,
+        step_ref: &str,
+    ) -> rusqlite::Result<(Option<Cause>, Option<Value>)> {
+        let causes = match &mut self.causes {
+            Some(statement) => statement,
+            slot @ None => slot.insert(self.conn.prepare_cached(CAUSE_SQL)?),
+        };
+        let cause = read_cause(causes, harness, step_ref)?;
+        if cause != Some(Cause::ViewChanged) {
+            return Ok((cause, None));
+        }
+        let versions = match &mut self.versions {
+            Some(statement) => statement,
+            slot @ None => slot.insert(self.conn.prepare_cached(
+                "SELECT facts_json -> '$.view_version' FROM step_evidence
+                 WHERE harness=?1 AND step_ref=?2 AND recorded_at_ms>=?3",
+            )?),
+        };
+        // Keep the JSON number as text until serde reads it, including versions
+        // larger than SQLite's signed integer range.
+        let version: Option<String> = versions
+            .query_row(params![harness, step_ref, self.retained_from], |row| {
+                row.get(0)
+            })
+            .optional()?
+            .flatten();
+        let version = version
+            .map(|json| serde_json::from_str(&json).map_err(json_error))
+            .transpose()?;
+        Ok((cause, version))
+    }
 }
 
 /// Join a page's step identities to permanent causes and unexpired event facts.
@@ -165,19 +248,15 @@ pub fn hydrate_cache_steps(
     let identities =
         serde_json::to_string(&steps.iter().map(|step| &step.step_ref).collect::<Vec<_>>())
             .map_err(json_error)?;
-    let mut statement = conn.prepare_cached(
+    let mut statement = conn.prepare_cached(concat!(
         "SELECT p.key,c.cause,e.facts_json,t.value,s.value FROM json_each(?1) p
-         LEFT JOIN step_cause c ON c.cause_key=(SELECT cause_key FROM step_cause
-             WHERE harness=?2 AND step_ref=p.value ORDER BY cause_key DESC LIMIT 1)
-         LEFT JOIN step_evidence e ON e.harness=?2 AND e.step_ref=p.value AND e.recorded_at_ms>=?3
+         LEFT JOIN step_cause c ON c.cause_key=",
+        latest_cause_sql!("cause_key", "?2", "p.value"),
+        " LEFT JOIN step_evidence e ON e.harness=?2 AND e.step_ref=p.value AND e.recorded_at_ms>=?3
          LEFT JOIN step_digest t ON t.digest_key=e.tools_key
-         LEFT JOIN step_digest s ON s.digest_key=e.system_key",
-    )?;
-    let mut rows = statement.query(params![
-        identities,
-        harness,
-        now_ms.saturating_sub(EVIDENCE_WINDOW_MS)
-    ])?;
+         LEFT JOIN step_digest s ON s.digest_key=e.system_key"
+    ))?;
+    let mut rows = statement.query(params![identities, harness, retained_from(now_ms)])?;
     while let Some(row) = rows.next()? {
         let index: usize = read_sql_integer(row, 0)?;
         let cause: Option<String> = row.get(1)?;

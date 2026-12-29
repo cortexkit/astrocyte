@@ -26,10 +26,12 @@ use crate::step_tier;
 use crate::step_turn::{self, Recorded};
 use crate::usage_origin::Origin;
 
+pub(crate) mod bars;
 pub mod changes;
 pub mod context;
 pub mod hosts;
 pub mod startup;
+pub use bars::Version as BarVersion;
 
 /// How long the feed keeps a row after it was committed, and how old a step
 /// may be when it is committed and still enter the feed.
@@ -206,8 +208,8 @@ macro_rules! read_sql {
                 ORDER BY ", $cursor, " LIMIT ?3
             )
             SELECT page.feed_cursor,page.row_json,e.runner,e.facts_json,t.value,s.value,
-                (SELECT cause FROM step_cause WHERE harness=page.harness AND step_ref=page.step_ref
-                    ORDER BY cause_key DESC LIMIT 1),page.harness,page.step_ref
+                ", evidence::latest_cause_sql!("cause", "page.harness", "page.step_ref"),
+                ",page.harness,page.step_ref
             FROM page
             LEFT JOIN step_evidence e ON e.harness=page.harness AND e.step_ref=page.step_ref
                 AND e.recorded_at_ms>=?5
@@ -787,9 +789,11 @@ const NEWEST_ESTIMATES_SQL: &str = "SELECT
     FROM step_feed WHERE harness=?1 AND step_ref=?2
     ORDER BY feed_cursor DESC LIMIT 1";
 
-fn recorded_for_file(conn: &Connection, row: &Map<String, Value>) -> rusqlite::Result<Recorded> {
-    step_turn::for_file(
-        conn,
+fn recorded_for_file(
+    lookup: &mut step_turn::FileLookup<'_>,
+    row: &Map<String, Value>,
+) -> rusqlite::Result<Recorded> {
+    lookup.read(
         row["harness"].as_str().unwrap(),
         row["step_ref"].as_str().unwrap(),
         row["session"].as_str().unwrap(),
@@ -846,10 +850,11 @@ pub fn revise_payer_run_link(
             |row| row.get::<_, String>(0),
         )?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut recorded = step_turn::FileLookup::new(conn);
     for body in bodies {
         let mut row: Map<String, Value> = serde_json::from_str(&body)
             .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
-        let run_id = recorded_for_file(conn, &row)?.run_id;
+        let run_id = recorded_for_file(&mut recorded, &row)?.run_id;
         if row.get("run_id").and_then(Value::as_str) == run_id.as_deref() {
             continue;
         }
@@ -1182,7 +1187,7 @@ pub fn read(
     };
     check_cursor("after", after, expired_through, through)?;
     let fetch = i64::from(limit) + 1;
-    let evidence_start = now_ms.saturating_sub(evidence::EVIDENCE_WINDOW_MS);
+    let evidence_start = evidence::retained_from(now_ms);
     let unmanaged = request.origin == Origin::Unmanaged;
     let mut statement = conn.prepare_cached(if filter.is_some() {
         FILTERED_READ_SQL
@@ -1218,6 +1223,7 @@ pub fn read(
     let mut rows = Vec::new();
     let mut last_cursor = None;
     let mut next = None;
+    let mut recorded = step_turn::FileLookup::new(conn);
     while let Some(joined) = joined.next()? {
         // The extra row only establishes that another page exists. Decode its
         // body and evidence only when it becomes a visible row on a later read.
@@ -1239,7 +1245,7 @@ pub fn read(
                 .into());
             }
         }
-        apply_read_file_fields(conn, &mut row)?;
+        apply_read_file_fields(&mut recorded, &mut row)?;
         // The evidence row's runner is not served, but it still has to decode as text.
         let _: Option<String> = joined.get(2)?;
         if let Some(facts) = joined.get::<_, Option<String>>(3)? {
@@ -1267,7 +1273,10 @@ fn decode_read_row(cursor: i64, body: &str) -> rusqlite::Result<Map<String, Valu
     Ok(row)
 }
 
-fn apply_read_file_fields(conn: &Connection, row: &mut Map<String, Value>) -> rusqlite::Result<()> {
+fn apply_read_file_fields(
+    lookup: &mut step_turn::FileLookup<'_>,
+    row: &mut Map<String, Value>,
+) -> rusqlite::Result<()> {
     let source = row.get("source").and_then(Value::as_str).ok_or_else(|| {
         read_body_error(serde::de::Error::custom("feed row has no string source"))
     })?;
@@ -1278,7 +1287,7 @@ fn apply_read_file_fields(conn: &Connection, row: &mut Map<String, Value>) -> ru
             .and_then(Value::as_str)
             .is_some_and(|harness| cache::CACHE_HARNESSES.contains(&harness))
     {
-        let recorded = recorded_for_file(conn, row)?;
+        let recorded = recorded_for_file(lookup, row)?;
         for (name, value) in [
             ("run_id", recorded.run_id),
             ("service_tier_applied", recorded.service_tier_applied),

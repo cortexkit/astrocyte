@@ -1,0 +1,115 @@
+{
+  "reply": {
+    "result": {
+      "as_of_ms": 4000000000050,
+      "newest_ms": 4000000000007,
+      "newest_valid_until_ms": 4000086400051,
+      "sessions": [
+        {
+          "latest": {
+            "harness": "broca",
+            "model": "claude",
+            "occurred_at_ms": 4000000000007,
+            "order": 8,
+            "provider": "anthropic"
+          },
+          "oldest_ms": 4000000000000,
+          "session": "ses_synthetic_levels",
+          "steps": [
+            {
+              "cache_read": 1000,
+              "harness": "pi",
+              "occurred_at_ms": 4000000000000,
+              "order": 3,
+              "prompt": 2000,
+              "source": "file",
+              "step_ref": "plain",
+              "verdict": "cold_start"
+            },
+            {
+              "cache_read": 1000,
+              "cause": "unexplained",
+              "harness": "pi",
+              "occurred_at_ms": 4000000000001,
+              "order": 4,
+              "prompt": 2000,
+              "source": "file",
+              "step_ref": "first",
+              "turn": "YR7yPoTZ",
+              "verdict": "bust"
+            },
+            {
+              "cache_read": 0,
+              "cause": "view_changed",
+              "harness": "pi",
+              "occurred_at_ms": 4000000000002,
+              "order": 1,
+              "prompt": 1000,
+              "service_tier_applied": "fast",
+              "source": "file",
+              "step_ref": "replacement",
+              "turn": "YR7yPoTZ",
+              "verdict": "full_bust",
+              "view_version": 7
+            },
+            {
+              "cache_read": 1000,
+              "harness": "pi",
+              "occurred_at_ms": 4000000000003,
+              "order": 6,
+              "prompt": 2000,
+              "source": "file",
+              "step_ref": "different",
+              "turn": "uj_K41Wg",
+              "verdict": "stable"
+            },
+            {
+              "cause": "cache_expired",
+              "harness": "pi",
+              "occurred_at_ms": 4000000000005,
+              "order": 2,
+              "prompt": 10,
+              "source": "runner",
+              "step_ref": "runner-only",
+              "turn": "uj_K41Wg",
+              "verdict": "unknown"
+            },
+            {
+              "harness": "broca",
+              "occurred_at_ms": 4000000000006,
+              "order": 7,
+              "prompt": 10,
+              "service_tier_applied": "fast",
+              "service_tier_served": "standard",
+              "source": "runner",
+              "step_ref": "fast-standard",
+              "turn": "N7eW-amz",
+              "verdict": "unknown"
+            },
+            {
+              "harness": "broca",
+              "occurred_at_ms": 4000000000007,
+              "order": 8,
+              "prompt": 10,
+              "source": "runner",
+              "step_ref": "standard",
+              "turn": "N7eW-amz",
+              "verdict": "unknown"
+            }
+          ],
+          "valid_until_ms": 4000086400051
+        }
+      ],
+      "through": "c8"
+    }
+  },
+  "request": {
+    "method": "usage.steps.summary",
+    "params": {
+      "sessions": [
+        "ses_synthetic_levels"
+      ],
+      "version": 2
+    }
+  }
+}

@@ -132,11 +132,12 @@ fn legacy_page(conn: &Connection, request: &FeedReadRequest) -> rusqlite::Result
     } else {
         None
     };
+    let mut recorded = step_turn::FileLookup::new(conn);
     let rows = selected
         .into_iter()
         .map(|(cursor, body)| {
             let mut row = decode_read_row(cursor, &body)?;
-            apply_read_file_fields(conn, &mut row)?;
+            apply_read_file_fields(&mut recorded, &mut row)?;
             evidence::hydrate(conn, &mut row, NOW)?;
             row.remove("cause");
             if let Some(cause) = evidence::cause(

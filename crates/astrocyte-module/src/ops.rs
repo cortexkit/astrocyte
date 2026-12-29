@@ -485,6 +485,7 @@ fn operation_params_schema(name: &str) -> Value {
                 "limit": optional_u32,
                 "after_cursor": optional_i64,
                 "before_cursor": optional_i64,
+                "view": {"enum": ["bars"]},
             }),
         ),
         OP_STEPS_SUBSCRIBE => closed_object(
@@ -492,6 +493,7 @@ fn operation_params_schema(name: &str) -> Value {
             json!({"harness": optional_string, "session": optional_string}),
         ),
         OP_STEPS_READ => {
+            let version = json!({"enum":[1,2]});
             let full = json!({
                 "origin": step_origin, "after": optional_string, "limit": optional_u32,
                 "harness": optional_string, "session": optional_string,
@@ -499,6 +501,7 @@ fn operation_params_schema(name: &str) -> Value {
             let mut all = full.clone();
             all["view"] = json!({"enum":["changes"]});
             all["until"] = optional_string.clone();
+            all["version"] = version.clone();
             let mut schema = closed_object(&[], all);
             schema["oneOf"] = json!([
                 closed_object(&[], full),
@@ -506,7 +509,7 @@ fn operation_params_schema(name: &str) -> Value {
                     &["view", "after"],
                     json!({
                         "view":{"enum":["changes"]}, "after":string,
-                        "limit":optional_u32,"until":optional_string
+                        "limit":optional_u32,"until":optional_string,"version":version
                     })
                 )
             ]);
@@ -517,6 +520,7 @@ fn operation_params_schema(name: &str) -> Value {
             json!({
                 "sessions": {"type":"array","items":string,"maxItems":astrocyte_core::step_feed::startup::MAX_SESSIONS},
                 "limit": optional_u32,
+                "version": {"enum":[1,2]},
             }),
         ),
         OP_STEPS_HOSTS => closed_object(
@@ -1372,14 +1376,27 @@ fn op_cache_sessions(state: &SharedState, params: Value) -> OpResult {
 /// the whole window, otherwise from the store on the reader connection; both
 /// build the reply the same way.
 fn op_cache_steps(state: &SharedState, params: Value) -> OpResult {
-    let request = decode::cache_steps(params)?;
+    use astrocyte_core::cache_diagnostics as cache;
+
+    let (request, bars) = decode::cache_steps(params)?;
     let query = request
         .validate()
         .map_err(|refusal| (refusal.code().into(), refusal.message()))?;
     read_value(state, |conn| {
+        if bars {
+            let now = crate::state::now_ms();
+            let reply = match state.recent_steps_answer(&query) {
+                Some(reply) => {
+                    cache::bars_reply(conn, reply, now).map_err(cache::CacheError::Store)
+                }
+                None => cache::bars_from_store(conn, &query, now),
+            }
+            .map_err(|error| map_cache_error("cache steps", error))?;
+            return Ok(json!(reply));
+        }
         let reply = match state.recent_steps_answer(&query) {
             Some(mut reply) => {
-                astrocyte_core::cache_diagnostics::hydrate_steps(
+                cache::hydrate_steps(
                     conn,
                     &query.producer,
                     &mut reply.steps,
@@ -1388,7 +1405,7 @@ fn op_cache_steps(state: &SharedState, params: Value) -> OpResult {
                 .map_err(|error| ("internal".into(), format!("cache steps: {error}")))?;
                 reply
             }
-            None => astrocyte_core::cache_diagnostics::steps_from_store(conn, &query)
+            None => cache::steps_from_store(conn, &query)
                 .map_err(|error| map_cache_error("cache steps", error))?,
         };
         Ok(json!(reply))
@@ -2355,6 +2372,8 @@ mod tests {
                 vec![
                     json!({"sessions":[]}),
                     json!({"sessions":["chat"],"limit":50}),
+                    json!({"sessions":["chat"],"version":1}),
+                    json!({"sessions":["chat"],"version":2}),
                 ],
                 json!({"sessions":"chat"}),
             ),
@@ -2588,6 +2607,7 @@ mod tests {
                     json!({"harness": "pi", "session": "s", "limit": 3, "after_cursor": 7}),
                     json!({"harness": "pi", "session": "s", "limit": null, "after_cursor": null}),
                     json!({"harness": "broca", "session": "s", "before_cursor": 7}),
+                    json!({"harness":"pi","session":"s","view":"bars","origin":"unmanaged","before_cursor":7}),
                 ],
                 json!({"harness": "pi", "session": 1}),
             ),
@@ -2613,6 +2633,8 @@ mod tests {
                     json!({"origin": "unmanaged"}),
                     json!({"after": "c0", "limit": 5}),
                     json!({"view":"changes", "after":"c0"}),
+                    json!({"view":"changes", "after":"c0", "version":1}),
+                    json!({"view":"changes", "after":"c0", "version":2}),
                     json!({"view":"changes", "after":"c1", "until":"c5", "limit":1}),
                     json!({"after": null, "limit": null}),
                     json!({"harness": "pi", "session": "s", "limit": 2}),

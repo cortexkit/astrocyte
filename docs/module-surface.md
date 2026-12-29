@@ -142,15 +142,15 @@ Test: `every_operation_name_reaches_its_own_handler`.
 | `spend.multiplier.report` | read | `from_ms`, `to_ms`, `view?` |
 | `spend.multiplier.pace` | read | `quota_provider`, `from_ms`, `to_ms`, `plan?`, `pool?` |
 | `usage.cache.sessions` | read | `origin?`, `since_ms?`, `harness?`, `limit?` |
-| `usage.cache.steps` | read | `origin?`, `harness`, `session`, `limit?`, `after_cursor?` or `before_cursor?` |
+| `usage.cache.steps` | read | `origin?`, `harness`, `session`, `limit?`, `after_cursor?` or `before_cursor?`, `view?:"bars"` |
 | `usage.runs.list` | read | `v: 2`, `from_ms`, `to_ms`, `where?`, `include_unmanaged?`, `limit?`, `after?`, `computers?`, `credit_history?` |
 | `usage.runs.rows` | read | `v: 2`, `keys`, `from_ms`, `to_ms`, `where?`, `include_unmanaged?` |
 | `usage.runs.detail` | read | `v: 2`, `key`, `computers?`, `credit_history?`, `limit?`, `after?`; optional `from_ms` and `to_ms` together. `view: "summary"` replaces both page members. |
 | `usage.runs.subscribe` | read, watch | `v: 2` |
 | `spend.quota.history` | read | `from_ms`, `to_ms`, `grain`, `quota_providers?`, `computers?` |
 | `usage.steps.subscribe` | read, watch | `harness?`, `session?` |
-| `usage.steps.read` | read | `origin?`, `after?`, `limit?`, `harness?`, `session?`; or `view:"changes"`, `after`, `until?`, `limit?` |
-| `usage.steps.summary` | read | `sessions`, `limit?` |
+| `usage.steps.read` | read | `origin?`, `after?`, `limit?`, `harness?`, `session?`; or `view:"changes"`, `after`, `until?`, `limit?`, `version?` |
+| `usage.steps.summary` | read | `sessions`, `limit?`, `version?` |
 | `usage.steps.hosts` | read | `session`, `origin?` |
 | `usage.steps.context` | read | `harness`, `session`, `origin?`, `limit?`, `before?` |
 | `usage.speed.read` | read | none |
@@ -1322,7 +1322,13 @@ Test: `pages_joined_together_equal_one_read_of_the_whole_chat`. A chat on Model 
 three pages, one of Oh My Pi in two, and the refusals are in
 `crates/astrocyte-module/test-vectors/usage-cache-steps-history-v1/`.
 
-Each step has these fields:
+Use `"view":"bars"` for the same window and cursors in small form. Each step
+is a version 2 summary bar with the history `cursor` and without the feed's
+`source` and `order`. The reply keeps the same `harness`, `session`,
+`earlier_steps` and `undated_steps`. `origin`, `limit`, `after_cursor` and
+`before_cursor` work the same way. An unknown view is refused `malformed`.
+
+Without `view`, each step has these fields:
 
 - `cursor`, the durable cache-step cursor. It increases across harness
   events, survives restarts and is never reused.
@@ -1542,6 +1548,10 @@ open step and Runs subscriptions), `draining` (astrocyte is stopping), `malforme
 access. A relay can hide an operation or omit the list of capabilities.
 Do not retry a refusal as a request for all steps.
 
+`usage-steps-summary/v2` adds version 2 bars to `usage.steps.summary` and
+the changes view of `usage.steps.read`, and the `bars` view to
+`usage.cache.steps`. It does not change who can call any of them.
+
 At startup, ask once per computer for the current chats. Subscribe first.
 Send `sessions` as a list of distinct nonempty session IDs, at most 200, and
 optionally `limit` (steps per chat, 1–1,000, default 50). The product of
@@ -1562,6 +1572,22 @@ and occurrence time, with the latest known model and provider together, before
 combining references across harnesses. It is absent without a positive step.
 `latest.order` breaks ties. If the model came from a different step,
 `latest.model_at_ms` and `latest.model_order` identify its position.
+
+Send `"version":2` to include these fields on each bar when known:
+
+- `turn` is eight characters, the same in summary, changes and history for a
+  recorded turn, without revealing its `run_id`. It is the first six bytes of
+  SHA-256 over `astrocyte-turn-v1`, a zero byte and the `run_id`, encoded as
+  URL-safe base64 without padding. A step without a recorded turn omits it.
+- `service_tier_applied` and `service_tier_served` are the full row's values.
+  Both are left out when the levels are standard or unknown. If either is
+  nonstandard, the bar includes each level the full row has, even `standard`.
+- `cause` is the full row's cache rewrite cause. `view_version` is included
+  only for `cause:"view_changed"`, and only while the full row has it.
+
+Omitting `version` or sending `1` keeps the original bars. Other numbers are
+refused `invalid_request`; a non-number is `malformed`. Sample pages and
+refusals are in `crates/astrocyte-module/test-vectors/usage-steps-summary-v2/`.
 
 Two clocks can remove a bar:
 
@@ -1642,6 +1668,10 @@ not a bar. `refresh` lists chats whose earlier rows can no longer be trusted,
 for example when a step moves to another chat. Reload those that are open.
 Do not drop an invalidation because the replacement is off screen.
 
+Add `"version":2` for the same page with version 2 bar fields. If a later payer
+record links an existing file step's billed call to its turn, the Tracker
+announces the updated bar. An unknown view is refused `malformed`.
+
 The first page supplies `through`, `as_of_ms` and the summary's global time
 bounds if present. To finish that interval, send `after` from `next` and
 `until` from the first page's `through`. Even a page with no rows can have
@@ -1661,6 +1691,7 @@ For `cursor_expired`, start again from the selected summaries.
 
 The request is `{"after": "<cursor>", "limit": 200, "harness": "pi", "session": "session-id"}`.
 All members are optional. `harness` and `session` must come together; one alone
+is refused `invalid_request`. Full reads have no versions: sending `version`
 is refused `invalid_request`. Unknown members are refused `malformed`.
 Without `after`, the read starts at the oldest row the feed still holds. The
 feed holds the rows committed in the last 24 hours. `limit` defaults to 200,

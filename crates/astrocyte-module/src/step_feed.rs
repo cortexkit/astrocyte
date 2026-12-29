@@ -102,14 +102,33 @@ pub(crate) enum ReadView {
 
 pub(crate) fn decode_read(params: Value) -> Result<ReadView, Refusal> {
     if params.get("view").is_some() {
+        validate_bar_version(&params)?;
         typed(params, "step changes").map(ReadView::Changes)
     } else {
+        if params.get("version").is_some() {
+            return Err((
+                "invalid_request".into(),
+                "version requires view: changes".into(),
+            ));
+        }
         typed(params, "steps read").map(ReadView::Full)
     }
 }
 
 pub(crate) fn decode_summary(params: Value) -> Result<feed::startup::Request, Refusal> {
+    validate_bar_version(&params)?;
     typed(params, "steps summary")
+}
+
+fn validate_bar_version(params: &Value) -> Result<(), Refusal> {
+    if let Some(version) = params.get("version") {
+        if !version.is_number() {
+            return Err(("malformed".into(), "version must be a number".into()));
+        }
+        serde_json::from_value::<feed::BarVersion>(version.clone())
+            .map_err(|_| ("invalid_request".into(), "version must be 1 or 2".into()))?;
+    }
+    Ok(())
 }
 
 pub(crate) fn decode_context(params: Value) -> Result<feed::context::Request, Refusal> {

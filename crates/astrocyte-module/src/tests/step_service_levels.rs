@@ -23,6 +23,9 @@ use crate::state::{now_ms, test_state, SharedState};
 use crate::step_feed::{record_steps_for_test, TestStep};
 use crate::test_support::thalamus_payer::{insert_recorded_row, open_store};
 
+#[path = "step_service_levels/bars.rs"]
+mod bars;
+
 // Far enough ahead that the feed's 24-hour window never drops the samples.
 const AT: i64 = 4_000_000_000_000;
 const RUN: &str = "run-sid-SyntheticLevels";

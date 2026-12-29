@@ -1,0 +1,47 @@
+{
+  "reply": {
+    "result": {
+      "earlier_steps": true,
+      "harness": "pi",
+      "session": "ses_synthetic_levels",
+      "steps": [
+        {
+          "cache_read": 0,
+          "cause": "view_changed",
+          "cursor": 3,
+          "estimated": [
+            "cache_read"
+          ],
+          "harness": "pi",
+          "occurred_at_ms": 4000000000002,
+          "prompt": 1000,
+          "service_tier_applied": "fast",
+          "step_ref": "replacement",
+          "turn": "YR7yPoTZ",
+          "verdict": "full_bust",
+          "view_version": 7
+        },
+        {
+          "cache_read": 1000,
+          "cursor": 4,
+          "harness": "pi",
+          "occurred_at_ms": 4000000000003,
+          "prompt": 2000,
+          "step_ref": "different",
+          "turn": "uj_K41Wg",
+          "verdict": "stable"
+        }
+      ],
+      "undated_steps": 0
+    }
+  },
+  "request": {
+    "method": "usage.cache.steps",
+    "params": {
+      "harness": "pi",
+      "limit": 2,
+      "session": "ses_synthetic_levels",
+      "view": "bars"
+    }
+  }
+}

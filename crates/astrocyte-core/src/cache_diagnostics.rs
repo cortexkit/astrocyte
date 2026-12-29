@@ -234,8 +234,10 @@ macro_rules! step_span_sql {
     };
 }
 
+mod bars;
 pub(crate) mod context;
 pub(crate) mod hosts;
+pub use bars::{bars_from_store, bars_reply, BarsReply};
 
 /// A prompt that shrank by at least this many tokens since the previous
 /// cache-reporting step is a drop. Magic Context's reclaims are tens of
@@ -2139,13 +2141,10 @@ fn hydrate_step_estimates(conn: &Connection, steps: &mut [CacheStep]) -> rusqlit
     Ok(())
 }
 
-/// Attach facts, estimate marks, turn links and service levels to the final page, whether its
-/// counters came from the recent window in memory or the stored session.
-pub fn hydrate_steps(
+fn hydrate_recorded(
     conn: &Connection,
     harness: &str,
     steps: &mut [CacheStep],
-    now_ms: i64,
 ) -> rusqlite::Result<()> {
     let recorded = if harness == MODEL_RUNNER {
         crate::step_turn::for_model_runner
@@ -2155,12 +2154,38 @@ pub fn hydrate_steps(
     for step in steps.iter_mut() {
         step.set_recorded(recorded(conn, step.cursor)?);
     }
+    Ok(())
+}
+
+/// Attach facts, estimate marks, turn links and service levels to the final page, whether its
+/// counters came from the recent window in memory or the stored session.
+pub fn hydrate_steps(
+    conn: &Connection,
+    harness: &str,
+    steps: &mut [CacheStep],
+    now_ms: i64,
+) -> rusqlite::Result<()> {
+    hydrate_recorded(conn, harness, steps)?;
     crate::rewrite_evidence::hydrate_cache_steps(conn, harness, steps, now_ms)?;
     hydrate_step_estimates(conn, steps)
 }
 
 /// `usage.cache.steps` answered from the store.
 pub fn steps_from_store(conn: &Connection, query: &StepsQuery) -> Result<StepsReply, CacheError> {
+    let mut reply = steps_window_from_store(conn, query)?;
+    hydrate_steps(
+        conn,
+        &query.producer,
+        &mut reply.steps,
+        chrono::Utc::now().timestamp_millis(),
+    )?;
+    Ok(reply)
+}
+
+fn steps_window_from_store(
+    conn: &Connection,
+    query: &StepsQuery,
+) -> Result<StepsReply, CacheError> {
     let (producer, session) = (query.producer.as_str(), query.session.as_str());
     let sql = origin_session_sql(producer, query.origin);
     let before = match query.before_cursor {
@@ -2186,20 +2211,13 @@ pub fn steps_from_store(conn: &Connection, query: &StepsQuery) -> Result<StepsRe
         return Ok(steps_reply(query, Vec::new(), Lead::default(), false, 0));
     };
     let loaded = load_steps_before(conn, sql, producer, session, query.limit, before)?;
-    let mut reply = steps_reply(
+    Ok(steps_reply(
         query,
         loaded.rows,
         loaded.lead,
         loaded.reads_cache,
         loaded.undated,
-    );
-    hydrate_steps(
-        conn,
-        &query.producer,
-        &mut reply.steps,
-        chrono::Utc::now().timestamp_millis(),
-    )?;
-    Ok(reply)
+    ))
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]

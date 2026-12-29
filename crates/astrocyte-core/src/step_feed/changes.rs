@@ -7,8 +7,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::{
-    check_cursor, encode_cursor, expired_through, read_body_error, read_limit, refused,
-    request_cursor, through, FeedError, FEED_WINDOW_MS,
+    bars, check_cursor, encode_cursor, expired_through, read_body_error, read_limit, refused,
+    request_cursor, through, BarVersion, FeedError, FEED_WINDOW_MS,
 };
 
 #[derive(Debug, Deserialize)]
@@ -35,6 +35,8 @@ pub struct Request {
     pub limit: Option<u32>,
     pub until: Option<String>,
     pub view: View,
+    #[serde(default)]
+    pub version: BarVersion,
 }
 
 #[derive(Debug, Serialize)]
@@ -107,6 +109,8 @@ pub fn read(conn: &Connection, now_ms: i64, request: Request) -> Result<Page, Fe
     let mut bodies = conn.prepare_cached(BODY)?;
     let mut orders = conn.prepare_cached(ORDER)?;
     let mut competitors = conn.prepare_cached(COMPETITOR)?;
+    let mut projection =
+        (request.version == BarVersion::V2).then(|| bars::FeedProjection::new(conn, now_ms));
     let mut walk = walk.query(params![after, stop, i64::from(limit) + 1])?;
     let mut rows = Vec::new();
     let mut refresh = BTreeSet::new();
@@ -150,7 +154,7 @@ pub fn read(conn: &Connection, now_ms: i64, request: Request) -> Result<Page, Fe
         }
         let order: i64 =
             orders.query_row(params![version.harness, version.step_ref], |row| row.get(0))?;
-        rows.push(body.compact(order, version.committed_at_ms));
+        rows.push(body.compact(order, version.committed_at_ms, projection.as_mut())?);
     }
     Ok(Page {
         through: request.until.unwrap_or_else(|| encode_cursor(stop)),
@@ -239,6 +243,10 @@ struct Body {
     estimated: Option<Vec<String>>,
     model: Option<String>,
     provider: Option<String>,
+    run_id: Option<Value>,
+    service_tier_applied: Option<Value>,
+    service_tier_served: Option<Value>,
+    view_version: Option<Value>,
 }
 
 impl Body {
@@ -277,7 +285,12 @@ impl Body {
         self.model.as_deref().zip(self.provider.as_deref())
     }
 
-    fn compact(self, order: i64, committed_at_ms: i64) -> Value {
+    fn compact(
+        self,
+        order: i64,
+        committed_at_ms: i64,
+        projection: Option<&mut bars::FeedProjection<'_>>,
+    ) -> rusqlite::Result<Value> {
         let mut row = json!({
             "session": self.session,
             "harness": self.harness,
@@ -299,7 +312,21 @@ impl Body {
         if let Some(value) = self.estimated {
             row["estimated"] = json!(value);
         }
-        row
+        if let Some(projection) = projection {
+            let row = row.as_object_mut().expect("compact row is an object");
+            row.extend(
+                [
+                    ("run_id", self.run_id),
+                    (bars::APPLIED, self.service_tier_applied),
+                    (bars::SERVED, self.service_tier_served),
+                    ("view_version", self.view_version),
+                ]
+                .into_iter()
+                .filter_map(|(name, value)| Some((name.into(), value?))),
+            );
+            projection.apply(row)?;
+        }
+        Ok(row)
     }
 }
 

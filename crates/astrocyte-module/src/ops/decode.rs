@@ -246,8 +246,21 @@ pub(super) fn cache_sessions(params: Value) -> Result<CacheSessionsRequest, Refu
     typed(params, "cache sessions")
 }
 
-pub(super) fn cache_steps(params: Value) -> Result<CacheStepsRequest, Refusal> {
-    typed(params, "cache steps")
+pub(super) fn cache_steps(mut params: Value) -> Result<(CacheStepsRequest, bool), Refusal> {
+    let view = params
+        .as_object_mut()
+        .and_then(|object| object.remove("view"));
+    let bars = match view {
+        None => false,
+        Some(view) if view.as_str() == Some("bars") => true,
+        Some(_) => {
+            return Err((
+                "malformed".into(),
+                "cache steps params: view must be bars".into(),
+            ))
+        }
+    };
+    Ok((typed(params, "cache steps")?, bars))
 }
 
 pub(super) fn quota_history(params: Value) -> Result<ComputersRead<QuotaHistoryRequest>, Refusal> {

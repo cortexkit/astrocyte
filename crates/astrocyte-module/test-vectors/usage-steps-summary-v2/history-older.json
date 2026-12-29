@@ -1,0 +1,42 @@
+{
+  "reply": {
+    "result": {
+      "earlier_steps": false,
+      "harness": "pi",
+      "session": "ses_synthetic_levels",
+      "steps": [
+        {
+          "cache_read": 1000,
+          "cursor": 1,
+          "harness": "pi",
+          "occurred_at_ms": 4000000000000,
+          "prompt": 2000,
+          "step_ref": "plain",
+          "verdict": "cold_start"
+        },
+        {
+          "cache_read": 1000,
+          "cause": "unexplained",
+          "cursor": 2,
+          "harness": "pi",
+          "occurred_at_ms": 4000000000001,
+          "prompt": 2000,
+          "step_ref": "first",
+          "turn": "YR7yPoTZ",
+          "verdict": "bust"
+        }
+      ],
+      "undated_steps": 0
+    }
+  },
+  "request": {
+    "method": "usage.cache.steps",
+    "params": {
+      "before_cursor": 3,
+      "harness": "pi",
+      "limit": 2,
+      "session": "ses_synthetic_levels",
+      "view": "bars"
+    }
+  }
+}

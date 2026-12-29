@@ -43,6 +43,7 @@ fn request(after: i64, until: Option<i64>, limit: Option<u32>) -> Request {
         until: until.map(encode_cursor),
         limit,
         view: View::Changes,
+        version: BarVersion::V1,
     }
 }
 

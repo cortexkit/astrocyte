@@ -1,0 +1,125 @@
+[
+  {
+    "reply": {
+      "error": {
+        "code": "invalid_request",
+        "message": "version must be 1 or 2"
+      }
+    },
+    "request": {
+      "method": "usage.steps.summary",
+      "params": {
+        "sessions": [],
+        "version": 0
+      }
+    }
+  },
+  {
+    "reply": {
+      "error": {
+        "code": "invalid_request",
+        "message": "version must be 1 or 2"
+      }
+    },
+    "request": {
+      "method": "usage.steps.summary",
+      "params": {
+        "sessions": [],
+        "version": 3
+      }
+    }
+  },
+  {
+    "reply": {
+      "error": {
+        "code": "invalid_request",
+        "message": "version must be 1 or 2"
+      }
+    },
+    "request": {
+      "method": "usage.steps.read",
+      "params": {
+        "after": "c0",
+        "version": 0,
+        "view": "changes"
+      }
+    }
+  },
+  {
+    "reply": {
+      "error": {
+        "code": "invalid_request",
+        "message": "version must be 1 or 2"
+      }
+    },
+    "request": {
+      "method": "usage.steps.read",
+      "params": {
+        "after": "c0",
+        "version": 3,
+        "view": "changes"
+      }
+    }
+  },
+  {
+    "reply": {
+      "error": {
+        "code": "malformed",
+        "message": "version must be a number"
+      }
+    },
+    "request": {
+      "method": "usage.steps.read",
+      "params": {
+        "after": "c0",
+        "version": "2",
+        "view": "changes"
+      }
+    }
+  },
+  {
+    "reply": {
+      "error": {
+        "code": "malformed",
+        "message": "step changes params: view must be changes"
+      }
+    },
+    "request": {
+      "method": "usage.steps.read",
+      "params": {
+        "after": "c0",
+        "view": "other"
+      }
+    }
+  },
+  {
+    "reply": {
+      "error": {
+        "code": "invalid_request",
+        "message": "version requires view: changes"
+      }
+    },
+    "request": {
+      "method": "usage.steps.read",
+      "params": {
+        "version": 2
+      }
+    }
+  },
+  {
+    "reply": {
+      "error": {
+        "code": "malformed",
+        "message": "cache steps params: view must be bars"
+      }
+    },
+    "request": {
+      "method": "usage.cache.steps",
+      "params": {
+        "harness": "pi",
+        "session": "ses_synthetic_levels",
+        "view": "other"
+      }
+    }
+  }
+]

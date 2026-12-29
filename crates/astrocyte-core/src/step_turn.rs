@@ -1,6 +1,6 @@
 //! Resolve a served step's turn and service level from its durable ledger call.
 
-use rusqlite::{params, Connection, OptionalExtension, Row};
+use rusqlite::{params, CachedStatement, Connection, OptionalExtension, Row};
 
 use crate::broca::ModeSource;
 use crate::cache_diagnostics::step_producer;
@@ -98,21 +98,40 @@ pub(crate) fn for_model_runner(conn: &Connection, cursor: i64) -> rusqlite::Resu
         .unwrap_or_default())
 }
 
-pub(crate) fn for_file(
-    conn: &Connection,
-    harness: &str,
-    step_ref: &str,
-    session: &str,
-    at: i64,
-) -> rusqlite::Result<Recorded> {
-    Ok(conn
-        .prepare_cached(FEED_STEP_SQL)?
-        .query_row(
-            params![step_producer(harness), step_ref, session, at],
-            Recorded::read,
-        )
-        .optional()?
-        .unwrap_or_default())
+/// A feed page may have many file rows or none. Prepare the durable lookup
+/// only for the first file row, then reuse it for the rest of the page.
+pub(crate) struct FileLookup<'conn> {
+    conn: &'conn Connection,
+    statement: Option<CachedStatement<'conn>>,
+}
+
+impl<'conn> FileLookup<'conn> {
+    pub(crate) fn new(conn: &'conn Connection) -> Self {
+        Self {
+            conn,
+            statement: None,
+        }
+    }
+
+    pub(crate) fn read(
+        &mut self,
+        harness: &str,
+        step_ref: &str,
+        session: &str,
+        at: i64,
+    ) -> rusqlite::Result<Recorded> {
+        let statement = match &mut self.statement {
+            Some(statement) => statement,
+            slot @ None => slot.insert(self.conn.prepare_cached(FEED_STEP_SQL)?),
+        };
+        Ok(statement
+            .query_row(
+                params![step_producer(harness), step_ref, session, at],
+                Recorded::read,
+            )
+            .optional()?
+            .unwrap_or_default())
+    }
 }
 
 #[cfg(test)]
