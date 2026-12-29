@@ -270,6 +270,85 @@ async fn media_words_keep_the_first_facts_on_repeat_and_restart() {
 }
 
 #[tokio::test]
+async fn media_words_file_english_without_the_capability_and_keep_it_after_restart() {
+    let home = tempfile::tempdir().unwrap();
+    let state = leased_test_state(&home);
+    state.reconcile_budget_at(NOW, zone("UTC"));
+    state.publish_card_capabilities(Some(cards::tests::full_capabilities()));
+    let body = video(DOLLAR);
+    let ask = verdict(&state, body.clone(), NOW);
+    assert_eq!(ask["decision"], "ask");
+    let [english]: [Value; 1] = cards::tests::filed(&state, NOW)
+        .await
+        .try_into()
+        .expect("one filing without the words capability");
+    assert_eq!(english["dedup_key"], ask["card_id"]);
+    assert_eq!(english["title"], "Allow spending for media?");
+    assert_eq!(english["facts"][0]["value"], "1 video, 4 s");
+    assert!(english.get("words").is_none());
+
+    // Restart before saving the filing receipt. The Tracker must send the saved question again.
+    drop(state);
+    let state = leased_test_state(&home);
+    ready(&state);
+    assert_eq!(verdict(&state, body, NOW), ask);
+    let refiled =
+        cards::tests::filed_with_capabilities(&state, cards::tests::words_capabilities(), NOW)
+            .await;
+    assert_eq!(refiled, [english]);
+}
+
+#[tokio::test]
+async fn media_words_keep_the_first_facts_when_a_new_limit_needs_another_question() {
+    let state = test_state();
+    ready(&state);
+    settings(&state, json!({"overall":{"day_usd":1}, "at_limit":"card"}));
+    let mut body = video(DOLLAR);
+    let ask = verdict(&state, body.clone(), NOW);
+    assert_eq!(ask["decision"], "ask");
+    let first_id = ask["card_id"].as_str().unwrap();
+    let first =
+        state.with_budget_ledger(|ledger, _, _| cards::filing(&ledger.cards()[first_id]).unwrap());
+    assert_eq!(first["scope"]["media"]["limits"], json!([]));
+    assert_eq!(output(&first)[0], phrase("videos", json!({"count":1})));
+    cards::tests::approve_once_with_words(&state, first_id, NOW).await;
+    assert_still_approved(&state, "video-question", first_id);
+
+    // A media hold uses the room that the first card had no need to name.
+    let earlier = verdict(&state, request("earlier", "stack", DOLLAR), NOW);
+    assert_eq!(earlier["decision"], "allow");
+    body["media"]["output_facts"] = json!({"count":3, "duration_ms":8000, "format":"video/webm"});
+    let again = verdict(&state, body, NOW);
+    assert_eq!(again["decision"], "ask");
+    assert_ne!(again["card_id"], ask["card_id"]);
+    state.with_budget_ledger(|ledger, _, _| {
+        assert_eq!(ledger.cards()[first_id].state, "abandoned");
+        assert!(ledger.holds.by_request("video-question").is_none());
+    });
+    let [replacement]: [Value; 1] =
+        cards::tests::filed_with_capabilities(&state, cards::tests::words_capabilities(), NOW)
+            .await
+            .try_into()
+            .expect("one replacement filing");
+    assert_eq!(replacement["dedup_key"], again["card_id"]);
+    assert_eq!(replacement["require_presence"], true);
+    let [limit] = replacement["scope"]["media"]["limits"]
+        .as_array()
+        .unwrap()
+        .as_slice()
+    else {
+        panic!("expected one new limit: {replacement}");
+    };
+    assert_eq!(limit["scope"], "overall");
+    assert_eq!(limit["remaining_nanos"], 0);
+    assert_eq!(output(&replacement), output(&first));
+    assert_eq!(
+        replacement["words"]["prompt"]["of"][0],
+        first["words"]["prompt"]["of"][0]
+    );
+}
+
+#[tokio::test]
 async fn media_words_drop_invalid_members_and_keep_an_incomplete_card_in_english() {
     for (kind, facts) in [
         ("video", json!(null)),
@@ -455,6 +534,38 @@ fn room(cap: u64, remaining: u64) -> Value {
             "left":{"nanos":remaining, "currency":"USD"},
         }),
     )
+}
+
+#[tokio::test]
+async fn media_words_distinguish_the_limit_from_the_room_left() {
+    let state = test_state();
+    ready(&state);
+    settings(
+        &state,
+        json!({"overall":{"day_usd":3}, "at_limit":"card", "media":[
+            allowance("video", json!({"overall":true}), "video", 2)
+        ]}),
+    );
+    let mut earlier = video(DOLLAR);
+    earlier["request_id"] = json!("earlier");
+    assert_eq!(verdict(&state, earlier, NOW)["decision"], "allow");
+
+    let card = file(&state, video(3 * DOLLAR)).await;
+    let media = &card["scope"]["media"];
+    let words = card["words"]["facts"].as_array().unwrap();
+    assert_eq!(words.len(), 7);
+    for (row, fact, cap, left) in [
+        (&media["allowances"], &words[5], 2 * DOLLAR, DOLLAR),
+        (&media["limits"], &words[6], 3 * DOLLAR, 2 * DOLLAR),
+    ] {
+        let [row] = row.as_array().unwrap().as_slice() else {
+            panic!("expected one balance row: {row}");
+        };
+        let scope_cap = row["limit_nanos"].as_u64().unwrap();
+        let scope_left = row["remaining_nanos"].as_u64().unwrap();
+        assert_eq!((scope_cap, scope_left), (cap, left));
+        assert_eq!(fact["value"], room(scope_cap, scope_left));
+    }
 }
 
 #[tokio::test]
