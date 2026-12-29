@@ -7,7 +7,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::catalog_client::stated_mode_condition;
 use crate::ingest::{self, DeliveryPath, EventRecordRequest, IngestError, RecordDisposition};
-use crate::plan_credit;
 use crate::store::{read_sql_integer, sql_integer};
 
 mod scope;
@@ -295,8 +294,11 @@ fn record_skipped_share_conflicts(
 ) -> rusqlite::Result<()> {
     for share in skipped {
         let event = &attempt.calls[share.index].event;
-        let incoming = plan_credit::evidence_for_event(event, event.plan_credit);
-        if ingest::load_plan_credit(tx, share.segment_event_key)? == incoming {
+        let Some(stored) = ingest::load_plan_credit(tx, share.segment_event_key)? else {
+            continue;
+        };
+        let incoming = event.incoming_credit_marks();
+        if Some(stored) == incoming {
             continue;
         }
         // Only credit evidence matters on a skipped share. Including any other

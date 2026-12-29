@@ -453,6 +453,132 @@ fn thalamus_payer_credit_applies_to_a_stopped_call_with_a_local_provider_alias()
 }
 
 #[test]
+fn thalamus_payer_credit_joins_an_older_sign_in_before_or_after_its_transcript() {
+    for (transcript_first, statement) in [(false, true), (true, true), (false, false)] {
+        const SIGN_IN_COLUMNS: &str = "ALTER TABLE payer_record ADD COLUMN sign_in_provider TEXT;
+                                       ALTER TABLE payer_record ADD COLUMN sign_in_method TEXT;";
+        const STATE_SIGN_IN: &str = "UPDATE payer_record
+            SET sign_in_provider='anthropic-platform',sign_in_method='oauth';";
+        let replay = Replay::new();
+        let mut row = sample("opencode2.json")["payer_row"].clone();
+        row["provider"] = json!("anthropic");
+        row["auth_selection"] = json!("older-login");
+        row["charge_basis"] = json!("subscription_included");
+        replay.declare_payer("opencode", text(&row, "session"));
+        let host = replay.host(&row, json!({"input":0,"output":0}), Some("error"));
+        if transcript_first {
+            replay.drain(&replay.payer, 1_000);
+            replay.drain(host.as_ref(), AT);
+            assert!(replay
+                .column("SELECT producer_ref FROM usage_event")
+                .is_empty());
+        }
+        replay.payer(&row);
+        replay
+            .db
+            .execute_batch(
+                "ALTER TABLE payer_record ADD COLUMN paid_credits INTEGER;
+                                 UPDATE payer_record SET paid_credits=1;",
+            )
+            .unwrap();
+        if statement {
+            replay.db.execute_batch(SIGN_IN_COLUMNS).unwrap();
+            replay.db.execute_batch(STATE_SIGN_IN).unwrap();
+        }
+        replay.drain(&replay.payer, AT + 1);
+        replay.drain(host.as_ref(), AT + 1);
+        assert_usage(&replay, OPENCODE_COUNTS);
+        let original = || {
+            replay.column(
+            "SELECT e.charge_basis || ':' || e.auth_selection || ':' || COALESCE(c.paid_credits,0)
+             FROM usage_event e LEFT JOIN plan_credit c USING(event_key)"
+        )
+        };
+        let expected = [if statement {
+            "metered_api:older-login:1"
+        } else {
+            "subscription_included:older-login:0"
+        }];
+        assert_eq!(original(), expected, "transcript_first={transcript_first}");
+
+        if statement {
+            replay
+                .db
+                .execute_batch("UPDATE payer_record SET sign_in_provider=NULL,sign_in_method=NULL;")
+                .unwrap();
+        } else {
+            replay.db.execute_batch(SIGN_IN_COLUMNS).unwrap();
+            replay.db.execute_batch(STATE_SIGN_IN).unwrap();
+        }
+        replay
+            .db
+            .execute_batch("UPDATE payer_meta SET value='replayed' WHERE key='incarnation';")
+            .unwrap();
+        replay.drain(&replay.payer, AT + 2);
+        replay.drain(host.as_ref(), AT + 2);
+        assert_eq!(original(), expected);
+        assert!(replay
+            .column("SELECT incoming_payload FROM rejected_delivery")
+            .is_empty());
+        assert_eq!(
+            replay.column("SELECT COALESCE(sign_in_method,'absent') FROM thalamus_payer_record"),
+            [if statement { "oauth" } else { "absent" }]
+        );
+    }
+}
+
+#[test]
+fn thalamus_payer_credit_replays_producer_sign_in_preview() {
+    let replay = Replay::new();
+    let payer_path = replay
+        .home
+        .join("cortexkit/thalamus-harness/payer/payer.db");
+    drop(replay.db);
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/vectors/payer-sign-in-v1-preview/payer.db");
+    fs::copy(fixture, &payer_path).unwrap();
+    let replay = Replay {
+        db: Connection::open(payer_path).unwrap(),
+        ..replay
+    };
+    let session = "synthetic-head";
+    let messages: Vec<_> = (1..=4).map(|seq| json!({
+        "id":format!("preview-message-{seq}"),"session_id":session,"type":"assistant",
+        "seq":seq,"time_created":1000,"time_updated":1050,
+        "data":{"type":"assistant","model":{"providerID":"openai","id":"fixture-model"},
+             "finish":"stop","time":{"created":1000,"completed":1050},"tokens":{"input":13,"output":2}}
+    })).collect();
+    write_opencode(
+        &replay.home,
+        &json!({"session_part":[], "session_message":messages}),
+        session,
+    );
+    replay.drain(&replay.payer, AT);
+    let host = OpenCodeThalamusSource::from_data_home(replay.home.clone());
+    replay.drain(&host, AT);
+    assert_eq!(
+        replay.column("SELECT attempt_id FROM thalamus_payer_record ORDER BY seq"),
+        [
+            "preview-both",
+            "preview-provider-only",
+            "preview-neither",
+            "preview-older-name"
+        ]
+    );
+    assert_eq!(replay.column("SELECT producer_ref FROM usage_event JOIN plan_credit USING(event_key) ORDER BY producer_ref"), [
+        "preview-message-2", "preview-message-3"
+    ]);
+    // Main transcript rows may not carry ordinary token counts in the payer
+    // store. These two preview rows are set aside independently of sign-in.
+    assert_eq!(
+        replay.column(
+            "SELECT identity FROM thalamus_payer_coverage WHERE kind='set_aside' ORDER BY identity"
+        ),
+        ["preview-both", "preview-older-name"]
+    );
+}
+
+#[test]
 fn thalamus_payer_credit_survives_upgrade_and_replay_without_doubling_the_bill() {
     use crate::ops::{
         budget_verdict_for_module_with_clock, dispatch_with_clock, OP_LIMITS_STATUS, OP_REPORT,

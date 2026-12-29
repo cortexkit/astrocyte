@@ -30,7 +30,7 @@ impl Payer {
             "SELECT seq,attempt_id,harness,session,request_kind,step_ref,recorded_at_ms,
                     provider,model,charge_basis,auth_selection,account_ref,outcome,
                     provider_request_id,provider_response_id,usage_json,admission_id,
-                    paid_credits,provider_paid_credits,
+                     paid_credits,provider_paid_credits,sign_in_provider,sign_in_method,
                     incarnation,l.turn_id,l.run_id
              FROM thalamus_payer_record p LEFT JOIN thalamus_payer_run_link l USING(attempt_id)
              WHERE p.attempt_id IN (
@@ -39,11 +39,11 @@ impl Payer {
              ) ORDER BY seq,attempt_id",
         )?.query_map(params![call.event_id,rowless,reference,base], |row| {
             let mut record = Record::from_row(row)?;
-            let turn: Option<String> = row.get(20)?;
+            let turn: Option<String> = row.get(22)?;
             record.run_link = turn.map(|turn_id| {
-                Ok::<_, rusqlite::Error>(RunLink { turn_id, run_id: row.get(21)? })
+                Ok::<_, rusqlite::Error>(RunLink { turn_id, run_id: row.get(23)? })
             }).transpose()?;
-            Ok(Self { record, incarnation: row.get(19)?, identities: Vec::new() })
+            Ok(Self { record, incarnation: row.get(21)?, identities: Vec::new() })
         })?.collect::<rusqlite::Result<Vec<_>>>()?;
         let mut linked = db.prepare_cached(
             "SELECT e.event_id FROM thalamus_payer_call_identity i JOIN usage_event e USING(event_id)

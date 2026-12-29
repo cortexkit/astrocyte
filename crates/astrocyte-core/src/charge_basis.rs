@@ -543,7 +543,7 @@ pub(crate) fn plan_credit_decision<'a>(
     event: &'a EventRecordRequest,
     credit: PlanCredit,
 ) -> Option<EventDecision<'a>> {
-    let method = credential_sign_in_method(paying_credential(event)?)?;
+    let (_, method) = crate::plan_credit::credit_sign_in(event.provider.as_deref())?;
     Some(EventDecision {
         basis: if credit.is_paid() {
             ChargeBasis::MeteredApi

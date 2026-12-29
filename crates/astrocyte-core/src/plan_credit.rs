@@ -8,8 +8,8 @@
 
 use fusiform_protocol::ChargeAuthMethod;
 
-use crate::charge_basis;
 use crate::ingest::EventRecordRequest;
+use crate::{charge_basis, opencode_provider};
 
 /// The credit marks observed for one physical attempt.
 ///
@@ -41,6 +41,10 @@ impl PlanCredit {
     /// directions; only when it is absent does the routing mark decide.
     pub fn is_paid(&self) -> bool {
         self.provider_paid_credits.unwrap_or(self.paid_credits)
+    }
+
+    pub(crate) fn nonempty(self) -> Option<Self> {
+        Self::new(self.paid_credits, self.provider_paid_credits)
     }
 
     /// The observed flags, with absent flags omitted.
@@ -77,71 +81,79 @@ impl PlanCredit {
     }
 }
 
-/// Returns `evidence` only for a call whose normalized billed-share `provider`
-/// and `paying_credential` are an eligible pair, and `None` otherwise (or when
-/// `evidence` carries both flags absent).
-///
-/// `provider` must already have the reader's existing normalization, and for a
-/// multi-share attempt must be the individual share's provider, not the attempt
-/// envelope's. `paying_credential` is the resolved paying credential, i.e.
-/// `resolved_credential` falling back to `auth_selection` as
-/// [`charge_basis::paying_credential`] does. A sign-in plugin's own selection
-/// (such as `cred-1` or Pi's `["local",…]` array) names no provider sign-in, so
-/// it is never eligible and the vault credential behind it is never inferred.
+/// The sign-in facts a runner stated for the paying credential.
+#[derive(Clone, Copy, Default)]
+pub struct StatedSignIn<'a> {
+    pub provider: Option<&'a str>,
+    pub method: Option<&'a str>,
+}
+
+/// Qualifies the raw marks once for an individual billed share, not the attempt
+/// envelope. The runner states facts only for the payer. Each stated member
+/// takes precedence over the payer's name. `provider` must already have the
+/// reader's existing normalization.
 pub fn evidence_for(
     provider: Option<&str>,
     paying_credential: Option<&str>,
+    stated: StatedSignIn<'_>,
     evidence: Option<PlanCredit>,
 ) -> Option<PlanCredit> {
-    let evidence =
-        evidence.and_then(|mark| PlanCredit::new(mark.paid_credits, mark.provider_paid_credits))?;
-    is_eligible_pair(provider, paying_credential).then_some(evidence)
+    let evidence = evidence?.nonempty()?;
+    let (provider, eligible_method) = credit_sign_in(provider)?;
+    let payer = paying_credential?;
+    let named = name_sign_in(payer);
+    let sign_in_provider = stated
+        .provider
+        .filter(|value| !value.is_empty())
+        .or_else(|| named.map(|(provider, _)| provider))?;
+    let method = stated
+        .method
+        .filter(|value| !value.is_empty())
+        .or_else(|| named.map(|(_, method)| method))?;
+    (opencode_provider::vendor_name(sign_in_provider) == provider && method == eligible_method)
+        .then_some(evidence)
 }
 
-/// Applies [`evidence_for`] to a request's provider and resolved paying
-/// credential ([`charge_basis::paying_credential`]). No other field of the
-/// request is consulted, and the request is not modified.
-pub fn evidence_for_event(
-    event: &EventRecordRequest,
+/// Keep the accepted evidence for intake and the raw marks for redelivery.
+pub fn attach(
+    event: &mut EventRecordRequest,
+    stated: StatedSignIn<'_>,
     evidence: Option<PlanCredit>,
-) -> Option<PlanCredit> {
-    evidence_for(
+) {
+    event.plan_credit = evidence_for(
         event.provider.as_deref(),
         charge_basis::paying_credential(event),
+        stated,
         evidence,
-    )
+    );
+    event.raw_plan_credit = evidence.filter(|_| event.plan_credit.is_none());
 }
 
-pub(crate) fn is_eligible_pair(provider: Option<&str>, credential: Option<&str>) -> bool {
-    eligible_sign_in(provider, credential).is_some()
-}
-
-/// The provider and sign-in method of an eligible pair, as the Model Catalog's
-/// credit billing rules name them. Any other pair has none: a rule for another
-/// provider or sign-in says nothing about it.
-pub(crate) fn eligible_sign_in<'a>(
-    provider: Option<&'a str>,
-    credential: Option<&str>,
-) -> Option<(&'a str, &'static str)> {
+/// The provider and method as the Model Catalog names them. Stored credit
+/// evidence has already been qualified, so the provider fixes its method.
+pub(crate) fn credit_sign_in(provider: Option<&str>) -> Option<(&str, &'static str)> {
     let provider = provider?;
     let method = match provider {
         "openai" => ChargeAuthMethod::CHATGPT,
         "anthropic" => ChargeAuthMethod::OAUTH,
         _ => return None,
     };
-    is_sign_in_credential(credential?, method, provider).then_some((provider, method))
+    Some((provider, method))
 }
 
-/// Whether `credential` has the vault sign-in form `<method>:<provider>` or
+/// Parse the vault sign-in form `<method>:<provider>` or
 /// `<method>:<provider>:<label>` with a non-empty label and no extra segments.
-fn is_sign_in_credential(credential: &str, method: &str, provider: &str) -> bool {
+fn name_sign_in(credential: &str) -> Option<(&str, &str)> {
     let mut parts = credential.split(':');
-    if parts.next() != Some(method) || parts.next() != Some(provider) {
-        return false;
+    let method = parts.next()?;
+    let provider = parts.next()?;
+    if method.is_empty() || provider.is_empty() {
+        return None;
     }
     match parts.next() {
-        None => true,
-        Some(label) => !label.is_empty() && parts.next().is_none(),
+        None => Some((provider, method)),
+        Some(label) if !label.is_empty() && parts.next().is_none() => Some((provider, method)),
+        Some(_) => None,
     }
 }
 

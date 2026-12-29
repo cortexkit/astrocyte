@@ -36,7 +36,7 @@ fn mirrored(tx: &Transaction<'_>, attempt: &str) -> rusqlite::Result<Option<Reco
         "SELECT seq,attempt_id,harness,session,request_kind,step_ref,recorded_at_ms,
                 provider,model,charge_basis,auth_selection,account_ref,outcome,
                 provider_request_id,provider_response_id,usage_json,admission_id,
-                paid_credits,provider_paid_credits
+                 paid_credits,provider_paid_credits,sign_in_provider,sign_in_method
          FROM thalamus_payer_record WHERE attempt_id=?1",
     )?
     .query_row([attempt], Record::from_row)

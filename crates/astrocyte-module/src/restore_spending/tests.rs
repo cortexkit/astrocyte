@@ -385,11 +385,13 @@ fn restore_undo_import_keeps_the_rowless_payer_when_the_same_attempt_gets_a_new_
         .execute_batch(
             r#"ALTER TABLE payer_record ADD COLUMN paid_credits INTEGER;
          ALTER TABLE payer_record ADD COLUMN provider_paid_credits INTEGER;
+          ALTER TABLE payer_record ADD COLUMN sign_in_provider TEXT;
+          ALTER TABLE payer_record ADD COLUMN sign_in_method TEXT;
          INSERT INTO payer_record(seq,attempt_id,harness,session,request_kind,recorded_at_ms,
            provider,model,charge_basis,auth_selection,account_ref,usage_json,
-           paid_credits,provider_paid_credits)
-         VALUES(3,'attempt','pi','session','keep_warm',1000,'anthropic','claude','metered_api',
-                 'oauth:anthropic:first-key','first-account','{"usage":{"input_tokens":17}}',1,1)"#,
+            paid_credits,provider_paid_credits,sign_in_provider,sign_in_method)
+          VALUES(3,'attempt','pi','session','keep_warm',1000,'anthropic','claude','subscription_included',
+                   'older-login','first-account','{"usage":{"input_tokens":17}}',1,1,'anthropic','oauth')"#,
         )
         .unwrap();
     reader.drain_for_health(&source, AT, &STOP).unwrap();
@@ -397,7 +399,7 @@ fn restore_undo_import_keeps_the_rowless_payer_when_the_same_attempt_gets_a_new_
     drop(source);
     let dest = fixture.dest();
     run(&dest, &STOP).unwrap().finish(&dest);
-    assert_eq!(number(&dest, "SELECT count(*) FROM usage_event WHERE auth_selection='oauth:anthropic:first-key' AND account_ref='first-account'"), 1);
+    assert_eq!(number(&dest, "SELECT count(*) FROM usage_event WHERE auth_selection='older-login' AND account_ref='first-account' AND charge_basis='metered_api'"), 1);
     assert_eq!(
         number(
             &dest,
@@ -407,7 +409,8 @@ fn restore_undo_import_keeps_the_rowless_payer_when_the_same_attempt_gets_a_new_
     );
     payer
         .execute_batch(
-            "UPDATE payer_record SET seq=4,session='other-session',auth_selection='new-key';",
+            "UPDATE payer_record SET seq=4,session='other-session',auth_selection='new-key',
+                 sign_in_provider=NULL,sign_in_method=NULL;",
         )
         .unwrap();
     let reader = ThalamusPayerSource::from_data_home(home.path().to_path_buf());
@@ -417,7 +420,8 @@ fn restore_undo_import_keeps_the_rowless_payer_when_the_same_attempt_gets_a_new_
         number(
             &dest,
             "SELECT count(*) FROM thalamus_payer_record WHERE seq=3 AND attempt_id='attempt'
-             AND paid_credits=1 AND provider_paid_credits=1"
+             AND paid_credits=1 AND provider_paid_credits=1
+             AND sign_in_provider='anthropic' AND sign_in_method='oauth'"
         ),
         1
     );

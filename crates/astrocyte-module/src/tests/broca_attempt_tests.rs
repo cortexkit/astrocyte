@@ -7,6 +7,7 @@ use sha2::{Digest, Sha256};
 mod repaired;
 mod reread;
 mod service_levels;
+mod sign_in;
 mod stopped_step;
 mod unread;
 
@@ -2522,7 +2523,7 @@ fn broca_plan_credit_bills_only_eligible_shares_and_keeps_hold_ownership() {
         "provider": "anthropic", "model": "claude-example", "segment_fact_id": "other-segment",
         "usage": {"input_tokens": 5},
     }));
-    // Check the reader before the ledger independently removes ineligible marks.
+    // The reader qualifies each share before handing it to the ledger.
     let decoded =
         crate::wire_map::map_attempt(serde_json::from_value(mixed.clone()).unwrap()).unwrap();
     assert_eq!(decoded.calls.len(), 2);

@@ -21,10 +21,20 @@ const PAID_ACCOUNTS: [(&str, &str); 3] = [
 
 /// The provider to record for a call whose chat or payer record names `provider`.
 pub fn vendor(provider: String) -> String {
+    let name = vendor_name(&provider);
+    if name == provider {
+        provider
+    } else {
+        name.to_owned()
+    }
+}
+
+/// The vendor's name, borrowing the original name if it is not an alias.
+pub(crate) fn vendor_name(provider: &str) -> &str {
     PAID_ACCOUNTS
         .iter()
         .find(|(paid, _)| *paid == provider)
-        .map_or(provider, |(_, vendor)| (*vendor).to_owned())
+        .map_or(provider, |(_, vendor)| *vendor)
 }
 
 /// The other name under which an earlier call of `provider` can be recorded.

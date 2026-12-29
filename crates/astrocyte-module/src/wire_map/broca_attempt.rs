@@ -48,6 +48,7 @@ pub(crate) struct WireModelAttempt {
     paid_credits: Option<Value>,
     #[serde(default, deserialize_with = "present_credit_value")]
     provider_paid_credits: Option<Value>,
+    sign_in: Option<Value>,
     charge_basis_mapping_version: Option<u32>,
     charge_basis_overrides: Option<String>,
     sent_at_ms: Option<u64>,
@@ -243,6 +244,7 @@ pub(crate) fn map_attempt(wire: WireModelAttempt) -> Result<Attempt, String> {
                 charge_basis_mapping_version: wire.charge_basis_mapping_version,
                 charge_basis_overrides: wire.charge_basis_overrides.clone(),
                 plan_credit: None,
+                raw_plan_credit: None,
                 measurements,
                 step_detail: astrocyte_core::ingest::StepDetail {
                     message_id: wire.reply_mid.clone(),
@@ -253,7 +255,11 @@ pub(crate) fn map_attempt(wire: WireModelAttempt) -> Result<Attempt, String> {
             mode,
             segment_fact_id: share.map(|share| share.segment_fact_id.clone()),
         };
-        call.event.plan_credit = evidence_for_event(&call.event, credit);
+        plan_credit::attach(
+            &mut call.event,
+            attempt_sign_in(wire.sign_in.as_ref()),
+            credit,
+        );
         Ok(call)
     };
     let calls = match &wire.usage_by_model {

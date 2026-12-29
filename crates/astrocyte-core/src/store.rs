@@ -3472,6 +3472,7 @@ mod tests {
             auth_selection: event.auth_selection,
             resolved_credential: None,
             plan_credit: None,
+            raw_plan_credit: None,
             budget_request_id: None,
             owner: None,
             charge_basis: event.charge_basis,

@@ -1431,6 +1431,7 @@ fn call_digest(request: &EventRecordRequest) -> CallDigest {
         owner: _,
         // Pi transcripts carry no credit evidence, so copies never differ in it.
         plan_credit: _,
+        raw_plan_credit: _,
         producer,
         producer_lineage,
         producer_ref,

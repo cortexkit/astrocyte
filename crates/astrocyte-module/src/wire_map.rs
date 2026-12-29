@@ -5,7 +5,7 @@
 use astrocyte_core::broca::ScopeStamp;
 use astrocyte_core::fact::ChargeBasis;
 use astrocyte_core::ingest::{EventRecordRequest, MeasurementInput};
-use astrocyte_core::plan_credit::{evidence_for_event, PlanCredit};
+use astrocyte_core::plan_credit::{self, PlanCredit, StatedSignIn};
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
@@ -54,6 +54,7 @@ pub struct WireSpendSegmentFact {
     paid_credits: Option<Value>,
     #[serde(default, deserialize_with = "present_credit_value")]
     provider_paid_credits: Option<Value>,
+    sign_in: Option<Value>,
     pub usage: WireUsage,
     pub occurred_at_ms: Option<u64>,
     pub terminal_reason: Option<String>,
@@ -309,6 +310,19 @@ fn decode_plan_credit(
     Ok(PlanCredit::new(paid, provider))
 }
 
+fn attempt_sign_in(value: Option<&Value>) -> StatedSignIn<'_> {
+    // Unknown or malformed sign-in facts do not invalidate the credit marks.
+    let field = |key| {
+        value
+            .and_then(|value| value.get(key))
+            .and_then(Value::as_str)
+    };
+    StatedSignIn {
+        provider: field("provider"),
+        method: field("auth_method"),
+    }
+}
+
 pub fn map_fact(wire: WireSpendSegmentFact) -> Result<EventRecordRequest, String> {
     let credit = decode_plan_credit(
         wire.paid_credits.as_ref(),
@@ -341,6 +355,7 @@ pub fn map_fact(wire: WireSpendSegmentFact) -> Result<EventRecordRequest, String
         auth_selection: wire.auth_selection,
         resolved_credential: wire.resolved_credential_id,
         plan_credit: None,
+        raw_plan_credit: None,
         budget_request_id: wire.admission_id,
         owner: None,
         charge_basis: wire.charge_basis,
@@ -349,7 +364,7 @@ pub fn map_fact(wire: WireSpendSegmentFact) -> Result<EventRecordRequest, String
         measurements,
         step_detail: Default::default(),
     };
-    event.plan_credit = evidence_for_event(&event, credit);
+    plan_credit::attach(&mut event, attempt_sign_in(wire.sign_in.as_ref()), credit);
     Ok(event)
 }
 
@@ -517,6 +532,7 @@ pub fn map_system_one_fact(wire: WireSystemOneFact) -> Result<EventRecordRequest
         auth_selection: wire.auth_selection,
         resolved_credential: None,
         plan_credit: None,
+        raw_plan_credit: None,
         budget_request_id: wire.admission_id,
         owner: None,
         charge_basis: wire.charge_basis,
@@ -1542,8 +1558,6 @@ mod tests {
 
     #[test]
     fn reader_mappings_leave_credit_evidence_absent_and_shares_decide_alone() {
-        use astrocyte_core::plan_credit::{evidence_for_event, PlanCredit};
-
         assert_eq!(
             map_fact(serde_json::from_value(wire_fixture()).unwrap())
                 .unwrap()
@@ -1589,7 +1603,9 @@ mod tests {
             .map(|call| {
                 assert_eq!(call.event.plan_credit, None);
                 providers.push(call.event.provider.clone());
-                evidence_for_event(&call.event, mark)
+                let mut event = call.event.clone();
+                plan_credit::attach(&mut event, StatedSignIn::default(), mark);
+                event.plan_credit
             })
             .collect();
         assert_eq!(
@@ -1620,7 +1636,7 @@ mod tests {
                 plugin_request.charge_basis = ChargeBasis::SubscriptionIncluded;
                 let expected_measurements =
                     i64::try_from(plugin_request.measurements.len()).map_err(|e| e.to_string())?;
-                plugin_request.plan_credit = evidence_for_event(&plugin_request, mark);
+                plan_credit::attach(&mut plugin_request, StatedSignIn::default(), mark);
                 assert_eq!(plugin_request.plan_credit, None);
                 let outcome = astrocyte_core::ingest::record_event_in_tx(
                     tx,

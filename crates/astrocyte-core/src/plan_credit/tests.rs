@@ -1,8 +1,136 @@
 use serde_json::json;
 
-use super::{evidence_for, evidence_for_event, PlanCredit};
-use crate::charge_basis::vault_sign_in_method;
+use super::{attach, PlanCredit, StatedSignIn};
+use crate::charge_basis::{paying_credential, vault_sign_in_method};
 use crate::ingest::EventRecordRequest;
+
+fn evidence_for(
+    provider: Option<&str>,
+    credential: Option<&str>,
+    marks: Option<PlanCredit>,
+) -> Option<PlanCredit> {
+    super::evidence_for(provider, credential, StatedSignIn::default(), marks)
+}
+
+fn evidence_for_event(event: &EventRecordRequest, marks: Option<PlanCredit>) -> Option<PlanCredit> {
+    evidence_for(event.provider.as_deref(), paying_credential(event), marks)
+}
+
+#[test]
+fn plan_credit_stated_sign_in_overrides_the_name_per_member() {
+    let mark = PlanCredit::new(true, None);
+    for (sample, provider, name, sign_in, accepted) in [
+        // A continuation is evaluated using its own statement, like any other attempt.
+        (
+            "both_known",
+            "anthropic",
+            "old-login",
+            (Some("anthropic"), Some("oauth")),
+            true,
+        ),
+        (
+            "absent_when_unknown_and_on_older_records",
+            "openai",
+            "chatgpt:openai",
+            (None, None),
+            true,
+        ),
+        (
+            "method_unknown",
+            "anthropic",
+            "oauth:other:seat",
+            (Some("anthropic"), None),
+            true,
+        ),
+        (
+            "continuation_held_to_the_same_provider",
+            "openai",
+            "old-login",
+            (Some("openai"), Some("chatgpt")),
+            true,
+        ),
+        (
+            "continuation_without_evidence",
+            "anthropic",
+            "old-login",
+            (None, None),
+            false,
+        ),
+        (
+            "wrong stated provider",
+            "openai",
+            "chatgpt:openai",
+            (Some("anthropic"), None),
+            false,
+        ),
+        (
+            "wrong stated method",
+            "openai",
+            "chatgpt:openai",
+            (None, Some("apikey")),
+            false,
+        ),
+        (
+            "unknown stated method",
+            "openai",
+            "chatgpt:openai",
+            (None, Some("future")),
+            false,
+        ),
+        (
+            "method alone",
+            "openai",
+            "apikey:openai:seat",
+            (None, Some("chatgpt")),
+            true,
+        ),
+        (
+            "both empty",
+            "openai",
+            "chatgpt:openai",
+            (Some(""), Some("")),
+            true,
+        ),
+        (
+            "partial evidence cannot read a malformed name",
+            "openai",
+            "chatgpt:openai:",
+            (Some("openai"), None),
+            false,
+        ),
+        (
+            "stated provider alias",
+            "anthropic",
+            "old-login",
+            (Some("anthropic-platform"), Some("oauth")),
+            true,
+        ),
+        (
+            "provider alias in name",
+            "openai",
+            "chatgpt:openai-platform:seat",
+            (None, None),
+            true,
+        ),
+        (
+            "unrelated billed provider",
+            "google",
+            "old-login",
+            (Some("openai"), Some("chatgpt")),
+            false,
+        ),
+    ] {
+        let stated = StatedSignIn {
+            provider: sign_in.0,
+            method: sign_in.1,
+        };
+        assert_eq!(
+            super::evidence_for(Some(provider), Some(name), stated, mark),
+            if accepted { mark } else { None },
+            "{sample}"
+        );
+    }
+}
 
 fn request(
     provider: Option<&str>,
@@ -256,6 +384,7 @@ fn event_record_request_serde_skips_plan_credit_and_refuses_credit_fields() {
 
     let mut populated = event.clone();
     populated.plan_credit = PlanCredit::new(true, Some(true));
+    populated.raw_plan_credit = PlanCredit::new(true, None);
     let serialized = serde_json::to_value(&populated).unwrap();
     assert_eq!(serialized, serde_json::to_value(&event).unwrap());
     assert!(serialized.get("plan_credit").is_none());
@@ -263,6 +392,7 @@ fn event_record_request_serde_skips_plan_credit_and_refuses_credit_fields() {
     for extra in [
         json!({"plan_credit": {"paid_credits": true}}),
         json!({"plan_credit": null}),
+        json!({"raw_plan_credit": {"paid_credits": true}}),
         json!({"paid_credits": true}),
         json!({"paid_credits": false}),
         json!({"provider_paid_credits": true}),
@@ -739,7 +869,7 @@ mod ledger {
                     );
 
                     control.producer_ref = format!("marked-{index}");
-                    control.plan_credit = Some(mark);
+                    attach(&mut control, StatedSignIn::default(), Some(mark));
                     // Even with the same DecisionInputs (and a method label
                     // from the pair), a mark for an ineligible pair is dropped.
                     let inputs = DecisionInputs {
@@ -801,7 +931,11 @@ mod ledger {
         // in force stays subscription_included and follows ordinary coverage.
         let conn = crate::test_support::conn();
         let mut req = event("plugin-call", "openai", "cred-1", "subscription_included");
-        req.plan_credit = PlanCredit::new(true, None);
+        attach(
+            &mut req,
+            StatedSignIn::default(),
+            PlanCredit::new(true, None),
+        );
         let vault_override = VaultBasis {
             basis: ChargeBasis::SubscriptionIncluded,
             source: Some(VaultBasisSource::Plan),
@@ -1152,7 +1286,7 @@ mod ledger {
         let routing_true = PlanCredit::new(true, None).unwrap();
         let provider_true = PlanCredit::new(false, Some(true)).unwrap();
 
-        // 1. Stored unmarked -> incoming marked: presence vs absence.
+        // 1. A recorded call without credit evidence keeps its first bill.
         let mut conn = crate::test_support::conn();
         let base = event(
             "redel-1",
@@ -1171,17 +1305,11 @@ mod ledger {
 
         let mut incoming = base.clone();
         incoming.plan_credit = Some(routing_true);
-        // Try to attach a new budget link on the conflicting redelivery.
-        incoming.budget_request_id = Some("req-sneak".into());
-        incoming.owner = Some(EventOwner {
-            agent_id: Some("agent-sneak".into()),
-            project_id: None,
-        });
         let stamps_before = rows_of(&conn, "budget_event_stamp");
         let links_before = rows_of(&conn, "budget_event_link");
         for at in [2_000, 3_000] {
-            let out = ingest::record_event(&mut conn, &incoming, at).unwrap();
-            assert_eq!(out.disposition, RecordDisposition::QuarantinedRedelivery);
+            let out = record(&conn, &incoming, at, DeliveryPath::Read, None);
+            assert_eq!(out.disposition, RecordDisposition::ExactRedelivery);
             assert_eq!(out.event_id, first.event_id);
         }
         assert_eq!(rows_of(&conn, "usage_event"), event_before);
@@ -1192,24 +1320,10 @@ mod ledger {
         assert_eq!(rows_of(&conn, "budget_event_link"), links_before);
         assert!(rows_of(&conn, "quarantine_evidence").is_empty());
 
-        let mut incoming2 = incoming.clone();
-        incoming2.plan_credit = Some(provider_true);
-        incoming2.budget_request_id = None;
-        incoming2.owner = None;
-        let out = ingest::record_event(&mut conn, &incoming2, 4_000).unwrap();
-        assert_eq!(out.disposition, RecordDisposition::QuarantinedRedelivery);
-        let payloads = reject_delivery_payloads(&conn);
-        assert_eq!(
-            payloads.len(),
-            2,
-            "only distinct payloads kept: {payloads:?}"
-        );
-        assert_eq!(payloads[0]["plan_credit"], json!({"paid_credits": true}));
-        assert_eq!(
-            payloads[1]["plan_credit"],
-            json!({"provider_paid_credits": true})
-        );
-        assert!(payloads[1].get("budget_request_id").is_none());
+        incoming.plan_credit = Some(provider_true);
+        let out = record(&conn, &incoming, 4_000, DeliveryPath::Read, None);
+        assert_eq!(out.disposition, RecordDisposition::ExactRedelivery);
+        assert!(reject_delivery_payloads(&conn).is_empty());
 
         // Redelivery carrying the decided basis instead of the verbatim producer
         // basis is still a producer-basis contradiction, not required to match.
@@ -1330,7 +1444,7 @@ mod ledger {
         mark: Option<PlanCredit>,
     ) -> AttemptCall {
         let mut ev = event(reference, provider, credential, "subscription_included");
-        ev.plan_credit = mark;
+        attach(&mut ev, StatedSignIn::default(), mark);
         AttemptCall {
             event: ev,
             estimated_measurements: BTreeSet::new(),
@@ -1390,7 +1504,7 @@ mod ledger {
             ),
         ]);
         // Envelope-level provider in the attempt detail need not match; each
-        // share's own provider decides eligibility (checked in ingest).
+        // share's own provider decides eligibility.
         {
             let tx = conn.transaction().unwrap();
             let outcome = broca::record_attempt_in_tx(&tx, &attempt, 1_000_100).unwrap();
@@ -1643,7 +1757,8 @@ mod ledger {
         let expected = [
             json!({"fact_id": attempt.fact_id, "share_index": 0, "segment_fact_id": BILLED_SEGMENT,
                    "plan_credit": {"paid_credits": true}}),
-            json!({"fact_id": attempt.fact_id, "share_index": 1, "segment_fact_id": BILLED_SEGMENT}),
+            json!({"fact_id": attempt.fact_id, "share_index": 1, "segment_fact_id": BILLED_SEGMENT,
+                   "plan_credit": {"paid_credits": true}}),
         ];
         assert_segment_rejections(&conn, &segment_id, &expected);
 
@@ -1662,6 +1777,7 @@ mod ledger {
 
         attempt.calls[0].event.plan_credit = included_mark;
         attempt.calls[1].event.auth_selection = Some("chatgpt:openai:work".into());
+        attempt.calls[1].event.raw_plan_credit = None;
         attempt.calls[1].event.plan_credit = included_mark;
         assert_eq!(
             deliver_attempt(&mut conn, &attempt, 1_000_400),
@@ -1726,25 +1842,19 @@ mod ledger {
         let mut ledger_before = snapshot_tables(&conn);
         ledger_before.retain(|(table, _)| table != "rejected_delivery");
 
-        let first = json!({"fact_id": attempt.fact_id, "share_index": 0,
-                           "segment_fact_id": BILLED_SEGMENT,
-                           "plan_credit": {"paid_credits": true, "provider_paid_credits": false}});
-        assert_segment_rejections(&conn, &segment_id, std::slice::from_ref(&first));
+        assert_segment_rejections(&conn, &segment_id, &[]);
 
         attempt.calls[0].event.plan_credit = PlanCredit::new(true, Some(true));
         attempt.calls[0].event.model = Some("different-model".into());
         let tx = conn.transaction().unwrap();
         assert!(broca::restates_recorded_attempt(&tx, &attempt).unwrap());
-        assert_segment_rejections(&tx, &segment_id, std::slice::from_ref(&first));
+        assert_segment_rejections(&tx, &segment_id, &[]);
         tx.commit().unwrap();
         assert_eq!(
             deliver_attempt(&mut conn, &attempt, 1_000_200),
             RecordDisposition::ExactRedelivery
         );
-        let second = json!({"fact_id": attempt.fact_id, "share_index": 0,
-                            "segment_fact_id": BILLED_SEGMENT,
-                            "plan_credit": {"paid_credits": true, "provider_paid_credits": true}});
-        assert_segment_rejections(&conn, &segment_id, &[first, second]);
+        assert_segment_rejections(&conn, &segment_id, &[]);
         assert_eq!(rows_of(&conn, "broca_attempt_detail"), details);
         assert_snapshot_unchanged(&conn, &ledger_before);
     }

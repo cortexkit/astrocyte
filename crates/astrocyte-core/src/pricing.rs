@@ -432,10 +432,10 @@ impl RepricePlan {
             && self.plan_credit.is_some_and(|credit| credit.is_paid())
     }
 
-    /// The provider and sign-in method whose credit paid for the call, from the
-    /// recorded payer alone.
+    /// Credit evidence was accepted at intake; the provider fixes its method.
     fn credit_sign_in(&self) -> Option<(&str, &'static str)> {
-        plan_credit::eligible_sign_in(self.provider.as_deref(), self.paying_credential.as_deref())
+        self.plan_credit?;
+        plan_credit::credit_sign_in(self.provider.as_deref())
     }
 }
 
@@ -4136,6 +4136,7 @@ mod tests {
                 auth_selection: None,
                 resolved_credential: None,
                 plan_credit: None,
+                raw_plan_credit: None,
                 budget_request_id: None,
                 owner: None,
                 charge_basis_mapping_version: None,
@@ -6796,6 +6797,7 @@ mod tests {
                 charge_basis_overrides: None,
                 charge_basis: ChargeBasis::MeteredApi,
                 plan_credit: None,
+                raw_plan_credit: None,
                 measurements,
                 step_detail: Default::default(),
             },

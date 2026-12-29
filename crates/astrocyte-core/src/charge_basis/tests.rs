@@ -401,13 +401,13 @@ fn charge_basis_reads_the_paying_logins_vault_plan_not_a_hand_plan() {
 }
 
 #[test]
-fn plan_credit_decision_helper_reads_credential_method_and_bypasses_inputs() {
+fn plan_credit_decision_helper_uses_provider_method_and_bypasses_inputs() {
     use crate::plan_credit::PlanCredit;
     let conn = crate::test_support::conn();
     let tx = conn.unchecked_transaction().unwrap();
     for (provider, credential, method) in [
-        ("openai", "chatgpt:openai:seat", "chatgpt"),
-        ("anthropic", "oauth:anthropic:seat", "oauth"),
+        ("openai", "old-openai-login", "chatgpt"),
+        ("anthropic", "old-anthropic-login", "oauth"),
     ] {
         let mut event: crate::ingest::EventRecordRequest =
             serde_json::from_value(serde_json::json!({

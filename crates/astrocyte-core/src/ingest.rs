@@ -17,7 +17,7 @@ use crate::charge_basis::{
     decide_event, plan_credit_decision, record_decision_in_tx, DecisionInputs,
 };
 use crate::fact::{event_id, ChargeBasis};
-use crate::plan_credit::{self, PlanCredit};
+use crate::plan_credit::PlanCredit;
 use crate::project_root;
 
 mod budget_stamp;
@@ -167,6 +167,10 @@ pub struct EventRecordRequest {
     /// `spend.event.ingest` payload naming it is refused as an unknown field.
     #[serde(skip)]
     pub plan_credit: Option<PlanCredit>,
+    /// Marks the reader did not accept. Used only on redelivery, where a
+    /// changed sign-in statement cannot change the first bill.
+    #[serde(skip)]
+    pub raw_plan_credit: Option<PlanCredit>,
     #[serde(default)]
     pub charge_basis: ChargeBasis,
     /// BROCA's charge-basis provenance, carried verbatim from its usage
@@ -207,6 +211,14 @@ pub struct EventRecordRequest {
     /// as an unknown field.
     #[serde(skip)]
     pub step_detail: StepDetail,
+}
+
+impl EventRecordRequest {
+    pub(crate) fn incoming_credit_marks(&self) -> Option<PlanCredit> {
+        self.raw_plan_credit
+            .or(self.plan_credit)
+            .and_then(PlanCredit::nonempty)
+    }
 }
 
 /// Companion facts a harness reader saw for one model step. Finish and context
@@ -484,7 +496,9 @@ impl EventPayload {
             || (self.auth_selection.is_some() && self.auth_selection != incoming.auth_selection)
             || (self.resolved_credential.is_some()
                 && self.resolved_credential != incoming.resolved_credential)
-            || self.plan_credit != plan_credit::evidence_for_event(incoming, incoming.plan_credit)
+            || self
+                .plan_credit
+                .is_some_and(|credit| Some(credit) != incoming.incoming_credit_marks())
             || (self.charge_basis_mapping_version.is_some()
                 && self.charge_basis_mapping_version != incoming.charge_basis_mapping_version)
             || (self.charge_basis_overrides.is_some()
@@ -696,10 +710,7 @@ fn record_event_with_intake_in_tx(
             ..request.clone()
         });
     let request = folded.as_ref().unwrap_or(request);
-    // Credit evidence is attached only by a store reader and only for an
-    // eligible provider sign-in; a mark on any other pair is dropped here so
-    // the call is recorded, compared and decided as if unmarked.
-    let credit = plan_credit::evidence_for_event(request, request.plan_credit);
+    let credit = request.plan_credit.and_then(PlanCredit::nonempty);
     // Payer reads can name a hold without supplying any owner fields.
     let stamps_budget = delivery == DeliveryPath::Pushed
         || media.is_some()
@@ -1251,7 +1262,7 @@ pub(crate) fn incoming_payload_value(
     // evidence existed keep their exact bytes. Each flag uses its valid wire
     // spelling: `paid_credits` appears only as true, `provider_paid_credits` as
     // true or false, and absent flags are omitted rather than written as null.
-    if let Some(credit) = plan_credit::evidence_for_event(request, request.plan_credit) {
+    if let Some(credit) = request.incoming_credit_marks() {
         payload["plan_credit"] = credit.flags_payload();
     }
     if let (Some(media), Some(object)) = (media, payload.as_object_mut()) {
@@ -1394,15 +1405,7 @@ fn load_event_payload(
     let Some((event_id, event_key, mut payload)) = stored else {
         return Ok(None);
     };
-    // Test the stored sign-in, not the retry. A retry can omit or change the
-    // very evidence it must be compared against.
-    let paying = payload
-        .resolved_credential
-        .as_deref()
-        .or(payload.auth_selection.as_deref());
-    if plan_credit::is_eligible_pair(payload.provider.as_deref(), paying) {
-        payload.plan_credit = load_plan_credit(tx, event_key)?;
-    }
+    payload.plan_credit = load_plan_credit(tx, event_key)?;
     payload.charge_basis = producer_basis(tx, event_key, payload.charge_basis)?;
     if let Some(media) = payload.media.as_mut().filter(|_| include_media_caller) {
         media.caller = crate::media::read_caller(tx, event_key)?;
@@ -1852,6 +1855,7 @@ mod tests {
             auth_selection: None,
             resolved_credential: None,
             plan_credit: None,
+            raw_plan_credit: None,
             budget_request_id: None,
             owner: None,
             charge_basis: ChargeBasis::MeteredApi,

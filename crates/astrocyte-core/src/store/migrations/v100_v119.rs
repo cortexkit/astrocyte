@@ -881,4 +881,6 @@ ALTER TABLE thalamus_payer_record ADD COLUMN paid_credits INTEGER
     CHECK(paid_credits IS NULL OR paid_credits=1);
 ALTER TABLE thalamus_payer_record ADD COLUMN provider_paid_credits INTEGER
     CHECK(provider_paid_credits IS NULL OR provider_paid_credits IN (0,1));
+ALTER TABLE thalamus_payer_record ADD COLUMN sign_in_provider TEXT;
+ALTER TABLE thalamus_payer_record ADD COLUMN sign_in_method TEXT;
 "#;

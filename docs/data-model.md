@@ -1824,7 +1824,7 @@ overlap, so the reader still checks each event's runner. Test:
 
 ## Schema 119: credit marks on plan sign-in calls
 
-Migration 116 adds the sparse side table `plan_credit` and two nullable integer
+Migration 119 adds the sparse side table `plan_credit` and four nullable
 columns on `thalamus_payer_record`. No earlier migration is edited and nothing
 historical is backfilled. Upgrading a store at schema 118 leaves existing
 events, measurements, charges, budget links and payer mirrors unchanged, and
@@ -1838,19 +1838,24 @@ holds `paid_credits INTEGER NOT NULL` restricted to `0` or `1` and nullable
 requires `paid_credits=1` or a non-null `provider_paid_credits`, so both flags
 absent is never stored as a row. Triggers refuse update, delete and `INSERT OR
 REPLACE` even when recursive triggers are off. `thalamus_payer_record` gains
-`paid_credits` (null or `1`) and `provider_paid_credits` (null, `0` or `1`), and
-callers insert with explicit column lists. Tests:
+`paid_credits` (null or `1`), `provider_paid_credits` (null, `0` or `1`), and
+the nullable text columns `sign_in_provider` and `sign_in_method`. The mirror
+keeps these facts for a later transcript join and carries them when a restore is
+undone. Callers insert with explicit column lists. Tests:
 `plan_credit_migration_116_is_sequential_and_creates_immutable_checked_table`,
 `plan_credit_migration_116_payer_columns_allow_only_spec_values_and_no_backfill`.
 
-Intake keeps credit evidence only when the shared eligibility check accepts
-the call's normalized provider and paying credential
-(`resolved_credential` falling back to `auth_selection`): `openai` with
-`chatgpt:openai` or `chatgpt:openai:<label>`, or `anthropic` with
-`oauth:anthropic` or `oauth:anthropic:<label>`. A mark on any other pair, such as
-an API key, gateway, unrelated provider or a sign-in plugin's own selection, is
-dropped so the event is recorded, compared and decided as if unmarked. A missing
-owner, work class or budget never disqualifies an otherwise eligible mark.
+Intake keeps credit evidence only when a share's normalized billed provider
+matches its paying sign-in and the method is `chatgpt` for `openai` or `oauth`
+for `anthropic`. A Model Runner attempt or segment can state the paying
+credential's provider and method in `sign_in`, using `provider` and `auth_method`.
+For each absent or empty member, the reader falls back to the paying credential's
+name (`resolved_credential` falling back to `auth_selection`) if it has the form
+`<method>:<provider>` or `<method>:<provider>:<label>`. A stated member wins over
+a different member from the name, and sign-in providers use the same provider
+alias table as payer rows. The reader ignores unknown `sign_in` members and
+treats a non-object `sign_in` as absent. An unknown method is not eligible. A
+missing owner, work class or budget never disqualifies an otherwise eligible mark.
 
 For an event with eligible evidence, `record_event_with_facts_in_tx` decides its
 charge basis from that evidence before and independently of any optional
@@ -1860,8 +1865,8 @@ paid attempt is recorded as `metered_api` and an unpaid one (provider false) as
 `subscription_included`. Vault answers, including a person's override, producer
 subscription hints, and withdrawn or unreadable catalog trust do not outrank or
 defer this decision, and the event never enters `charge_basis_deferred`. The
-`charge_basis_decision` row uses source `producer`, the credential's sign-in
-method (`chatgpt` or `oauth`), and the producer's own charge basis verbatim as
+`charge_basis_decision` row uses source `producer`, the method for the billed
+provider (`chatgpt` or `oauth`), and the producer's own charge basis verbatim as
 `producer_basis`, even when that is `subscription_included` beside a true routing
 mark. The evidence row, decision, event and source position commit
 in the caller's one transaction. An ordinary first delivery reads no
@@ -1870,12 +1875,13 @@ in the caller's one transaction. An ordinary first delivery reads no
 `plan_credit_first_delivery_performs_no_per_event_evidence_lookup`,
 `plan_credit_commits_atomically_with_event_and_source_position_and_event_facts_unchanged`.
 
-Redelivery with identical eligible credit evidence is an exact redelivery after
-a plan or catalog change or a restart, changing no event, evidence, decision,
-charge, budget link or quarantine row, while pushed repeats still write
-`redelivery_log` and late step or media detail still land. Redelivery with
-differing evidence is a conflict in `rejected_delivery` and is not a basis
-correction or an operator correction. An operator can still correct a marked
+Redelivery does not reconsider the sign-in or change the first bill. If the
+stored event has a credit evidence row, the reader compares the raw incoming
+marks with the stored marks. Different or missing marks then conflict in
+`rejected_delivery`. If the stored event has no credit evidence row, new marks
+are ignored. Adding, dropping, or changing only `sign_in` is never a conflict.
+Pushed repeats still write `redelivery_log`, and supported late step or media
+detail still lands. An operator can still correct a marked
 call's basis through `spend.basis.correct`; the evidence row stays and a later
 exact replay keeps the corrected basis. Tests:
 `plan_credit_exact_repeat_after_plan_change_and_restart_keeps_everything`,
@@ -1885,8 +1891,9 @@ exact replay keeps the corrected basis. Tests:
 A paid attempt with effective basis `metered_api` needs a credit billing rule;
 an ordinary API list rate is not a substitute. The Model Catalog dates each rule
 and names the provider and sign-in method that it is for. The rule must be in
-force at the time of the call for exactly the provider and sign-in method of the
-stored paying credential. A rule for another sign-in, or one of a kind that this
+force at the time of the call for the recorded billed provider and its eligible
+sign-in method. Pricing trusts the evidence row and does not parse the paying
+credential's name again. A rule for another sign-in, or one of a kind that this
 version does not know, does not count. When the rule is missing, dated
 measurements with a quantity receive `no_rate`, not zero cost. The unpriced
 charge has no catalog source or resolution time. Its `catalog_entry` records

@@ -250,6 +250,12 @@ fn plan_credit_migration_116_payer_columns_allow_only_spec_values_and_no_backfil
                 [(None, None), (None, None)],
                 "no historical backfill"
             );
+            let stated_sign_ins: i64 = conn.query_row(
+                "SELECT count(*) FROM thalamus_payer_record
+                 WHERE sign_in_provider IS NOT NULL OR sign_in_method IS NOT NULL",
+                [], |row| row.get(0),
+            )?;
+            assert_eq!(stated_sign_ins, 0, "no historical sign-in backfill");
 
             let info: Vec<(String, String, i64)> = conn
                 .prepare("PRAGMA table_info(thalamus_payer_record)")?
@@ -265,6 +271,10 @@ fn plan_credit_migration_116_payer_columns_allow_only_spec_values_and_no_backfil
                 *provider_info,
                 ("provider_paid_credits".into(), "INTEGER".into(), 0)
             );
+            for name in ["sign_in_provider", "sign_in_method"] {
+                let column = info.iter().find(|c| c.0 == name).unwrap();
+                assert_eq!(*column, (name.into(), "TEXT".into(), 0));
+            }
 
             let insert = |attempt: &str, paid: Option<i64>, provider: Option<i64>| {
                 conn.execute(
@@ -570,7 +580,7 @@ fn plan_credit_migration_116_upgrade_keeps_115_counts_prices_and_stays_sparse() 
 }
 
 #[test]
-fn plan_credit_historical_fixture_schemas_replay_without_evidence_table() {
+fn plan_credit_historical_fixture_calls_replay_after_migration() {
     // Sequential prefixes from 110 and 118 (both predate 119's plan_credit table).
     for seed_below in [110_u32, 118] {
         let conn = Connection::open_in_memory().unwrap();
@@ -604,27 +614,7 @@ fn plan_credit_historical_fixture_schemas_replay_without_evidence_table() {
                 .unwrap();
             tx.commit().unwrap();
         }
-        // Exact replay on a store without plan_credit writes no row.
-        {
-            let tx = conn.unchecked_transaction().unwrap();
-            let changes_before = tx.total_changes();
-            let outcome = crate::ingest::record_event_in_tx(
-                &tx,
-                &req,
-                2001,
-                crate::ingest::DeliveryPath::Read,
-            )
-            .unwrap();
-            assert_eq!(
-                outcome.disposition,
-                crate::ingest::RecordDisposition::ExactRedelivery,
-                "exact replay on schema seeded below {seed_below}"
-            );
-            assert_eq!(tx.total_changes(), changes_before, "replay wrote a row");
-            tx.commit().unwrap();
-        }
-
-        // Migrating on to 119 afterwards adds the empty table and keeps replay exact.
+        // The ledger is migrated before a new process can replay an old call.
         for migration in MIGRATIONS.iter().filter(|m| m.version >= seed_below) {
             conn.execute_batch(migration.statements).unwrap();
         }
@@ -638,13 +628,16 @@ fn plan_credit_historical_fixture_schemas_replay_without_evidence_table() {
             1
         );
         let tx = conn.unchecked_transaction().unwrap();
+        let changes_before = tx.total_changes();
         let after_upgrade =
             crate::ingest::record_event_in_tx(&tx, &req, 2002, crate::ingest::DeliveryPath::Read)
                 .unwrap();
+        assert_eq!(tx.total_changes(), changes_before, "replay wrote a row");
         tx.commit().unwrap();
         assert_eq!(
             after_upgrade.disposition,
-            crate::ingest::RecordDisposition::ExactRedelivery
+            crate::ingest::RecordDisposition::ExactRedelivery,
+            "exact replay after upgrading the schema seeded below {seed_below}"
         );
         assert_eq!(
             conn.query_row("SELECT count(*) FROM plan_credit", [], |r| r

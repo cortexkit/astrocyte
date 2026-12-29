@@ -128,6 +128,7 @@ impl RecordedCall {
                     charge_basis_mapping_version: row.get(24)?,
                     charge_basis_overrides: row.get(25)?,
                     plan_credit: crate::plan_credit::PlanCredit::read_joined(row, 42)?,
+                    raw_plan_credit: None,
                     measurements: Vec::new(),
                     budget_request_id: row.get(28)?,
                     owner: (agent_id.is_some() || project_id.is_some()).then_some(EventOwner { agent_id, project_id }),

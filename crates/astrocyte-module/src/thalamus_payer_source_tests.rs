@@ -330,21 +330,21 @@ fn thalamus_payer_credit_match_uses_eligible_evidence_without_model_agreement() 
             else {
                 panic!("expected payer evidence without an agreed model, found {agreed:?}");
             };
-            assert_eq!(credit.0, "anthropic");
-            assert_eq!(
-                credit.1,
-                PlanCredit {
-                    paid_credits: true,
-                    provider_paid_credits: None
-                }
-            );
-            assert!(matches!(
-                payer_match(tx, "opencode", "session-a", "unmapped")?,
-                PayerMatch::Found {
-                    plan_credit: None,
-                    ..
-                }
-            ));
+            let mut request = transcript_request("opencode", "agreed");
+            request.auth_selection = Some("oauth:anthropic:personal".into());
+            credit.attach_to(&mut request, true);
+            assert_eq!(request.provider.as_deref(), Some("anthropic"));
+            assert_eq!(request.plan_credit, PlanCredit::new(true, None),);
+            let PayerMatch::Found {
+                plan_credit: Some(unmapped),
+                ..
+            } = payer_match(tx, "opencode", "session-a", "unmapped")?
+            else {
+                panic!("expected a payer with raw marks");
+            };
+            unmapped.attach_to(&mut request, true);
+            assert_eq!(request.plan_credit, None);
+            assert_eq!(request.raw_plan_credit, PlanCredit::new(true, None));
             assert_eq!(
                 payer_match(tx, "opencode", "session-a", "mode")?,
                 PayerMatch::Conflict
