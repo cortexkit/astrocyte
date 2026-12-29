@@ -13,7 +13,7 @@ fi
 
 release="nats-server-v$version-$target"
 case "$target" in
-  linux-amd64|darwin-arm64) suffix=tar.gz ;;
+  linux-amd64|darwin-arm64|darwin-amd64) suffix=tar.gz ;;
   windows-amd64) suffix=zip ;;
   *) echo "unsupported NATS release target: $target" >&2; exit 1 ;;
 esac
@@ -26,7 +26,7 @@ trap 'rm -f "$archive"' EXIT
 curl --fail --location --retry 5 --retry-all-errors --retry-delay 5 \
   "https://github.com/nats-io/nats-server/releases/download/v$version/$release.$suffix" \
   --output "$archive"
-if [ "$target" = darwin-arm64 ]; then
+if [[ "$target" == darwin-* ]]; then
   printf '%s  %s\n' "$sha" "$archive" | shasum -a 256 --check -
 else
   printf '%s  %s\n' "$sha" "$archive" | sha256sum --check -

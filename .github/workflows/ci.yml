@@ -32,6 +32,7 @@ env:
   NATS_SERVER_SHA256_LINUX_AMD64: 5d2c51caca950333aba84911df7d377f826f3a59ec36061c6539105084f65c92
   NATS_SERVER_SHA256_WINDOWS_AMD64: 2d0861dc2ca3567d17f7d19611d7b346cc2ccbd7086a0a77cc957a2c71663200
   NATS_SERVER_SHA256_DARWIN_ARM64: e1c4e22d70bd44abfa0bcb3c16f7cf0c66f648c2e728c58924e8a1ce88913cc8
+  NATS_SERVER_SHA256_DARWIN_AMD64: 5bd8b59ca5bf93fab3da2c5843cf564cd6e2e291e22ae3b861746e7ebe259b95
 
 jobs:
   # Runners are GitHub-hosted. Blacksmith runners stopped picking up the
@@ -206,6 +207,36 @@ jobs:
         run: |
           directory="$RUNNER_TEMP/astrocyte-nats"
           bash scripts/lib/install-pinned-nats.sh darwin-arm64 "$directory"
+          echo "$directory" >> "$GITHUB_PATH"
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/master' }}
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Test
+        run: cargo test --workspace --all-targets --locked
+
+  test-macos-intel:
+    name: Test (Intel Mac)
+    runs-on: macos-15-intel
+    # GitHub's Intel Macs are slower than its Apple silicon ones.
+    timeout-minutes: 75
+    env:
+      ASTROCYTE_REQUIRE_NATS_SERVER: "1"
+    steps:
+      - name: Checkout astrocyte
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - name: Install pinned NATS server
+        shell: bash
+        env:
+          NATS_SERVER_SHA256: ${{ env.NATS_SERVER_SHA256_DARWIN_AMD64 }}
+        run: |
+          directory="$RUNNER_TEMP/astrocyte-nats"
+          bash scripts/lib/install-pinned-nats.sh darwin-amd64 "$directory"
           echo "$directory" >> "$GITHUB_PATH"
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:

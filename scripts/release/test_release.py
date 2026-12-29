@@ -132,7 +132,8 @@ class ReleaseChecks(unittest.TestCase):
             self.write_archive(target, ("ck-astrocyte.exe", program), notices)
         info, binary, app_notices = self.app_files()
         ticket = ["Spending Tracker.app/Contents/CodeResources"] if macos_ticket else []
-        self.write_archive("darwin-arm64", info, (binary, program), app_notices, *ticket)
+        for target in ("darwin-arm64", "darwin-x64"):
+            self.write_archive(target, info, (binary, program), app_notices, *ticket)
 
     def app_files(self):
         contents = "Spending Tracker.app/Contents"
@@ -143,7 +144,7 @@ class ReleaseChecks(unittest.TestCase):
         ]
 
     def write_inventory(self):
-        for target in ("darwin-arm64", "linux-x64", "linux-arm64", "windows-x64", "windows-arm64"):
+        for target in release.TARGETS:
             binary = "ck-astrocyte.exe" if target.startswith("windows") else "ck-astrocyte"
             if target.startswith("darwin"):
                 self.write_archive(target, *self.app_files())
@@ -327,7 +328,7 @@ class ReleaseChecks(unittest.TestCase):
             release.subprocess, "Popen", side_effect=download
         ) as requests:
             release.verify_release("draft", "owner/repo", "v0.1.0", self.directory)
-            self.assertEqual(len(paths), 15)
+            self.assertEqual(len(paths), 17)
             self.assertCountEqual(
                 [int(call.args[0][-1].rsplit("/", 1)[1]) for call in requests.call_args_list],
                 range(len(paths)),
@@ -362,7 +363,7 @@ class FakeDownload:
 
 
 class ReleaseCIChecks(unittest.TestCase):
-    def test_only_exact_push_ci_with_linux_and_win_checks_qualifies(self):
+    def test_only_exact_push_ci_with_every_required_check_qualifies(self):
         run = dict(headSha="candidate", headBranch="train/release-0.1.0", event="push",
                    status="completed", conclusion="success")
         self.assertTrue(release_ci.eligible(run, "candidate"))
@@ -372,7 +373,7 @@ class ReleaseCIChecks(unittest.TestCase):
 
         listed = (ROOT / "scripts/release/required-checks.txt").read_text()
         required = release_ci.required_checks({"contexts": ["extra-protected-check"]}, listed)
-        self.assertEqual(required, {"Test (ubuntu)", "Test (windows)", "extra-protected-check"})
+        self.assertEqual(required, {"Test (ubuntu)", "Test (windows)", "Test (macOS)", "Test (Intel Mac)", "extra-protected-check"})
         jobs = [dict(name=name, status="completed", conclusion="success") for name in required]
         self.assertEqual(release_ci.missing_checks(jobs, required), [])
         windows = next(job for job in jobs if job["name"] == "Test (windows)")

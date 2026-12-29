@@ -72,18 +72,25 @@ class GateChecks(unittest.TestCase):
             self.assertEqual(train.main(), 1)
         self.assertIn("PyYAML==", output.getvalue())
 
-    def test_native_macos_job_runs_tests_on_train_pushes(self):
+    def test_native_macos_jobs_run_tests_on_train_pushes(self):
         workflow = train.yaml.safe_load(train.WORKFLOW.read_text())
         errors, branches, _, _ = train.check(workflow)
         self.assertEqual(errors, [])
         self.assertIn("train/**", branches)
         macos_jobs = [job for job in workflow["jobs"].values() if job["runs-on"].startswith("macos-")]
-        self.assertEqual(len(macos_jobs), 1)
-        job = macos_jobs[0]
-        self.assertNotIn("if", job)
-        self.assertEqual(job["env"]["ASTROCYTE_REQUIRE_NATS_SERVER"], "1")
-        self.assertTrue(any(step.get("run", "").startswith("cargo test --workspace --all-targets --locked")
-                            and "if" not in step for step in job["steps"]))
+        # One for Apple silicon and one for Intel.
+        self.assertEqual([job["runs-on"] for job in macos_jobs], ["macos-15", "macos-15-intel"])
+        for job in macos_jobs:
+            self.assertNotIn("if", job)
+            self.assertEqual(job["env"]["ASTROCYTE_REQUIRE_NATS_SERVER"], "1")
+            self.assertTrue(any(step.get("run", "").startswith("cargo test --workspace --all-targets --locked")
+                                and "if" not in step for step in job["steps"]))
+
+    def test_a_release_needs_every_test_job(self):
+        workflow = train.yaml.safe_load(train.WORKFLOW.read_text())
+        jobs = {job["name"] for job in workflow["jobs"].values() if job.get("name", "").startswith("Test (")}
+        listed = (ROOT / "scripts/release/required-checks.txt").read_text().splitlines()
+        self.assertEqual(jobs, {line for line in listed if not line.startswith("#")})
 
     def test_nats_installer_only_accepts_the_pinned_archive(self):
         SCRATCH.mkdir(parents=True, exist_ok=True)

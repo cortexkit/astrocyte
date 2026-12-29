@@ -12,7 +12,7 @@ import zipfile
 
 
 CRATES = ("astrocyte-core", "astrocyte-module", "astrocyte-readers")
-TARGETS = ("darwin-arm64", "linux-x64", "linux-arm64", "windows-x64", "windows-arm64")
+TARGETS = ("darwin-arm64", "darwin-x64", "linux-x64", "linux-arm64", "windows-x64", "windows-arm64")
 ARCHIVES = {f"ck-astrocyte-{target}.zip" for target in TARGETS}
 # The folder in the macOS ZIP. macOS shows this name in its permission windows.
 APP = "Spending Tracker.app"

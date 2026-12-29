@@ -155,6 +155,9 @@ jobs:
             # started here.
             runner: macos-15
             target: aarch64-apple-darwin
+          - asset: ck-astrocyte-darwin-x64
+            runner: macos-15-intel
+            target: x86_64-apple-darwin
           - asset: ck-astrocyte-linux-x64
             runner: ubuntu-latest
             target: x86_64-unknown-linux-gnu
@@ -171,7 +174,8 @@ jobs:
           - asset: ck-astrocyte-windows-arm64
             runner: windows-11-arm
             target: aarch64-pc-windows-msvc
-    timeout-minutes: 30
+    # The Intel Mac builds slowest.
+    timeout-minutes: 60
     env:
       MACOS_SIGNING_AVAILABLE: >-
         ${{ secrets.DEVELOPER_ID_APPLICATION_CERTIFICATE_BASE64 != '' &&

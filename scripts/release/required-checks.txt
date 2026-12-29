@@ -1,3 +1,5 @@
-# Match the Linux and native Windows job names in .github/workflows/ci.yml.
+# Match the names of the test jobs in .github/workflows/ci.yml.
 Test (ubuntu)
 Test (windows)
+Test (macOS)
+Test (Intel Mac)
