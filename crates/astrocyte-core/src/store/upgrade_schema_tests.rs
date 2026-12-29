@@ -1,5 +1,5 @@
 #[test]
-fn migration_123_schema_matches_clean_store_from_113_and_118() {
+fn migration_124_schema_matches_clean_store_from_113_and_118() {
     fn schema(store: &SqliteStore) -> Vec<(String, String, String, Option<String>)> {
         store
             .with_conn(|conn| {
@@ -17,7 +17,7 @@ fn migration_123_schema_matches_clean_store_from_113_and_118() {
     let (_directory, fresh) = migration_store();
     assert_eq!(
         fresh.migrate("astrocyte", MIGRATIONS).unwrap().recorded,
-        123
+        124
     );
     let expected = schema(&fresh);
     for version in [113, 118] {
@@ -28,7 +28,7 @@ fn migration_123_schema_matches_clean_store_from_113_and_118() {
             version
         );
         let result = upgrade.migrate("astrocyte", MIGRATIONS).unwrap();
-        assert_eq!(result.recorded, 123);
+        assert_eq!(result.recorded, 124);
         assert_eq!(schema(&upgrade), expected, "upgrade from {version}");
     }
 }

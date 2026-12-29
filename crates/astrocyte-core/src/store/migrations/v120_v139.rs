@@ -81,3 +81,9 @@ END;
 pub(in crate::store) const V123: &str = r#"
 ALTER TABLE credential_window_sample ADD COLUMN same_key TEXT;
 "#;
+
+// Calls recorded under a sign-in's own name, such as `openai-codex`, now find the
+// plan of its vendor. Look once more for a plan for each call that had none.
+pub(in crate::store) const V124: &str = r#"
+UPDATE pricing_selection_state SET plan_generation=plan_generation+1 WHERE id=1;
+"#;

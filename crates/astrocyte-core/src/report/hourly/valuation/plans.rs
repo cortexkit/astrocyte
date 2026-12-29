@@ -1,4 +1,5 @@
 use super::*;
+use crate::sign_in_names::plan_providers;
 use crate::subscription::{match_plan, vault_fee_is_shadowed, MatchPlan, PlanLedger, PlanMatch};
 
 #[derive(Clone, Debug)]
@@ -36,6 +37,10 @@ impl PlanRecord {
 
     pub fn is_vault(&self) -> bool {
         self.operator.as_deref() == Some(crate::vault_plan::VAULT_OPERATOR)
+    }
+
+    fn in_force(&self, at: i64) -> bool {
+        self.id.effective_from_ms <= at && self.until_ms.is_none_or(|until| at < until)
     }
 
     pub fn member(&self) -> PlanMember {
@@ -209,14 +214,16 @@ impl PlanBook {
         identity: &str,
         at: i64,
     ) -> impl Iterator<Item = &PlanRecord> {
-        self.by_identity
-            .get(&(ledger, provider.into(), identity.into()))
+        // Only the first name with a plan in force counts: the same plan can
+        // stand under the vendor's name as well.
+        plan_providers(provider)
+            .map(|provider| (ledger, provider.to_owned(), identity.to_owned()))
+            .filter_map(|key| self.by_identity.get(&key))
+            .find(|plans| plans.iter().any(|index| self.records[*index].in_force(at)))
             .into_iter()
             .flatten()
             .map(|index| &self.records[*index])
-            .filter(move |record| {
-                record.id.effective_from_ms <= at && record.until_ms.is_none_or(|until| at < until)
-            })
+            .filter(move |record| record.in_force(at))
     }
 
     pub(super) fn possible_credentials<'a>(
@@ -235,7 +242,7 @@ impl PlanBook {
             record.id.ledger == PlanLedger::Credential
                 && !exact_account
                 && (accountless || record.is_vault())
-                && record.id.provider == provider
+                && plan_providers(provider).any(|name| name == record.id.provider)
                 && record.id.effective_from_ms <= last
                 && record.until_ms.is_none_or(|until| until > from)
         })
@@ -257,8 +264,10 @@ impl PlanBook {
             .into_iter()
             .flat_map(|account| self.aliases.possible_hand_accounts(account))
             .flat_map(move |alias| {
-                self.by_identity
-                    .get(&(PlanLedger::Account, provider.into(), alias.into()))
+                plan_providers(provider).filter_map(move |provider| {
+                    self.by_identity
+                        .get(&(PlanLedger::Account, provider.into(), alias.into()))
+                })
             })
             .flatten()
             .map(|index| &self.records[*index])
@@ -269,3 +278,6 @@ impl PlanBook {
             })
     }
 }
+
+#[cfg(test)]
+mod sign_in_name_tests;

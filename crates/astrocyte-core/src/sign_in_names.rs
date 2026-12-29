@@ -28,6 +28,14 @@ pub fn catalog_provider(recorded: &str) -> &str {
         .map_or(recorded, |(_, provider)| *provider)
 }
 
+/// The names under which a call's plan can stand: the recorded one, then the
+/// vendor's. The Vault names a plan's vendor, but a plan set by hand can carry
+/// the name that an app gives to its sign-in, and comes first then.
+pub(crate) fn plan_providers(recorded: &str) -> impl Iterator<Item = &str> {
+    let vendor = catalog_provider(recorded);
+    std::iter::once(recorded).chain((vendor != recorded).then_some(vendor))
+}
+
 /// The catalog's provider and model for a call that names a sign-in. `None` when
 /// the catalog has the recorded names themselves.
 pub(crate) fn catalog_model(provider: &str, model: &str) -> Option<(String, String)> {

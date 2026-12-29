@@ -3,6 +3,7 @@ use std::{cell::Cell, cmp::Reverse};
 use rusqlite::{params, CachedStatement, Connection, OptionalExtension, Params, StatementStatus};
 
 use super::{in_force_sql, read_subscription, AccountSubscription, PlanLedger, SubscriptionError};
+use crate::sign_in_names::{catalog_provider, plan_providers};
 
 pub(crate) trait MatchPlan {
     fn operator(&self) -> Option<&str>;
@@ -232,18 +233,23 @@ impl<'a> SqlPlanLookup<'a> {
             account,
             payer,
             |ledger, key, filter| {
-                self.query(&in_force_sql(ledger), |stmt| {
-                    stmt.query_row(params![provider, key, at], read_subscription)
-                        .optional()
-                        .map(|plan| plan.filter(|plan| filter.accepts(plan)))
-                })
+                for provider in plan_providers(provider) {
+                    let plan = self.query(&in_force_sql(ledger), |stmt| {
+                        stmt.query_row(params![provider, key, at], read_subscription)
+                            .optional()
+                    })?;
+                    if plan.as_ref().is_some_and(|plan| filter.accepts(plan)) {
+                        return Ok(plan);
+                    }
+                }
+                Ok(None)
             },
             |payer, account| self.identities(HAND_ALIASES, [payer, account]),
             |account| {
                 self.identities(
                     "SELECT DISTINCT credential_id FROM vault_plan_history
-                 WHERE (provider=?1 OR provider IS NULL) AND account_id=?2 AND source<>'config'",
-                    params![provider, account],
+                 WHERE (provider IN (?1,?3) OR provider IS NULL) AND account_id=?2 AND source<>'config'",
+                    params![provider, account, catalog_provider(provider)],
                 )
             },
             |account, credential| {

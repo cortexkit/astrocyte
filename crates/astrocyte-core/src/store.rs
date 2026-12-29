@@ -816,6 +816,10 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 123,
         statements: migrations::v120_v139::V123,
     },
+    Migration {
+        version: 124,
+        statements: migrations::v120_v139::V124,
+    },
 ];
 
 pub const STORE_CHAIN: MarkedChain<'static> = MarkedChain::new(MIGRATIONS, &[]);
@@ -918,6 +922,7 @@ mod tests {
     include!("store/v118_tests.rs");
     include!("store/v119_tests.rs");
     include!("store/v120_tests.rs");
+    include!("store/v124_tests.rs");
     include!("store/upgrade_schema_tests.rs");
 
     #[test]

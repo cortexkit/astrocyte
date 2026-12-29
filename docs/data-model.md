@@ -1,11 +1,11 @@
 # Data model
 
 astrocyte keeps one SQLite ledger at `<data home>/cortexkit/astrocyte/store.db`.
-The schema is the `MIGRATIONS` chain in `crates/astrocyte-core/src/store.rs`, now at version 123.
+The schema is the `MIGRATIONS` chain in `crates/astrocyte-core/src/store.rs`, now at version 124.
 A schema change appends a migration; an applied migration is never edited.
 Startup and Doctor use `STORE_CHAIN` to check a newer store. It is refused
 unless the store records a required version this build knows. No step through
-123 is marked harmless. See the [rollback guidance](operations.md#8-going-back-to-an-earlier-version).
+124 is marked harmless. See the [rollback guidance](operations.md#8-going-back-to-an-earlier-version).
 
 Connection initialization checks JSON, triggers and partial indexes, verifies
 foreign-key enforcement, and sets a 5000 ms busy timeout. The report connection
@@ -2010,6 +2010,16 @@ ranges when an Antigravity event or an attempt detail arrives; existing app
 ranges are unchanged. `usage.steps.hosts` still checks for a main Antigravity
 payer record or a whole Model Runner attempt before listing either host.
 Test: `step_hosts_upgrade_118_to_119_matches_a_new_store`.
+
+## Schema 124: plans of calls recorded under a sign-in's name
+
+Pi, Oh My Pi, OpenCode and Goose record a subscription's sign-in as a provider of
+its own, such as `openai-codex`, while the Vault names the plan's vendor. A
+call's plan is looked for under the recorded name first, then under the vendor's,
+with the same names as for prices (`sign_in_names.rs`). Migration 124 only
+advances `pricing_selection_state.plan_generation`, so calls that had found no
+plan are looked at once more after the update. Test:
+`a_call_under_a_sign_in_name_finds_the_plan_of_its_vendor_in_every_reader`.
 
 ## Schema 123: proof for matching quota keys across computers
 

@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use rusqlite::{params, Connection, Transaction};
 
 use super::VaultPlan;
+use crate::sign_in_names::plan_providers;
 
 /// SQL condition, over one `vault_plan_history` row, that is true when the
 /// row's `person_id` and `account_id` name the same sign-in, so a hand plan
@@ -162,29 +163,19 @@ impl VaultAliases {
     }
 
     pub(crate) fn credentials(&self, provider: &str, account: &str) -> impl Iterator<Item = &str> {
-        let stated = self
-            .accounts
-            .get(provider)
-            .and_then(|accounts| accounts.get(account));
-        let unstated = self
-            .accounts
-            .get("")
-            .and_then(|accounts| accounts.get(account));
-        stated
-            .into_iter()
+        // The empty name holds the sign-ins whose provider the Vault didn't state.
+        plan_providers(provider)
+            .chain([""])
+            .filter_map(|provider| self.accounts.get(provider)?.get(account))
             .flatten()
-            .chain(
-                unstated
-                    .into_iter()
-                    .flatten()
-                    .filter(move |id| stated.is_none_or(|stated| !stated.contains(*id))),
-            )
             .map(String::as_str)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
     }
 
     pub(crate) fn current(&self, provider: &str, credential: &str) -> Option<&str> {
-        [provider, ""]
-            .into_iter()
+        plan_providers(provider)
+            .chain([""])
             .filter_map(|provider| self.current.get(provider)?.get(credential))
             .max_by_key(|(id, _)| id)
             .map(|(_, account)| account.as_str())

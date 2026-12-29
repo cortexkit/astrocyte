@@ -1937,26 +1937,32 @@ impl<'a> SubscriptionIndex<'a> {
     }
 
     fn find(&self, provider: &str, account: &str, instant_ms: i64) -> Option<&'a SubscriptionView> {
-        let entries = self.accounts.get(provider)?.get(account)?;
-        let position = entries
-            .partition_point(|entry| entry.latest_end_ms.is_some_and(|end| end <= instant_ms));
-        let plan = entries.get(position)?.plan;
-        (plan.effective_from_ms <= instant_ms).then_some(plan)
+        self.plans(provider, account).find_map(|entries| {
+            let position = entries
+                .partition_point(|entry| entry.latest_end_ms.is_some_and(|end| end <= instant_ms));
+            let plan = entries.get(position)?.plan;
+            (plan.effective_from_ms <= instant_ms).then_some(plan)
+        })
+    }
+
+    /// The key's plans under each name that the call's provider can have.
+    fn plans<'b>(
+        &'b self,
+        provider: &'b str,
+        key: &'b str,
+    ) -> impl Iterator<Item = &'b [IndexedSubscription<'a>]> {
+        crate::sign_in_names::plan_providers(provider)
+            .filter_map(move |provider| Some(self.accounts.get(provider)?.get(key)?.as_slice()))
     }
 
     fn has_boundary(&self, provider: &str, key: &str, (start, end): (i64, i64)) -> bool {
-        self.accounts
-            .get(provider)
-            .and_then(|plans| plans.get(key))
-            .into_iter()
-            .flatten()
-            .any(|entry| {
-                let plan = entry.plan;
-                (plan.effective_from_ms > start && plan.effective_from_ms <= end)
-                    || plan
-                        .effective_to_ms
-                        .is_some_and(|to| to > start && to <= end)
-            })
+        self.plans(provider, key).flatten().any(|entry| {
+            let plan = entry.plan;
+            (plan.effective_from_ms > start && plan.effective_from_ms <= end)
+                || plan
+                    .effective_to_ms
+                    .is_some_and(|to| to > start && to <= end)
+        })
     }
 }
 
@@ -2080,10 +2086,7 @@ impl<'a> SubscriptionMatches<'a> {
         }
         if self.aliases.possible_hand_accounts(account).any(|alias| {
             self.accounts
-                .accounts
-                .get(provider)
-                .and_then(|accounts| accounts.get(alias))
-                .into_iter()
+                .plans(provider, alias)
                 .flatten()
                 .map(|entry| entry.plan)
                 .any(|plan| {
@@ -2097,10 +2100,8 @@ impl<'a> SubscriptionMatches<'a> {
         let alias = self
             .find(provider, Some(account), None, start)
             .map(|found| found.plan);
-        self.credentials
-            .accounts
-            .get(provider)
-            .into_iter()
+        crate::sign_in_names::plan_providers(provider)
+            .filter_map(|provider| self.credentials.accounts.get(provider))
             .flat_map(|plans| plans.values())
             .flatten()
             .map(|entry| entry.plan)
