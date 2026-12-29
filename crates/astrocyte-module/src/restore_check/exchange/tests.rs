@@ -445,6 +445,43 @@ fn restore_command_manual_check_place_and_undo_preserve_the_old_files() {
 }
 
 #[test]
+fn restore_command_pending_undo_blocks_live_here_and_stopped_check_until_removed() {
+    let fixture = Fixture::new();
+    let marker = fixture.data.join(UNDONE_NAME);
+    let mark_pending = || {
+        fs::write(
+            &marker,
+            serde_json::to_vec(&Undone::new(fixture.undo.join(TAKEN_BACK))).unwrap(),
+        )
+        .unwrap();
+    };
+    let descriptor = storage_descriptor_at_store(fixture.store.to_str().unwrap());
+    let live =
+        crate::state::SharedState::from_store(cortexkit_store::open_sqlite(&descriptor).unwrap())
+            .unwrap();
+    let here = || crate::ops::dispatch(&live, crate::ops::OP_RESTORE_HERE, json!({})).unwrap();
+    let empty = json!({"here_now":[]});
+    assert_eq!(here(), empty);
+    mark_pending();
+    assert_eq!(here()["refused"]["code"], "spending_history_here");
+    fs::remove_file(&marker).unwrap();
+    assert_eq!(here(), empty);
+    drop(live);
+
+    let check = || fixture.run(Phase::Check, None);
+    assert_eq!(check().result, AnswerResult::WouldPlace);
+    mark_pending();
+    let refusal = check();
+    assert_eq!(refusal.code, "spending_history_here");
+    assert_eq!(
+        refusal.sentence,
+        "Spending from before an undo is still waiting to be counted."
+    );
+    fs::remove_file(&marker).unwrap();
+    assert_eq!(check().result, AnswerResult::WouldPlace);
+}
+
+#[test]
 fn restore_command_undo_refuses_a_marker_for_another_folder_before_moving_files() {
     let fixture = Fixture::new();
     assert_eq!(fixture.run(Phase::Place, None).code, "placed");

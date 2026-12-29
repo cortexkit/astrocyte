@@ -5,7 +5,7 @@ The schema is the `MIGRATIONS` chain in `crates/astrocyte-core/src/store.rs`, no
 A schema change appends a migration; an applied migration is never edited.
 Startup and Doctor use `STORE_CHAIN` to check a newer store. It is refused
 unless the store records a required version this build knows. No step through
-118 is marked harmless. See the [rollback guidance](operations.md#8-going-back-from-011-to-010).
+118 is marked harmless. See the [rollback guidance](operations.md#8-going-back-to-an-earlier-version).
 
 Connection initialization checks JSON, triggers and partial indexes, verifies
 foreign-key enforcement, and sets a 5000 ms busy timeout. The report connection

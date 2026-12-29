@@ -607,10 +607,6 @@ fn restore_command_old_handoff_migrates_on_first_start_and_undo_recovers_without
 
     let state = start_at(&store);
     assert!(!data.join("restored.json").exists());
-    assert!(
-        lease_epoch() > new_epoch,
-        "the first open must catch up to the copied fence"
-    );
     state
         .with_conn(|conn| {
             let version = conn
@@ -633,6 +629,11 @@ fn restore_command_old_handoff_migrates_on_first_start_and_undo_recovers_without
         })
         .unwrap();
     drop(state);
+    // Windows lets nobody read the lease file while it is held.
+    assert!(
+        lease_epoch() > new_epoch,
+        "the first open must catch up to the copied fence"
+    );
 
     let writer = rusqlite::Connection::open(&store).unwrap();
     writer
@@ -662,7 +663,6 @@ fn restore_command_old_handoff_migrates_on_first_start_and_undo_recovers_without
     assert!(lease_epoch() > placed_epoch);
 
     let old = start_at(&store);
-    assert!(lease_epoch() > old_epoch);
     old.with_conn(|db| {
         let count = db
             .query_row("SELECT count(*) FROM statement", [], |row| {
@@ -673,6 +673,8 @@ fn restore_command_old_handoff_migrates_on_first_start_and_undo_recovers_without
         Ok(())
     })
     .unwrap();
+    drop(old);
+    assert!(lease_epoch() > old_epoch);
 }
 
 #[test]
