@@ -2873,7 +2873,9 @@ pub(super) mod tests {
             .map(|group| group.parse::<usize>().expect("PRICING_REHEARSAL_GROUP"))
             .unwrap_or(PRICING_COMMIT_GROUP);
         let store = open_sqlite(&storage_descriptor_at_store(&database)).unwrap();
-        astrocyte_core::store::migrate_store(&store).unwrap();
+        assert!(astrocyte_core::store::migrate_store(&store)
+            .unwrap()
+            .can_serve());
         let state = SharedState::from_store(store).unwrap();
         let synchronous: i64 = state
             .with_conn(|conn| {

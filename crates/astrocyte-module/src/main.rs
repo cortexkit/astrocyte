@@ -381,14 +381,14 @@ fn prepare_state_at_store(
     let started = std::time::Instant::now();
     let outcome = astrocyte_core::store::migrate_store(&store)
         .map_err(|error| ModuleError::Message(format!("migrate: {error:?}")))?;
+    refuse_incompatible_store(&outcome).map_err(copy_restore::Failure::newer_store)?;
     tracing::info!(
         target: "astrocyte",
-        schema = outcome.recorded,
-        applied = outcome.applied,
+        schema = outcome.migrated.recorded,
+        applied = outcome.migrated.applied,
         seconds = started.elapsed().as_secs_f64(),
         "store ready"
     );
-    refuse_store_ahead_of_binary(&outcome).map_err(copy_restore::Failure::newer_store)?;
     if let Some(restore) = restore {
         restore.record_takeover(&store)?;
     }
@@ -398,25 +398,13 @@ fn prepare_state_at_store(
     SharedState::from_store(store).map_err(|error| ModuleError::Message(error).into())
 }
 
-/// The shared migrator deliberately skips every migration at or below the
-/// store's recorded version and returns Ok: binary rollback against a newer
-/// store is a supported recovery path fleet-wide, and the migrator cannot know
-/// whether a given module's chain is additive. What it now reports is whether
-/// it declined -- a run with nothing to apply and a run that skipped because
-/// the store is ahead used to return the same unit value. Astrocyte's chain is
-/// NOT rollback-safe (v2 replaced the v1 schema wholesale), so a store ahead
-/// of this binary would serve and fail at the first query against a table it
-/// never created: the process up, health reachable, no request answerable.
-/// Refuse before any socket opens, naming both versions so the operator reads
-/// a store/binary mismatch rather than a query defect.
-fn refuse_store_ahead_of_binary(
-    outcome: &cortexkit_store::MigrationOutcome,
-) -> Result<(), ModuleError> {
-    if outcome.store_ahead() {
+/// Report a store/binary mismatch before opening a serving socket.
+fn refuse_incompatible_store(outcome: &cortexkit_store::MarkedOutcome) -> Result<(), ModuleError> {
+    if !outcome.can_serve() {
         return Err(ModuleError::Message(format!(
             "store schema version {} is ahead of this binary's highest migration {}; \
              refusing to serve a store this binary does not understand",
-            outcome.recorded, outcome.chain_max
+            outcome.migrated.recorded, outcome.migrated.chain_max
         )));
     }
     Ok(())
@@ -2102,6 +2090,7 @@ mod tests {
     #[cfg(unix)]
     mod registration_shutdown;
     mod restore_here;
+    mod store_compatibility;
     use crate::test_support::{self as refresher, test_state, HANG_GUARD};
 
     #[test]
@@ -6019,52 +6008,6 @@ mod tests {
             None
         );
         assert_eq!(store(&[]), None);
-    }
-
-    /// A store recording a schema version above this binary's chain is the
-    /// older-binary-under-newer-store shape, and any downgrade. The shared migrator
-    /// skips silently there; startup must refuse before any state is built,
-    /// naming both versions, and a store AT the chain's head must still open.
-    #[test]
-    fn store_ahead_of_binary_refuses_startup_by_name() {
-        let root = std::env::temp_dir().join(format!("astrocyte-ahead-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
-        let path = cortexkit_store::sqlite_store_path(root.to_str().unwrap(), DEFAULT_MODULE_ID);
-
-        let current = open_state_at_store(&path).expect("a store at the chain head opens");
-        drop(current);
-
-        let expected_highest = MIGRATIONS
-            .last()
-            .expect("the schema migration chain is non-empty")
-            .version;
-        let ahead_version = i64::from(expected_highest) + 1;
-        {
-            let store = open_sqlite(&storage_descriptor_at_store(&path)).unwrap();
-            store
-                .with_conn(|conn| {
-                    conn.execute(
-                        "INSERT INTO cortexkit_schema_version (namespace,version,applied_at_unix) VALUES ('astrocyte',?1,0)",
-                        [ahead_version],
-                    )?;
-                    Ok(())
-                })
-                .unwrap();
-        }
-        let error = match open_state_at_store(&path) {
-            Ok(_) => panic!("a store ahead of the binary must not open"),
-            Err(ModuleError::Message(message)) => message,
-        };
-        assert!(
-            error.contains(&format!("version {ahead_version}")),
-            "{error}"
-        );
-        assert!(
-            error.contains(&format!("highest migration {expected_highest}")),
-            "{error}"
-        );
-        let _ = std::fs::remove_dir_all(root);
     }
 }
 

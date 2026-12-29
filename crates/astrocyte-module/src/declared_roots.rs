@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::Ordering;
 
@@ -117,12 +117,47 @@ struct File<T> {
 /// entry, are ignored, so either module can add fields without a coordinated
 /// release. `label` names the file in reasons.
 pub(crate) fn read<T: DeserializeOwned>(path: &Path, label: &str) -> RootsFile<T> {
-    let bytes = match std::fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return RootsFile::Absent,
-        Err(error) => return RootsFile::Unusable(format!("read {label}: {error}")),
-    };
-    let value: serde_json::Value = match serde_json::from_slice(&bytes) {
+    RootsPin::default().read_declaration(path, label)
+}
+
+/// THALAMUS publishes roots by atomic replacement before replacing a journal.
+/// Keep the opened roots file alive during this pass so its file number cannot
+/// be reused. Checking it after opening a new journal avoids decoding and
+/// resolving every folder again for every file on a cold start.
+#[derive(Default)]
+pub(super) struct RootsPin(Option<fs::File>);
+
+impl RootsPin {
+    pub(super) fn still_current(&self, path: &Path) -> bool {
+        use astrocyte_readers::file_identity::{file_identity, same_identity};
+        let id = |file: &fs::File| file_identity(file, &file.metadata().ok()?);
+        let held = self.0.as_ref().and_then(id);
+        let current = fs::File::open(path).ok().as_ref().and_then(id);
+        same_identity(held, current)
+    }
+
+    pub(super) fn read_declaration<T: DeserializeOwned>(
+        &mut self,
+        path: &Path,
+        label: &str,
+    ) -> RootsFile<T> {
+        self.0 = None;
+        let mut file = match fs::File::open(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return RootsFile::Absent,
+            Err(error) => return RootsFile::Unusable(format!("read {label}: {error}")),
+        };
+        let mut bytes = Vec::new();
+        if let Err(error) = file.read_to_end(&mut bytes) {
+            return RootsFile::Unusable(format!("read {label}: {error}"));
+        }
+        self.0 = Some(file);
+        decode(&bytes, label)
+    }
+}
+
+fn decode<T: DeserializeOwned>(bytes: &[u8], label: &str) -> RootsFile<T> {
+    let value: serde_json::Value = match serde_json::from_slice(bytes) {
         Ok(value) => value,
         Err(error) => return RootsFile::Unusable(format!("decode {label}: {error}")),
     };

@@ -60,6 +60,24 @@ impl World {
         self.folder.path().join("opencode.db")
     }
 
+    /// Move the store away as its app would, once that app has closed it. Windows
+    /// also refuses the move as long as a reader has it open.
+    fn take_away(&mut self, reader: &Follower) -> PathBuf {
+        #[cfg(not(windows))]
+        let _ = reader;
+        self.store = Connection::open_in_memory().unwrap();
+        #[cfg(windows)]
+        reader.let_go();
+        let away = self.folder.path().join("away.db");
+        std::fs::rename(self.path(), &away).unwrap();
+        away
+    }
+
+    fn bring_back(&mut self, away: &std::path::Path) {
+        std::fs::rename(away, self.path()).unwrap();
+        self.store = Connection::open(self.path()).unwrap();
+    }
+
     fn table(&self) -> &'static str {
         match self.layout {
             Layout::V1 => "message",
@@ -1125,12 +1143,11 @@ fn a_position_of_an_older_reader_version_starts_over() {
 #[test]
 fn a_store_that_comes_back_is_read_on_and_a_new_one_from_its_start() {
     for layout in BOTH {
-        let world = World::new(layout);
+        let mut world = World::new(layout);
         world.call("first", START);
         let reader = world.reader();
         world.full(&reader, START);
-        let away = world.folder.path().join("away.db");
-        std::fs::rename(world.path(), &away).unwrap();
+        let away = world.take_away(&reader);
         assert!(world.full(&reader, START + 1).absent);
         assert!(!reader.reads_on());
         assert!(world.fast(&reader, START + 2).absent);
@@ -1139,8 +1156,10 @@ fn a_store_that_comes_back_is_read_on_and_a_new_one_from_its_start() {
         let read = world.full(&reader, START + 3);
         assert_eq!((read.recorded, read.absent), (0, false), "{layout:?}");
         drop(other);
+        #[cfg(windows)]
+        reader.let_go();
         std::fs::remove_file(world.path()).unwrap();
-        std::fs::rename(&away, world.path()).unwrap();
+        world.bring_back(&away);
         let read = world.full(&reader, START + 4);
         assert_eq!((read.recorded, read.skipped_recorded), (0, 1));
     }
@@ -1152,7 +1171,7 @@ fn a_store_that_comes_back_is_read_on_and_a_new_one_from_its_start() {
 fn a_source_without_its_health_row_still_knows_what_it_read() {
     for layout in BOTH {
         for store_away in [false, true] {
-            let world = World::new(layout);
+            let mut world = World::new(layout);
             for index in 1..=20 {
                 world.call(&format!("c{index}"), START + index);
             }
@@ -1161,10 +1180,9 @@ fn a_source_without_its_health_row_still_knows_what_it_read() {
             assert_eq!(world.full(&reader, START + 30).recorded, 20);
             super::harness_drain::remove_runtime_row(&world.state, world.key()).unwrap();
             if store_away {
-                let away = world.folder.path().join("away.db");
-                std::fs::rename(world.path(), &away).unwrap();
+                let away = world.take_away(&reader);
                 assert!(world.full(&world.reader(), START + 40).absent);
-                std::fs::rename(&away, world.path()).unwrap();
+                world.bring_back(&away);
             }
             world.finish("open", START + 21, START + 41);
             let read = world.full(&world.reader(), START + 50);

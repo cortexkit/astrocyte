@@ -15,10 +15,10 @@ fn charge_basis_decision_rename_keeps_rows_triggers_and_pre_switch_basis() {
     )).unwrap();
 
     assert_eq!(
-        migrate_store(&store).unwrap().recorded,
+        migrate_store(&store).unwrap().migrated.recorded,
         MIGRATIONS.last().unwrap().version
     );
-    assert_eq!(migrate_store(&store).unwrap().applied, 0);
+    assert_eq!(migrate_store(&store).unwrap().migrated.applied, 0);
     store.with_conn(|conn| {
         conn.pragma_update(None, "recursive_triggers", false)?;
         for statement in [

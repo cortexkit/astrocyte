@@ -143,23 +143,6 @@ pub(crate) struct Written {
     next_prune_ms: Option<i64>,
 }
 
-/// Run `append` in a savepoint of its own. A failure takes back the feed's rows
-/// and nothing else of a transaction around it.
-fn in_savepoint<T>(
-    conn: &Connection,
-    append: impl FnOnce() -> rusqlite::Result<T>,
-) -> rusqlite::Result<T> {
-    conn.execute_batch("SAVEPOINT step_feed")?;
-    let outcome = append().and_then(|value| {
-        conn.execute_batch("RELEASE step_feed")?;
-        Ok(value)
-    });
-    if outcome.is_err() {
-        let _ = conn.execute_batch("ROLLBACK TO step_feed; RELEASE step_feed");
-    }
-    outcome
-}
-
 impl Default for FeedHub {
     fn default() -> Self {
         Self {
@@ -274,28 +257,22 @@ impl FeedHub {
         *self.now.lock().unwrap() = Some(now_ms);
     }
 
-    /// Bring the feed up to date inside the transaction that recorded the steps,
-    /// after everything else it writes. The rows commit with the steps, or roll
-    /// back with them; subscribers are told by [`Self::publish`] afterwards. If
-    /// this fails, the transaction can still commit: the feed's position has not
-    /// moved, so the next transaction appends what this one could not. The caller
-    /// marks that with [`Self::owe_append`].
+    /// Append inside the caller's savepoint. Only a successful rollback lets
+    /// the caller keep the recorded steps and retry the feed on a later write.
     pub(crate) fn append(&self, conn: &Connection, registered: bool) -> rusqlite::Result<Written> {
         // The first commit after registration also looks for recorded steps that
         // were not served when they were recorded. It belongs here rather than in
         // startup: registration doesn't wait for it, and subscribers are told.
         let catch_up = registered && !self.unserved_appended.load(Ordering::Relaxed);
         let now_ms = self.now_ms();
-        in_savepoint(conn, || {
-            feed::append_changes(conn, now_ms, &[])?;
-            if catch_up {
-                feed::append_unserved_steps(conn, now_ms)?;
-            }
-            Ok(Written {
-                appended: true,
-                caught_up: catch_up,
-                next_prune_ms: self.prune_if_due(conn, now_ms)?,
-            })
+        feed::append_changes(conn, now_ms, &[])?;
+        if catch_up {
+            feed::append_unserved_steps(conn, now_ms)?;
+        }
+        Ok(Written {
+            appended: true,
+            caught_up: catch_up,
+            next_prune_ms: self.prune_if_due(conn, now_ms)?,
         })
     }
 
@@ -346,7 +323,9 @@ impl FeedHub {
         conn: &Connection,
         now_ms: i64,
     ) -> rusqlite::Result<()> {
-        in_savepoint(conn, || feed::rejudge_runner_steps(conn, now_ms))?;
+        let tx = conn.unchecked_transaction()?;
+        feed::rejudge_runner_steps(&tx, now_ms)?;
+        tx.commit()?;
         self.tell(conn, Written::default())
     }
 
@@ -402,18 +381,18 @@ impl FeedHub {
 
     /// Append one runner-announced step to the feed and tell subscribers.
     /// Called on the writer's connection under the writer fence (see
-    /// `SharedState::publish_runner_step`), outside any transaction, so the
-    /// savepoint's release commits the rows before anybody is told.
+    /// `SharedState::publish_runner_step`). This write has no outer transaction
+    /// to roll it back if committing fails. Give it its own before notifying.
     pub(crate) fn publish_runner(
         &self,
         conn: &Connection,
         step: &RunnerStep,
     ) -> rusqlite::Result<RunnerAppend> {
         let now_ms = self.now_ms();
-        let (outcome, next_prune_ms) = in_savepoint(conn, || {
-            let outcome = feed::append_runner_step(conn, now_ms, step)?;
-            Ok((outcome, self.prune_if_due(conn, now_ms)?))
-        })?;
+        let tx = conn.unchecked_transaction()?;
+        let outcome = feed::append_runner_step(&tx, now_ms, step)?;
+        let next_prune_ms = self.prune_if_due(&tx, now_ms)?;
+        tx.commit()?;
         let written = Written {
             next_prune_ms,
             ..Written::default()
@@ -2029,8 +2008,10 @@ contain no captured account, session or provider data.\n"
             outcome.disposition
         };
         let bring_up_to_date = |hub: &FeedHub, conn: &Connection| {
-            hub.append(conn, true)
-                .and_then(|written| hub.publish(conn, written))
+            let tx = conn.unchecked_transaction()?;
+            let written = hub.append(&tx, true)?;
+            tx.commit()?;
+            hub.publish(conn, written)
         };
         record(&mut conn, &event);
         bring_up_to_date(&hub, &conn).unwrap();

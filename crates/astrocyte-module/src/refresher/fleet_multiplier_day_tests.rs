@@ -271,6 +271,50 @@ fn day_captures() -> usize {
     DAY_CAPTURE_COUNT.with(std::cell::Cell::get)
 }
 
+#[test]
+fn fleet_multiplier_devices_off_measures_now_and_repairs_a_waiting_day_once() {
+    for had_backlog in [false, true] {
+        let state = direct_state();
+        attest(&state);
+        seed_usage(&state);
+        let fusiform = FakeFusiform::new(false);
+        install_catalog(&state, &fusiform);
+        let now = if had_backlog { DEADLINE + 1 } else { NOW };
+        let old = had_backlog.then(|| {
+            let (_daemon, _) = install_peer(&state, RemoteState::Transient, None);
+            stage_with_one_day_due(&fusiform).tick(&state, false, DEADLINE);
+            let row = head(&state);
+            assert_backlog(&row, "computer:discovery");
+            row["observation_id"].clone()
+        });
+        let daemon = Daemon::start(|target, request| async move {
+            assert_eq!(target, "callosum");
+            assert_eq!(request["op"], "route.open");
+            Reply::Unavailable(json!({"state":"disabled", "expected_back":false}))
+        });
+        daemon.install(&state);
+        let mut stage = stage_with_one_day_due(&fusiform);
+        stage.tick(&state, false, now);
+        assert_eq!(day_captures(), 1, "waiting day: {had_backlog}");
+        let local = head(&state);
+        assert_eq!(local["source_backlog"], json!([]));
+        assert_eq!(local["api_nanos"], 10_000_000);
+        if let Some(old) = old {
+            assert_eq!(local["supersedes"], old);
+        }
+        let rows = all_rows(&state);
+        stage.tick(&state, false, now + MultiplierStage::FLEET_RETRY_MAX_MS);
+        assert_eq!(day_captures(), 1);
+        assert_eq!(all_rows(&state), rows);
+        recompute(&state, &fusiform, DAY, Some("codex"), now + 1).unwrap();
+        let recalculated = head(&state);
+        assert_eq!(recalculated["supersedes"], local["observation_id"]);
+        assert_eq!(recalculated["source_backlog"], json!([]));
+        assert_eq!(recalculated["api_nanos"], local["api_nanos"]);
+        assert!(daemon.requests().is_empty());
+    }
+}
+
 /// The peer's week arrives one day per tick. This computer's own week of calls
 /// is of no use before the last one is there.
 #[test]

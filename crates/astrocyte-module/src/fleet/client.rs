@@ -22,6 +22,8 @@ const COMPUTER_TIMEOUT: Duration = Duration::from_secs(3);
 pub(crate) enum Discovery {
     Roster(Arc<Roster>),
     NoFleet,
+    /// Sharing is off, but the computer can still have paired devices.
+    Disabled,
     Transient,
 }
 
@@ -81,6 +83,20 @@ impl Failure {
                 "not_permitted" | "unknown_module" | "fed_not_authorized"
             )
         )
+    }
+
+    fn devices_off(&self) -> bool {
+        // Only the supervisor can confirm a deliberate switch-off. An update
+        // or restore can also disable the route, but supplies a reason.
+        let Self::Route(error) = self else {
+            return false;
+        };
+        error.code == "target_unavailable"
+            && error.detail.as_ref().is_some_and(|detail| {
+                detail["state"] == "disabled"
+                    && detail["expected_back"] == false
+                    && detail.get("reason").is_none()
+            })
     }
 
     fn describe(&self) -> String {
@@ -159,6 +175,7 @@ impl FleetClient {
                         Discovery::Transient
                     }
                 },
+                Err(failure) if failure.devices_off() => Discovery::Disabled,
                 Err(failure) if failure.means_no_fleet() => {
                     self.note_discovery(Some(failure.describe()));
                     Discovery::NoFleet
@@ -357,4 +374,34 @@ async fn exchange<T: DeserializeOwned>(
     })
     .await
     .unwrap_or(Err(Failure::Timeout))
+}
+
+#[test]
+fn fleet_discovery_only_the_supervisor_can_confirm_devices_off() {
+    let off = json!({"state":"disabled", "expected_back":false});
+    let error = |detail| ErrorBody::new("target_unavailable", "disabled").with_detail(detail);
+    assert!(Failure::Route(error(off.clone())).devices_off());
+    assert!(Failure::Route(error(json!({
+        "state":"disabled", "expected_back":false, "causes":[]
+    })))
+    .devices_off());
+    assert!(!Failure::Module(error(off.clone())).devices_off());
+    assert!(!Failure::Route(ErrorBody::new("other", "disabled").with_detail(off)).devices_off());
+    assert!(!Failure::Route(ErrorBody::new("target_unavailable", "disabled")).devices_off());
+    for detail in [
+        json!({"state":"starting", "expected_back":false}),
+        json!({"state":"failed", "expected_back":false}),
+        json!({"state":"disabled", "expected_back":true}),
+        json!({"state":"disabled", "expected_back":true, "reason":"updating"}),
+        json!({"state":"disabled", "expected_back":false, "reason":"restoring"}),
+        json!({"state":"disabled", "expected_back":false, "reason":null}),
+        json!({"state":"disabled", "expected_back":"false"}),
+        json!({"state":"disabled"}),
+        json!({"expected_back":false}),
+    ] {
+        assert!(
+            !Failure::Route(error(detail.clone())).devices_off(),
+            "{detail}"
+        );
+    }
 }

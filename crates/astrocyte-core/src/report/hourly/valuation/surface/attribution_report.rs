@@ -7,7 +7,9 @@ use crate::report::hourly::attribution::{
 use crate::usage_origin::Origin;
 
 pub(crate) const CELLS_SQL:&str="SELECT currency,attribution,provider,model,plan_key,recorded,list_numerator,unvalued FROM attribution_valuation_cell WHERE kind=?1 AND hour_number=?2";
-pub(crate) const HOURS_SQL:&str="SELECT s.hour_number,s.revision,s.built_revision,s.format_version,EXISTS(SELECT 1 FROM summary_dirty_hour d WHERE d.kind=s.kind AND d.hour_number=s.hour_number),v.state='built' AND v.config_generation=g.config_generation AND NOT EXISTS(SELECT 1 FROM rate_dirty_hour d WHERE d.hour_number=s.hour_number),a.summary_revision=s.revision AND a.summary_attribution_revision=a.revision AND a.valuation_revision=v.revision AND a.valuation_attribution_revision=a.revision,s.events_total FROM summary_hour s LEFT JOIN valuation_hour v USING(kind,hour_number) LEFT JOIN attribution_hour a USING(kind,hour_number) CROSS JOIN valuation_state g WHERE s.kind=0 AND s.hour_number BETWEEN ?1 AND ?2 ORDER BY s.hour_number";
+pub(crate) fn hours_sql() -> String {
+    format!("{HOUR_STATES} AND s.hour_number BETWEEN ?1 AND ?2 ORDER BY s.hour_number")
+}
 
 struct Request<'a> {
     raw: &'a ReportRequest,
@@ -114,7 +116,12 @@ impl Dictionary<'_> {
         self.tuples.insert(id, tuple.clone());
         Ok(tuple)
     }
-    fn cells(&mut self, conn: &Connection, hour: Hour) -> Result<ReportCells, ReportError> {
+    fn cells(
+        &mut self,
+        conn: &Connection,
+        hour: Hour,
+        waiting: bool,
+    ) -> Result<ReportCells, ReportError> {
         let mut stmt = conn.prepare_cached(CELLS_SQL)?;
         let mut rows = stmt.query(params![hour.kind, hour.number])?;
         let mut cells = Vec::new();
@@ -124,12 +131,12 @@ impl Dictionary<'_> {
                 currency: self.values.get(row.get(0)?)?,
                 attribution,
                 origin,
-                provider: if self.dimensions[0] {
+                provider: if waiting || self.dimensions[0] {
                     self.values.get(row.get(2)?)?
                 } else {
                     None
                 },
-                model: if self.dimensions[1] {
+                model: if waiting || self.dimensions[1] {
                     self.values.get(row.get(3)?)?
                 } else {
                     None
@@ -159,7 +166,7 @@ impl Dictionary<'_> {
                     },
                     metered: payload.metered,
                     stamp_disagreement_calls: payload.stamp_disagreement_calls,
-                    ..Default::default()
+                    original_keys: payload.pending_keys,
                 },
             ));
         }
@@ -345,7 +352,7 @@ pub(in crate::report) fn read(
     } else {
         fee_last
     };
-    let mut stmt = conn.prepare_cached(HOURS_SQL)?;
+    let mut stmt = conn.prepare_cached(&hours_sql())?;
     let mut hours = stmt.query(params![first, last])?;
     while let Some(row) = hours.next()? {
         let hour = Hour {
@@ -357,15 +364,25 @@ pub(in crate::report) fn read(
         let clean = eligible(row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?);
         let main_current =
             cache_current && clean && row.get::<_, Option<bool>>(5)?.unwrap_or(false);
-        let split_current = main_current && row.get::<_, Option<bool>>(6)?.unwrap_or(false);
+        let waiting = cache_current && clean && row.get::<_, Option<bool>>(8)?.unwrap_or(false);
+        let split_current =
+            (main_current || waiting) && row.get::<_, Option<bool>>(7)?.unwrap_or(false);
         let cached = if split_current {
-            Some(dictionary.cells(conn, hour)?)
+            // Match the exact attribution keys of any partial hour read below.
+            Some(dictionary.cells(conn, hour, waiting)?)
         } else {
             None
         };
-        let expected: u64 = read_sql_integer(row, 7)?;
+        let expected: u64 = read_sql_integer(row, 6)?;
         let (cells, fetched) = match cached {
-            Some(cells) if population(&cells)? == expected => (cells, true),
+            Some(cells)
+                if population(&cells)? == expected
+                    && cells
+                        .iter()
+                        .all(|(_, cell)| cell.original_keys.is_empty() == main_current) =>
+            {
+                (cells, main_current)
+            }
             _ => live.cells(&hour.filter())?,
         };
         let pending = if clean && !main_current {
@@ -375,7 +392,7 @@ pub(in crate::report) fn read(
         };
         let mut inferred: BTreeMap<AttributionKey, BTreeSet<PlanMember>> = BTreeMap::new();
         for ((key, member), cell) in &cells {
-            if main_current {
+            if main_current && fetched {
                 if hour.number <= fee_last {
                     day.weights.checked_add(
                         DayMember {

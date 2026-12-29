@@ -2,13 +2,14 @@
 
 use std::{ffi::OsString, io, path::Path, process::ExitCode};
 
-use astrocyte_core::store::MIGRATIONS;
+use astrocyte_core::store::STORE_CHAIN;
 use astrocyte_module::restore_check::open_read_only as open;
 use cortexkit_doctor::{
     module::{self, CheckError, FixOutcome, FixRefusal},
     store::{NotRead, Store},
     Evidence, EvidenceValue, Finding, FindingId, Fix, Mode, PathCategory, Severity,
 };
+use cortexkit_store::MarkedOutcome;
 use rusqlite::{ffi, Connection};
 
 use crate::DEFAULT_MODULE_ID;
@@ -74,7 +75,7 @@ fn check_store(store: &str, mode: Mode) -> Result<Vec<Finding>, CheckError> {
                     | io::ErrorKind::InvalidInput
             ) =>
         {
-            return Ok(vec![unreadable(path, ffi::SQLITE_CANTOPEN)?]);
+            return Ok(vec![unreadable(path, Some(ffi::SQLITE_CANTOPEN))?]);
         }
         Err(not_read) => return Ok(vec![not_read.finding()]),
     };
@@ -89,12 +90,21 @@ fn check_store(store: &str, mode: Mode) -> Result<Vec<Finding>, CheckError> {
 /// connection must be closed on return, because the library asks again then
 /// whether anybody has used the store meanwhile.
 fn inspect(uri: &str, path: &Path, mode: Mode) -> Result<Vec<Finding>, CheckError> {
-    let opened = open(uri).and_then(|conn| schema_version(&conn).map(|version| (conn, version)));
-    let (conn, version) = match opened {
-        Ok(opened) => opened,
-        Err(error) => return Ok(vec![unreadable(path, sqlite_code(&error))?]),
+    let conn = match open(uri) {
+        Ok(conn) => conn,
+        Err(error) => return Ok(vec![unreadable(path, Some(sqlite_code(&error)))?]),
     };
-    let mut findings = Vec::from_iter(schema_finding(version)?);
+    // The shared check treats absent version records like a fresh store. A
+    // Doctor check of an existing file must still report them as unreadable.
+    if let Err(error) = schema_version(&conn) {
+        return Ok(vec![unreadable(path, Some(sqlite_code(&error)))?]);
+    }
+    let outcome = match STORE_CHAIN.check(&conn, DEFAULT_MODULE_ID) {
+        Ok(outcome) => outcome,
+        // The store library does not expose the SQLite code for this read.
+        Err(_) => return Ok(vec![unreadable(path, None)?]),
+    };
+    let mut findings = Vec::from_iter(schema_finding(outcome)?);
     if mode == Mode::Full {
         // A failed query also means the integrity check could not pass.
         let problems = integrity_problems(&conn);
@@ -121,13 +131,8 @@ fn schema_version(conn: &Connection) -> rusqlite::Result<u32> {
     )
 }
 
-fn schema_finding(version: u32) -> Result<Option<Finding>, CheckError> {
-    let program = MIGRATIONS
-        .iter()
-        .map(|migration| migration.version)
-        .max()
-        .ok_or(CheckError)?;
-    if version <= program {
+fn schema_finding(outcome: MarkedOutcome) -> Result<Option<Finding>, CheckError> {
+    if outcome.can_serve() {
         return Ok(None);
     }
     finding(
@@ -135,10 +140,13 @@ fn schema_finding(version: u32) -> Result<Option<Finding>, CheckError> {
         Severity::Error,
         NEWER_THAN_PROGRAM,
         [
-            ("store_version", EvidenceValue::Version(version.to_string())),
+            (
+                "store_version",
+                EvidenceValue::Version(outcome.migrated.recorded.to_string()),
+            ),
             (
                 "program_version",
-                EvidenceValue::Version(program.to_string()),
+                EvidenceValue::Version(outcome.migrated.chain_max.to_string()),
             ),
         ],
     )
@@ -157,16 +165,12 @@ fn integrity_problems(conn: &Connection) -> rusqlite::Result<u64> {
     Ok(problems)
 }
 
-fn unreadable(path: &Path, code: i32) -> Result<Finding, CheckError> {
-    finding(
-        "store.unreadable",
-        Severity::Error,
-        UNREADABLE,
-        [
-            ("path", data_path(path)),
-            ("sqlite_code", EvidenceValue::Code(code.to_string())),
-        ],
-    )
+fn unreadable(path: &Path, code: Option<i32>) -> Result<Finding, CheckError> {
+    let mut evidence = vec![("path", data_path(path))];
+    if let Some(code) = code {
+        evidence.push(("sqlite_code", EvidenceValue::Code(code.to_string())));
+    }
+    finding("store.unreadable", Severity::Error, UNREADABLE, evidence)
 }
 
 fn sqlite_code(error: &rusqlite::Error) -> i32 {

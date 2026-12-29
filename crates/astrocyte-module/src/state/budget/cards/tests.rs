@@ -13,6 +13,7 @@ mod copy_restore;
 mod named_limits;
 mod run_card;
 mod run_estimate;
+mod switch_keys;
 mod withdrawal;
 mod words_delivery;
 
@@ -208,6 +209,87 @@ async fn answer_once_with_capabilities(
     assert!(state.flush_budget_mirror().unwrap());
     peer.answer(id, "answered", Some(choice), verified);
     tick_with_capabilities(state, &peer, capabilities, now).await;
+}
+
+#[tokio::test]
+async fn budget_zero_retry_keeps_a_paid_step_pending_after_restart() {
+    retry_paid_step(None, "pending").await;
+}
+
+#[tokio::test]
+async fn budget_zero_retry_keeps_a_denied_step_refused_after_restart() {
+    retry_paid_step(Some(DENY), "refuse").await;
+}
+
+#[tokio::test]
+async fn budget_zero_retry_reserves_the_approved_step_price_after_restart() {
+    retry_paid_step(Some(ALLOW), "allow").await;
+}
+
+async fn retry_paid_step(choice: Option<&str>, expected: &str) {
+    use crate::ops::budget_verdict_for_module_with_clock;
+
+    let dir = tempfile::tempdir().unwrap();
+    let peer = Fake::default();
+    let open = || {
+        let state = leased_test_state(&dir);
+        prepare(&state, 1, 10);
+        state
+    };
+    let ask = |state: &SharedState, params: &Value, at| {
+        budget_verdict_for_module_with_clock(state, params, "broca", || at).unwrap()
+    };
+    let now = FIRST_OF_MONTH;
+    let state = open();
+    assert_eq!(
+        verdict(&state, request("prior", 1, None), now)["decision"],
+        "allow"
+    );
+    let lookup = json!({"kind":"model", "request_id":"run", "credential_id":"example-key", "est_cost_nanos":0});
+    let placed = ask(&state, &lookup, now + 1);
+    let hold = placed["hold_id"].as_str().unwrap();
+    let mut step = json!({"kind":"model", "request_id":"step", "credential_id":"example-key",
+        "hold_id":hold, "est_cost_nanos":40_000});
+    let pending = ask(&state, &step, now + 2);
+    let id = pending_id(&pending);
+    flush_and_file(&state, &peer, now + 3).await;
+    if let Some(choice) = choice {
+        peer.answer(id, "answered", Some(choice), true);
+        tick(&state, &peer, now + 4).await;
+        assert!(state.flush_budget_mirror().unwrap());
+    }
+    drop(state);
+
+    // Recovering the placement is not permission for its paid step. Even if
+    // the runner has lost the price, the step still has its own saved terms.
+    let state = open();
+    assert_eq!(ask(&state, &lookup, now + 5)["hold_id"], hold);
+    step["est_cost_nanos"] = json!(0);
+    let reply = ask(&state, &step, now + 6);
+    assert_eq!(reply["decision"], expected, "{reply}");
+    if choice.is_none() {
+        assert_eq!(pending_id(&reply), id);
+        assert_eq!(reply["approval"]["elicitation_id"], "el_1");
+    }
+    state.flush_budget_mirror().unwrap();
+    drop(state);
+
+    let state = open();
+    state.with_budget_ledger(|ledger, _, _| {
+        assert_eq!(ledger.cards().len(), 1);
+        assert_eq!(ledger.cards()[id].estimate(), Some(40_000));
+        let granted = ledger.holds.by_increment("step");
+        if choice == Some(ALLOW) {
+            let granted = granted.unwrap();
+            assert_eq!(granted.hold_id(), hold);
+            assert_eq!(granted.original_estimate("step"), Some(40_000));
+            assert_eq!(granted.reservation(Default::default()).unwrap(), 40_000);
+        } else {
+            assert!(granted.is_none());
+            assert_eq!(ledger.active_card("step").unwrap().card_id, id);
+        }
+    });
+    assert_eq!(peer.0.lock().unwrap().filings.len(), 1);
 }
 
 #[derive(Default)]
@@ -623,6 +705,52 @@ async fn budget_card_resends_unknown_pending_with_same_id_and_recovers_unknown_a
             assert_eq!(verdict(&state, request(request_id, 2, None), now), filed);
         }
     }
+}
+
+#[tokio::test]
+async fn budget_card_step_waits_for_the_answer_even_when_another_reservation_expires() {
+    expiring_reservation(false).await;
+}
+
+#[tokio::test]
+async fn budget_card_step_stays_denied_when_another_reservation_expires() {
+    expiring_reservation(true).await;
+}
+
+async fn expiring_reservation(deny_before_expiry: bool) {
+    let now = FIRST_OF_MONTH;
+    let dir = tempfile::tempdir().unwrap();
+    let state = leased_test_state(&dir);
+    prepare(&state, 1, 10);
+    let peer = Fake::default();
+    let prior = verdict(&state, request("other", 1, None), now);
+    assert_eq!(prior["decision"], "allow");
+    // At minute 40 the other reservation is gone, but this run's is still open.
+    let start = now + FORTY_MINUTES / 2;
+    let placed = verdict(&state, request("run", 0, None), start);
+    let step = request("step", 1, Some(placed["hold_id"].as_str().unwrap()));
+    let pending = verdict(&state, step.clone(), start + 1);
+    let id = pending_id(&pending);
+    flush_and_file(&state, &peer, start + 2).await;
+    let later = now + FORTY_MINUTES;
+    let recheck = if deny_before_expiry { start + 3 } else { later };
+    assert_eq!(pending_id(&verdict(&state, step.clone(), recheck)), id);
+    peer.answer(id, "answered", Some(DENY), false);
+    tick(&state, &peer, recheck + 1).await;
+    assert!(state.flush_budget_mirror().unwrap());
+    drop(state);
+
+    let state = leased_test_state(&dir);
+    prepare(&state, 1, 10);
+    let refused = verdict(&state, step, later + 2);
+    assert_eq!(refused["decision"], "refuse");
+    assert_eq!(refused["limit"]["spent_nanos"], 0);
+    state.with_budget_ledger(|ledger, _, _| {
+        assert_eq!(ledger.cards()[id].state, "denied");
+        assert!(ledger.holds.by_increment("step").is_none());
+    });
+    let distinct = verdict(&state, request("independent", 1, None), later + 3);
+    assert_eq!(distinct["decision"], "allow");
 }
 
 #[tokio::test]

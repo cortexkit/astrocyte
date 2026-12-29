@@ -185,12 +185,6 @@ pub(crate) fn read_appended_lines<S>(
         let metadata = crate::read_io::file_metadata(&file)?;
         let long_enough = metadata.len() >= cursor.offset;
         let same_inode = same_identity(inode_of(&file, &metadata), cursor.inode);
-        if let Some(refresh) = options
-            .before_restart
-            .filter(|_| !long_enough || !same_inode)
-        {
-            refresh(metadata.len())?;
-        }
         let prefix_matches = long_enough
             && same_inode
             && match options.check {
@@ -223,7 +217,12 @@ pub(crate) fn read_appended_lines<S>(
             previous.state,
             Some(previous.cursor.observed_len),
         ),
-        None => (0, Sha256::new(), fresh(), None),
+        None => {
+            if let Some(refresh) = options.before_restart {
+                refresh(crate::read_io::file_metadata(&file)?.len())?;
+            }
+            (0, Sha256::new(), fresh(), None)
+        }
     };
     file.seek(SeekFrom::Start(start))?;
 

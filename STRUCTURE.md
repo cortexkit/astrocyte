@@ -142,8 +142,8 @@ regenerate served vectors in `crates/astrocyte-module/test-vectors/`.
 
 ## Where new code goes
 
-- **Schema:** a new `Migration` last in `MIGRATIONS` (`store.rs`), its SQL in
-  `store/migrations/`, its number in `release-manifest.json`. Never edit an applied one.
+- **Schema:** append to `MIGRATIONS` in `store.rs`, put SQL in `store/migrations/`
+  and set `stores` from `STORE_CHAIN.needed()`. Never edit an applied step.
 - **A served operation:** its logic in `astrocyte-core`, its name in
   `PUBLIC_OPERATION_NAMES` and `dispatch`, and its contract in
   `docs/module-surface.md`.

@@ -395,8 +395,9 @@ longer appears in the report. Pre-migration chains are not superseded.
 All rows and provider-day records commit in one transaction or none does.
 For provider-days with a measurable pool, recompute reads the other computers'
 inputs before the write transaction, with one three-second deadline per computer.
-If discovery says there is no fleet (see [Fleet reads](#fleet-reads)),
-recompute measures locally. Otherwise, until two hours after the interval ended,
+If discovery says there is no fleet or Connected Devices is switched off
+(see [Fleet reads](#fleet-reads)), recompute measures locally. Otherwise,
+until two hours after the interval ended,
 it refuses requests with incomplete inputs; after that bound it measures from
 the computers that answered in full and records missing inputs
 in `source_backlog` on measurable pools only. An incomplete reply from a
@@ -455,8 +456,14 @@ optional entry fields. Discovery uses a one-second deadline and caches only
 successes, for up to 30 seconds. `unknown_module`, `not_permitted` and
 `fed_not_authorized` at discovery mean there is no fleet. Older Connected
 Devices builds return `fed_not_authorized` because they do not admit the Tracker
-to discovery. That admission was added in Callosum commit `4a65aa0a`. A timeout,
-malformed reply or other discovery failure with no valid cached roster is
+to discovery.
+
+When the daemon refuses `route.open` to Connected Devices with `target_unavailable`,
+`detail.state: "disabled"`, `detail.expected_back: false` and no `detail.reason`,
+sharing is switched off. Only subscription measurement treats this like no
+fleet. Fleet reports remain unavailable and the Tracker keeps the computers
+it knows about for shared allowances. An update, a restore, a timeout, a
+malformed reply or another discovery failure with no valid cached roster is
 transient. Peer reads run in parallel with one three-second
 deadline per computer, including route open. If a share reply is oversized, its
 computer is excluded with `reason: "error"`. If the merged fleet reply is
@@ -660,9 +667,8 @@ dropping a successful computer.
   provider that charges more in certain hours, the time of the call decides, as it
   does for recorded charges
   ([price windows](data-model.md#price-windows)). A call whose hours aren't known
-  counts under `no_rate`. The first price of a new model also counts for calls up to
-  three days before it, as in the ledger
-  ([first price](data-model.md#the-first-price-of-a-new-model)).
+  counts under `no_rate`. A price added to history changes list value only for
+  calls at times that price covers.
   Exact token line values are summed before one half-even rounding to nanodollars.
   Unit-billed measurements are valued per measurement, as they would be charged.
   Unusable positive measurements each count once under `no_rate`, `refused`,
@@ -880,9 +886,6 @@ dropping a successful computer.
   and `mode: "flex"` even though its charges use standard rates. If there is no
   non-standard mode, both members are omitted. A call priced from the base of
   its `<base>-<mode>` model name shows that mode as `requested`.
-  A charge at a new model's
-  [first price](data-model.md#the-first-price-of-a-new-model) names the time of that
-  price in `catalog_entry.first_price_from_ms`, which is later than the call.
   A Voice and Media call without vendor end-of-call totals, or a failed or
   cancelled job with known gaps in reported usage, shows `event.incomplete: true`.
   The Tracker declares `media-usage-incomplete/v1` to receive the job flag.
@@ -1010,8 +1013,9 @@ dropping a successful computer.
   a local source backlog. The refresher can replace them when the inputs are
   resolved within its seven-day look-back. A day that waits only on other
   computers is tried again after a minute, doubling up to ten minutes, not on
-  every refresher pass, because each try re-reads the day's calls. No fleet (as defined under
-  [Fleet reads](#fleet-reads)) means local measurement without a computer
+  every refresher pass. A retry waits for the other computers before reading
+  local calls. With no fleet or with Connected Devices switched off (see
+  [Fleet reads](#fleet-reads)), measurement uses local calls without a computer
   backlog. A `not_shared` or `older_build` peer does not delay a measurement;
   diagnostic pools do not gain computer backlog entries.
 - `spend.multiplier.pace`: hourly usage by producer and work class, valued at
@@ -1917,9 +1921,7 @@ or `null` when unreported. State is `priced`, `covered`, `unpriced` or `pending`
 Only priced measurements carry amount and currency, and only unpriced
 measurements carry a reason from the ledger's closed set, including `no_rate`
 (the catalog's row for the model has no such rate), `no_catalog_coverage` (the
-catalog had no row for the model at the time of the call; a
-[first price](data-model.md#the-first-price-of-a-new-model) within three days
-replaces it), `rate_tiered` (the prompt is unknown, or it is above a
+catalog had no row for the model at the time of the call), `rate_tiered` (the prompt is unknown, or it is above a
 context threshold and the event can sum up several requests; one request above a
 threshold is priced at that tier), `rate_inherited`, and
 `stated_zero_requires_policy` (the provider states the rate as zero and none of
@@ -2742,9 +2744,8 @@ in `stop` mode.
    does not count when its stated quantity is exactly zero, because nothing at any
    rate is nothing. One without a stated quantity counts, and so does one that no
    pricing pass has examined yet. A hold uses the same test for its matched calls.
-   A call of a new model counts here until the catalog gives the model its
-   [first price](data-model.md#the-first-price-of-a-new-model); then its price is
-   added to the day and month of the call.
+   If a call is priced after the catalog adds a price for its time, the charge
+   counts toward the day and month of the call.
    `unknown_payer` lists API keys whose calls cost nothing here and count toward no
    limit, because nobody has said how the key is paid. Its rules follow this list.
    `media` is always present: it lists the rules, each as the media verdict's `rule`

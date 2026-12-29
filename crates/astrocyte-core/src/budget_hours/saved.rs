@@ -22,7 +22,7 @@ use super::{
 /// owner, the price or the usage, or an incompatible shape of [`Body`]. A start would
 /// otherwise count hours that the earlier version computed, until the first
 /// comparison with the whole ledger finds them.
-pub(super) const FORMAT: i64 = 5;
+pub(super) const FORMAT: i64 = 6;
 
 const SAVED_REVISIONS: &str = "SELECT kind,hour_number,summary_revision,attribution_revision,
     detail_from_ms FROM budget_hour_saved";

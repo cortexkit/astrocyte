@@ -1226,9 +1226,9 @@ pub fn parse_claude_file_with_stop(
     )
 }
 
-/// On a replacement or truncation, resolve the cutoff against the declaration
-/// before parsing any records. The callback gets the opened file's length;
-/// an error aborts the read.
+/// Resolve the cutoff against the declaration when starting from scratch,
+/// including on a first read. The callback gets the opened file's length;
+/// an error aborts the read before parsing any records.
 #[allow(clippy::too_many_arguments)]
 pub fn parse_claude_file_with_restart(
     path: &Path,

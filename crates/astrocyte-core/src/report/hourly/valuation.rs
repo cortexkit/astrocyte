@@ -724,7 +724,9 @@ impl ValuationMaintenance {
             return Ok(false);
         }
         let h = pending.hour;
-        if pending.main {
+        // A rebuild for a new owner can discover a withdrawn rate before its
+        // replacement arrives. Retire the ordinary weights in the same commit.
+        if pending.main || !pending.fetched {
             let mut rows = Vec::new();
             if pending.fetched {
                 for ((key, member), cell) in pending.cells {

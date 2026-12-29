@@ -66,6 +66,7 @@ The Tracker sets aside pending spending cards and does not carry over an unused 
 - A limit uses published prices. It can subtract a monthly free amount you set. It does not know your discounts or taxes. **Paid extras on a subscription can appear as covered by the plan.** For example, a provider can draw on purchased credit after your quota runs out without telling the Tracker which calls cost extra.
 - **Limits cover what CortexKit and its Fonsos spend.** Claude Code, Codex and other apps that you start yourself don't ask before they spend, and their session files don't say which key or subscription paid. Analytics shows these calls with their list price, but they count neither as money spent nor toward a limit.
 - If you use the same subscription outside CortexKit as well, the hours in which you did so are left out when its worth is measured. If too few hours are left, no figure is shown.
+- If you switch off Connected Devices, the Tracker measures subscription value from this computer alone. If you also use the plan on another computer, the figure can be too low.
 - Two computers can each let a request through in the seconds before their totals reach each other.
 - If you moved an app's folder with a variable such as `CLAUDE_CONFIG_DIR` or `CODEX_HOME`, the Spending Tracker finds it only if the CortexKit service knows the variable, too. A line in `.zshrc` or `.bashrc` doesn't reach the service.
 - An app that runs inside WSL writes its session files there. Install CortexKit in WSL to see its calls.
@@ -125,7 +126,7 @@ Spending Tracker has no `ck` commands of its own. `ck health astrocyte` shows it
 
 ## Troubleshooting
 
-`ck doctor` checks that its store can be opened, belongs to this version, isn't damaged and can be read only by you. For each problem it says what to do.
+`ck doctor` checks that its store can be opened by this version, isn't damaged and can be read only by you. For each problem it says what to do.
 
 - **Analytics is empty after the first start:** the history of your AI apps is still being read. With a very long history that takes several minutes, and the figures grow meanwhile.
 - **An app's calls are missing:** check that it isn't skipped under **Settings → Spending Tracker**, and that its session files are in their usual folder. If a variable moved them, set it for the CortexKit service: on macOS with `launchctl setenv`, on Linux in a file in `~/.config/environment.d/`, on Windows as a variable of your user account. Then restart the service.

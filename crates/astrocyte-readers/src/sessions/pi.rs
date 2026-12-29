@@ -933,8 +933,9 @@ pub fn parse_pi_file_resumable(
     parse_pi_file_resumable_with_restart(path, previous, check, || true)
 }
 
-/// Let the caller recheck its declaration before parsing a replacement or
-/// truncation. Returning false leaves the opened file unread.
+/// Let the caller recheck its declaration after opening the file and before
+/// parsing from byte zero, including on the first read. Returning false
+/// leaves the records unread.
 pub fn parse_pi_file_resumable_with_restart(
     path: &Path,
     previous: Option<&PiResumePoint>,
@@ -979,9 +980,6 @@ pub fn parse_pi_file_part(
                 .and_then(|metadata| inode_of(&file, metadata)),
             previous.inode,
         );
-        if (!long_enough || !same_inode) && !before_restart() {
-            return PiResumableParse::default();
-        }
         let prefix_matches = long_enough
             && same_inode
             && match check {
@@ -1008,6 +1006,9 @@ pub fn parse_pi_file_part(
     let (start, mut state) = match resumed {
         Some(previous) => (previous.offset, previous.state.clone()),
         None => {
+            if !before_restart() {
+                return PiResumableParse::default();
+            }
             if let Err(error) = file.seek(SeekFrom::Start(0)) {
                 return unread(error);
             }

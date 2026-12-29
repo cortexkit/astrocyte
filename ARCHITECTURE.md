@@ -44,11 +44,11 @@ against fusiform. It serves spend and usage diagnostics over subc.
 
 ## Durable state
 
-The leased SQLite store uses WAL, FULL synchronization and foreign keys, with a
-5000 ms busy timeout. `store.rs` owns `MIGRATIONS`, now at version 118; an older
-binary refuses a newer store. Immutable-table triggers reject rewrites even
-through `INSERT OR REPLACE`. Internal row IDs are not exposed. The
-[data model](docs/data-model.md#tables) describes the tables.
+The leased SQLite store uses WAL, FULL sync, foreign keys and a 5 s busy timeout.
+The `STORE_CHAIN` in `store.rs` is at version 118 with no harmless steps.
+Startup and Doctor use it to check newer stores. Immutable-table triggers reject
+even `INSERT OR REPLACE`. Internal row IDs stay private. See the
+[data model](docs/data-model.md#tables).
 
 ## Where usage comes from
 

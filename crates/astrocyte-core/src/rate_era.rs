@@ -13,11 +13,10 @@ use crate::catalog_client::{
     CatalogSnapshot,
 };
 use crate::multiplier::{self, ModelResolution, MultiplierError, RateState, ResolvedRates};
-use crate::pricing::first_price::{first_priced_ms, FirstPrice};
-
-mod first_prices;
-pub use first_prices::apply_first_prices_once;
-pub(crate) use first_prices::first_price_for;
+mod impact;
+mod refused_calls;
+pub(crate) use refused_calls::has_dated_price;
+pub use refused_calls::retry_refused_calls_if_due;
 
 type Model = (String, String);
 
@@ -344,23 +343,7 @@ pub fn mark_dirty(
     provider: &str,
     model: &str,
 ) -> Result<usize, MultiplierError> {
-    // A Linux debug measurement over 160,890 cells queued the busiest model's
-    // 16,089 hours in 50.6 ms, including queue inserts. Rate changes are rare;
-    // an extra summary index would cost every rebuild and enlarge backups.
-    conn.execute(
-        "WITH RECURSIVE referring(provider,model) AS (
-             SELECT ?1,?2 UNION
-             SELECT r.provider,r.model FROM rate_model r JOIN referring t
-             ON r.reference_provider=t.provider AND r.reference_model=t.model
-         ) INSERT OR IGNORE INTO rate_dirty_hour(hour_number)
-         SELECT DISTINCT c.hour_number FROM referring r
-         JOIN summary_value p ON p.value=r.provider
-         JOIN summary_value m ON m.value=r.model
-         JOIN summary_cell c ON c.provider=p.value_id AND c.model=m.value_id
-         WHERE c.kind=0",
-        params![provider, model],
-    )
-    .map_err(Into::into)
+    impact::Hours::all().queue(conn, provider, model)
 }
 
 /// Publish under the writer's transaction, after every network call has finished.
@@ -386,26 +369,30 @@ pub fn publish(
             || provider.as_deref() != reference_provider
             || model.as_deref() != reference_model
     });
-    // Whether calls that were refused for want of a row may have a price now.
-    let (changed, first_priced) = if first_read_or_other_target {
-        let has_prices = first_priced_ms(&fetched.segments).is_some();
-        (true, fetched.reference.is_some() || has_prices)
+    let (hours, newly_due, candidates) = if first_read_or_other_target {
+        (Some(impact::Hours::all()), true, Vec::new())
     } else {
         let stored = stored_segments(conn, &fetched.provider, &fetched.model)?;
-        let first_price = |segments: &BTreeMap<_, _>| {
-            let windows = window_definitions(segments)?;
-            let first = FirstPrice::of((&fetched.provider, &fetched.model), segments, &windows);
-            Ok::<_, MultiplierError>((first_priced_ms(segments), first))
-        };
-        let changed = stored != fetched.segments;
-        let first_priced = changed && first_price(&stored)? != first_price(&fetched.segments)?;
-        (changed, first_priced)
+        if stored == fetched.segments {
+            (None, false, Vec::new())
+        } else if stored.get(REQUESTED_MODE_FACT) != fetched.segments.get(REQUESTED_MODE_FACT) {
+            (Some(impact::Hours::all()), true, Vec::new())
+        } else {
+            let changes = impact::Changes::changed(stored, fetched)?;
+            let candidates = refused_calls::for_publication(
+                conn,
+                (&fetched.provider, &fetched.model),
+                &changes.rate_spans,
+            )?;
+            (Some(changes.hours), false, candidates)
+        }
     };
     conn.execute(
         "INSERT INTO rate_model(provider,model,catalog_version,reference_provider,reference_model) VALUES(?1,?2,?3,?4,?5)
          ON CONFLICT(provider,model) DO UPDATE SET catalog_version=excluded.catalog_version,
-         reference_provider=excluded.reference_provider,reference_model=excluded.reference_model,last_error=NULL",
-        params![fetched.provider, fetched.model, version, reference_provider, reference_model],
+         reference_provider=excluded.reference_provider,reference_model=excluded.reference_model,last_error=NULL,
+         refused_calls_due=CASE WHEN ?6 THEN 1 ELSE rate_model.refused_calls_due END",
+        params![fetched.provider, fetched.model, version, reference_provider, reference_model, newly_due],
     )?;
     if let Some(reference) = &fetched.reference {
         conn.execute(
@@ -413,7 +400,7 @@ pub fn publish(
             params![reference.provider_id, reference.model_id],
         )?;
     }
-    if changed {
+    if let Some(hours) = &hours {
         conn.execute(
             "DELETE FROM rate_era WHERE provider=?1 AND model=?2",
             params![fetched.provider, fetched.model],
@@ -431,16 +418,14 @@ pub fn publish(
                 ])?;
             }
         }
-        mark_dirty(conn, &fetched.provider, &fetched.model)?;
+        hours.queue(conn, &fetched.provider, &fetched.model)?;
         conn.execute(
             "UPDATE rate_cache_state SET generation=generation+1 WHERE id=1",
             [],
         )?;
     }
-    if first_priced {
-        first_prices::enqueue_first_priced(conn, &fetched.provider, &fetched.model)?;
-    }
-    Ok(changed)
+    refused_calls::enqueue(conn, candidates)?;
+    Ok(hours.is_some())
 }
 
 /// The definitions kept beside the rates, taken out of the segments.
@@ -638,30 +623,22 @@ struct ResolvedModel {
 }
 
 impl ResolvedModel {
-    /// What the catalog says for the calls of each period, from the beginning of
-    /// time. For calls that the first price counts for, that is what it says at
-    /// the time of that price.
+    /// What the catalog says for the calls of each period, from the beginning of time.
     fn eras(&self) -> Vec<(i64, Option<i64>, CatalogSnapshot)> {
-        let first = self.first_price();
         let mut boundaries = BTreeSet::from([i64::MIN]);
         for era in self.segments.values().flatten() {
             boundaries.insert(era.from_ms);
             boundaries.extend(era.until_ms);
         }
-        boundaries.extend(first.iter().flat_map(FirstPrice::boundaries));
         let boundaries: Vec<_> = boundaries.into_iter().collect();
         boundaries
             .iter()
             .enumerate()
             .map(|(index, from_ms)| {
-                let priced_at = first
-                    .as_ref()
-                    .and_then(|first| first.instant_for(*from_ms))
-                    .unwrap_or(*from_ms);
                 (
                     *from_ms,
                     boundaries.get(index + 1).copied(),
-                    snapshot_at(self, priced_at),
+                    snapshot_at(self, *from_ms),
                 )
             })
             .collect()

@@ -193,13 +193,11 @@ cause of an unpriced reason is fixed: a catalog that was not configured, a
 model the catalog has since added. The refresher reprices queued events by
 itself; this act is for one event now.
 
-A model that the catalog has since added gives the event a price in two cases:
-the catalog's record has a price for the event's own time, or the event is at most
-three days older than the model's
-[first price](data-model.md#the-first-price-of-a-new-model). The refresher finds
-such events itself. An older event has no price at any time: a reprice appends one
-more `no_catalog_coverage` row, and the event stays at no cost. Test:
-`an_operators_reprice_gives_the_first_price_only_to_calls_of_the_three_days_before_it`.
+A reprice uses only the catalog's price for the event's own time. If the catalog
+still has no row at that time, the reprice records `no_catalog_coverage` again.
+The refresher can also retry when the catalog
+[adds a price for that time](data-model.md#prices-the-catalog-adds-later). Test:
+`an_operators_reprice_leaves_calls_before_the_dated_price_unpriced`.
 
 Verify with `spend.charge.explain` or the head query in section 1: each
 measurement's charge marked `current: true` has the new outcome and origin
@@ -309,11 +307,14 @@ read. Tests: `a_time_in_the_future_is_due`,
 `vault_plans_are_compared_again_after_the_clock_was_set_back`,
 `a_success_dated_after_now_is_late_like_an_old_one`.
 
-## 8. After an update was taken back
+## 8. Going back from 0.1.1 to 0.1.0
 
-`ck upgrade --undo`, and an update that takes itself back, put the store back as it
-was when the update began. The sources are read again from there. What only the
-newer store knew is gone:
+Version 0.1.1 records which schema step a build must know; every step through
+113 is required. Startup and `ck doctor` use that record to check newer stores.
+Version 0.1.0 does not read it and refuses any store newer than 109, including
+113. `ck upgrade --undo` and automatic rollback to 0.1.0 still restore the copy
+made before the update. The Tracker reads each source again from its saved
+position. It cannot recover:
 
 - calls of chats whose files were deleted in between. Third-Party Harnesses deletes
   the files of a finished job after about an hour, once the Spending Tracker has read
@@ -325,6 +326,11 @@ newer store knew is gone:
 Spending limits don't count what is missing, here and on the person's other
 computers. So more can be spent this day and month than the limit says.
 
+The copy also restores the reservations and approval cards that the Tracker
+knew about before the update. It can check those cards again. A card first
+filed after the update can still be in Approvals even though the Tracker no
+longer knows about it. If the same request comes in again, the Tracker may
+ask again. Check whether the job already ran before approving a repeat.
 ## 9. Restoring from a backup, and taking it back
 
 `ck` restores the ledger through this program (`"how": "command"` in the release

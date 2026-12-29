@@ -94,6 +94,9 @@ pub fn save_hold(tx: &Transaction<'_>, hold: &Hold) -> rusqlite::Result<()> {
 }
 
 fn save_owned(tx: &Transaction<'_>, hold: &Hold, changes: &GrantChanges) -> rusqlite::Result<()> {
+    // An earlier hold of this request was given back unspent, or had expired when the
+    // request was asked again. Its grants go with it, so that a restart doesn't add
+    // them to this one's.
     tx.execute(
         "DELETE FROM budget_hold WHERE request_id=?1 AND incarnation<?2",
         params![hold.request_id, hold.incarnation],

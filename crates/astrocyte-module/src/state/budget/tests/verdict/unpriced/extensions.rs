@@ -45,6 +45,35 @@ fn budget_next_step_checks_and_keeps_its_full_estimate_after_an_overrun() {
 }
 
 #[test]
+fn budget_next_step_after_two_bills_still_needs_room_for_the_third_step() {
+    for (first_bill, expected) in [(3, "allow"), (4, "refuse")] {
+        let state = five_dollar_limit("refuse", 0);
+        let placed = verdict(&state, request("hold", 1), NOW);
+        let id = hold(&placed);
+        report_call(&state, "hold", NOW + 1, Some(first_bill), NOW + 2);
+        let second = verdict(&state, extension("second", 1, id), NOW + 3);
+        assert_eq!(hold(&second), id);
+        report_call(&state, "hold", NOW + 4, Some(1), NOW + 5);
+        // Both replies have a final price. The first overrun must not pay
+        // for another step, even if the second reply cost exactly its estimate.
+        let paid = (first_bill + 1) * DOLLAR;
+        assert_counts(&status(&state, NOW + 5), paid);
+        let third = extension("third", 1, id);
+        let reply = verdict(&state, third.clone(), NOW + 6);
+        assert_eq!(reply["decision"], expected);
+        let reserved = if expected == "allow" { DOLLAR } else { 0 };
+        assert_eq!(day(&state, NOW + 6)["held_nanos"], reserved);
+        state.flush_budget_mirror().unwrap();
+        state.reload_budget().unwrap();
+        state.reconcile_budget_at(NOW + 7, zone("UTC"));
+        assert_eq!(verdict(&state, third, NOW + 7), reply);
+        let after = day(&state, NOW + 7);
+        assert_eq!(after["priced_nanos"], paid);
+        assert_eq!(after["held_nanos"], reserved);
+    }
+}
+
+#[test]
 fn budget_next_step_partial_price_reduces_only_its_own_reservation() {
     for steps in [1, 2] {
         check_partial_price(steps);

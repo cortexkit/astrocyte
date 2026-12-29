@@ -828,8 +828,6 @@ fn rate_era_refresh(
     let more_calls = state.ordered_write(|tx| {
         let more = rate_era::discover(tx, DISCOVERY_PAGE).map_err(|error| error.message())?;
         rate_era::prepare(tx, version).map_err(|error| error.message())?;
-        rate_era::apply_first_prices_once(tx, current_time_ms())
-            .map_err(|error| error.message())?;
         Ok((more, RATES_CHANGE_SERVED_STATE))
     })?;
     let unread = rate_era_fill(state, version, backoff)?;
@@ -844,6 +842,22 @@ fn rate_era_refresh(
 /// may be tried now is still unread; models only waiting out a failure leave
 /// to the full tick after their wait.
 fn rate_era_fill(
+    state: &SharedState,
+    version: i64,
+    backoff: &mut RateBackoff,
+) -> Result<bool, String> {
+    let unread = fetch_rate_timelines(state, version, backoff)?;
+    if state.catalog_trust().waiting().is_none() {
+        state.ordered_write(|tx| {
+            astrocyte_core::rate_era::retry_refused_calls_if_due(tx)
+                .map_err(|error| error.message())?;
+            Ok(((), RATES_CHANGE_SERVED_STATE))
+        })?;
+    }
+    Ok(unread)
+}
+
+fn fetch_rate_timelines(
     state: &SharedState,
     version: i64,
     backoff: &mut RateBackoff,

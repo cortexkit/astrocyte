@@ -144,7 +144,7 @@ impl Peer {
     ) -> Result<Batch, DayError> {
         let roster = match state.fleet_client().discover(&self.access).await {
             Discovery::Roster(roster) => roster,
-            Discovery::NoFleet => return Ok(Batch::Local),
+            Discovery::NoFleet | Discovery::Disabled => return Ok(Batch::Local),
             Discovery::Transient => return Ok(Batch::transient(requests)),
         };
         // Capturing provider days and discovering the roster can take time.

@@ -231,19 +231,30 @@ struct FeedWrites {
 }
 
 /// Bring the live step feed up to date in the transaction that recorded the
-/// steps. A failure is logged and leaves the transaction as the operation made
-/// it: the ledger must not lose a call because the feed could not serve it.
+/// steps. A failed append can wait for the next commit. If SQLite cannot
+/// undo just the feed changes, abort the whole write rather than commit
+/// feed rows without their position or consume the source's reading position.
 fn append_step_feed(
-    tx: &Transaction<'_>,
+    tx: &mut Transaction<'_>,
     feed: &crate::step_feed::FeedHub,
     registered: bool,
-) -> FeedWrites {
+) -> rusqlite::Result<FeedWrites> {
     let mut writes = FeedWrites::default();
-    let appended =
-        astrocyte_core::cache_diagnostics::pending_late_step_details(tx).and_then(|late| {
-            writes.late = late;
-            feed.append(tx, registered)
-        });
+    let appended = match tx.savepoint() {
+        Ok(point) => {
+            let result = astrocyte_core::cache_diagnostics::pending_late_step_details(&point)
+                .and_then(|late| {
+                    writes.late = late;
+                    feed.append(&point, registered)
+                });
+            match result {
+                Ok(_) => point.commit()?,
+                Err(_) => point.finish()?, // Roll back and release, checking both statements.
+            }
+            result
+        }
+        Err(error) => Err(error),
+    };
     match appended {
         Ok(written) => writes.written = written,
         Err(error) => {
@@ -252,7 +263,7 @@ fn append_step_feed(
                 "live step feed not advanced; the next commit makes up for it");
         }
     }
-    writes
+    Ok(writes)
 }
 
 /// Run one ordered write transaction on `conn`: BEGIN, the caller's
@@ -291,7 +302,10 @@ fn run_ordered_transaction<T, E>(
     }
     // In this transaction rather than after it: a commit of its own for the feed
     // cost as much as the ledger's, also when it had nothing to add.
-    let feed = (changed || feed.owes_append()).then(|| append_step_feed(&tx, feed, registered));
+    let feed = (changed || feed.owes_append())
+        .then(|| append_step_feed(&mut tx, feed, registered))
+        .transpose()
+        .map_err(sqlite_write_failure)?;
     let prepared = budget_write.prepare(&mut tx, discarded);
     #[cfg(test)]
     budget.pause_mark_settlement_for_test(false);
@@ -767,6 +781,16 @@ impl SharedState {
             })
     }
 
+    /// Dropping a failed transaction attempts a rollback but cannot report
+    /// its failure. Never keep serving with an unfinished write on the one
+    /// connection shared by the ledger and the live feed.
+    fn check_rollback<T, E>(&self, conn: &Connection, result: Result<T, E>) -> Result<T, E> {
+        if result.is_err() && !conn.is_autocommit() {
+            self.report_crash("failed store write left a transaction open".into());
+        }
+        result
+    }
+
     /// The shared body of `ordered_write` and `ordered_op_write`: one
     /// transaction under the writer fence, then a projection refresh when the
     /// operation reports a change. The error keeps the operation's own error
@@ -805,7 +829,7 @@ impl SharedState {
                         if committed.as_ref().is_ok_and(|committed| committed.changed) {
                             crate::bus_publications::publish_watermark_on_connection(self, conn);
                         }
-                        outcome = Some(committed);
+                        outcome = Some(self.check_rollback(conn, committed));
                         Ok(())
                     })
                     .map_err(|error| StoreFailure::Store(format!("store write: {error}")))?;
@@ -820,14 +844,15 @@ impl SharedState {
                 let guard = connection
                     .lock()
                     .map_err(|_| StoreFailure::Store("store mutex poisoned".into()))?;
-                let committed = run_ordered_transaction(
+                let result = run_ordered_transaction(
                     &guard,
                     operation,
                     skip_unchanged,
                     registered,
                     feed,
                     &self.0.budget,
-                )?;
+                );
+                let committed = self.check_rollback(&guard, result)?;
                 self.0.runs_feed.committed(&guard);
                 if committed.changed {
                     crate::bus_publications::publish_watermark_on_connection(self, &guard);
@@ -1401,9 +1426,7 @@ impl SharedState {
             "store writer fence poisoned".to_string()
         })?;
         self.with_conn(|conn| {
-            self.0
-                .step_feed
-                .publish_runner(conn, step)
+            self.check_rollback(conn, self.0.step_feed.publish_runner(conn, step))
                 .map_err(|error| describe_sqlite_error(&error))
         })
     }
@@ -1853,6 +1876,17 @@ pub fn test_state() -> SharedState {
     state
 }
 
+/// Direct access for SQLite hooks that need a mutable connection.
+#[cfg(test)]
+impl SharedState {
+    pub(crate) fn test_writer(&self) -> std::sync::MutexGuard<'_, Connection> {
+        let StateStore::Direct(connection) = &self.0.store else {
+            panic!("expected an in-memory test state");
+        };
+        connection.lock().unwrap()
+    }
+}
+
 /// Tells whether a read of a [`test_state`] uses one table.
 #[cfg(test)]
 pub(crate) struct TableReads {
@@ -1866,14 +1900,9 @@ impl TableReads {
         use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
         use std::sync::atomic::{AtomicBool, Ordering};
 
-        let StateStore::Direct(connection) = &state.0.store else {
-            panic!("only the in-memory test state has one connection");
-        };
         let seen = Arc::new(AtomicBool::new(false));
         let reads = Arc::clone(&seen);
-        connection
-            .lock()
-            .unwrap()
+        state.test_writer()
             .authorizer(Some(move |context: AuthContext<'_>| {
                 if matches!(context.action, AuthAction::Read { table_name, .. } if table_name == table)
                 {

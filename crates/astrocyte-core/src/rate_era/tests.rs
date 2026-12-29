@@ -3,6 +3,8 @@ use crate::test_support::conn;
 use crate::valuation::{value_event, EventTokens};
 use sha2::{Digest, Sha256};
 
+mod impact;
+
 #[test]
 fn regression_caught_up_rate_model_selection_seeks_version_index() {
     let mut costs = Vec::new();
@@ -573,7 +575,7 @@ fn a_discovery_page_inserts_each_model_once_and_tells_whether_it_was_full() {
     assert_eq!(attempted(), ["m", "n"]);
 }
 
-mod first_prices;
 mod mode_names;
 mod price_windows;
+mod refused_calls;
 mod sign_in_names;
