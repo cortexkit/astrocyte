@@ -230,6 +230,13 @@ OpenCode 1 keeps its messages in the table `message`, OpenCode 2 in
 `refresher/opencode_follow.rs` decides what is due and records it. The generations
 differ only in which rows hold a call and in how a row becomes one.
 
+OpenCode 2's `claude-agent` provider runs Claude Code locally, so one request can
+appear both in the OpenCode store and in a Claude Code transcript. If a finished
+step names a session whose transcript the enabled Claude Code source can read,
+the transcript counts instead of the OpenCode step. It has the actual model name
+and records each request's tokens separately. Otherwise the OpenCode step counts
+as usual. Calls already recorded stay in the ledger.
+
 OpenCode writes a message once and changes it in place afterwards, which keeps its
 row number (SQLite's rowid). New rows get higher numbers. So a store is read
 forward by row number, and every row is read once. The reader saves how far it came

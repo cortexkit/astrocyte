@@ -68,6 +68,30 @@ struct Model {
     id: String,
 }
 
+fn claude_agent_sessions(data: &str) -> Vec<String> {
+    #[derive(Deserialize)]
+    struct Content<'a> {
+        #[serde(borrow)]
+        content: Vec<&'a serde_json::value::RawValue>,
+    }
+
+    #[derive(Deserialize)]
+    struct Part {
+        native: serde_json::Value,
+    }
+
+    let Ok(data) = serde_json::from_str::<Content<'_>>(data) else {
+        return Vec::new();
+    };
+    // Unknown or malformed parts don't make the rest of the reply unreadable.
+    data.content
+        .into_iter()
+        .filter(|part| part.get().trim_start().starts_with('{'))
+        .filter_map(|part| serde_json::from_str::<Part>(part.get()).ok())
+        .filter_map(|part| part.native.get("sessionID")?.as_str().map(str::to_owned))
+        .collect()
+}
+
 #[derive(Deserialize)]
 struct Time {
     created: Option<serde_json::Value>,
@@ -411,6 +435,16 @@ pub(super) fn take_row(
             None if compaction => (None, None),
             None => return Err("usage lacks provider/model".into()),
         };
+        // Inspect content only for this provider. The first decode ignores it
+        // and simd-json may have changed the bytes it read in place.
+        let claude_agent_sessions =
+            if completed && !compaction && provider_id.as_deref() == Some("claude-agent") {
+                row.get_ref(4)
+                    .and_then(|data| Ok(data.as_str()?))
+                    .map_or_else(|_| Vec::new(), claude_agent_sessions)
+            } else {
+                Vec::new()
+            };
         Ok(Some(OpenCodeMessage {
             rowid,
             id: id.clone(),
@@ -424,6 +458,7 @@ pub(super) fn take_row(
             compaction,
             provider_id,
             model_id,
+            claude_agent_sessions,
             agent: message.agent,
             // Only settlement has a producer finish. An aged interrupted call
             // carries no invented finish, even if an intermediate row had one.
@@ -544,6 +579,67 @@ mod tests {
             plan,
             ["SEARCH session_message USING INDEX by_seq (session_id=? AND seq>?)"]
         );
+    }
+
+    #[test]
+    fn claude_agent_native_session_is_read_only_from_completed_replies() {
+        let (_temp, path, conn) = store(INDEX);
+        let session = "a9b25bde-79f2-4c50-a1dd-ff73d07db293";
+        let content = serde_json::json!([
+            null,
+            [{"sessionID":"not-an-object-part"}],
+            {"type":"text","native":{"sessionID":42}},
+            {"type":"text","native":false},
+            {"type":"tool","native":{"sessionID":session,"messageID":"message"}}
+        ]);
+        for (seq, kind, provider, completed) in [
+            (1, "assistant", "claude-agent", Some(2)),
+            (2, "assistant", "anthropic", Some(2)),
+            (3, "assistant", "claude-agent", None),
+            (4, "compaction", "claude-agent", Some(2)),
+        ] {
+            let data = serde_json::json!({
+                "status":"completed",
+                "model":{"providerID":provider,"id":"opus"},
+                "tokens":{"input":1,"output":2},
+                "time":{"created":1,"completed":completed},
+                "content":content,
+            });
+            conn.execute(
+                "INSERT INTO session_message VALUES ('m'||?1,'s',?2,?1,1,2,?3)",
+                params![seq, kind, data.to_string()],
+            )
+            .unwrap();
+        }
+        let page = read_ended_sessions(
+            &path,
+            &EndedSessionsRequest {
+                sessions: &["s".into()],
+                position: None,
+                limits: PageLimits {
+                    rows: 10,
+                    bytes: usize::MAX,
+                    time: TimeLimit {
+                        after: Duration::MAX,
+                        clock: &|| Duration::ZERO,
+                    },
+                },
+            },
+            3,
+            &STOP,
+            &|_| SessionPolicy {
+                settled: true,
+                ..SessionPolicy::default()
+            },
+        )
+        .unwrap();
+        let messages = page.rows.messages;
+        assert_eq!(messages.len(), 4);
+        assert_eq!(messages[0].claude_agent_sessions, [session]);
+        assert!(messages[1..]
+            .iter()
+            .all(|row| row.claude_agent_sessions.is_empty()));
+        assert!(page.rows.set_aside.is_empty());
     }
 
     #[test]

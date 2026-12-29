@@ -34,6 +34,7 @@ use astrocyte_readers::sessions::opencode_v2::{
 };
 use rusqlite::{params, OptionalExtension, Transaction};
 
+use super::claude_code_source::CLAUDE_CODE_SOURCE_KEY;
 use super::forked_copies::{log_skipped, OpenCodeCopies, PageStore};
 use super::harness_drain::{self, DrainMode, Mark};
 use super::opencode_calls::{map_message, producer_ref};
@@ -397,6 +398,8 @@ pub(crate) struct Follower {
     home: StoreHome,
     cache: Mutex<Cache>,
     waiting: Mutex<WaitQueue>,
+    #[cfg(test)]
+    pub(crate) claude_projects: Option<PathBuf>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -413,6 +416,8 @@ impl Follower {
             home,
             cache: Mutex::default(),
             waiting: Mutex::default(),
+            #[cfg(test)]
+            claude_projects: None,
         }
     }
 
@@ -956,6 +961,22 @@ impl Follower {
             .map_err(|reason| SourceDrainError::Failed(reason.clone()))
     }
 
+    fn claude_projects(&self) -> Option<PathBuf> {
+        #[cfg(test)]
+        {
+            self.claude_projects.clone()
+        }
+        #[cfg(all(not(test), feature = "test-support"))]
+        {
+            None
+        }
+        #[cfg(not(any(test, feature = "test-support")))]
+        {
+            // Use the same config directory discovery as the Claude Code source.
+            crate::harness_paths::claude_code(&cortexkit_paths::SystemEnv).ok()
+        }
+    }
+
     /// Record calls and evidence, and with them how far the store was read. Nothing
     /// of the read is adopted unless all of it is in the ledger.
     #[allow(clippy::too_many_arguments)]
@@ -982,7 +1003,39 @@ impl Follower {
             skipped_imported: total(|rows| rows.skipped_imported),
             ..Outcome::default()
         };
-        let messages = || batch.rows.iter().flat_map(|rows| &rows.messages);
+        let read_messages = || batch.rows.iter().flat_map(|rows| &rows.messages);
+        let sessions: HashSet<&str> = read_messages()
+            .flat_map(|message| message.claude_agent_sessions.iter().map(String::as_str))
+            .filter(|session| {
+                session.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
+                    && session.bytes().any(|b| b.is_ascii_hexdigit())
+            })
+            .collect();
+        // Resolve transcripts before the ledger write. The original rows
+        // still settle their open calls and advance the OpenCode position.
+        let transcripts = if !sessions.is_empty()
+            && state
+                .desired_config()
+                .harness_ingest
+                .ingests(CLAUDE_CODE_SOURCE_KEY)
+        {
+            self.claude_projects().map_or_else(HashSet::new, |root| {
+                crate::harness_paths::claude_transcripts(&root, sessions, stop)
+            })
+        } else {
+            HashSet::new()
+        };
+        if stop.load(Ordering::Relaxed) {
+            return Err(SourceDrainError::Stopped);
+        }
+        let messages = || {
+            read_messages().filter(|message| {
+                !message
+                    .claude_agent_sessions
+                    .iter()
+                    .any(|id| transcripts.contains(id.as_str()))
+            })
+        };
         let changed = cache.dirty
             || cache
                 .view
@@ -1014,10 +1067,8 @@ impl Follower {
             || promises_too_much
             || !waiting.is_empty()
             || (mode.is_full() && key.is_some())
-            || batch
-                .rows
-                .iter()
-                .any(|rows| !rows.messages.is_empty() || !rows.set_aside.is_empty());
+            || messages().next().is_some()
+            || batch.rows.iter().any(|rows| !rows.set_aside.is_empty());
         if !writes {
             let covered = view.covered_through(now);
             let outcome = with_coverage(outcome, view, covered);

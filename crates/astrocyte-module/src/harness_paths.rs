@@ -1,7 +1,9 @@
 //! Harness-owned layouts, deliberately separate from Astrocyte's own directories.
 
+use std::collections::HashSet;
 use std::io::ErrorKind;
 use std::path::{is_separator, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use astrocyte_readers::read_io;
 use cortexkit_paths::{env_absolute_path, with_env, EnvSource, PathsError};
@@ -235,6 +237,50 @@ pub(crate) fn claude_code(env: &impl EnvSource) -> Result<PathBuf, PathsError> {
         None => with_env(env).home()?.join(".claude"),
     };
     Ok(config.join("projects"))
+}
+
+/// Find the requested Claude Code sessions in one pass through the project
+/// folders. Subagent transcripts aren't the session transcripts named by OpenCode.
+pub(crate) fn claude_transcripts<'a>(
+    projects: &Path,
+    mut requested: HashSet<&'a str>,
+    stop: &AtomicBool,
+) -> HashSet<&'a str> {
+    let mut found = HashSet::new();
+    let Ok(dirs) = read_io::read_dir(projects) else {
+        return found;
+    };
+    for dir in dirs.flatten() {
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        // The Claude Code reader does not follow directory or file symlinks.
+        if !dir.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        let Ok(files) = read_io::read_dir(dir.path()) else {
+            continue;
+        };
+        for file in files.flatten() {
+            if stop.load(Ordering::Relaxed) {
+                return found;
+            }
+            let name = file.file_name();
+            let Some(session) = name.to_str().and_then(|name| name.strip_suffix(".jsonl")) else {
+                continue;
+            };
+            if requested.contains(session)
+                && file.file_type().is_ok_and(|kind| kind.is_file())
+                && read_io::open(file.path()).is_ok()
+            {
+                found.extend(requested.take(session));
+                if requested.is_empty() {
+                    return found;
+                }
+            }
+        }
+    }
+    found
 }
 
 // Codex's home is `CODEX_HOME` or `<home>/.codex`. It writes live transcripts to

@@ -56,6 +56,7 @@ fn opencode_mapper_keeps_the_compaction_identity_without_step_detail() {
             compaction,
             provider_id: Some("anthropic".into()),
             model_id: Some("claude-sonnet-4".into()),
+            claude_agent_sessions: Vec::new(),
             agent: Some("build".into()),
             finish: Some("stop".into()),
             tokens: TokenBreakdown {

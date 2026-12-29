@@ -35,6 +35,9 @@ pub struct OpenCodeMessage {
     /// Provider and model are absent only for a compaction that names none.
     pub provider_id: Option<String>,
     pub model_id: Option<String>,
+    /// Native transcript sessions named by parts of a completed OpenCode 2
+    /// Claude Agent reply. These are foreign IDs, not trusted path components.
+    pub claude_agent_sessions: Vec<String>,
     pub agent: Option<String>,
     /// `data.finish` verbatim, when it is a string. Kept for cache
     /// diagnostics only; it is not part of the ledger event.

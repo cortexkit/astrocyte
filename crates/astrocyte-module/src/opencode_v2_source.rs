@@ -222,6 +222,265 @@ pub(crate) mod tests {
         .unwrap();
     }
 
+    const CLAUDE_SESSION: &str = "87b2c4fa-1459-4d3e-80ec-683ad60bc0ab";
+
+    fn claude_agent_payload(created: i64, session: &str) -> Value {
+        let mut row = payload(created, true);
+        row["model"] = json!({"providerID":"claude-agent","id":"opus"});
+        row["content"] = json!([
+            {"type":"reasoning","text":"Thinking"},
+            {"type":"tool","native":{"sessionID":session,"messageID":"7855a50f-62d3-40ec-80d4-8a25ea112de4"}}
+        ]);
+        row
+    }
+
+    fn claude_agent_fixture() -> (TempDir, PathBuf, Connection, PathBuf) {
+        let (temp, path, conn) = database();
+        let env = crate::harness_paths::TestEnv::default().set("CLAUDE_CONFIG_DIR", temp.path());
+        let projects = crate::harness_paths::claude_code(&env).unwrap();
+        std::fs::create_dir_all(projects.join("project")).unwrap();
+        (temp, path, conn, projects)
+    }
+
+    fn claude_transcript_path(projects: &std::path::Path) -> PathBuf {
+        projects
+            .join("project")
+            .join(format!("{CLAUDE_SESSION}.jsonl"))
+    }
+
+    #[test]
+    fn claude_agent_one_shared_request_counts_under_the_transcript_model() {
+        let (_temp, path, conn, projects) = claude_agent_fixture();
+        std::fs::write(
+            claude_transcript_path(&projects),
+            format!(
+                r#"{{"type":"assistant","timestamp":"2026-09-01T00:00:01.000Z","requestId":"req_shared","sessionId":"{CLAUDE_SESSION}","cwd":"/work","message":{{"id":"msg_shared","model":"claude-opus-5","stop_reason":"end_turn","usage":{{"input_tokens":3,"output_tokens":13}}}}}}"#
+            ) + "\n",
+        )
+        .unwrap();
+        let now = crate::state::now_ms();
+        insert(
+            &conn,
+            "shared",
+            now,
+            &claude_agent_payload(now, CLAUDE_SESSION),
+        );
+        let state = test_state();
+        let mut opencode = OpenCodeV2Source::at(path);
+        opencode.follower.claude_projects = Some(projects.clone());
+        let claude = super::super::claude_code_source::ClaudeCodeSource::at(projects);
+        opencode.drain(&state, now, &STOP).unwrap();
+        claude.drain(&state, now, &STOP).unwrap();
+
+        assert_eq!(
+            count(&state, "usage_event"),
+            1,
+            "both copies reached the ledger"
+        );
+        let call: (String, String) = state
+            .with_conn(|conn| {
+                conn.query_row("SELECT producer, model FROM usage_event", [], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })
+                .map_err(|error| error.to_string())
+            })
+            .unwrap();
+        assert_eq!(call, ("claude-code".into(), "claude-opus-5".into()));
+    }
+
+    #[test]
+    fn claude_agent_mixed_chat_keeps_other_steps_in_the_feed_and_cache() {
+        let (_temp, path, conn, projects) = claude_agent_fixture();
+        std::fs::write(claude_transcript_path(&projects), "").unwrap();
+        let now = crate::state::now_ms();
+        let duplicate = claude_agent_payload(now, CLAUDE_SESSION);
+        let mut other = duplicate.clone();
+        other["model"] = payload(now, true)["model"].clone();
+        let missing = claude_agent_payload(now, "963aed22-1386-445e-bcfa-a41b844e5778");
+        for (id, row) in [
+            ("duplicate-a", &duplicate),
+            ("other-provider", &other),
+            ("duplicate-b", &duplicate),
+            ("missing-transcript", &missing),
+        ] {
+            insert(&conn, id, now, row);
+        }
+        let state = test_state();
+        let mut source = OpenCodeV2Source::at(path);
+        source.follower.claude_projects = Some(projects);
+        read_io::reset_counts();
+        let outcome = source.drain(&state, now, &STOP).unwrap();
+        assert_eq!(outcome.recorded, 2);
+        assert!(outcome.health_reason().is_none());
+        assert_eq!(
+            read_io::counts().directory_reads,
+            2,
+            "list each folder once"
+        );
+        assert_eq!(
+            read_io::counts().file_opens,
+            2,
+            "open the store and transcript once each"
+        );
+        assert_eq!(runtime(&state).1, 4);
+        assert_eq!(count(&state, "usage_event"), 2);
+        assert_eq!(count(&state, "set_aside_record"), 0);
+
+        for (op, key) in [
+            (crate::ops::OP_STEPS_READ, "rows"),
+            (crate::ops::OP_CACHE_STEPS, "steps"),
+        ] {
+            let rows = crate::ops::dispatch(
+                &state,
+                op,
+                json!({"harness":"opencode","session":"session","origin":"unmanaged"}),
+            )
+            .unwrap();
+            let mut steps: Vec<&str> = rows[key]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| row["step_ref"].as_str().unwrap())
+                .collect();
+            steps.sort_unstable();
+            assert_eq!(steps, ["missing-transcript", "other-provider"], "{op}");
+        }
+    }
+
+    #[test]
+    fn claude_agent_missing_or_unsafe_native_ids_do_not_probe_projects() {
+        let (_temp, path, conn, projects) = claude_agent_fixture();
+        std::fs::write(projects.join("x.jsonl"), "").unwrap();
+        std::fs::write(claude_transcript_path(&projects), "").unwrap();
+        let no_native = |now| {
+            let mut row = claude_agent_payload(now, CLAUDE_SESSION);
+            row["content"] = json!([{"type":"text","text":"without native metadata"}]);
+            row
+        };
+        let now = crate::state::now_ms();
+        let mut interrupted = claude_agent_payload(now - QUIET_WINDOW - 1, CLAUDE_SESSION);
+        interrupted["time"]
+            .as_object_mut()
+            .unwrap()
+            .remove("completed");
+        for (id, at, row) in [
+            ("no-native", now, no_native(now)),
+            ("traversal", now, claude_agent_payload(now, "../x")),
+            ("interrupted", now - QUIET_WINDOW - 1, interrupted),
+        ] {
+            insert(&conn, id, at, &row);
+        }
+        let state = test_state();
+        let mut source = OpenCodeV2Source::at(path);
+        source.follower.claude_projects = Some(projects);
+        read_io::reset_counts();
+        assert_eq!(source.drain(&state, now, &STOP).unwrap().recorded, 3);
+        assert_eq!(count(&state, "usage_event"), 3);
+        assert_eq!(read_io::counts().directory_reads, 0);
+    }
+
+    #[test]
+    fn claude_agent_an_unlistable_projects_root_does_not_hold_back_opencode() {
+        let (_temp, path, conn, projects) = claude_agent_fixture();
+        let not_a_directory = projects.join("not-a-directory");
+        std::fs::write(&not_a_directory, "").unwrap();
+        let now = crate::state::now_ms();
+        insert(
+            &conn,
+            "fallback",
+            now,
+            &claude_agent_payload(now, CLAUDE_SESSION),
+        );
+        let state = test_state();
+        let mut source = OpenCodeV2Source::at(path);
+        source.follower.claude_projects = Some(not_a_directory);
+        let outcome = source.drain(&state, now, &STOP).unwrap();
+        assert_eq!(outcome.recorded, 1);
+        assert!(outcome.health_reason().is_none());
+        assert_eq!(count(&state, "usage_event"), 1);
+        assert_eq!(runtime(&state).1, 1);
+    }
+
+    #[test]
+    fn claude_agent_declared_store_respects_live_claude_code_settings() {
+        let (_temp, path, conn, projects) = claude_agent_fixture();
+        std::fs::write(claude_transcript_path(&projects), "").unwrap();
+        let now = crate::state::now_ms();
+        let row = claude_agent_payload(now, CLAUDE_SESSION);
+        let state = test_state();
+        let original = state.desired_config();
+        let mut source = declared(&path);
+        source.claude_projects = Some(projects);
+        let drain = || {
+            source
+                .drain(&state, now, &STOP, DrainMode::Full, &ReadOptions::default())
+                .unwrap()
+        };
+
+        for (generation, id) in [(1, "excluded"), (2, "disabled"), (3, "enabled")] {
+            let mut config = original.clone();
+            match id {
+                "excluded" => config.harness_ingest.exclude.push("claude-code".into()),
+                "disabled" => config.harness_ingest.enabled = false,
+                _ => {}
+            }
+            state.publish_desired(config, generation);
+            insert(&conn, id, now, &row);
+            read_io::reset_counts();
+            let outcome = drain();
+            assert!(outcome.health_reason().is_none());
+            let enabled = id == "enabled";
+            assert_eq!(outcome.recorded, usize::from(!enabled), "{id}");
+            assert_eq!(read_io::counts().directory_reads, 2 * usize::from(enabled));
+        }
+        assert_eq!(count(&state, "usage_event"), 2);
+
+        let before = snapshot(&state);
+        forget_position(&state);
+        let mut restarted = declared(&path);
+        restarted.claude_projects = source.claude_projects.clone();
+        let outcome = restarted
+            .drain(&state, now, &STOP, DrainMode::Full, &ReadOptions::default())
+            .unwrap();
+        assert_eq!(outcome.recorded, 0);
+        assert!(outcome.health_reason().is_none());
+        assert_eq!(snapshot(&state), before);
+        assert_eq!(count(&state, "set_aside_record"), 0);
+    }
+
+    #[test]
+    fn claude_agent_skipped_page_advances_the_position_across_restart() {
+        let (_temp, path, conn, projects) = claude_agent_fixture();
+        std::fs::write(claude_transcript_path(&projects), "").unwrap();
+        let now = crate::state::now_ms();
+        insert(
+            &conn,
+            "skipped",
+            now,
+            &claude_agent_payload(now, CLAUDE_SESSION),
+        );
+        insert(&conn, "after", now + 1, &payload(now + 1, true));
+        test_seam::set_page_limits(Some((1, i64::MAX)));
+        let state = test_state();
+        let mut source = OpenCodeV2Source::at(&path);
+        source.follower.claude_projects = Some(projects.clone());
+        let first = source.drain(&state, now + 2, &STOP).unwrap();
+        assert_eq!(first.recorded, 0);
+        assert!(first.health_reason().is_none());
+        assert_eq!(runtime(&state).1, 1);
+        assert!(source.follower.probe().unwrap().unread);
+        drop(source);
+
+        let mut restarted = OpenCodeV2Source::at(path);
+        restarted.follower.claude_projects = Some(projects);
+        let second = restarted.drain(&state, now + 3, &STOP).unwrap();
+        test_seam::set_page_limits(None);
+        assert_eq!(second.recorded, 1);
+        assert_eq!(runtime(&state).1, 2);
+        assert_eq!(count(&state, "usage_event"), 1);
+        assert_eq!(count(&state, "set_aside_record"), 0);
+    }
+
     fn count(state: &SharedState, table: &str) -> i64 {
         state
             .with_conn(|conn| {

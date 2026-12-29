@@ -412,6 +412,7 @@ fn map_stored(
         compaction: false,
         provider_id: Some(stored.provider_id?),
         model_id: Some(stored.model_id?),
+        claude_agent_sessions: Vec::new(),
         // ASTROCYTE DIVERGENCE: retain the exact producer label, including
         // U+200B prefixes. Normalizing visually identical labels at ingest
         // destroys evidence that OpenCode declared distinct work classes.
