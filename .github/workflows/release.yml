@@ -308,7 +308,7 @@ jobs:
       - name: Make, sign and notarize the macOS app
         id: app
         if: runner.os == 'macOS' && env.MACOS_SIGNING_AVAILABLE == 'true'
-        uses: cortexkit/commons/.github/actions/macos-module-app@43dd56f680310f2eef22b11b272d2497ef17caf0
+        uses: cortexkit/commons/.github/actions/macos-module-app@5a820206fed9f3e3822a08bcc8823418b3e9558b
         with:
           module-id: astrocyte
           program: target/${{ matrix.target }}/release/ck-astrocyte
@@ -321,7 +321,7 @@ jobs:
 
       - name: Make a macOS app without a certificate
         if: runner.os == 'macOS' && env.MACOS_SIGNING_AVAILABLE != 'true'
-        uses: cortexkit/commons/.github/actions/macos-module-app@43dd56f680310f2eef22b11b272d2497ef17caf0
+        uses: cortexkit/commons/.github/actions/macos-module-app@5a820206fed9f3e3822a08bcc8823418b3e9558b
         with:
           module-id: astrocyte
           program: target/${{ matrix.target }}/release/ck-astrocyte
@@ -332,7 +332,7 @@ jobs:
 
       - name: Check the finished macOS app
         if: runner.os == 'macOS'
-        uses: cortexkit/commons/.github/actions/macos-module-app@43dd56f680310f2eef22b11b272d2497ef17caf0
+        uses: cortexkit/commons/.github/actions/macos-module-app@5a820206fed9f3e3822a08bcc8823418b3e9558b
         with:
           mode: check
           module-id: astrocyte

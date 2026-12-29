@@ -75,7 +75,7 @@ fn main() -> Result<std::process::ExitCode, Box<dyn Error>> {
         .nth(1)
         .is_some_and(|arg| arg == "--causes")
     {
-        print!("{}", astrocyte_module::causes::list().to_json());
+        cortexkit_cli_output::write_all(astrocyte_module::causes::list().to_json().as_bytes())?;
         return Ok(std::process::ExitCode::SUCCESS);
     }
     let process_started_at_ms = now_ms();
@@ -87,7 +87,7 @@ fn main() -> Result<std::process::ExitCode, Box<dyn Error>> {
         .nth(1)
         .is_some_and(|arg| arg == "--version")
     {
-        println!("{}", version_line());
+        cortexkit_cli_output::outln!("{}", version_line());
         return Ok(std::process::ExitCode::SUCCESS);
     }
     // `--manifest` prints the manifest astrocyte would send at HELLO, so SubC's
@@ -99,7 +99,8 @@ fn main() -> Result<std::process::ExitCode, Box<dyn Error>> {
         .is_some_and(|arg| arg == "--manifest")
     {
         let manifest = manifest(DEFAULT_MODULE_ID);
-        println!("{}", serde_json::to_string(&manifest)?);
+        let manifest = serde_json::to_string(&manifest)? + "\n";
+        cortexkit_cli_output::write_all(manifest.as_bytes())?;
         return Ok(std::process::ExitCode::SUCCESS);
     }
     // `ck` lists external command domains by running every `ck-<name>` in its
@@ -116,7 +117,8 @@ fn main() -> Result<std::process::ExitCode, Box<dyn Error>> {
     // every network operation: config checking is a pure preflight command.
     if let Some(config_path) = parse_check_config_arg(std::env::args_os().skip(1))? {
         let stdout = std::io::stdout();
-        check_config(&config_path, &mut stdout.lock())?;
+        let mut report = cortexkit_cli_output::Report::new(stdout.lock());
+        check_config(&config_path, &mut report)?;
         return Ok(std::process::ExitCode::SUCCESS);
     }
 
@@ -127,7 +129,7 @@ fn main() -> Result<std::process::ExitCode, Box<dyn Error>> {
     if let Err(message) = absolute_data_home(std::path::PathBuf::from(
         cortexkit_store_types::resolve_data_home(),
     )) {
-        eprintln!("ck-astrocyte: {message}");
+        cortexkit_cli_output::errln!("ck-astrocyte: {message}");
         return Ok(std::process::ExitCode::FAILURE);
     }
     // Without `--subc` this process was not started by the supervisor: a
@@ -135,7 +137,7 @@ fn main() -> Result<std::process::ExitCode, Box<dyn Error>> {
     // logging starts, so a stray run never writes a false "module stopped"
     // error into the production log that the real module also writes.
     if let Err(error) = parse_subc_arg(std::env::args_os().skip(1)) {
-        eprintln!("ck-astrocyte: {error}");
+        cortexkit_cli_output::errln!("ck-astrocyte: {error}");
         return Ok(std::process::ExitCode::FAILURE);
     }
     let _log = init_logging()?;

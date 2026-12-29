@@ -223,3 +223,26 @@ fn manifest_prints_the_hello_manifest_and_starts_nothing() {
         assert!(manifest["provenance"]["build_git_sha"].is_null());
     }
 }
+
+/// A person can close the reader early, as in `ck-astrocyte --version | true`. That
+/// ends the output, not the command. A program that reads the manifest must learn
+/// that it didn't get all of it.
+#[test]
+fn a_reader_that_is_gone_fails_the_manifest_but_not_the_version() {
+    for (argument, answers) in [
+        ("--version", true),
+        ("--manifest", false),
+        ("--causes", false),
+    ] {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let output = Command::new(ckdev_binary())
+            .arg(argument)
+            .stdout(writer)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.success(), answers, "{argument}: {stderr}");
+        assert!(!stderr.contains("panicked"), "{argument}: {stderr}");
+    }
+}
