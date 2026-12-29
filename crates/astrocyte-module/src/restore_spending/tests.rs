@@ -168,6 +168,40 @@ fn price(state: &SharedState, currency: &'static str) {
     crate::refresher::price_unpriced_events(state, AT, &STOP).unwrap();
 }
 
+struct RefusingCatalog(&'static str);
+
+impl CatalogConnection for RefusingCatalog {
+    fn catalog_status(
+        &self,
+        request: fusiform_protocol::StatusRequest,
+    ) -> Result<fusiform_protocol::StatusResponse, CatalogCallError> {
+        Catalog("USD").catalog_status(request)
+    }
+
+    fn catalog_get(
+        &self,
+        request: fusiform_protocol::CatalogGetRequest,
+    ) -> Result<fusiform_protocol::CatalogGetResponse, CatalogCallError> {
+        if request.at_ms == Some(0) {
+            // Discovery is available; the first real pricing read fails.
+            return Catalog("USD").catalog_get(request);
+        }
+        Err(CatalogCallError {
+            code: self.0.into(),
+            message: "The catalog cannot serve this price.".into(),
+        })
+    }
+}
+
+impl astrocyte_core::multiplier::PlanPriceSource for RefusingCatalog {
+    fn plan_prices(
+        &self,
+        _: fusiform_protocol::PlanPricesRequest,
+    ) -> Result<fusiform_protocol::PlanPricesResponse, CatalogCallError> {
+        panic!("a carried metered call does not request plan prices");
+    }
+}
+
 #[test]
 fn restore_undo_import_resumes_after_every_batch_and_sets_aside_changed_payload() {
     for cut in 1..=3 {
@@ -382,6 +416,59 @@ fn restore_undo_import_keeps_the_rowless_payer_when_the_same_attempt_gets_a_new_
     );
 }
 
+#[test]
+fn restore_undo_import_keeps_the_payer_run_link_and_call_identity_once() {
+    use crate::refresher::{
+        harness_drain::HarnessSource,
+        thalamus_payer_source::{run_link_tests::seed_frozen_end_examples, ThalamusPayerSource},
+    };
+
+    let fixture = Fixture::new();
+    let source = fixture.source();
+    boundary(&source);
+    let home = tempfile::tempdir().unwrap();
+    let (_payer, _) = seed_frozen_end_examples(home.path());
+    let reader = ThalamusPayerSource::from_data_home(home.path().to_path_buf());
+    reader.drain_for_health(&source, AT, &STOP).unwrap();
+
+    let links = |state: &SharedState| {
+        state.with_conn(|db| {
+            let mut query = db.prepare(
+                "SELECT l.attempt_id,l.turn_id,l.run_id,e.event_id,e.producer_ref
+                 FROM thalamus_payer_run_link l JOIN thalamus_payer_call_identity i USING(attempt_id)
+                 JOIN usage_event e USING(event_id) ORDER BY l.attempt_id,e.event_id",
+            ).map_err(sql)?;
+            let rows = query.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, Option<String>>(2)?,
+                    row.get::<_, String>(3)?, row.get::<_, String>(4)?))
+            }).map_err(sql)?;
+            rows.collect::<rusqlite::Result<Vec<_>>>().map_err(sql)
+        }).unwrap()
+    };
+    let expected = links(&source);
+    assert_eq!(expected.len(), 1);
+    assert_eq!(expected[0].0, "sample-worker-first-send");
+    assert_eq!(expected[0].2.as_deref(), Some("run_sample_worker"));
+    drop(source);
+
+    let dest = fixture.dest();
+    for pass in 0..2 {
+        if pass != 0 {
+            fixture.marker();
+        }
+        assert!(import(&dest, &fixture.data, &STOP, 1, || {}).unwrap());
+        assert_eq!(links(&dest), expected);
+        assert_eq!(
+            number(&dest, "SELECT count(*) FROM thalamus_payer_run_link"),
+            1
+        );
+        assert_eq!(
+            number(&dest, "SELECT count(*) FROM thalamus_payer_call_identity"),
+            1
+        );
+    }
+}
+
 fn limits(state: &SharedState) {
     crate::managed_settings::apply(
         state,
@@ -460,6 +547,67 @@ fn restore_undo_import_holds_limits_until_the_carried_calls_are_counted() {
     let refused = verdict(&dest, true, 3_000_000_000);
     assert_eq!(refused["decision"], "refuse");
     assert_eq!(refused["limit"]["spent_nanos"], 9_000_000_000_i64);
+}
+
+#[test]
+fn restore_undo_import_releases_limits_when_pricing_loses_the_catalog() {
+    use std::sync::Arc;
+
+    use crate::{
+        catalog_trust::{TrustedCatalog, Waiting},
+        refresher::{run_pricing_walk, PricingBudget, PricingWalk},
+    };
+
+    for (code, waiting) in [
+        ("unavailable", None),
+        (
+            fusiform_protocol::CODE_CATALOG_WITHDRAWN,
+            Some(Waiting::Withdrawn),
+        ),
+    ] {
+        let fixture = Fixture::new();
+        let source = fixture.source();
+        boundary(&source);
+        record(&source, &request("plexus", "one"));
+        record(&source, &request("plexus", "two"));
+        drop(source);
+
+        let dest = fixture.dest();
+        limits(&dest);
+        let catalog = TrustedCatalog::new(&dest, Arc::new(RefusingCatalog(code)));
+        dest.install_catalog(Some(CatalogClient::connect(Arc::new(catalog)).unwrap()))
+            .unwrap();
+        assert_eq!(dest.catalog_trust().waiting(), None);
+
+        let imported = run(&dest, &STOP).unwrap();
+        assert_eq!(imported.pending.len(), 2);
+        // A single attempt cannot empty the set of carried calls. Admission can
+        // reopen after this slice only because the catalog cannot be used.
+        let mut pricing = PricingWalk::new(PricingBudget {
+            tick_events: 1,
+            ..PricingBudget::WHOLE_QUEUE
+        });
+        pricing.begin_undo(&dest, Some(imported));
+        dest.reconcile_budget_in_utc_for_test(AT);
+        assert_eq!(verdict(&dest, true, 1)["decision"], "wait", "{code}");
+        assert!(
+            run_pricing_walk(&dest, AT, &STOP, &mut pricing).is_err(),
+            "{code}"
+        );
+        assert_eq!(dest.catalog_trust().waiting(), waiting, "{code}");
+        dest.reconcile_budget_in_utc_for_test(AT);
+        assert_eq!(verdict(&dest, true, 1)["decision"], "allow", "{code}");
+        assert!(!fixture.data.join(UNDONE_NAME).exists(), "{code}");
+        assert_eq!(
+            number(
+                &dest,
+                "SELECT count(*) FROM usage_event WHERE pricing_generation=0 AND currency IS NULL"
+            ),
+            2
+        );
+        assert_eq!(number(&dest, "SELECT count(*) FROM priced_charge"), 0);
+        assert_eq!(number(&dest, "SELECT count(*) FROM pricing_pending"), 2);
+    }
 }
 
 #[test]
