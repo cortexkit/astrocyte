@@ -2176,8 +2176,8 @@ exceed the frame limit refuses `reply_too_large`.
 
 ### Spend limits
 
-Astrocyte advertises `budget/v1`, `budget-media/v1`, `budget-card-wait/v1`,
-`budget-unpriced/v1`, `budget-unpriced-extend/v1`, `budget-run-estimate/v1`,
+Astrocyte advertises `budget/v1`, `budget-media/v1`, `media-output-facts/v1`,
+`budget-card-wait/v1`, `budget-unpriced/v1`, `budget-unpriced-extend/v1`, `budget-run-estimate/v1`,
 `budget-strict-placement/v1`, `budget-run-approval/v1` and `budget-limits-known/v1`.
 
 On routes that name `limits-known/v1`, every `allow` includes `limits`.
@@ -2968,7 +2968,9 @@ cursor and replays that suffix next refresh. An unchanged page with no new
 resume token opens no write transaction. A new resume token is saved even when
 the page has only known facts or is empty. Changed
 bodies for known identifiers are set aside as `fact_body_changed`, never
-replaced. Malformed facts, invalid open workload/task names, and subjects already
+replaced. A workload name takes `a-z`, `0-9`, `_` and `-`. A task name also takes
+dots between its parts, and `@` and `/` for the package name of a persona.
+Malformed facts, other workload or task names, and subjects already
 claimed by another publisher are also set aside and counted by source in
 `spend.ledger.coverage`.
 Known correction targets must have the same publisher and exact subject
