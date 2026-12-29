@@ -1315,6 +1315,7 @@ pub(crate) fn map_message(record: PiUsageRecord) -> Result<EventRecordRequest, S
         account_ref: None,
         auth_selection: None,
         resolved_credential: None,
+        plan_credit: None,
         budget_request_id: None,
         owner: None,
         charge_basis_mapping_version: None,
@@ -1447,6 +1448,8 @@ fn call_digest(request: &EventRecordRequest) -> CallDigest {
         runner: _,
         budget_request_id: _,
         owner: _,
+        // Pi transcripts carry no credit evidence, so copies never differ in it.
+        plan_credit: _,
         producer,
         producer_lineage,
         producer_ref,
@@ -1676,18 +1679,18 @@ fn record_calls_of_pass(
                     &request.producer_ref,
                 )
                 .map_err(|e| format!("derive Pi identity: {e:?}"))?;
-                let stored: Option<i64> = tx
+                let stored: Option<(i64, bool)> = tx
                     .query_row(
-                        "SELECT event_key FROM usage_event WHERE event_id=?1",
-                        [&id],
-                        |row| row.get(0),
+                        "SELECT event_key,session IS ?2 FROM usage_event WHERE event_id=?1",
+                        rusqlite::params![id, request.session],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
                     )
                     .optional()
                     .map_err(|error| error.to_string())?;
-                if let Some(event_key) = stored {
+                if let Some((event_key, same_session)) = stored {
                     if copy_tokens_match(tx, event_key, &call.transcript_measurements)
                         .map_err(|error| error.to_string())?
-                        || copy_stopped_usage_matches(tx, event_key, call)?
+                        || copy_stopped_usage_matches(tx, event_key, call, same_session)?
                     {
                         copied += 1;
                     } else {
@@ -1915,16 +1918,15 @@ fn copy_stopped_usage_matches(
     tx: &rusqlite::Transaction<'_>,
     event_key: i64,
     call: &super::thalamus_payer_join::DeclaredPiCall,
+    same_session: bool,
 ) -> Result<bool, String> {
-    use super::thalamus_payer_source::{payer_match, PayerMatch};
+    use super::thalamus_payer_source::stopped_usage_for_recorded_pi_copy;
 
     let Some(session) = &call.native_session else {
         return Ok(false);
     };
-    let PayerMatch::Found {
-        stopped_usage: Some(mut usage),
-        ..
-    } = payer_match(tx, "pi", session, &call.request.producer_ref)?
+    let Some(mut usage) =
+        stopped_usage_for_recorded_pi_copy(tx, session, &call.request.producer_ref, same_session)?
     else {
         return Ok(false);
     };

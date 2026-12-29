@@ -24,6 +24,12 @@ mod history;
 #[path = "cache_steps_vectors/origin.rs"]
 mod origin;
 
+#[path = "cache_steps_vectors/hosts.rs"]
+mod hosts;
+
+#[path = "cache_steps_vectors/context.rs"]
+mod context;
+
 use store::{CODEX, DAY_MS, OMP};
 
 const OP: &str = crate::ops::OP_CACHE_STEPS;

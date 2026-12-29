@@ -81,13 +81,10 @@ fn record_call(
 ) -> String {
     state
         .ordered_write(|tx| {
-            let result = record_event_in_tx(
-                tx,
-                &call(step, at, Some(account), auth),
-                at,
-                DeliveryPath::Read,
-            )
-            .map_err(|error| format!("{error:?}"))?;
+            let mut hosted = call(step, at, Some(account), auth);
+            hosted.runner = Some("thalamus".into());
+            let result = record_event_in_tx(tx, &hosted, at, DeliveryPath::Read)
+                .map_err(|error| format!("{error:?}"))?;
             Ok((result.event_id, true))
         })
         .unwrap()

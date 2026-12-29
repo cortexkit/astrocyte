@@ -1,6 +1,6 @@
 use super::*;
 use crate::fleet_runs::{Read, RunsPart, ShareRow};
-use crate::report::allowances::Billing;
+use crate::report::allowances::{shared::CreditConflicts, Billing};
 
 /// Read one computer's share of a fleet page. The caller supplies one read
 /// transaction and the daemon's own machine ID, not an ID from the fleet request.
@@ -15,6 +15,56 @@ pub fn runs_part(
     read: Read<'_>,
     billing: &Billing,
 ) -> Result<RunsPart, Error> {
+    read_projected_part(
+        conn,
+        request,
+        computer,
+        clock,
+        now_ms,
+        read,
+        Billed::from(billing),
+    )
+    .map(|(figures, _)| figures)
+}
+
+/// A fleet page's figures, selected range hits, and whole-run hits per candidate.
+pub type RunsPartHits = (RunsPart, Vec<usize>, Vec<Vec<usize>>);
+
+#[allow(clippy::too_many_arguments)] // The credit plan adds a separate index to the existing share inputs.
+pub fn runs_part_with_hits(
+    conn: &Connection,
+    request: &ListRequest,
+    computer: Option<&str>,
+    clock: StatusSnapshot,
+    now_ms: i64,
+    read: Read<'_>,
+    billing: &Billing,
+    conflicts: &CreditConflicts,
+) -> Result<RunsPartHits, Error> {
+    let (figures, hits) = read_projected_part(
+        conn,
+        request,
+        computer,
+        clock,
+        now_ms,
+        read,
+        Billed::with_conflicts(billing, conflicts),
+    )?;
+    let (range, rows) = hits.expect("conflict reader collects hits");
+    Ok((figures, range, rows))
+}
+
+type HitSets = (Vec<usize>, Vec<Vec<usize>>);
+
+fn read_projected_part(
+    conn: &Connection,
+    request: &ListRequest,
+    computer: Option<&str>,
+    clock: StatusSnapshot,
+    now_ms: i64,
+    read: Read<'_>,
+    mut billed: Billed,
+) -> Result<(RunsPart, Option<HitSets>), Error> {
     if request.v != 2 || !(1..=200).contains(&read.limit) {
         return Err(Error::Refusal("invalid_request"));
     }
@@ -31,9 +81,9 @@ pub fn runs_part(
     let computer = computer.ok_or(ReportError::Integrity("daemon machine ID unavailable"))?;
     let query = selection::Query::new(&range, clock, now_ms)?;
     let mut valuer = Valuer::new(conn, now_ms)?;
-    let mut billed = Billed::from(billing);
     let (count, amounts) = refresh::range_amounts(conn, &mut valuer, &range, &query, &mut billed)?;
     let totals = amounts.share_totals(&range, count)?;
+    let mut hits = billed.take_hits().map(|range| (range, Vec::new()));
     let retired = read
         .first_revision
         .map(|first| retired(conn, computer, first))
@@ -58,11 +108,15 @@ pub fn runs_part(
                     &candidate.identity,
                     Some(range.bounds()),
                     &mut billed,
+                    None,
                 )
             })?;
             rows.push(measure("row_metadata", || {
                 render(conn, computer, candidate, values, false)
             })?);
+            if let Some((_, row_hits)) = &mut hits {
+                row_hits.push(billed.take_hits().expect("conflict reader collects hits"));
+            }
         }
         // The merger only needs to know whether this computer has more rows;
         // it builds the next fleet position from the last row it emits.
@@ -72,13 +126,16 @@ pub fn runs_part(
             .map(|row| encode(&row.position()).map(hex::encode))
             .transpose()?;
     }
-    Ok(RunsPart {
-        revision,
-        rows,
-        retired,
-        next,
-        totals,
-    })
+    Ok((
+        RunsPart {
+            revision,
+            rows,
+            retired,
+            next,
+            totals,
+        },
+        hits,
+    ))
 }
 
 pub(super) fn render(

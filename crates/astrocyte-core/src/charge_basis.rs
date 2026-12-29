@@ -1,14 +1,15 @@
-//! Dated charge-basis facts for intake, independent of the pricing catalog.
+//! Dated charge-basis facts for intake and the cached credit billing timeline.
 
 use std::collections::BTreeMap;
 use std::convert::Infallible;
 
-use fusiform_protocol::{ChargeAuthMethod, PlanPricesResponse};
+use fusiform_protocol::{ChargeAuthMethod, CreditBillingWire, PlanPricesResponse};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
 
 use crate::fact::ChargeBasis;
 use crate::ingest::EventRecordRequest;
+use crate::plan_credit::PlanCredit;
 
 mod cache;
 mod deferred;
@@ -36,6 +37,9 @@ type Timelines = BTreeMap<String, BTreeMap<String, Vec<Entry>>>;
 pub struct ChargeBasisFacts {
     pairs: Timelines,
     plans: Timelines,
+    // Older caches have no timeline. An empty list is a completed catalog read.
+    #[serde(default)]
+    credit_billing: Option<Vec<CreditBillingWire>>,
 }
 
 impl ChargeBasisFacts {
@@ -46,6 +50,7 @@ impl ChargeBasisFacts {
             .charge_basis
             .len()
             .saturating_add(response.plan_charge_basis.len())
+            .saturating_add(response.credit_billing.len())
             > MAX_CATALOG_FACTS
         {
             return Err("too many charge-basis facts");
@@ -81,7 +86,14 @@ impl ChargeBasisFacts {
                 });
         }
         sort_and_validate(&mut plans).map_err(|()| "invalid charge-basis plan timeline")?;
-        Ok(Self { pairs, plans })
+        let mut credit_billing = response.credit_billing;
+        sort_and_validate_credit_billing(&mut credit_billing)
+            .map_err(|()| "invalid credit billing timeline")?;
+        Ok(Self {
+            pairs,
+            plans,
+            credit_billing: Some(credit_billing),
+        })
     }
 
     pub fn pair_at(&self, provider: &str, method: &str, at_ms: i64) -> Option<ChargeBasis> {
@@ -91,6 +103,47 @@ impl ChargeBasisFacts {
     pub fn plan_at(&self, provider: &str, tier: &str, at_ms: i64) -> Option<ChargeBasis> {
         at(&self.plans, provider, tier, at_ms)
     }
+
+    /// Whether this snapshot includes a catalog read of the credit timeline, even if empty.
+    pub fn has_credit_billing_timeline(&self) -> bool {
+        self.credit_billing.is_some()
+    }
+
+    /// The understood credit billing rule for the exact provider and sign-in at the call time.
+    pub fn credit_at(
+        &self,
+        provider: &str,
+        method: &str,
+        at_ms: i64,
+    ) -> Option<&CreditBillingWire> {
+        CreditBillingWire::in_force(self.credit_billing.as_deref()?, provider, method, at_ms)
+    }
+}
+
+fn sort_and_validate_credit_billing(entries: &mut [CreditBillingWire]) -> Result<(), ()> {
+    entries.sort_unstable_by(|a, b| {
+        (&a.provider_id, &a.auth_method.0, a.established_at_ms).cmp(&(
+            &b.provider_id,
+            &b.auth_method.0,
+            b.established_at_ms,
+        ))
+    });
+    if entries.iter().any(|entry| {
+        entry
+            .until_ms
+            .is_some_and(|until| until <= entry.established_at_ms)
+    }) || entries.windows(2).any(|window| {
+        let previous = &window[0];
+        let next = &window[1];
+        previous.provider_id == next.provider_id
+            && previous.auth_method == next.auth_method
+            && previous
+                .until_ms
+                .is_none_or(|until| until > next.established_at_ms)
+    }) {
+        return Err(());
+    }
+    Ok(())
 }
 
 fn sort_and_validate(timelines: &mut Timelines) -> Result<(), ()> {
@@ -476,6 +529,31 @@ fn decide_call<E>(
         DecisionSource::None => "none".into(),
     };
     Ok(Some((decision.basis, source)))
+}
+
+/// Decide an eligible call carrying credit evidence, before and independently
+/// of any optional [`DecisionInputs`]. For such a call a vault answer (including
+/// a person's override) or a producer subscription hint is not explicit proof,
+/// and withdrawn or unreadable catalog trust never defers the decision: the
+/// provider's explicit answer decides when present, else routing's mark. The
+/// returned decision has source `producer` and no deferral, so recording it
+/// leaves no `charge_basis_deferred` row. `producer_basis` is still stored by the
+/// caller from `event.charge_basis` verbatim.
+pub(crate) fn plan_credit_decision<'a>(
+    event: &'a EventRecordRequest,
+    credit: PlanCredit,
+) -> Option<EventDecision<'a>> {
+    let method = credential_sign_in_method(paying_credential(event)?)?;
+    Some(EventDecision {
+        basis: if credit.is_paid() {
+            ChargeBasis::MeteredApi
+        } else {
+            ChargeBasis::SubscriptionIncluded
+        },
+        method,
+        source: "producer".into(),
+        deferral: None,
+    })
 }
 
 pub(crate) fn record_decision_in_tx(

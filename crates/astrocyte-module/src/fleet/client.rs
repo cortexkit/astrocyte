@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, future::Future, sync::Arc, time::Duration};
 
 use astrocyte_core::fleet_runs::Reason;
 use futures_util::future::join_all;
@@ -16,7 +16,7 @@ use crate::{
 
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(1);
 const ROSTER_TTL: Duration = Duration::from_secs(30);
-const COMPUTER_TIMEOUT: Duration = Duration::from_secs(3);
+pub(super) const COMPUTER_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Debug)]
 pub(crate) enum Discovery {
@@ -52,7 +52,10 @@ impl Failure {
                     if error.message.starts_with("share_part_unsupported")
                         || error
                             .message
-                            .starts_with("share read params: unknown field `allowance`") =>
+                            .starts_with("share read params: unknown field `allowance`")
+                        || error
+                            .message
+                            .starts_with("share read params: unknown field `origin`") =>
                 {
                     Reason::OlderBuild
                 }
@@ -126,6 +129,12 @@ impl FleetClient {
         *self.fixture.lock().unwrap() = Some(path);
     }
 
+    #[cfg(test)]
+    pub(super) fn expire_roster_for_test(&self) {
+        let mut cached = self.roster.try_lock().unwrap();
+        cached.as_mut().expect("a roster was cached").0 -= ROSTER_TTL;
+    }
+
     pub(crate) fn access(&self, state: &crate::state::SharedState) -> Option<PeerAccess> {
         #[cfg(any(test, feature = "test-support"))]
         if let Some(path) = self.fixture.lock().unwrap().clone() {
@@ -135,7 +144,16 @@ impl FleetClient {
     }
 
     pub(crate) async fn discover(&self, access: &PeerAccess) -> Discovery {
+        self.discover_before(access, None).await
+    }
+
+    pub(super) async fn discover_before(
+        &self,
+        access: &PeerAccess,
+        overall_deadline: Option<Instant>,
+    ) -> Discovery {
         let deadline = Instant::now() + DISCOVERY_TIMEOUT;
+        let deadline = overall_deadline.map_or(deadline, |overall| overall.min(deadline));
         tokio::time::timeout_at(deadline, async {
             // Only discovery is coalesced. No cache guard survives into a
             // share call, local snapshot, or merge.
@@ -230,22 +248,99 @@ pub(crate) async fn fetch_with_budget<T: DeserializeOwned>(
     jobs: BTreeMap<String, Vec<Value>>,
     budget: Duration,
 ) -> BTreeMap<String, Result<Vec<T>, Failure>> {
-    let deadline = Instant::now() + budget;
+    fetch_with_deadline(access, roster, jobs, Instant::now() + budget).await
+}
+
+pub(crate) async fn fetch_with_deadline<T: DeserializeOwned>(
+    access: &PeerAccess,
+    roster: &Roster,
+    jobs: BTreeMap<String, Vec<Value>>,
+    deadline: Instant,
+) -> BTreeMap<String, Result<Vec<T>, Failure>> {
+    fetch_parts(roster, jobs, deadline, |target, parts| {
+        exchange(
+            access,
+            target,
+            "fleet-spending",
+            OP_SHARE_READ,
+            parts,
+            Reply::Enveloped,
+            deadline,
+        )
+    })
+    .await
+}
+
+/// Share one immutable batch across peers. Each exchange only copies the body
+/// it is currently sending, and keeps only validated replies from earlier parts.
+pub(super) async fn fetch_decoded<T>(
+    access: &PeerAccess,
+    roster: &Roster,
+    computers: impl IntoIterator<Item = String>,
+    bodies: &[Vec<u8>],
+    deadline: Instant,
+    decode: impl Fn(usize, Value) -> Result<T, Failure>,
+) -> BTreeMap<String, Result<Vec<T>, Failure>> {
+    let jobs = computers.into_iter().map(|id| (id, ()));
+    fetch_decoded_jobs(
+        access,
+        roster,
+        jobs,
+        deadline,
+        |()| bodies.iter().cloned(),
+        decode,
+    )
+    .await
+}
+
+pub(super) async fn fetch_decoded_jobs<J, I, T>(
+    access: &PeerAccess,
+    roster: &Roster,
+    jobs: impl IntoIterator<Item = (String, J)>,
+    deadline: Instant,
+    bodies: impl Fn(J) -> I,
+    decode: impl Fn(usize, Value) -> Result<T, Failure>,
+) -> BTreeMap<String, Result<Vec<T>, Failure>>
+where
+    I: ExactSizeIterator<Item = Vec<u8>>,
+{
+    let decode = &decode;
+    fetch_parts(roster, jobs, deadline, |target, job| {
+        exchange_parts(
+            access,
+            target,
+            "fleet-spending",
+            bodies(job),
+            deadline,
+            move |index, bytes| {
+                if bytes.len() > crate::route_reply::BODY_LIMIT {
+                    return Err(Failure::Invalid(
+                        "share reply exceeds the frame limit".into(),
+                    ));
+                }
+                let reply: Envelope<Value> =
+                    serde_json::from_slice(bytes).map_err(invalid_reply)?;
+                decode(index, reply.result)
+            },
+        )
+    })
+    .await
+}
+
+async fn fetch_parts<J, T, F: Future<Output = Result<Vec<T>, Failure>>>(
+    roster: &Roster,
+    jobs: impl IntoIterator<Item = (String, J)>,
+    deadline: Instant,
+    ask: impl Fn(String, J) -> F,
+) -> BTreeMap<String, Result<Vec<T>, Failure>> {
+    let ask = &ask;
     join_all(jobs.into_iter().map(|(id, parts)| async move {
         let reply = match roster.unavailable(&id) {
             Some(unavailable) => Err(Failure::Roster(unavailable.reason)),
+            None if Instant::now() >= deadline => Err(Failure::Timeout),
             None => {
                 let target = format!("fed:{}:astrocyte", roster.computers[&id].fingerprint);
-                exchange(
-                    access,
-                    target,
-                    "fleet-spending",
-                    OP_SHARE_READ,
-                    parts,
-                    Reply::Enveloped,
-                    deadline,
-                )
-                .await
+                ask(target, parts).await
             }
         };
         note_computer(&id, &reply);
@@ -331,6 +426,35 @@ async fn exchange<T: DeserializeOwned>(
     shape: Reply,
     deadline: Instant,
 ) -> Result<Vec<T>, Failure> {
+    let bodies = parts.into_iter().map(|params| {
+        json!({"method": method, "params": params})
+            .to_string()
+            .into_bytes()
+    });
+    exchange_parts(access, module_id, session, bodies, deadline, |_, bytes| {
+        match shape {
+            Reply::Bare => serde_json::from_slice(bytes),
+            Reply::Enveloped => {
+                serde_json::from_slice::<Envelope<T>>(bytes).map(|reply| reply.result)
+            }
+        }
+        .map_err(invalid_reply)
+    })
+    .await
+}
+
+fn invalid_reply(error: serde_json::Error) -> Failure {
+    Failure::Invalid(format!("reply did not decode: {error}"))
+}
+
+async fn exchange_parts<T>(
+    access: &PeerAccess,
+    module_id: String,
+    session: &str,
+    bodies: impl ExactSizeIterator<Item = Vec<u8>>,
+    deadline: Instant,
+    decode: impl Fn(usize, &[u8]) -> Result<T, Failure>,
+) -> Result<Vec<T>, Failure> {
     tokio::time::timeout_at(deadline, async {
         let consumer = access
             .connect(remaining(deadline)?)
@@ -350,23 +474,13 @@ async fn exchange<T: DeserializeOwned>(
         )
         .await
         .map_err(Failure::from_call)?;
-        let mut replies = Vec::with_capacity(parts.len());
-        for params in parts {
-            let body = json!({"method": method, "params": params})
-                .to_string()
-                .into_bytes();
+        let mut replies = Vec::with_capacity(bodies.len());
+        for (index, body) in bodies.enumerate() {
             let bytes = consumer
                 .request(&route, body, peer_exchange::options(remaining(deadline)?))
                 .await
                 .map_err(Failure::from_call)?;
-            let decoded = match shape {
-                Reply::Bare => serde_json::from_slice::<T>(&bytes),
-                Reply::Enveloped => {
-                    serde_json::from_slice::<Envelope<T>>(&bytes).map(|reply| reply.result)
-                }
-            };
-            let reply = decoded
-                .map_err(|error| Failure::Invalid(format!("reply did not decode: {error}")))?;
+            let reply = decode(index, &bytes)?;
             remaining(deadline)?;
             replies.push(reply);
         }

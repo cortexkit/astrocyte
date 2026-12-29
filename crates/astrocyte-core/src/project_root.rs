@@ -185,7 +185,7 @@ mod tests {
         let projects = |filter: &str| {
             let request = serde_json::from_value(serde_json::json!({
                 "grain":"day","timezone":"UTC","grouping":["project"],
-                "from_ms":0,"to_ms":86_400_000,"where":{"project":[filter]}
+                "from_ms":0,"to_ms":86_400_000,"where":{"project":[filter],"origin":["unmanaged"]}
             }))
             .unwrap();
             let report = crate::report::spend_report(&conn, &request, 10_000).unwrap();

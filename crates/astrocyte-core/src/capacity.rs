@@ -113,6 +113,8 @@ pub struct CapacityProviderReading {
     pub api_provider: Option<String>,
     /// Present only when the source has no account identity.
     pub credential_ref: Option<String>,
+    /// Proof for cross-computer quota reads, not a local series identity.
+    pub same_key: Option<String>,
     pub pool_key: String,
     pub slot_kind: String,
     pub external_id: Option<String>,
@@ -127,6 +129,13 @@ pub struct CapacityProviderReading {
     pub total_count: Option<i64>,
     pub source: Option<String>,
     pub fetched_at: Option<String>,
+}
+
+pub fn valid_same_key(value: &str) -> bool {
+    value.len() == 32
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
 }
 
 /// A serving entry that reported no usage window at all, for example an
@@ -570,14 +579,15 @@ fn apply_readings_in_tx(
                     tx.execute(
                         "INSERT INTO credential_window_sample
                          (provider,credential_ref,api_provider,pool_key,fetched_at_instant,
-                          used_percent,raw_used_percent,resets_at,window_minutes,source,model_scope)
-                         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
+                          used_percent,raw_used_percent,resets_at,window_minutes,source,model_scope,same_key)
+                         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)
                          ON CONFLICT(provider,credential_ref,pool_key,fetched_at_instant) DO NOTHING",
                         params![reading.provider, credential_ref, reading.api_provider,
                             reading.pool_key, instant, reading.used_percent,
                             reading.raw_used_percent, reading.resets_at,
                             reading.window_minutes, reading.source,
-                            reading.model_scope.map(WindowModelScope::as_str)],
+                            reading.model_scope.map(WindowModelScope::as_str),
+                            reading.same_key.as_deref().filter(|value| valid_same_key(value))],
                     )?;
                     has_usable = true;
                 }
@@ -1196,6 +1206,7 @@ mod tests {
         let mut conn = conn();
         let reading = CapacityProviderReading {
             credential_ref: None,
+            same_key: None,
             provider: "codex".into(),
             api_provider: Some("openai".into()),
             pool_key: "primary".into(),
@@ -1323,6 +1334,7 @@ mod tests {
         let mut snapshot = snapshot(Vec::new(), None);
         snapshot.provider_readings.push(CapacityProviderReading {
             credential_ref: Some("cred".into()),
+            same_key: None,
             provider: "codex".into(),
             api_provider: Some("openai".into()),
             pool_key: "primary".into(),
@@ -1566,6 +1578,7 @@ mod tests {
         let mut conn = conn();
         let reading = CapacityProviderReading {
             credential_ref: None,
+            same_key: None,
             provider: "codex".into(),
             api_provider: None,
             pool_key: "primary".into(),

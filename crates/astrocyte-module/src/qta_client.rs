@@ -150,11 +150,11 @@ impl QtaClient {
     }
 }
 
-/// Remove a person of an unexpected form, and the member that this module
-/// ignores, so that such a value can't cost every account its reading. An
-/// entry without a usable person is read as one that names none.
+/// Remove unusable optional values so that such a value can't cost every
+/// account its reading. An entry without a usable person names none.
 fn remove_undecodable_members(entries: &mut Value) {
     for entry in entries.as_array_mut().into_iter().flatten() {
+        crate::capacity_map::remove_undecodable_key_metadata(entry);
         if let Some(entry) = entry.as_object_mut() {
             if !entry
                 .get("personId")

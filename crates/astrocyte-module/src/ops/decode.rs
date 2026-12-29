@@ -14,7 +14,7 @@ use astrocyte_core::{
     ingest::{
         AdjustmentRecordRequest, BasisCorrectRequest, EventRecordRequest, EventSettleRequest,
     },
-    multiplier::{MultiplierPaceRequest, MultiplierRecomputeRequest, MultiplierReportRequest},
+    multiplier::{MultiplierPaceRequest, MultiplierRecomputeRequest},
     pricing::RepriceRequest,
     quota_history::QuotaHistoryRequest,
     reconcile::ReconcileRequest,
@@ -24,6 +24,7 @@ use astrocyte_core::{
     },
     statement_import::StatementImportRequest,
     subscription::{CloseSubscriptionRequest, SetSubscriptionRequest},
+    usage_origin::Origin,
 };
 use cortexkit_role_budget::{
     decode_verdict_ask, ReleaseRequest, VerdictAsk, WithdrawRequest, MALFORMED,
@@ -107,8 +108,33 @@ pub(super) fn media_check(params: Value) -> Result<MediaCheckRequest, Refusal> {
     typed(params, "media check")
 }
 
-pub(super) fn report(params: Value) -> Result<ComputersRead<ReportRequest>, Refusal> {
-    computers_member::decode(params, "malformed", "report params")
+pub(super) fn report(mut params: Value) -> Result<(ComputersRead<ReportRequest>, bool), Refusal> {
+    let shared = super::credit_history::take(&mut params, "malformed")?;
+    let read = computers_member::decode::<ReportRequest>(params, "malformed", "report params")?;
+    if shared {
+        let origin = read.request.origin().map_err(super::map_report_error)?;
+        super::credit_history::validate(read.computers, origin, "malformed")?;
+    }
+    Ok((read, shared))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct FirstRecordedRequest {
+    #[serde(default)]
+    pub(super) origin: Origin,
+}
+
+pub(super) fn first_recorded(
+    params: Value,
+) -> Result<ComputersRead<FirstRecordedRequest>, Refusal> {
+    if !params.is_object() {
+        return Err((
+            "malformed".into(),
+            "first recorded params: expected an object".into(),
+        ));
+    }
+    computers_member::decode(params, "malformed", "first recorded params")
 }
 
 pub(super) fn event_ingest(params: Value) -> Result<EventRecordRequest, Refusal> {
@@ -171,7 +197,40 @@ pub(super) fn basis_correct(params: Value) -> Result<BasisCorrectRequest, Refusa
     typed(params, "basis correction")
 }
 
-pub(super) fn multiplier_report(params: Value) -> Result<MultiplierReportRequest, Refusal> {
+/// `spend.multiplier.report` params: `from_ms` and `to_ms` plus an optional
+/// `view`. Omitting `view` serves the full diagnostic; when present `view` must
+/// be `"table"`. An explicit `null` is refused rather than read as omitted.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct MultiplierReportParams {
+    pub from_ms: i64,
+    pub to_ms: i64,
+    #[serde(default, deserialize_with = "deserialize_multiplier_report_view")]
+    pub view: MultiplierReportView,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum MultiplierReportView {
+    #[default]
+    Full,
+    Table,
+}
+
+fn deserialize_multiplier_report_view<'de, D>(
+    deserializer: D,
+) -> Result<MultiplierReportView, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    match String::deserialize(deserializer)?.as_str() {
+        "table" => Ok(MultiplierReportView::Table),
+        other => Err(serde::de::Error::custom(format!(
+            "unknown multiplier report view {other:?}; only \"table\" is served"
+        ))),
+    }
+}
+
+pub(super) fn multiplier_report(params: Value) -> Result<MultiplierReportParams, Refusal> {
     typed(params, "multiplier report")
 }
 
@@ -209,18 +268,30 @@ pub(crate) fn require_runs_v2(params: &Value, method_params: &str) -> Result<(),
     }
 }
 
-pub(super) fn runs_list(params: Value) -> Result<ComputersRead<ListRequest>, Refusal> {
-    require_runs_v2(&params, "runs list v2 params")?;
-    computers_member::decode(params, "invalid_request", "runs list v2 params")
+pub(super) fn runs_list(params: Value) -> Result<(ComputersRead<ListRequest>, bool), Refusal> {
+    fleet_runs(params, "runs list v2 params")
 }
 
 pub(super) fn runs_rows(params: Value) -> Result<RowsRequest, Refusal> {
     typed_as(params, "invalid_request", "runs rows")
 }
 
-pub(super) fn runs_detail(params: Value) -> Result<ComputersRead<DetailRequest>, Refusal> {
-    require_runs_v2(&params, "runs detail v2 params")?;
-    computers_member::decode(params, "invalid_request", "runs detail v2 params")
+pub(super) fn runs_detail(params: Value) -> Result<(ComputersRead<DetailRequest>, bool), Refusal> {
+    fleet_runs(params, "runs detail v2 params")
+}
+
+fn fleet_runs<T: DeserializeOwned>(
+    mut params: Value,
+    label: &str,
+) -> Result<(ComputersRead<T>, bool), Refusal> {
+    const CODE: &str = "invalid_request";
+    require_runs_v2(&params, label)?;
+    let shared = super::credit_history::take(&mut params, CODE)?;
+    let read = computers_member::decode(params, CODE, label)?;
+    if shared {
+        super::credit_history::validate(read.computers, Origin::CortexKit, CODE)?;
+    }
+    Ok((read, shared))
 }
 
 pub(super) fn watermark(params: Value) -> Result<WatermarkRequest, Refusal> {

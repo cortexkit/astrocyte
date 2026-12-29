@@ -12,7 +12,7 @@ fn multiplier_event_scan_seeks_the_bounded_time_index() {
         &[("input", "fixture", 10)],
     );
     for sql in [
-        for_events_sql(PLAN_CALL_PREDICATE),
+        for_events_sql(&plan_call_predicate()),
         plan_or_nameless_calls_sql(),
     ] {
         let plan = conn

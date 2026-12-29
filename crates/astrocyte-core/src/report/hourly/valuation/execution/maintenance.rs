@@ -103,12 +103,23 @@ impl Maintenance {
                 .optional()
             };
             let picked = match next(self.after)? {
-                None if self.after.is_some() => next(None)?,
-                picked => picked,
+                Some(hour) => Some(hour),
+                None => {
+                    // A faulty hour stays queued. Give eligible days a turn before
+                    // wrapping to that hour again; its own day remains ineligible.
+                    self.days = days::Pending::read(conn, now_ms.div_euclid(DAY_MS))?;
+                    if self.days.is_some() {
+                        return Ok(true);
+                    }
+                    if self.after.is_some() {
+                        next(None)?
+                    } else {
+                        None
+                    }
+                }
             };
             let Some(hour) = picked else {
-                self.days = days::Pending::read(conn, now_ms.div_euclid(DAY_MS))?;
-                return Ok(self.days.is_some());
+                return Ok(false);
             };
             self.after = Some(hour);
             let Some(revisions) = revisions(conn, hour)? else {
@@ -134,9 +145,11 @@ impl Maintenance {
                 &chunk_filter(build.hour, build.after, last),
                 &PlanBook::load(conn)?,
                 &mut Cells::new(),
-                None,
-                None,
-                Some(&mut build.cells),
+                Reduction {
+                    runs: Some(&mut build.cells),
+                    paid_extras: CreditRead::Publish,
+                    ..Default::default()
+                },
             )?;
             build.fetched &= fetched;
             count

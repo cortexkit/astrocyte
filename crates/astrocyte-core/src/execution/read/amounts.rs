@@ -1,5 +1,6 @@
 use super::{
-    billed::{Billed, FreeCall},
+    billed::{Billed, FreeCall, PricedCall},
+    detail::WholePricing,
     json_text,
     selection::Query,
     Count, Model, RangeRequest,
@@ -7,6 +8,7 @@ use super::{
 use crate::{
     execution::Identity,
     fleet_runs::{self, ExactListValue, Money, ShareTotals},
+    paid_extras::{PaidExtras, PaidExtrasSum},
     report::{
         allowances::Credits,
         hourly::{
@@ -27,6 +29,9 @@ use crate::{
 use rusqlite::{params, types::Value, Connection};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
+
+#[cfg(test)]
+mod paid_extras_tests;
 
 const HOUR_MS: i64 = 3_600_000;
 
@@ -61,6 +66,8 @@ pub struct Figures {
     deduced: Option<Deduced>,
     fee_share: Option<Money>,
     covered_by_plan_calls: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    paid_extras: Option<PaidExtras>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -89,6 +96,8 @@ struct Earlier {
     reason: &'static str,
     #[serde(flatten)]
     figures: Other,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    paid_extras: Option<PaidExtras>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -121,6 +130,8 @@ pub struct Totals {
     #[serde(skip_serializing_if = "Option::is_none")]
     unmanaged: Option<Vec<Unmanaged>>,
     unspread_fees: Option<Money>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    paid_extras: Option<PaidExtras>,
 }
 
 #[derive(Default)]
@@ -156,6 +167,9 @@ where
 
 impl Amount {
     fn call(&mut self, call: &Call) -> Result<(), ReportError> {
+        if let Some(fault) = call.credit_fault {
+            return Err(fault.into());
+        }
         self.recorded.merge(&call.recorded)?;
         if let Some(value) = &call.value {
             add(&mut self.numerator, value.numerator)?;
@@ -312,7 +326,16 @@ impl Amount {
         Ok(fleet_runs::Figures {
             usage: self.share_usage(Rounding::Once)?,
             covered_by_plan_calls: self.recorded.covered_by_plan_calls,
+            paid_extras: self.paid_extras()?,
         })
+    }
+
+    fn paid_extras(&self) -> Result<Option<PaidExtras>, ReportError> {
+        self.recorded
+            .paid_extras
+            .as_deref()
+            .copied()
+            .map_or(Ok(None), PaidExtrasSum::finish)
     }
 
     fn render(&self, allocation: &Allocation, rounding: Rounding) -> Result<Figures, ReportError> {
@@ -327,6 +350,7 @@ impl Amount {
             deduced,
             fee_share: (fee_share != 0).then(|| usd(fee_share)),
             covered_by_plan_calls: recorded.covered_by_plan_calls,
+            paid_extras: self.paid_extras()?,
         })
     }
 
@@ -557,12 +581,19 @@ impl Range {
                 Self::retain_attributed(valuer, request, &mut owners)?;
             }
             for (key, owner) in owners {
+                let call = match &free[&key] {
+                    PricedCall::Discount(call) => call,
+                    PricedCall::Conflict(index) => {
+                        billed.hit(*index);
+                        continue;
+                    }
+                };
                 let amount = match owner {
                     Owner::Execution => &mut self.executions,
                     Owner::Earlier(reason) => self.earlier.entry(reason).or_default(),
                     Owner::Unmanaged(harness) => self.unmanaged.entry(harness).or_default(),
                 };
-                free[&key].credit(&mut amount.credits)?;
+                call.credit(&mut amount.credits)?;
             }
         }
         Ok(())
@@ -582,6 +613,7 @@ impl Range {
         for filter in groups(ungrouped.into_iter()) {
             valuer.calls(
                 &filter,
+                false,
                 |_| true,
                 |call| {
                     if call
@@ -623,7 +655,7 @@ impl Range {
         while let Some(row) = rows.next()? {
             let hour = row.get(0)?;
             let kind: String = row.get(1)?;
-            let (cell, _) = runs_storage::read_cell(conn, row, 3)?;
+            let (cell, _) = runs_storage::read_cell(conn, row, 3, kind != "sum-unmanaged")?;
             let amount = if kind == "sum-execution" {
                 &mut self.executions
             } else {
@@ -702,7 +734,8 @@ impl Range {
                 }
                 let kind: String = row.get(1)?;
                 let amount = self.other_group(kind.trim_start_matches("sum-"), row.get(2)?)?;
-                let (cell, pending) = runs_storage::read_cell(conn, row, 4)?;
+                let (cell, pending) =
+                    runs_storage::read_cell(conn, row, 4, !kind.ends_with("unmanaged"))?;
                 amount.cached_day(row.get(0)?, cell, pending)?;
             }
         }
@@ -745,7 +778,7 @@ impl Range {
         };
         for filter in groups(owners.keys().copied()) {
             super::measure("range_valuation", || {
-                valuer.calls(&filter, unattributed, |call| {
+                valuer.calls(&filter, true, unattributed, |call| {
                     match owners
                         .get(&call.key)
                         .ok_or(ReportError::Integrity("unselected runs call"))?
@@ -897,7 +930,8 @@ impl Range {
               group_concat(c.extra) FILTER (WHERE c.has_extra_weight),
               group_concat(DISTINCT c.zero_weight_members) FILTER (WHERE c.zero_weight_members IS NOT NULL),
               c.weight_member,sum(c.weight_hi >> 32),sum(c.weight_hi & 4294967295),
-              sum((c.weight_lo >> 32) & 4294967295),sum(c.weight_lo & 4294967295)
+               sum((c.weight_lo >> 32) & 4294967295),sum(c.weight_lo & 4294967295),
+               group_concat(c.extra) FILTER (WHERE c.extra IS NOT NULL)
               {from} GROUP BY {period},c.weight_member"
         );
         #[cfg(test)]
@@ -957,6 +991,11 @@ impl Range {
                 )?;
             }
             other_money |= row.get::<_, i64>(9)? > 0;
+            // Only selected sparse groups need an indexed lookup. The covering
+            // scan already has their IDs, independent of money and fee weights.
+            if let Some(ids) = row.get::<_, Option<String>>(17)? {
+                runs_storage::aggregate_credit(conn, &ids, &mut self.executions.recorded)?;
+            }
             super::measure(weight_stage, || {
                 if let Some(id) = row.get::<_, Option<i64>>(12)? {
                     let weight = if current {
@@ -1043,7 +1082,7 @@ impl Range {
             let kind: String = row.get(1)?;
             let amount = self.other_group(&kind, row.get(2)?)?;
             let hour = row.get(0)?;
-            let (cell, _) = runs_storage::read_cell(conn, row, 4)?;
+            let (cell, _) = runs_storage::read_cell(conn, row, 4, kind != "unmanaged")?;
             amount.cached(hour, valuer.values_current(hour), &cell)?;
         }
         Ok(())
@@ -1065,6 +1104,7 @@ impl Range {
                 Ok(Earlier {
                     reason,
                     figures: render(amount)?,
+                    paid_extras: amount.paid_extras()?,
                 })
             })
             .collect::<Result<_, ReportError>>()?;
@@ -1106,6 +1146,7 @@ impl Range {
             earlier_calls,
             unmanaged,
             unspread_fees: (unspread != 0).then(|| usd(unspread)),
+            paid_extras: total.paid_extras()?,
         })
     }
 
@@ -1132,6 +1173,7 @@ impl Range {
                     Ok(fleet_runs::Earlier {
                         reason: (*reason).into(),
                         figures: amount.share_usage(Rounding::ByDay)?,
+                        paid_extras: amount.paid_extras()?,
                     })
                 })
                 .collect::<Result<_, ReportError>>()?,
@@ -1149,6 +1191,7 @@ impl Range {
                         .collect::<Result<_, ReportError>>()
                 })
                 .transpose()?,
+            paid_extras: total.paid_extras()?,
         })
     }
 
@@ -1167,6 +1210,7 @@ pub(super) struct RowAmounts<F> {
     pub whole: F,
     pub models: Vec<Model<F>>,
     pub no_calls: Option<bool>,
+    pub whole_pricing: WholePricing,
 }
 
 pub(super) fn row(
@@ -1175,8 +1219,16 @@ pub(super) fn row(
     id: &Identity,
     range: Option<((i64, i64), &Allocation)>,
     billed: &mut Billed,
+    keys: Option<&atoms::CallTimes>,
 ) -> Result<RowAmounts<Figures>, ReportError> {
-    let values = row_values(conn, valuer, id, range.map(|(bounds, _)| bounds), billed)?;
+    let values = row_values(
+        conn,
+        valuer,
+        id,
+        range.map(|(bounds, _)| bounds),
+        billed,
+        keys,
+    )?;
     let owned_allocation;
     let whole_allocation = match range {
         Some((bounds, allocation))
@@ -1207,10 +1259,41 @@ pub(super) fn share_row(
     id: &Identity,
     bounds: Option<(i64, i64)>,
     billed: &mut Billed,
+    keys: Option<&atoms::CallTimes>,
 ) -> Result<RowAmounts<fleet_runs::Figures<ExactListValue>>, ReportError> {
-    row_values(conn, valuer, id, bounds, billed)?.render(bounds.map(|_| ()), (), |amount, ()| {
-        amount.share_row_figures()
-    })
+    row_values(conn, valuer, id, bounds, billed, keys)?.render(
+        bounds.map(|_| ()),
+        (),
+        |amount, ()| amount.share_row_figures(),
+    )
+}
+
+pub(super) fn observed_measurements(
+    conn: &Connection,
+    keys: &atoms::CallTimes,
+) -> Result<u64, ReportError> {
+    if keys.is_empty() {
+        return Ok(0);
+    }
+    // Recorded figures expect observed measurements never to carry a charge.
+    // Check that assumption without reading charge records for billed measurements.
+    let (observed, charged): (u64, u64) = conn
+        .prepare_cached(
+            "SELECT count(*), count(*) FILTER (WHERE EXISTS (
+           SELECT 1 FROM priced_charge h INDEXED BY priced_charge_generation_identity
+           WHERE (h.event_key,h.role,h.unit)=(m.event_key,m.role,m.unit)))
+         FROM json_each(?1) k CROSS JOIN measurement m ON m.event_key=k.value
+         WHERE m.kind='observed'",
+        )?
+        .query_row([json_text(&keys.keys().collect::<Vec<_>>())?], |row| {
+            Ok((read_sql_integer(row, 0)?, read_sql_integer(row, 1)?))
+        })?;
+    if charged != 0 {
+        return Err(ReportError::Integrity(
+            "observed Runs measurement has a charge",
+        ));
+    }
+    Ok(observed)
 }
 
 struct RowValues {
@@ -1225,9 +1308,16 @@ fn row_values(
     id: &Identity,
     bounds: Option<(i64, i64)>,
     billed: &mut Billed,
+    keys: Option<&atoms::CallTimes>,
 ) -> Result<RowValues, ReportError> {
-    let mut keys = atoms::call_times(conn, id)?;
-    let free = billed.of_run(conn, &keys)?;
+    let owned_keys;
+    let keys = if let Some(keys) = keys {
+        keys
+    } else {
+        owned_keys = atoms::call_times(conn, id)?;
+        &owned_keys
+    };
+    let free = billed.of_run(conn, keys)?;
     let span = keys.values().flatten().copied().fold(None, |span, at| {
         Some(span.map_or((at, at), |(first, last): (i64, i64)| {
             (first.min(at), last.max(at))
@@ -1263,7 +1353,7 @@ fn row_values(
         while let Some(row) = rows.next()? {
             let hour = row.get(0)?;
             let model = (row.get(1)?, row.get(2)?);
-            let (cell, _) = runs_storage::read_cell(conn, row, 3)?;
+            let (cell, _) = runs_storage::read_cell(conn, row, 3, true)?;
             if range_ready.contains(&hour) {
                 ranged.cached(hour, valuer.values_current(hour), model.clone(), &cell)?;
             }
@@ -1279,10 +1369,13 @@ fn row_values(
             })
         })
     };
-    keys.retain(|_, at| exact_whole(*at) || exact_range(*at));
-    for filter in groups(keys.keys().copied()) {
+    let exact = keys
+        .iter()
+        .filter_map(|(&key, &at)| (exact_whole(at) || exact_range(at)).then_some(key));
+    for filter in groups(exact) {
         valuer.calls(
             &filter,
+            true,
             |_| false,
             |call| {
                 if exact_whole(call.at) {
@@ -1296,9 +1389,14 @@ fn row_values(
         )?;
     }
     for call in free.values() {
-        whole.credit(call)?;
-        if bounds.is_some_and(|(from, to)| (from..to).contains(&call.at)) {
-            ranged.credit(call)?;
+        match call {
+            PricedCall::Conflict(index) => billed.hit(*index),
+            PricedCall::Discount(call) => {
+                whole.credit(call)?;
+                if bounds.is_some_and(|(from, to)| (from..to).contains(&call.at)) {
+                    ranged.credit(call)?;
+                }
+            }
         }
     }
     Ok(RowValues {
@@ -1341,6 +1439,11 @@ impl RowValues {
             whole: render(&self.whole.total, whole_context)?,
             models,
             no_calls,
+            whole_pricing: WholePricing {
+                calls: self.whole.total.recorded.calls,
+                unpriced_measurements: self.whole.total.recorded.unpriced_measurements,
+                pending_measurements: self.whole.total.recorded.pending_measurements,
+            },
         })
     }
 }

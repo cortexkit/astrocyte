@@ -8,11 +8,20 @@ pub(super) fn is_attribution_dimension(name: &str) -> bool {
 }
 
 pub(super) fn attribution_request(request: &ReportRequest) -> Result<bool, ReportError> {
+    // `where.origin` selects a population without grouping by it: it neither
+    // combines nor limits attribution dimensions. In `grouping` it stays an
+    // unknown dimension and is refused below or by `parse_grouping`.
     let names: BTreeSet<_> = request
         .grouping
         .iter()
-        .chain(request.filters.keys())
         .map(String::as_str)
+        .chain(
+            request
+                .filters
+                .keys()
+                .map(String::as_str)
+                .filter(|name| *name != "origin"),
+        )
         .collect();
     if names.contains("task") {
         return Err(ReportError::Refused(ReportRefusal::DimensionUnavailable(
@@ -80,6 +89,46 @@ pub(super) struct ParsedReport {
     pub grouping: Vec<Grouping>,
     pub range: Option<(i64, i64)>,
     pub filters: Vec<(Grouping, Vec<Option<String>>)>,
+    pub origin: crate::usage_origin::Origin,
+}
+
+/// Apply the ordinary report checks to a request before reading the store.
+/// Range reports select day buckets, and the attribution classifier validates
+/// attribution-only dimensions before the ordinary parser checks the rest.
+pub(super) fn validate(request: &ReportRequest) -> Result<(ParsedReport, bool), ReportError> {
+    let attribution = attribution_request(request)?;
+    if request.grain != "range" && !attribution {
+        return Ok((ParsedReport::new(request)?, attribution));
+    }
+    let mut ordinary = request.clone();
+    if ordinary.grain == "range" {
+        ordinary.grain = "day".into();
+    }
+    if attribution {
+        ordinary
+            .grouping
+            .retain(|name| !is_attribution_dimension(name));
+        ordinary
+            .filters
+            .retain(|name, _| !is_attribution_dimension(name));
+    }
+    Ok((ParsedReport::new(&ordinary)?, attribution))
+}
+
+/// Parses `where.origin`: absent means CortexKit, and the sole allowed form is a
+/// one-element list holding `"cortexkit"` or `"unmanaged"`.
+pub(super) fn origin_filter(
+    filters: &BTreeMap<String, Vec<Option<String>>>,
+) -> Result<crate::usage_origin::Origin, ReportError> {
+    let invalid = || ReportError::Refused(ReportRefusal::InvalidFilter("origin".into()));
+    match filters.get("origin") {
+        None => Ok(crate::usage_origin::Origin::default()),
+        Some(values) if values.len() == 1 => values[0]
+            .as_deref()
+            .and_then(crate::usage_origin::Origin::parse)
+            .ok_or_else(invalid),
+        _ => Err(invalid()),
+    }
 }
 
 pub(super) fn dimension(name: &str) -> Result<Grouping, ReportError> {
@@ -104,9 +153,11 @@ impl ParsedReport {
             ReportError::Refused(ReportRefusal::UnknownTimezone(request.timezone.clone()))
         })?;
         let grouping = parse_grouping(&request.grouping)?;
+        let origin = origin_filter(&request.filters)?;
         let filters = request
             .filters
             .iter()
+            .filter(|(name, _)| name.as_str() != "origin")
             .map(|(name, values)| {
                 let dimension = dimension(name)?;
                 if values.is_empty() {
@@ -131,8 +182,12 @@ impl ParsedReport {
                 if span > i128::from(max_days * DAY) {
                     return Err(ReportError::Refused(ReportRefusal::RangeTooLarge));
                 }
-                let from = bounds(from, timezone, grain)?.0;
-                let to = bounds(to - 1, timezone, grain)?.1;
+                // The two endpoint dates can be reversed if the clock moved
+                // back into yesterday. Both selected buckets still count.
+                let first = bounds(from, timezone, grain)?;
+                let last = bounds(to - 1, timezone, grain)?;
+                let from = first.0.min(last.0);
+                let to = first.1.max(last.1);
                 if matches!(grain, Grain::Hour | Grain::Day)
                     && i128::from(to) - i128::from(from) > i128::from(max_days * DAY)
                 {
@@ -177,11 +232,42 @@ impl ParsedReport {
             grouping,
             range,
             filters,
+            origin,
         })
     }
 
+    /// Compare the local bucket's label, not the physical time of the slice.
+    /// Yesterday's last minutes can fall after today's first midnight.
+    pub fn includes_bucket(&self, start: i64) -> bool {
+        self.range
+            .is_none_or(|(from, to)| (from..to).contains(&start))
+    }
+
+    /// Include the tail before a second midnight in the scan, even if it
+    /// falls on the next UTC day. The fee period keeps its original bounds.
+    pub fn last_scan_hour(&self, end: i64) -> Result<i64, ReportError> {
+        let last = (end - 1).div_euclid(DAY) * 24 + 23;
+        if self.grain == Grain::Hour || self.timezone == chrono_tz::UTC {
+            return Ok(last);
+        }
+        let midnight = local_date(end, self.timezone)?.and_time(chrono::NaiveTime::MIN);
+        let chrono::LocalResult::Ambiguous(_, later) = self.timezone.from_local_datetime(&midnight)
+        else {
+            return Ok(last);
+        };
+        Ok(last.max((later.timestamp_millis() - 1).div_euclid(HOUR)))
+    }
+
+    pub fn matches_origin(&self, producer: Option<&str>, runner: Option<&str>) -> bool {
+        self.origin.includes(producer.unwrap_or_default(), runner)
+    }
+
     pub fn selects(&self, dimensions: &[Option<String>; GROUPING_DIMENSIONS]) -> bool {
-        self.filters
+        self.matches_origin(
+            dimensions[Grouping::Producer as usize].as_deref(),
+            dimensions[Grouping::Runner as usize].as_deref(),
+        ) && self
+            .filters
             .iter()
             .all(|(dimension, allowed)| allowed.contains(&dimensions[*dimension as usize]))
     }
@@ -192,6 +278,7 @@ impl ParsedReport {
         if let Some(internal) = internal {
             parts.push(format!("({internal})"));
         }
+        parts.push(crate::usage_origin::event_sql(self.origin));
         if let Some((from, to)) = self.range {
             parts.push("occurred_at_ms>=? AND occurred_at_ms<?".into());
             parameters.extend([SqlValue::Integer(from), SqlValue::Integer(to)]);
@@ -216,14 +303,7 @@ impl ParsedReport {
             }
             parts.push(format!("({})", alternatives.join(" OR ")));
         }
-        (
-            if parts.is_empty() {
-                "1".into()
-            } else {
-                parts.join(" AND ")
-            },
-            parameters,
-        )
+        (parts.join(" AND "), parameters)
     }
 }
 
@@ -236,6 +316,54 @@ pub(super) fn bounds(ms: i64, timezone: Tz, grain: Grain) -> Result<(i64, i64), 
         return Ok((start, start.checked_add(HOUR).ok_or(ReportError::Calendar)?));
     }
     bucket_bounds_for_date(local_date(ms, timezone)?, timezone, grain)
+}
+
+/// A report labels a repeated midnight by its first occurrence. That label
+/// isn't necessarily the next boundary: a clock can go back into yesterday
+/// and then pass through midnight again. Slice one UTC hour in time order.
+pub(super) fn slice_end(
+    at: i64,
+    hour_end: i64,
+    bucket_end: i64,
+    timezone: Tz,
+    grain: Grain,
+) -> Result<i64, ReportError> {
+    debug_assert!(at < hour_end && hour_end - at <= HOUR);
+    if grain == Grain::Hour || timezone == chrono_tz::UTC {
+        return Ok(hour_end);
+    }
+    let offset = |ms| {
+        let utc = DateTime::from_timestamp_millis(ms).ok_or(ReportError::Calendar)?;
+        Ok::<_, ReportError>(
+            timezone
+                .offset_from_utc_datetime(&utc.naive_utc())
+                .fix()
+                .local_minus_utc(),
+        )
+    };
+    let first = offset(at)?;
+    let mut until = if bucket_end > at {
+        hour_end.min(bucket_end)
+    } else {
+        // After the rollback the previous bucket's end is already behind
+        // us. With the new offset, the next midnight ends that bucket.
+        let local = (at.rem_euclid(DAY) + i64::from(first) * 1000).rem_euclid(DAY);
+        hour_end.min(at.checked_add(DAY - local).ok_or(ReportError::Calendar)?)
+    };
+    // At most one offset transition occurs in a UTC hour in the time zone
+    // database. Local dates alone can be equal on both sides of that hour.
+    if offset(until - 1)? != first {
+        let mut low = at;
+        while until - low > 1 {
+            let mid = low + (until - low) / 2;
+            if offset(mid)? == first {
+                low = mid;
+            } else {
+                until = mid;
+            }
+        }
+    }
+    Ok(until)
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -310,7 +438,17 @@ impl Quantities {
         quantity: Option<(i128, i32)>,
         unknown: u64,
     ) -> Result<(), ReportError> {
-        let target = self.0.entry((role.into(), unit.into())).or_default();
+        // Token totals usually have only a handful of distinct pairs, reused
+        // for every cell. Avoid allocating two keys for every observation.
+        let found = if self.0.len() <= 8 {
+            self.0.iter_mut().find(|((r, u), _)| r == role && u == unit)
+        } else {
+            None
+        };
+        let target = match found {
+            Some((_, target)) => target,
+            None => self.0.entry((role.into(), unit.into())).or_default(),
+        };
         if let Some((units, exponent)) = quantity {
             target.0.add_exact(units, exponent)?;
         }

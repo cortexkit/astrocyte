@@ -3,6 +3,9 @@ use super::{run_figures::rebuild_hours, *};
 use crate::report::{spend_report_in_zone, SpendReport};
 use chrono_tz::{Asia::Kolkata, Tz, UTC};
 
+#[path = "allowance/witnesses.rs"]
+mod witnesses;
+
 const COMPUTER: &str = "fixture-computer";
 const HOUR: i64 = 3_600_000;
 /// Two local dates in Kolkata, 4 and 5 January 2025. Midnight there falls inside a
@@ -34,6 +37,10 @@ fn paid(conn: &Connection, name: &str, run: Option<&str>, key: &str, at: i64, na
         }),
         at,
     );
+    charge(conn, name, nanos);
+}
+
+fn charge(conn: &Connection, name: &str, nanos: i64) {
     write(conn, |tx| {
         tx.execute(
             "UPDATE usage_event SET pricing_generation=1,currency='USD' WHERE producer_ref=?1",

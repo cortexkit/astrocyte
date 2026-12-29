@@ -14,6 +14,8 @@ pub(crate) struct Call {
     pub at: Option<i64>,
     pub model: (Option<String>, Option<String>),
     pub recorded: atoms::Figures,
+    // Attribution can exclude a call after the ledger has read its evidence.
+    pub(crate) credit_fault: Option<PaidExtraError>,
     pub value: Option<ListValue>,
     pub plan: PlanMember,
     pub attribution: Option<attribution::Attribution>,
@@ -31,8 +33,10 @@ const RUN_REVISIONS_CURRENT: &str = "r.revision=v.revision
     AND NOT EXISTS(SELECT 1 FROM valuation_run_dirty_hour q
                     WHERE (q.kind,q.hour_number)=(v.kind,v.hour_number))";
 
-// For a declared plan, the record already identifies its provider and payer.
-pub(crate) const DAY_WEIGHT_ROWS: &str = "SELECT hour_number,plan_record,list_numerator
+// The primary key is in the fee index too. Its first part is the summary key,
+// which identifies outside calls in cells built before they lost fee weights.
+// Selecting the separate summary_key column would read the full table instead.
+pub(crate) const DAY_WEIGHT_ROWS: &str = "SELECT hour_number,plan_record,list_numerator,cell_key
     FROM valuation_cell
     WHERE kind=0 AND hour_number>=?1 AND hour_number<?2
       AND plan_record IS NOT NULL AND list_numerator<>'0'";
@@ -44,7 +48,7 @@ pub(crate) struct Valuer<'a> {
     run_hours: BTreeMap<i64, Option<bool>>,
     weights: BTreeMap<i64, DayWeights>,
     resolver: crate::attribution::Resolver,
-    cache_current: bool,
+    cache: surface::CacheState,
     pub(crate) now_ms: i64,
 }
 
@@ -57,7 +61,7 @@ impl<'a> Valuer<'a> {
             run_hours: BTreeMap::new(),
             weights: BTreeMap::new(),
             resolver: crate::attribution::Resolver::for_runs_calls(),
-            cache_current: surface::valuation_cache_current(conn)?,
+            cache: surface::valuation_cache_state(conn)?,
             now_ms,
         })
     }
@@ -67,7 +71,7 @@ impl<'a> Valuer<'a> {
     fn load_explore_hours(&mut self, from: i64, to: i64) -> Result<(), ReportError> {
         let query = format!(
             "{} AND s.hour_number BETWEEN ?1 AND ?2",
-            surface::HOUR_STATES
+            surface::hour_states(self.cache.refreshing)
         );
         let mut stmt = self.conn.prepare_cached(&query)?;
         let mut rows = stmt.query(params![
@@ -80,7 +84,7 @@ impl<'a> Valuer<'a> {
                 row.get(0)?,
                 HourState {
                     summary_clean,
-                    value_current: self.cache_current
+                    value_current: self.cache.current
                         && summary_clean
                         && row.get::<_, Option<bool>>(5)?.unwrap_or(false),
                 },
@@ -118,7 +122,7 @@ impl<'a> Valuer<'a> {
     }
 
     pub(crate) fn values_current(&self, hour: i64) -> bool {
-        self.cache_current
+        self.cache.current
             && self
                 .run_hours
                 .get(&hour)
@@ -133,7 +137,7 @@ impl<'a> Valuer<'a> {
         to: i64,
         hours: &BTreeSet<i64>,
     ) -> Result<BTreeSet<i64>, ReportError> {
-        if !self.cache_current || hours.is_empty() {
+        if !self.cache.current || hours.is_empty() {
             return Ok(BTreeSet::new());
         }
         let first = from.div_euclid(DAY_MS) + i64::from(from.rem_euclid(DAY_MS) != 0);
@@ -164,14 +168,13 @@ impl<'a> Valuer<'a> {
     pub(crate) fn calls(
         &mut self,
         filter: &str,
+        paid_extras: bool,
         needs_attribution: impl Fn(i64) -> bool,
         mut observe: impl FnMut(Call) -> Result<(), ReportError>,
     ) -> Result<(), ReportError> {
         let stamps = attribution::stamps(self.conn, filter)?;
-        let mut visit = |ledger: &Ledger,
-                         event: &LedgerEvent,
-                         plan,
-                         mut value: Option<ListValue>| {
+        let mut visit = |call: LoadedCall<'_>, plan, mut value: Option<ListValue>| {
+            let LoadedCall { ledger, event, .. } = call;
             if event
                 .occurred_at_ms
                 .and_then(|at| self.explore_hours.get(&at.div_euclid(HOUR_MS)))
@@ -180,7 +183,7 @@ impl<'a> Valuer<'a> {
                 value = None;
             }
             let mut recorded = atoms::Figures::default();
-            recorded.observe(ledger, event)?;
+            call.record(&mut recorded)?;
             let attribution = if needs_attribution(event.key) {
                 Some(attribution::resolve(&mut self.resolver, self.conn, ledger, event, &stamps)?.0)
             } else {
@@ -191,6 +194,10 @@ impl<'a> Valuer<'a> {
                 at: event.occurred_at_ms,
                 model: atoms::event_model(ledger, event),
                 recorded,
+                credit_fault: call
+                    .credit
+                    .and_then(|credit| credit.as_ref().err())
+                    .copied(),
                 value,
                 plan,
                 attribution,
@@ -201,9 +208,15 @@ impl<'a> Valuer<'a> {
             filter,
             &self.book,
             &mut Cells::new(),
-            None,
-            Some(&mut visit),
-            None,
+            Reduction {
+                visit: Some(&mut visit),
+                paid_extras: if paid_extras {
+                    CreditRead::Selected
+                } else {
+                    CreditRead::None
+                },
+                ..Default::default()
+            },
         )?;
         Ok(())
     }
@@ -260,6 +273,15 @@ impl<'a> Valuer<'a> {
             {
                 continue;
             }
+            let (key, _): (Key, serde::de::IgnoredAny) = serde_json::from_str(
+                row.get_ref(3)?
+                    .as_str()
+                    .map_err(|_| ReportError::Integrity("invalid valuation cell key"))?,
+            )
+            .map_err(|_| ReportError::Integrity("invalid valuation cell key"))?;
+            if key_origin(&key) == Origin::Unmanaged {
+                continue;
+            }
             let raw: String = row.get(1)?;
             let record = if let Some(record) = records.get(&raw) {
                 record.clone()
@@ -285,7 +307,7 @@ impl<'a> Valuer<'a> {
             let cells = if state.summary_clean {
                 surface::pending_cells(stored_recorded(self.conn, hour, &mut dictionary)?.0)?
             } else {
-                surface::live(self.conn, &hour.filter(), &self.book)?.0
+                surface::live(self.conn, &hour.filter(), &self.book, false)?.0
             };
             for ((key, member), _) in cells {
                 if member.plan == "pending" {

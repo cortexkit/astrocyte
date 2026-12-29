@@ -5,7 +5,9 @@
 use astrocyte_core::broca::ScopeStamp;
 use astrocyte_core::fact::ChargeBasis;
 use astrocyte_core::ingest::{EventRecordRequest, MeasurementInput};
-use serde::Deserialize;
+use astrocyte_core::plan_credit::{evidence_for_event, PlanCredit};
+use serde::{Deserialize, Deserializer};
+use serde_json::Value;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct WireSpendSegmentFact {
@@ -48,6 +50,10 @@ pub struct WireSpendSegmentFact {
     /// decides the recorded basis from the vault or the catalog.
     #[serde(default)]
     pub charge_basis: ChargeBasis,
+    #[serde(default, deserialize_with = "present_credit_value")]
+    paid_credits: Option<Value>,
+    #[serde(default, deserialize_with = "present_credit_value")]
+    provider_paid_credits: Option<Value>,
     pub usage: WireUsage,
     pub occurred_at_ms: Option<u64>,
     pub terminal_reason: Option<String>,
@@ -280,9 +286,37 @@ fn usage_measurements(
     Ok(measurements)
 }
 
+// Only a missing member gets None. Preserve a present null so billed facts
+// can reject it without making a usage_in_attempts summary fail to decode.
+fn present_credit_value<'de, D: Deserializer<'de>>(value: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(value).map(Some)
+}
+
+fn decode_plan_credit(
+    paid: Option<&Value>,
+    provider: Option<&Value>,
+) -> Result<Option<PlanCredit>, &'static str> {
+    let paid = match paid {
+        None => false,
+        Some(Value::Bool(true)) => true,
+        Some(_) => return Err("paid_credits must be true when present"),
+    };
+    let provider = match provider {
+        None => None,
+        Some(Value::Bool(value)) => Some(*value),
+        Some(_) => return Err("provider_paid_credits must be a boolean when present"),
+    };
+    Ok(PlanCredit::new(paid, provider))
+}
+
 pub fn map_fact(wire: WireSpendSegmentFact) -> Result<EventRecordRequest, String> {
+    let credit = decode_plan_credit(
+        wire.paid_credits.as_ref(),
+        wire.provider_paid_credits.as_ref(),
+    )
+    .map_err(|error| format!("segment of fact {}: {error}", wire.fact_id))?;
     let measurements = usage_measurements(&wire.usage, reasoning_is_inside_output(&wire))?;
-    Ok(EventRecordRequest {
+    let mut event = EventRecordRequest {
         producer: BROCA_PRODUCER.into(),
         // BROCA's content-hash references survive restarts. Adding an instance
         // lineage would turn a re-export of the same charge into a new event.
@@ -306,6 +340,7 @@ pub fn map_fact(wire: WireSpendSegmentFact) -> Result<EventRecordRequest, String
         account_ref: wire.account_ref,
         auth_selection: wire.auth_selection,
         resolved_credential: wire.resolved_credential_id,
+        plan_credit: None,
         budget_request_id: wire.admission_id,
         owner: None,
         charge_basis: wire.charge_basis,
@@ -313,7 +348,9 @@ pub fn map_fact(wire: WireSpendSegmentFact) -> Result<EventRecordRequest, String
         charge_basis_overrides: wire.charge_basis_overrides,
         measurements,
         step_detail: Default::default(),
-    })
+    };
+    event.plan_credit = evidence_for_event(&event, credit);
+    Ok(event)
 }
 
 mod broca_attempt;
@@ -479,6 +516,7 @@ pub fn map_system_one_fact(wire: WireSystemOneFact) -> Result<EventRecordRequest
         account_ref: wire.account_ref,
         auth_selection: wire.auth_selection,
         resolved_credential: None,
+        plan_credit: None,
         budget_request_id: wire.admission_id,
         owner: None,
         charge_basis: wire.charge_basis,
@@ -1413,5 +1451,211 @@ mod tests {
         assert!(request.measurements.is_empty());
         assert_eq!(request.charge_basis, ChargeBasis::Unknown);
         assert_eq!(request.auth_selection, None);
+    }
+
+    #[test]
+    fn pushed_event_ingest_refuses_attempted_credit_fields_and_records_nothing() {
+        let state = test_state();
+        let base = serde_json::json!({
+            "producer": "pusher", "producer_ref": "push-credit-1",
+            "provider": "openai", "model": "gpt-test",
+            "auth_selection": "chatgpt:openai:example",
+            "charge_basis": "subscription_included", "occurred_at_ms": 1_000,
+            "measurements": [{"role":"input","unit":"token","kind":"billed","source":"usage",
+                              "quantity_units":10,"quantity_exponent":0}]
+        });
+
+        for extra in [
+            serde_json::json!({"plan_credit": {"paid_credits": true}}),
+            serde_json::json!({"plan_credit": null}),
+            serde_json::json!({"paid_credits": true}),
+            serde_json::json!({"paid_credits": false}),
+            serde_json::json!({"paid_credits": null}),
+            serde_json::json!({"provider_paid_credits": true}),
+            serde_json::json!({"provider_paid_credits": false}),
+            serde_json::json!({"provider_paid_credits": null}),
+        ] {
+            let mut params = base.clone();
+            for (key, value) in extra.as_object().unwrap() {
+                params
+                    .as_object_mut()
+                    .unwrap()
+                    .insert(key.clone(), value.clone());
+            }
+            let refusal = crate::ops::dispatch(&state, crate::ops::OP_EVENT_INGEST, params)
+                .expect_err("credit field must be refused on spend.event.ingest");
+            assert_eq!(refusal.0, "malformed", "{extra}: {refusal:?}");
+            let field = extra.as_object().unwrap().keys().next().unwrap();
+            assert!(refusal.1.contains(field), "{extra}: {refusal:?}");
+        }
+
+        let counts: (i64, i64, i64) = state
+            .with_conn(|conn| {
+                Ok((
+                    conn.query_row("SELECT COUNT(*) FROM usage_event", [], |r| r.get(0))
+                        .map_err(|e| e.to_string())?,
+                    conn.query_row("SELECT COUNT(*) FROM redelivery_log", [], |r| r.get(0))
+                        .map_err(|e| e.to_string())?,
+                    conn.query_row("SELECT COUNT(*) FROM rejected_delivery", [], |r| r.get(0))
+                        .map_err(|e| e.to_string())?,
+                ))
+            })
+            .unwrap();
+        assert_eq!(counts, (0, 0, 0));
+
+        // The same push without credit fields still records verbatim as before.
+        let outcome = crate::ops::dispatch(&state, crate::ops::OP_EVENT_INGEST, base).unwrap();
+        assert_eq!(outcome["disposition"], "recorded");
+        let stored: (String, (String, String, String), i64) = state
+            .with_conn(|conn| {
+                let basis = conn
+                    .query_row("SELECT charge_basis FROM usage_event", [], |r| r.get(0))
+                    .map_err(|e| e.to_string())?;
+                let decision = conn
+                    .query_row(
+                        "SELECT producer_basis,decided_basis,source FROM charge_basis_decision",
+                        [],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .map_err(|e| e.to_string())?;
+                let deferred = conn
+                    .query_row("SELECT COUNT(*) FROM charge_basis_deferred", [], |r| {
+                        r.get(0)
+                    })
+                    .map_err(|e| e.to_string())?;
+                Ok((basis, decision, deferred))
+            })
+            .unwrap();
+        assert_eq!(
+            stored,
+            (
+                "subscription_included".into(),
+                (
+                    "subscription_included".into(),
+                    "subscription_included".into(),
+                    "producer".into()
+                ),
+                0
+            )
+        );
+    }
+
+    #[test]
+    fn reader_mappings_leave_credit_evidence_absent_and_shares_decide_alone() {
+        use astrocyte_core::plan_credit::{evidence_for_event, PlanCredit};
+
+        assert_eq!(
+            map_fact(serde_json::from_value(wire_fixture()).unwrap())
+                .unwrap()
+                .plan_credit,
+            None
+        );
+        assert_eq!(
+            map_system_one_fact(serde_json::from_value(system_one_fixture()).unwrap())
+                .unwrap()
+                .plan_credit,
+            None
+        );
+
+        // The envelope names `google` and an API-key `auth_selection`, while
+        // the paying credential resolved from the vault is ChatGPT's sign-in.
+        // Only the two OpenAI shares are eligible, each on its own provider.
+        let wire = serde_json::json!({
+            "kind": "model_attempt", "fact_id": "attempt-credit-1", "run_id": "run-1",
+            "session": {"harness": "broca", "session": "session-1"},
+            "step_id": 1, "attempt": 0, "outcome": "complete",
+            "provider": "google", "model": "envelope-model",
+            "usage_by_model": [
+                {"provider": "openai", "model": "gpt-a", "segment_fact_id": "seg-a",
+                 "usage": {"input_tokens": 10}},
+                {"provider": "anthropic", "model": "claude-b", "segment_fact_id": "seg-b",
+                 "usage": {"input_tokens": 20}},
+                {"provider": "openai", "model": "gpt-c", "segment_fact_id": "seg-c",
+                 "usage": {"input_tokens": 30}}
+            ],
+            "reasoning_included_in_output": true,
+            "content_received": true, "response_bytes": 64,
+            "auth_selection": "apikey:openai:route",
+            "resolved_credential_id": "chatgpt:openai:example",
+            "charge_basis": "subscription_included",
+            "sent_at_ms": 1_000, "recorded_at_ms": 1_500
+        });
+        let attempt = map_attempt(serde_json::from_value(wire).unwrap()).unwrap();
+        let mark = PlanCredit::new(true, Some(false));
+        let mut providers = Vec::new();
+        let kept: Vec<Option<PlanCredit>> = attempt
+            .calls
+            .iter()
+            .map(|call| {
+                assert_eq!(call.event.plan_credit, None);
+                providers.push(call.event.provider.clone());
+                evidence_for_event(&call.event, mark)
+            })
+            .collect();
+        assert_eq!(
+            providers,
+            [
+                Some("openai".into()),
+                Some("anthropic".into()),
+                Some("openai".into())
+            ]
+        );
+        assert_eq!(kept, vec![mark, None, mark]);
+
+        // A plugin selection's own value drops the mark even when the store
+        // holds vault answers, and recording is unchanged from an unmarked call.
+        let state = test_state();
+        let measured = state
+            .ordered_write(|tx| {
+                tx.execute(
+                    "INSERT INTO vault_charge_basis_cache(credential_id,charge_basis,charge_basis_source)
+                     VALUES('chatgpt:openai:example','metered_api','method')",
+                    [],
+                )
+                .map_err(|e| e.to_string())?;
+                let mut plugin_request = map_fact(serde_json::from_value(wire_fixture()).unwrap())?;
+                plugin_request.provider = Some("openai".into());
+                plugin_request.auth_selection = Some("cred-1".into());
+                plugin_request.resolved_credential = None;
+                plugin_request.charge_basis = ChargeBasis::SubscriptionIncluded;
+                let expected_measurements =
+                    i64::try_from(plugin_request.measurements.len()).map_err(|e| e.to_string())?;
+                plugin_request.plan_credit = evidence_for_event(&plugin_request, mark);
+                assert_eq!(plugin_request.plan_credit, None);
+                let outcome = astrocyte_core::ingest::record_event_in_tx(
+                    tx,
+                    &plugin_request,
+                    2_000,
+                    astrocyte_core::ingest::DeliveryPath::Read,
+                )
+                .map_err(|e| format!("{e:?}"))?;
+                assert_eq!(
+                    outcome.disposition,
+                    astrocyte_core::ingest::RecordDisposition::Recorded
+                );
+                Ok((expected_measurements, true))
+            })
+            .unwrap();
+        let stored: (String, i64, i64, i64, i64) = state
+            .with_conn(|conn| {
+                Ok((
+                    conn.query_row("SELECT charge_basis FROM usage_event", [], |r| r.get(0))
+                        .map_err(|e| e.to_string())?,
+                    conn.query_row("SELECT COUNT(*) FROM measurement", [], |r| r.get(0))
+                        .map_err(|e| e.to_string())?,
+                    conn.query_row("SELECT COUNT(*) FROM charge_basis_decision", [], |r| {
+                        r.get(0)
+                    })
+                    .map_err(|e| e.to_string())?,
+                    conn.query_row("SELECT COUNT(*) FROM charge_basis_deferred", [], |r| {
+                        r.get(0)
+                    })
+                    .map_err(|e| e.to_string())?,
+                    conn.query_row("SELECT COUNT(*) FROM rejected_delivery", [], |r| r.get(0))
+                        .map_err(|e| e.to_string())?,
+                ))
+            })
+            .unwrap();
+        assert_eq!(stored, ("subscription_included".into(), measured, 0, 0, 0));
     }
 }

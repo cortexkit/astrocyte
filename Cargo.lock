@@ -42,6 +42,7 @@ dependencies = [
 name = "astrocyte-core"
 version = "0.1.1"
 dependencies = [
+ "base64 0.22.1",
  "chrono",
  "chrono-tz",
  "cortexkit-role-llm-runner",
@@ -55,6 +56,7 @@ dependencies = [
  "num-rational",
  "num-traits",
  "rusqlite",
+ "ruzstd",
  "serde",
  "serde_json",
  "sha2",
@@ -109,6 +111,7 @@ dependencies = [
  "subc-transport",
  "tempfile",
  "tokio",
+ "tokio-util",
  "tracing",
 ]
 
@@ -602,11 +605,13 @@ checksum = "44652b372cd8509552dfe6bbd570dffcc134f018e8bd46853df9fd6db48f2947"
 
 [[package]]
 name = "cortexkit-provider-usage"
-version = "0.19.0"
+version = "0.20.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a5c9f53f9ff54b543b70239584f1a47263ce9ca20a79a9352625936f3e6533c5"
+checksum = "0262eb13d04bc44faa67db02987e33e0b70d81f6ea78a507f7ad563313eb171d"
 dependencies = [
+ "cortexkit-causes",
  "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -999,9 +1004,9 @@ dependencies = [
 
 [[package]]
 name = "fusiform-protocol"
-version = "0.111.0"
+version = "0.114.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4cf98cc5a57357912f184344c311347a409e9b2191d47faaa595c6733f752c90"
+checksum = "a7d0b345678e5ac6a988457c8e7fb336bc4d125e727f6896d64d50b8210d548d"
 dependencies = [
  "serde",
  "serde_json",

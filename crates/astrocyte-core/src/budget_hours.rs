@@ -37,8 +37,11 @@ use crate::budget_periods::BudgetPeriods;
 use crate::budget_totals::{self, BudgetTotals, PricedSpend, Scope, SIGN_IN_SQL};
 use crate::calendar::local_date;
 
+mod credit;
 pub mod run_prices;
 mod saved;
+
+pub use credit::{PaidExtrasByScope, PeriodPaidExtras};
 
 const HOUR_MS: i64 = 3_600_000;
 
@@ -188,8 +191,8 @@ struct Entry {
     revisions: Revisions,
     /// Calls before this are left out of `charges`, `usage` and `unresolved`.
     detail_from_ms: i64,
-    /// Whether the hour has a paid call. It can have one and
-    /// still hold nothing, when the call is older than the detail window.
+    /// Whether the hour has a metered measurement or a paid credit mark.
+    /// An older call can mark the hour paid without contributing detail.
     paid: bool,
     charges: Box<[(ChargeKey, i128)]>,
     usage: Box<[(Arc<str>, HourUsage)]>,
@@ -200,12 +203,17 @@ struct Entry {
     /// measurement, by local date. In a zone with a half-hour offset a month
     /// starts inside a UTC hour, so one number per hour would not do.
     unresolved: Box<[(NaiveDate, i64)]>,
+    credit: Option<Box<credit::CreditHour>>,
 }
 
 impl Entry {
-    /// `built` is `None` when the ledger has no paid call in the hour.
-    fn new(revisions: Revisions, detail_from_ms: i64, built: Option<Building>) -> Self {
-        let paid = built.is_some();
+    fn new(
+        revisions: Revisions,
+        detail_from_ms: i64,
+        built: Option<Building>,
+        credit: Option<credit::CreditHour>,
+    ) -> Self {
+        let paid = built.is_some() || credit.is_some();
         let built = built.unwrap_or_default();
         Self {
             revisions,
@@ -224,11 +232,18 @@ impl Entry {
             matched: built.matched.into_iter().collect(),
             linked: built.linked.into_iter().collect(),
             unresolved: built.unresolved.into_iter().collect(),
+            credit: credit.map(Box::new),
         }
     }
 
     fn is_current(&self, hour: Hour, revisions: Revisions, detail_from_ms: i64) -> bool {
         self.revisions == revisions && hour.has_details(self.detail_from_ms, detail_from_ms)
+    }
+
+    fn has_credit_fault(&self) -> bool {
+        self.credit
+            .as_ref()
+            .is_some_and(|credit| !credit.faults.is_empty())
     }
 
     fn same_facts(&self, other: &Self) -> bool {
@@ -237,6 +252,7 @@ impl Entry {
             && self.linked == other.linked
             && self.charges == other.charges
             && self.usage == other.usage
+            && self.credit == other.credit
     }
 }
 
@@ -250,6 +266,7 @@ pub struct HourlySpend {
     /// Hours whose saved row is wrong or damaged although its revisions can be
     /// right. They are saved again.
     outdated: BTreeSet<Hour>,
+    warned_credit_faults: BTreeSet<(i64, crate::paid_extras::PaidExtraError)>,
     reads: Reads,
 }
 
@@ -319,6 +336,7 @@ impl HourlySpend {
         let mut runs = Vec::<std::ops::Range<usize>>::new();
         let mut previous_stale = None;
         let mut reads = Reads::default();
+        let mut credit_faults = BTreeSet::new();
         for (index, &(hour, revision)) in revisions.iter().enumerate() {
             if let Some(entry) = self.hours.get_mut(&hour) {
                 if entry.is_current(hour, revision, from) {
@@ -327,7 +345,15 @@ impl HourlySpend {
                         entry.charges = Box::default();
                         entry.usage = Box::default();
                         entry.unresolved = Box::default();
+                        if let Some(credit) = &mut entry.credit {
+                            credit.groups.clear();
+                            if credit.faults.is_empty() {
+                                entry.credit = None;
+                            }
+                        }
                     }
+                    credit_faults
+                        .extend(entry.credit.iter().flat_map(|credit| credit.fault_keys()));
                     reads.saved += usize::from(first);
                     continue;
                 }
@@ -354,10 +380,19 @@ impl HourlySpend {
         for run in runs {
             let run = &stale[run];
             let mut built = reader.read(run[0].0, run[run.len() - 1].0)?;
-            reads.hours += built.len();
+            let mut credits = reader.read_credit_hours(run[0].0, run[run.len() - 1].0)?;
+            reads.hours += built.len()
+                + credits
+                    .keys()
+                    .filter(|hour| !built.contains_key(hour))
+                    .count();
             for &(hour, revision) in run {
-                self.hours
-                    .insert(hour, Entry::new(revision, from, built.remove(&hour)));
+                let credit = credits.remove(&hour);
+                credit_faults.extend(credit.iter().flat_map(credit::CreditHour::fault_keys));
+                self.hours.insert(
+                    hour,
+                    Entry::new(revision, from, built.remove(&hour), credit),
+                );
             }
         }
         reads.measurements = reader.measurements;
@@ -369,6 +404,7 @@ impl HourlySpend {
                     .is_ok()
             });
         }
+        self.warn_credit_faults(credit_faults);
         Ok(stale.len())
     }
 
@@ -582,6 +618,7 @@ impl HourlySpend {
         let mut fresh = Self {
             zone: self.zone,
             units: self.units.clone(),
+            warned_credit_faults: self.warned_credit_faults.clone(),
             ..Self::default()
         };
         fresh.refresh(conn, periods, zone, now, &units)?;
@@ -619,6 +656,7 @@ impl HourlySpend {
 type DiscountedScopes<'a> =
     BTreeMap<(&'a str, NaiveDate, ScopeKind, &'a str), (i128, BilledFraction)>;
 
+#[derive(Clone, Copy)]
 struct Month {
     today: NaiveDate,
 }
@@ -680,6 +718,7 @@ const UNDATED_CALLS: &str = "SELECT event_key,recorded_at_ms AS budget_date
 /// Columns 5 to 12 are the attribution evidence `budget_totals::attribution` reads.
 fn calls_sql(calls: &str) -> String {
     let unresolved = unresolved_sql();
+    let managed = crate::usage_origin::event_sql(crate::usage_origin::Origin::CortexKit);
     format!(
         "SELECT calls.budget_date,
                 CASE WHEN c.charge_basis='metered_api' AND c.currency='USD' THEN c.charge_nanos END,
@@ -689,7 +728,7 @@ fn calls_sql(calls: &str) -> String {
                 COALESCE(e.resolved_credential,e.auth_selection),l.request_id,
                 calls.event_key,COALESCE(({PRICEABLE_MEASUREMENT}),0),m.unit,m.quantity_units,m.quantity_exponent,
                 c.outcome IS 'priced',({unresolved}),{SETTLES_STEP}
-         FROM ({calls}) calls
+         FROM ({calls} AND {managed}) calls
          CROSS JOIN usage_event e ON e.event_key=calls.event_key
          LEFT JOIN budget_event_link l ON l.event_id=calls.event_key
          LEFT JOIN budget_event_stamp s ON s.event_id=calls.event_key

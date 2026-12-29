@@ -1315,6 +1315,137 @@ fn a_call_inside_a_hosted_response_without_a_payer_is_recorded_with_the_response
     assert_eq!(page["steps"][0]["step_ref"], "req");
 }
 
+#[test]
+fn thalamus_payer_credit_joins_waiting_claude_calls_and_their_response_parts() {
+    use crate::refresher::thalamus_payer_join::PAYER_WAIT_MS;
+    use crate::refresher::thalamus_payer_source::ThalamusPayerSource;
+    use crate::test_support::thalamus_payer::open_store;
+
+    let f = Fixture::new();
+    let home = fs::canonicalize(f.temp.path()).unwrap();
+    let store = open_store(&home);
+    store
+        .execute_batch(
+            "ALTER TABLE payer_record ADD COLUMN admission_id TEXT;
+             ALTER TABLE payer_record ADD COLUMN paid_credits INTEGER;
+             ALTER TABLE payer_record ADD COLUMN provider_paid_credits INTEGER;
+             UPDATE payer_meta SET value='2' WHERE key='schema_version';",
+        )
+        .unwrap();
+    store
+        .execute(
+            "INSERT INTO payer_session VALUES ('claude-code',?1,'prefrontal-core verbatim',0)",
+            [SESSION],
+        )
+        .unwrap();
+
+    f.advised_call("paid");
+    let path = f
+        .config(SESSION)
+        .join("projects/encoded-cwd/session/subagents/paid.jsonl");
+    let mut line: Value = serde_json::from_str(fs::read_to_string(&path).unwrap().trim()).unwrap();
+    line["message"]["usage"]["iterations"].as_array_mut().unwrap().extend([
+        json!({"type":"advisor_message","model":"claude-sonnet-4","input_tokens":8,"output_tokens":2}),
+        json!({"type":"compaction","input_tokens":12,"output_tokens":4}),
+    ]);
+    fs::write(path, format!("{line}\n")).unwrap();
+    for step in ["included", "conflict", "equal", "invalid", "other-model"] {
+        f.call(SESSION, step, true);
+    }
+    f.declare(vec![f.root(SESSION, true)]);
+    let at = PAYER_COMPLETION_MS;
+    let payer = ThalamusPayerSource::from_data_home(home);
+    let read = |state: &SharedState, at| {
+        payer
+            .drain_for_health(state, at, &AtomicBool::new(false))
+            .unwrap();
+    };
+    read(&f.state, at);
+    f.tick(at);
+    assert!(f.events().is_empty());
+    assert_eq!(f.state.payer_waiting().get(SOURCE_KEY), Some(&9));
+    assert_eq!(f.acks()["read_through"], json!([]));
+
+    for (attempt, step, model, route, answer) in [
+        ("paid", "paid", "claude-sonnet-4", Some(1), None),
+        ("paid-invalid", "paid", "claude-opus-5", Some(0), None),
+        ("included", "included", "claude-opus-5", Some(1), Some(0)),
+        ("conflict-a", "conflict", "claude-opus-5", Some(1), None),
+        ("conflict-b", "conflict", "claude-opus-5", None, Some(1)),
+        ("equal-a", "equal", "claude-opus-5", Some(1), None),
+        ("equal-b", "equal", "other-payer-model", Some(1), None),
+        ("invalid", "invalid", "claude-opus-5", Some(2), None),
+        ("other-model", "other-model", "claude-sonnet-4", None, None),
+    ] {
+        store
+            .execute(
+                "INSERT INTO payer_record(attempt_id,harness,session,request_kind,step_ref,recorded_at_ms,
+                    provider,model,charge_basis,auth_selection,account_ref,admission_id,
+                    paid_credits,provider_paid_credits)
+                 VALUES (?1,'claude-code',?2,'main',?3,?4,'anthropic',?5,'subscription_included',
+                    'oauth:anthropic:personal','provider-account','same-hold',?6,?7)",
+                rusqlite::params![attempt, SESSION, step, at, model, route, answer],
+            )
+            .unwrap();
+    }
+    read(&f.state, at + 1);
+    f.fast(at + 1);
+    assert_eq!(f.events().len(), 8);
+    assert_eq!(f.state.payer_waiting().get(SOURCE_KEY), Some(&1));
+    assert!(f.events().iter().all(|(step, ..)| step != "invalid"));
+    read(&f.state, at + PAYER_WAIT_MS);
+    f.tick(at + PAYER_WAIT_MS);
+    assert_eq!(f.state.payer_waiting().get(SOURCE_KEY), Some(&0));
+
+    let facts = |state: &SharedState| -> Vec<Value> {
+        state.with_conn(|conn| {
+            let mut query = conn.prepare(
+                "SELECT json_array(e.producer_ref,e.charge_basis,e.model,c.paid_credits,
+                                  c.provider_paid_credits,e.auth_selection,e.account_ref,s.budget_request_id)
+                 FROM usage_event e LEFT JOIN plan_credit c USING(event_key)
+                 LEFT JOIN budget_event_stamp s ON s.event_id=e.event_key ORDER BY e.producer_ref",
+            ).unwrap();
+            let rows = query.query_map([], |r| r.get::<_, String>(0)).unwrap();
+            Ok(rows.map(|r| serde_json::from_str(&r.unwrap()).unwrap()).collect())
+        }).unwrap()
+    };
+    let included = |step, model, route, answer| {
+        json!([step,"subscription_included",model,route,answer,"oauth:anthropic:personal","provider-account","same-hold"])
+    };
+    let paid = |step, model, hold| {
+        json!([step,"metered_api",model,1,null,"oauth:anthropic:personal","provider-account",hold])
+    };
+    let unknown = |step| json!([step,"unknown","claude-opus-5",null,null,null,null,null]);
+    assert_eq!(facts(&f.state), [
+        unknown("conflict"),
+        paid("equal", "claude-opus-5", Some("same-hold")),
+        included("included", "claude-opus-5", Some(1), Some(0)),
+        unknown("invalid"),
+        included("other-model", "claude-sonnet-4", None, None),
+        paid("paid", "claude-sonnet-4", Some("same-hold")),
+        paid("paid:advisor:1", "claude-fable-5", None),
+        paid("paid:advisor:2", "claude-sonnet-4", None),
+        paid("paid:compaction:1", "claude-opus-5", None),
+    ]);
+    f.state.with_conn(|conn| {
+        let count = |sql| conn.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!(count("SELECT COUNT(*) FROM thalamus_payer_record"), 7);
+        assert_eq!(count("SELECT COUNT(*) FROM set_aside_record"), 4);
+        assert_eq!(count("SELECT COUNT(*) FROM rejected_delivery"), 0);
+        Ok(())
+    }).unwrap();
+
+    let raw = test_state();
+    read(&raw, at + 1);
+    ClaudeCodeSource::at(f.config(SESSION).join("projects"))
+        .drain(&raw, at + 1, &AtomicBool::new(false))
+        .unwrap();
+    let raw_facts = facts(&raw);
+    let paid = raw_facts.iter().find(|row| row[0] == "paid").unwrap();
+    assert_eq!(paid, &unknown("paid"));
+    assert!(raw_facts.iter().all(|row| row[3].is_null() && row[4].is_null()));
+}
+
 /// Runs finds a call through the payer attempts that name it, and they name only
 /// the response. Their link to the turn can arrive before the transcript is read
 /// or long after.

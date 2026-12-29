@@ -52,7 +52,7 @@ const CLAUDE_CODE: &str = crate::claude_part::PRODUCER;
 const KIMI: &str = "kimi";
 const OMP: &str = "omp";
 const PI: &str = "pi";
-const PAYER_PRODUCER: &str = "thalamus-harness";
+pub(crate) const PAYER_PRODUCER: &str = "thalamus-harness";
 
 /// The producer whose events are the steps of `harness`.
 pub(crate) fn step_producer(harness: &str) -> &str {
@@ -110,19 +110,29 @@ macro_rules! payer_step_sql {
     };
 }
 
-/// Whether event `e` is a step of any served harness. For the statements that
-/// read every harness at once, driven by a cursor range or one key. Each `+` keeps SQLite from walking a producer's whole history instead.
+macro_rules! file_step_sql {
+    ($origin:ident) => {
+        concat!(
+            "+e.producer IN ",
+            harnesses_sql!(),
+            file_origin_sql!($origin, "e"),
+            " AND NOT ",
+            side_call_sql!("e")
+        )
+    };
+}
+
+/// Whether event `e` is a step of any served harness other than Model Runner.
+/// The unary `+` keeps SQLite from walking a producer's whole history when the
+/// statement is driven by a cursor range or one key.
 macro_rules! any_step_sql {
     () => {
         any_step_sql!(all)
     };
     ($origin:ident) => {
         concat!(
-            "(+e.producer IN ",
-            harnesses_sql!(),
-            file_origin_sql!($origin, "e"),
-            " AND NOT ",
-            side_call_sql!("e"),
+            "(",
+            file_step_sql!($origin),
             " OR ",
             payer_step_sql!("e"),
             ")"
@@ -232,6 +242,9 @@ macro_rules! step_span_sql {
                 " AND ", step_span_sql!(last $origin))
     };
 }
+
+pub(crate) mod context;
+pub(crate) mod hosts;
 
 /// A prompt that shrank by at least this many tokens since the previous
 /// cache-reporting step is a drop. Magic Context's reclaims are tens of
@@ -2956,6 +2969,7 @@ mod tests {
                 account_ref: None,
                 auth_selection: None,
                 resolved_credential: None,
+                plan_credit: None,
                 budget_request_id: None,
                 owner: None,
                 charge_basis: ChargeBasis::Unknown,
@@ -3176,6 +3190,7 @@ mod tests {
             account_ref: None,
             auth_selection: None,
             resolved_credential: None,
+            plan_credit: None,
             budget_request_id: None,
             owner: None,
             charge_basis: ChargeBasis::Unknown,

@@ -6,7 +6,11 @@ use std::collections::{btree_map::Entry, BTreeMap};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
-use crate::report::{ReportError, DERIVED_UNKNOWN_CHARGE, DERIVED_UNPRICED_SQL};
+use crate::{
+    paid_extras::{PaidExtra, PaidExtraError},
+    plan_credit::PlanCredit,
+    report::{ReportError, DERIVED_UNKNOWN_CHARGE, DERIVED_UNPRICED_SQL},
+};
 
 const HOUR_MS: i64 = 3_600_000;
 const MAX_RANGE: i64 = 31 * 24 * HOUR_MS;
@@ -70,6 +74,8 @@ pub struct DetailItem {
     pub provider: Option<String>,
     pub model: Option<String>,
     pub measurements: Vec<Measurement>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub paid_extra: Option<PaidExtra>,
 }
 
 /// Selects the calls whose event keys the JSON array `?1` lists, one row per
@@ -81,10 +87,13 @@ fn detail_sql() -> String {
         CASE WHEN e.producer='broca' THEN NOT EXISTS(SELECT 1 FROM broca_attempt_detail a WHERE a.event_key=e.event_key) ELSE 0 END,
         m.role,m.unit,m.quantity_units,m.quantity_exponent,m.kind,
         h.outcome,h.charge_nanos,h.currency,h.unpriced_reason,
-        {DERIVED_UNPRICED_SQL}
+        {DERIVED_UNPRICED_SQL}, credit.paid_credits,credit.provider_paid_credits,
+        CASE WHEN h.outcome='priced' AND COALESCE(credit.provider_paid_credits,credit.paid_credits)=1
+             THEN h.catalog_entry END
         FROM selected e LEFT JOIN measurement m ON m.event_key=e.event_key
         LEFT JOIN priced_charge h ON h.event_key=m.event_key AND h.role=m.role AND h.unit=m.unit
             AND NOT EXISTS(SELECT 1 FROM priced_charge child WHERE child.supersedes=h.charge_key)
+        LEFT JOIN plan_credit credit ON credit.event_key=e.event_key AND e.charge_basis='metered_api'
         ORDER BY e.event_key,m.role,m.unit")
 }
 
@@ -126,19 +135,27 @@ pub(crate) fn detail_items(
                     provider: row.get(3)?,
                     model: row.get(4)?,
                     measurements: Vec::new(),
+                    paid_extra: PaidExtra::for_paid_mark(
+                        PlanCredit::read_joined(row, 16).map_err(|_| PaidExtraError::Mark)?,
+                    ),
                 })
             }
         };
         if let Some(role) = row.get::<_, Option<String>>(6)? {
             let observed = row.get::<_, String>(10)? == "observed";
             let derived: bool = row.get(15)?;
+            let outcome: Option<String> = row.get(11)?;
+            if let Some(extra) = &mut item.paid_extra {
+                if outcome.as_deref() == Some("priced") {
+                    extra.observe_priced_head(row.get_ref(18)?)?;
+                }
+            }
             let state: String = if observed {
                 "unpriced".into()
             } else if derived {
                 DERIVED_UNKNOWN_CHARGE.outcome.into()
             } else {
-                row.get::<_, Option<String>>(11)?
-                    .unwrap_or_else(|| "pending".into())
+                outcome.unwrap_or_else(|| "pending".into())
             };
             let priced = state == "priced";
             let quantity = match (row.get(8)?, row.get(9)?) {

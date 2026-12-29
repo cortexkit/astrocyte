@@ -1,7 +1,7 @@
 # Data model
 
 astrocyte keeps one SQLite ledger at `<data home>/cortexkit/astrocyte/store.db`.
-The schema is the `MIGRATIONS` chain in `crates/astrocyte-core/src/store.rs`, now at version 118.
+The schema is the `MIGRATIONS` chain in `crates/astrocyte-core/src/store.rs`, now at version 123.
 A schema change appends a migration; an applied migration is never edited.
 Startup and Doctor use `STORE_CHAIN` to check a newer store. It is refused
 unless the store records a required version this build knows. No step through
@@ -23,6 +23,7 @@ of one.
 |---|---|---|
 | `usage_event` | Each row records one usage event per producer reference and lineage, its admission selection (`auth_selection`), the paying credential (`resolved_credential`) when reported, and its pricing projection. | insert; three projection columns, see below |
 | `charge_basis_decision` | Stores the original producer basis, the Tracker's intake decision, the sign-in method and the decision's source. Redelivery compares against the producer basis. Pricing reads the call's basis in `usage_event`, and corrections do not change this evidence. Migration 99 renames the table without changing existing rows. Migration 106 admits the sources `catalog_withdrawn`, `catalog_trust_unreadable` and `catalog_trust_changed`, which mark a [deferred decision](#catalog-trust). | insert only, once per decided event |
+| `plan_credit` | Credit marks for one physical call that may have spent purchased plan credit or extra usage, keyed by `event_key` (schema 119). `paid_credits` is `0` or `1`, `provider_paid_credits` is null or `0` or `1`, and at least one marker is present (`paid_credits=1` or a non-null `provider_paid_credits`). Only calls with evidence have a row; nothing historical is backfilled. | insert only with a new marked event; update, delete and replacement refused |
 | `charge_basis_cache` | Stores the last good pair and plan timelines, their catalog `rates_version`, and the UTC millisecond when the reply was read. Migration 100 leaves the table empty until a successful read. | one row, replaced only on a successful refresh; deleted when the catalog's trust period changes |
 | `charge_basis_deferred` | One row per call whose decision still waits for the catalog's trust, with whether the catalog's rules may judge its sign-in method (migration 106). | A work queue: inserted with the deferred decision, deleted in the transaction that settles the call |
 | `catalog_trust_state` | The trust id every cached catalog copy was read under (null for copies from a catalog that served none), and the last trust state seen (migration 106). | one row; a new id is written with the deletion of the copies, and a withdrawal is written before it is acted on |
@@ -63,7 +64,7 @@ of one.
 | `step_detail_late` | Each row queues detail for a previously recorded event using an increasing ID that is not reused when the queue empties. | insert; delete completed entries in the transaction that appends to the feed and advances `step_feed_state.late_detail_high_water` |
 | `step_message` | Each row records the host's own message id for a newly recorded event, for joining live feed rows within their harness and session. Old events are not backfilled. | insert only, once per event |
 | `cache_step_sequence` | Each row maps a ledger event to a durable cache cursor. | insert |
-| `step_span` | Earliest and latest dated event for one app, session and origin. These bounds narrow history reads without deciding which events match. | a new event can extend either end |
+| `step_span` | Earliest and latest candidate event time for one producer, session and origin. These bounds narrow history reads without deciding which events match. | a new event can extend either end |
 | `cache_read_session` | Each row names a producer's session with a dated cache-read step and records the cursor of its first positive read. | derived; a measurement trigger inserts it and lowers the cursor |
 | `cache_read_step` | Each row locates one dated step of a session that carries a plain cache-read measurement, zero reads included. | derived; a measurement trigger inserts it |
 | `step_feed` | Each row is one emission of a served cache step for `usage.steps.read`; the newest row for a harness and step wins. | insert; rows older than 24 hours are deleted, once a minute |
@@ -96,7 +97,7 @@ of one.
 | `media_entry_held` | Position in the current media feed of each entry that could not be read, as 20 digits, and since when. The acknowledgement stops before the oldest one for at most 30 days (migration 110). | insert with the page; delete when a later start reads the entry, when the acknowledgement passes it, or when the feed starts again |
 | `thalamus_payer_cursor` | The row records the payer store incarnation, committed sequence and the separate progress of the run-link backfill. | upsert with each mirror page |
 | `thalamus_payer_session` | Each row preserves the declared owner of a THALAMUS session. | insert once per harness and session |
-| `thalamus_payer_record` | Each row preserves one payer attempt, including its original usage JSON, after THALAMUS deletes its copy. | insert only |
+| `thalamus_payer_record` | Each row preserves one payer attempt, including its original usage JSON, after THALAMUS deletes its copy. Schema 119 adds nullable `paid_credits` (`NULL` or `1`) and `provider_paid_credits` (`NULL`, `0` or `1`); older mirrors read null and nothing is backfilled. | insert only |
 | `thalamus_payer_run_link` | Each row links a mirrored payer attempt to its turn and, when reported, its run handle. | insert only; invalidates the linked call's Runs atom hour |
 | `thalamus_payer_call_identity` | Each row records a ledger event identity claimed by a payer attempt, even before that event arrives. | insert only; once the attempt's link is recorded, only for an event that isn't recorded yet (migration 110) |
 | `thalamus_payer_first_seen` | Each row preserves when a transcript call first waited for its payer when its reported time was absent or in the future. | insert once per event |
@@ -111,7 +112,7 @@ of one.
 | `window_sample` | Each row preserves a capacity-window observation and its breakdown for a provider, account and pool. | insert; delete only under the quota retention rule |
 | `multiplier_observation` | Each row records a daily subscription multiplier observation or an operator recompute that supersedes an earlier observation. | insert only |
 | `multiplier_provider_day` | Records that a quota provider's complete set of multiplier observations for a UTC day was written, even if the set was empty. | insert only |
-| `credential_window_sample` | Source-instant quota history for readings without an account, identified by provider, vault credential and pool. | insert; delete only under the quota retention rule |
+| `credential_window_sample` | Source-instant quota history for readings without an account, identified by provider, local `credential_ref` and pool. Nullable `same_key` is evidence for combining quota windows across computers, not a local series key (migration 123). | insert; delete only under the quota retention rule |
 | `person_window_sample` | Source-instant quota history of one person in an account that several people share, identified by provider, account, person and pool (migration 107). An account's readings are here only while its quota source reports several people for it; see [shared accounts](#shared-accounts). | insert; delete only under the quota retention rule |
 | `quota_reset_period` | Rebuildable quota history index: for each provider, account or credential, person and pool, stores each reset as a UTC epoch millisecond and the earliest reading that reported it. | insert or lower earliest instant |
 | `quota_retention_cursor` | Each row records the exclusive end of the latest UTC hour thinned for one quota stream. Here and in `quota_reset_period`, `person_id` is empty for a whole account or a credential. | upsert with a completed stream-hour |
@@ -165,6 +166,7 @@ of one.
 | `valuation_run_hour_global` | Each row reduces a clean hour's figures for an unfiltered population. | The valuation pass replaces these rows. |
 | `runs_extra` | Each row identifies the sparse detail associated with a Runs cell or rollup. Cells with only ordinary integer figures do not need a detail row. | Deleting the parent cell removes its detail group. |
 | `runs_extra_money` | Each row holds an exact amount for a currency other than USD, or a USD sum too wide for one integer. | Deleted with the detail group. |
+| `runs_extra_credit` | Added in schema 120. Holds the recorded paid-extras subset for a Runs detail group as exact counts and wide money sums. Only groups with paid extras have a row; the migration backfills nothing. | Deleted with the detail group. |
 | `runs_extra_quantity` | Each row holds a token observation that needs an exponent, a wider sum, an uncommon role or unit, or an unknown count. | Deleted with the detail group. |
 | `runs_extra_weight` | Each row holds a nonzero exact fee allocation numerator and an interned plan member for a Runs cell or rollup with multiple members. | Deleted with the detail group. |
 | `runs_figure_state` | The singleton tracks changes to ledger summaries, attribution, rates, plans and key allowances that invalidate cached Runs totals. | Triggers advance its watermark, and the Runs watch sends a notice when it moves. |
@@ -321,7 +323,11 @@ A correction to any of these tables is a new row, never an edit. Tests:
 `schema_v46_adds_a_null_resolved_credential_and_guards_it`.
 
 `usage_event.runner` (schema 50) is nullable `TEXT`: `broca`, `thalamus` or
-`colliculus` identifies the runner that ran the call; null means unmanaged.
+`colliculus` identifies the runner that ran the call; null means no runner was
+recorded. A call is unmanaged only if its runner is null and its producer is
+`claude-code`, `codex`, `opencode`, `opencode-v2`, `pi`, `gemini`, `goose`, `omp`
+or `kimi`. This is the same split used by Runs and `spend.report`. A null runner
+on a service push or a `broca` call does not make it unmanaged.
 The recording reader sets the label, including `thalamus` for a local harness
 session declared by Thalamus. Push ingest leaves it null. The value is
 write-once, including null: later declarations or redeliveries never change
@@ -565,7 +571,13 @@ compared with the one the producer first sent, not with a later decision or
 correction. That basis comes from the call's `charge_basis_decision` row, or
 otherwise from a charge written before the first `spend.basis.correct`. If a
 call without a decision was corrected before it was priced, its original basis
-was not kept, and only the other fields are compared. Tests:
+was not kept, and only the other fields are compared. For a call recorded with
+credit evidence, both flags and their presence are part of the comparison too,
+after dropping marks on ineligible provider and credential pairs. A redelivery
+whose credit evidence differs, whether a mark appears, disappears or changes
+which flag carries true, goes to `rejected_delivery` with its `plan_credit`
+object in the payload rather than correcting the call's basis. The same check
+runs in BROCA's attempt comparison before ordinary event comparison. Tests:
 `identity_hash_bytes_match_persisted_format`,
 `schema_v25_keeps_lineage_absent_keys_unique_through_the_derived_event_id`,
 `lineage_absent_and_empty_string_lineage_are_distinct_stored_events`,
@@ -573,7 +585,9 @@ was not kept, and only the other fields are compared. Tests:
 `read_exact_redelivery_writes_no_redelivery_log_row`,
 `identical_retry_without_a_provider_is_an_exact_redelivery`,
 `identical_retry_after_a_basis_correction_is_an_exact_redelivery`,
-`transcript_reread_after_a_basis_correction_is_an_exact_redelivery`.
+`transcript_reread_after_a_basis_correction_is_an_exact_redelivery`,
+`plan_credit_ordinary_redelivery_conflicts_keep_first_evidence_and_quarantine_flags`,
+`plan_credit_broca_credit_conflicts_and_exact_repeats`.
 
 `prior_event_ref` names an earlier event of the same producer and lineage.
 When the referring event's quantities agree with its target, the pair settles
@@ -749,7 +763,8 @@ ways: it refuses the dated read of a model that it never saw, without identifyin
 history boundary, and its reply is empty for a model that it learned after the
 call. Both store no catalog source and no entry. Up to version 0.1.0 an empty reply
 was stored as `no_rate`; now `no_rate` means that a row exists without a usable
-rate. A call carried after undoing a restore may already have a currency because
+rate or that a [credit billing rule](#schema-119-credit-marks-on-plan-sign-in-calls)
+is missing. A call carried after undoing a restore may already have a currency because
 it has a producer correction. If the catalog prices the call in another currency,
 the pass records `no_rate` and keeps `catalog_currency_mismatch` and the recorded
 currency in `catalog_entry` instead of pricing the call in the other currency.
@@ -848,6 +863,12 @@ stored key is a named slot or a length-prefixed extra-window key; the report's
 `outside_hours` (migration 110) is the number of login-hours that aren't clean only
 because of [calls that name nobody](subscription-multiplier.md#calls-that-name-nobody).
 Every new row has it, 0 included. Null means that nobody looked for such calls.
+Unmanaged calls that meet that rule still exclude their hours, but no unmanaged
+call contributes quota value or plan charges. A corrected unmanaged call that
+names an account or sign-in does not exclude its hour; the quota reading can
+still include it, making the multiplier read low. Old peers can include named
+unmanaged corrections in their `multiplier_hours` slices. The receiving computer
+cannot tell those amounts apart from CortexKit usage.
 
 An observation's unique row ID is `observation_id`; `supersedes` points to its
 predecessor. A chain's head is the row no other row supersedes. Migration 68
@@ -1155,6 +1176,9 @@ because every new call of a month can change the fractions of that month. A
 trigger on `vault_allowance_history` advances the watermark in `runs_figure_state`,
 since a changed allowance records no call. Test:
 `allowance_or_zone_change_replaces_cached_totals`.
+Only CortexKit calls use allowances or earn a share of plan fees. An unmanaged
+call's recorded charges are still available in the unmanaged report, and Runs
+shows those charges in its unmanaged group when requested.
 
 A cell or rollup with a single fee plan member stores the dictionary ID and
 exact numerator inline. The dictionary entry retains the full plan member, so
@@ -1680,6 +1704,11 @@ copied to a new computer, the new one replaces the old one from that time on. If
 the old computer publishes again later, its spend counts again, also after a
 restart without the hub. Test:
 `budget_fleet_computer_that_returned_after_a_move_counts_after_a_restart`.
+New records mark CortexKit `allowance_usage` with `managed_usage: true`. Report
+and Runs fallbacks use only marked records. Live limits keep counting the last
+known totals even if the record is unmarked and may include a named unmanaged
+correction. This applies to records in memory and restored from disk. Missing
+totals are not zero, and an upgrade does not clear a peer's saved totals.
 
 `ledger_computer` records the local ledger's computer IDs in order, keyed by
 `since_ms`. When the ledger moves, its new computer uses this history to tell
@@ -1774,7 +1803,8 @@ still identify each call on a repeat read. Test:
 An app can run both on its own and through CortexKit in the same hour.
 The Tracker stores separate attribution totals for the two sets of calls,
 even when neither has a known owner. Migration 114 queues hours that contain
-unmanaged calls or have no clean summary yet. Until the new totals are ready,
+unmanaged calls or have no clean summary yet. This includes the undated bucket
+and queues affected Runs hours for valuation. Until the new totals are ready,
 reports use the recorded calls for those hours. The ledger does not change. Test:
 `migration_114_advances_only_qualifying_attribution_revisions_and_queues_runs`.
 
@@ -1791,3 +1821,195 @@ for the same step. Test: `step_feed_origin_migration_backfills_retained_rows_and
 for a session and origin. A late step can extend either end. The ranges can
 overlap, so the reader still checks each event's runner. Test:
 `step_span_upgrade_and_late_events_match_the_same_origin_bounds`.
+
+## Schema 119: credit marks on plan sign-in calls
+
+Migration 116 adds the sparse side table `plan_credit` and two nullable integer
+columns on `thalamus_payer_record`. No earlier migration is edited and nothing
+historical is backfilled. Upgrading a store at schema 118 leaves existing
+events, measurements, charges, budget links and payer mirrors unchanged, and
+`plan_credit` stays empty until an event is recorded with eligible credit
+evidence. Test:
+`plan_credit_migration_116_upgrade_keeps_115_counts_prices_and_stays_sparse`.
+
+`plan_credit` is keyed by `event_key` referencing `usage_event(event_key)` and
+holds `paid_credits INTEGER NOT NULL` restricted to `0` or `1` and nullable
+`provider_paid_credits INTEGER` restricted to `0` or `1` when set. A table check
+requires `paid_credits=1` or a non-null `provider_paid_credits`, so both flags
+absent is never stored as a row. Triggers refuse update, delete and `INSERT OR
+REPLACE` even when recursive triggers are off. `thalamus_payer_record` gains
+`paid_credits` (null or `1`) and `provider_paid_credits` (null, `0` or `1`), and
+callers insert with explicit column lists. Tests:
+`plan_credit_migration_116_is_sequential_and_creates_immutable_checked_table`,
+`plan_credit_migration_116_payer_columns_allow_only_spec_values_and_no_backfill`.
+
+Intake keeps credit evidence only when the shared eligibility check accepts
+the call's normalized provider and paying credential
+(`resolved_credential` falling back to `auth_selection`): `openai` with
+`chatgpt:openai` or `chatgpt:openai:<label>`, or `anthropic` with
+`oauth:anthropic` or `oauth:anthropic:<label>`. A mark on any other pair, such as
+an API key, gateway, unrelated provider or a sign-in plugin's own selection, is
+dropped so the event is recorded, compared and decided as if unmarked. A missing
+owner, work class or budget never disqualifies an otherwise eligible mark.
+
+For an event with eligible evidence, `record_event_with_facts_in_tx` decides its
+charge basis from that evidence before and independently of any optional
+`DecisionInputs`. The attempt is paid when `provider_paid_credits` is true, or
+when that flag is absent and `paid_credits` is true; otherwise it is not paid. A
+paid attempt is recorded as `metered_api` and an unpaid one (provider false) as
+`subscription_included`. Vault answers, including a person's override, producer
+subscription hints, and withdrawn or unreadable catalog trust do not outrank or
+defer this decision, and the event never enters `charge_basis_deferred`. The
+`charge_basis_decision` row uses source `producer`, the credential's sign-in
+method (`chatgpt` or `oauth`), and the producer's own charge basis verbatim as
+`producer_basis`, even when that is `subscription_included` beside a true routing
+mark. The evidence row, decision, event and source position commit
+in the caller's one transaction. An ordinary first delivery reads no
+`plan_credit` row because there is no stored event yet. Tests:
+`plan_credit_decision_matrix_holds_without_inputs_against_vault_catalog_and_deferral`,
+`plan_credit_first_delivery_performs_no_per_event_evidence_lookup`,
+`plan_credit_commits_atomically_with_event_and_source_position_and_event_facts_unchanged`.
+
+Redelivery with identical eligible credit evidence is an exact redelivery after
+a plan or catalog change or a restart, changing no event, evidence, decision,
+charge, budget link or quarantine row, while pushed repeats still write
+`redelivery_log` and late step or media detail still land. Redelivery with
+differing evidence is a conflict in `rejected_delivery` and is not a basis
+correction or an operator correction. An operator can still correct a marked
+call's basis through `spend.basis.correct`; the evidence row stays and a later
+exact replay keeps the corrected basis. Tests:
+`plan_credit_exact_repeat_after_plan_change_and_restart_keeps_everything`,
+`plan_credit_operator_correction_keeps_evidence_and_repeats_stay_exact`,
+`plan_credit_never_shared_across_users_keys_plan_switches_runs_or_workers`.
+
+A paid attempt with effective basis `metered_api` needs a credit billing rule;
+an ordinary API list rate is not a substitute. The Model Catalog dates each rule
+and names the provider and sign-in method that it is for. The rule must be in
+force at the time of the call for exactly the provider and sign-in method of the
+stored paying credential. A rule for another sign-in, or one of a kind that this
+version does not know, does not count. When the rule is missing, dated
+measurements with a quantity receive `no_rate`, not zero cost. The unpriced
+charge has no catalog source or resolution time. Its `catalog_entry` records
+the ledger reason `missing_credit_billing` and the attempt's true markers, not
+a catalog response. Measurements without a quantity still receive
+`missing_quantity` after the ordinary date and basis checks. Publishing an
+ordinary first list price for the model does not requeue this refusal.
+If an operator changes the basis to `subscription_included`, normal plan
+coverage applies; changing it back looks for the rule again and restores the
+refusal while it is missing. Neither correction changes the call's original
+credit evidence.
+
+A rule that is in force takes the model's ordinary list rates at the time of the
+call. The protocol library's selector (`CreditBillingWire::rate_key`) names the
+rate key of each measurement, after the model's own billing rule, such as
+reasoning billed as output. A rule can bill one class as another: ChatGPT credit
+bills a cache write of any lifetime as input. It can also keep the base price for
+a long prompt. Price windows, withheld and borrowed rates, quantity rules and
+rounding are the same as for an API call, and so is the refusal of a combination
+that has no price: the other measurements of the call keep their charges.
+`catalog_entry` is the evidence of an ordinary charge with a `credit_billing`
+member, which holds the rule's `provider_id`, `auth_method` and
+`established_at_ms`, and `price_is_estimated`. That flag is true when the amount
+relies on something that the vendor does not state, such as the price of a long
+prompt. It says nothing about who paid.
+
+If a part of the prompt was not counted, or the event can sum up several
+requests, a rule that keeps the base price at every prompt size still prices the
+counted measurements. `price_is_estimated` is then true for each class whose
+rate a prompt threshold could concern. A rule that follows the thresholds refuses
+such a call with `rate_tiered`, as for an API call.
+
+The rules come with the charge-basis facts in `charge_basis_cache`, so they also
+decide after a restart without the catalog. Until a complete reply with the
+credit rules has been read, a paid call stays in the queue without a charge, and
+the other calls are priced as usual. Facts saved by a version that did not read
+the rules count as unread. A complete reply without any rule is an answer: the
+call is refused as above. A call refused for want of a rule is priced again only
+when an operator reprices it. A rate must cover the time of the call.
+Tests: `plan_credit_rule_changes_only_the_paid_call_of_a_long_fast_prompt`,
+`plan_credit_without_exceptions_follows_the_price_list_exactly`,
+`plan_credit_rule_starts_and_ends_exactly_at_its_dates`,
+`plan_credit_places_a_fractional_prompt_strictly_above_the_threshold`,
+`plan_credit_prices_an_unknown_prompt_only_when_its_size_decides_no_price`,
+`plan_credit_keeps_the_catalogs_refusals_and_rules`,
+`plan_credit_does_not_price_other_units_as_tokens`,
+`plan_credit_takes_the_price_of_the_calls_window`,
+`plan_credit_in_force_never_takes_or_waits_for_a_first_price`,
+`plan_credit_waits_for_the_first_timeline_without_holding_up_other_calls`,
+`plan_credit_is_priced_by_saved_rules_after_a_bad_reply_and_a_restart`,
+`plan_credit_is_not_decided_by_the_rules_of_a_withdrawn_catalog`,
+`plan_credit_is_not_priced_by_a_rule_that_was_replaced_during_the_lookup`.
+
+## Paid extras in reports
+
+`paid_extras` describes a subset of usage already included in the enclosing
+figures, not another charge or balance. A call counts once when its original
+credit evidence says it was paid and its current basis is `metered_api`. Calls
+with no evidence or an explicit provider false do not count. A correction away from
+metered removes the call from the subset; a correction back uses the original
+evidence again.
+
+When at least one call counts, the object has all five fields:
+
+| Field | Meaning |
+|---|---|
+| `nanos` | Sum of the call measurements' priced current heads, including the priced part of an incomplete call. |
+| `estimated_nanos` | Part of `nanos` for which either the payer or that particular head's price is estimated. A price estimate does not affect a confirmed sibling head. |
+| `calls` | Number of qualifying physical calls. |
+| `estimated_calls` | Calls with an estimated payer, at least one priced head with an estimated price, or both. |
+| `unpriced_calls` | Calls whose billed total is incomplete, including calls with no measurements or pending prices. A declined measurement with an exact stated zero does not itself make the call incomplete. |
+
+The payer is estimated when the routing mark is true but the provider did not
+confirm it. A price estimate comes only from the priced head's recorded
+`catalog_entry.credit_billing.price_is_estimated`, not an estimate of tokens,
+list value, balance or reserved spend. One call can be both estimated and
+unpriced, including a routing-only paid call without a price.
+
+Money fields use signed 64-bit integer nanos and the counts are unsigned
+integers. A spend-report row or total uses its own currency; a currency-less
+figure can count calls but cannot carry priced money in the subset. Runs and
+spend-limit aggregates use USD and count calls whose currency is USD or absent.
+A paid Runs detail item shows flags even in another currency.
+
+`nanos` and its estimated portion use recorded charges before adjustments and
+allowances. `nanos` can exceed the net total. Never subtract it from a net
+total or add it again. It does not allocate subscription fees. An allowance on
+an OAuth sign-in used to test this arithmetic is synthetic, not a feature the
+Vault supports.
+
+Schema 120 stores the sparse Runs aggregates in `runs_extra_credit`, keyed by
+the existing Runs detail group. Ordinary and attributed spend summaries keep
+the object in their existing cell payloads. Spend limits retain it with their
+existing hour data and publish it alongside, not inside, ordinary fleet spend
+amounts. There is no historical backfill.
+
+The Budgets object is a known subtotal of the latest counted local and peer
+records. A newer record without the object replaces the previous value;
+absence does not prove there were no extras. The object never makes a scope
+appear, so Overall may count a call that no other row shows. The period's own
+`estimated_nanos` is still a reservation fallback for unresolved usage, not the
+billed estimate inside `paid_extras`.
+
+## Schema 121: date the live chart by its newest step
+
+Migration 118 indexes the time of each step in `step_feed`. A late correction
+to an older step does not move the chart's one-day window backwards.
+
+## Schema 122: history ranges for Antigravity and Model Runner
+
+Migration 119 adds ranges to `step_span` for Antigravity events and Model Runner
+events with an attempt ID. Both use the CortexKit origin. Triggers extend those
+ranges when an Antigravity event or an attempt detail arrives; existing app
+ranges are unchanged. `usage.steps.hosts` still checks for a main Antigravity
+payer record or a whole Model Runner attempt before listing either host.
+Test: `step_hosts_upgrade_118_to_119_matches_a_new_store`.
+
+## Schema 123: proof for matching quota keys across computers
+
+Migration 123 adds nullable `same_key` to `credential_window_sample`, without
+backfilling history or adding an index. Poll and event readings can carry an
+opaque value of 32 lowercase hex digits, compared exactly as received. A missing
+or invalid value leaves it null and does not discard the reading. Replacement
+keys do not change earlier samples. Local history still uses `credential_ref`;
+the proof is used only when every accepted sample in the widened interval has
+the same valid value. No display label is stored.

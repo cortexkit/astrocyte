@@ -1,6 +1,8 @@
 use super::*;
 use cortexkit_role_budget::{Period, Scope as WireScope, SpendLimit};
 
+mod screen;
+
 fn set_day_limit(state: &SharedState, dollars: u64) {
     limits(state, json!({"overall": {"day_usd": dollars}}));
 }
@@ -425,4 +427,22 @@ fn budget_limit_events_prune_only_rows_older_than_ninety_days() {
     assert!(stored_events(&state).is_empty());
     assert!(state.with_budget_ledger(|ledger, _, _| ledger.events().is_empty()));
     assert_eq!(state.budget_events_cursor(), last_cursor);
+
+    let newest = dispatch(&state, "spend.limits.events", json!({"newest":true})).unwrap();
+    assert_eq!(newest, json!({"rows":[], "through":page["through"]}));
+    let now = day_start + NINETY_DAYS + 1;
+    assert_eq!(
+        verdict(&state, request("after-prune", 2), now)["decision"],
+        "refuse"
+    );
+    assert!(state.flush_budget_mirror().unwrap());
+    let resumed = dispatch(
+        &state,
+        "spend.limits.events",
+        json!({"after":newest["through"]}),
+    )
+    .unwrap();
+    assert_eq!(resumed["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(resumed["rows"][0]["request_id"], "after-prune");
+    assert_eq!(resumed["rows"][0]["cursor"], resumed["through"]);
 }

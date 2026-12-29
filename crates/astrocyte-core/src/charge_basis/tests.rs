@@ -65,6 +65,166 @@ fn charge_basis_plan_timeline_sorts_and_preserves_unknown_basis() {
     );
 }
 
+fn credit_entry(method: &str, start: i64, end: Option<i64>) -> CreditBillingWire {
+    CreditBillingWire {
+        provider_id: "synthetic-billing".into(),
+        auth_method: ChargeAuthMethod(method.into()),
+        basis: CreditBillingWire::LIST_PRICE.into(),
+        billed_as: BTreeMap::from([("rate.cache_write".into(), "rate.input".into())]),
+        above_context: Some(CreditBillingWire::BASE.into()),
+        unstated: vec![CreditBillingWire::ABOVE_CONTEXT.into()],
+        established_at_ms: start,
+        until_ms: end,
+        review_by_ms: Some(50),
+        source: fusiform_protocol::ChargeBasisSource {
+            source_ref: "fixture".into(),
+            quote: "List rates apply".into(),
+            note: Some("Synthetic evidence".into()),
+        },
+    }
+}
+
+fn restore_with_credit(entries: &[CreditBillingWire]) -> Result<ChargeBasisFacts, String> {
+    let facts = ChargeBasisFacts::from_catalog(timeline_reply()).unwrap();
+    let mut stored = serde_json::to_value(facts).unwrap();
+    stored["credit_billing"] = serde_json::to_value(entries).unwrap();
+    let conn = crate::test_support::conn();
+    conn.execute(
+        "INSERT INTO charge_basis_cache(id,rates_version,read_at_ms,facts_json) VALUES(1,1,0,?1)",
+        [stored.to_string()],
+    )
+    .unwrap();
+    ChargeBasisFacts::load_cached(&conn).map(|row| row.unwrap().1)
+}
+
+#[test]
+fn charge_basis_credit_timeline_sorts_and_matches_the_exact_dated_pair() {
+    let early = credit_entry("oauth", 10, Some(20));
+    let later = credit_entry("oauth", 25, Some(30));
+    let other_method = credit_entry("future-sign-in", 15, Some(22));
+    let other_provider = CreditBillingWire {
+        provider_id: "another-provider".into(),
+        ..early.clone()
+    };
+    let mut reply = timeline_reply();
+    reply.credit_billing = vec![
+        later.clone(),
+        other_provider.clone(),
+        other_method.clone(),
+        early.clone(),
+    ];
+    let restored = restore_with_credit(&reply.credit_billing).unwrap();
+    let fresh = ChargeBasisFacts::from_catalog(reply).unwrap();
+    for facts in [fresh, restored] {
+        assert_eq!(
+            facts.credit_billing.as_deref().unwrap(),
+            [
+                other_provider.clone(),
+                other_method.clone(),
+                early.clone(),
+                later.clone(),
+            ]
+        );
+        for (provider, method, at_ms, expected) in [
+            ("synthetic-billing", "oauth", 9, None),
+            ("synthetic-billing", "oauth", 10, Some(&early)),
+            ("synthetic-billing", "oauth", 19, Some(&early)),
+            ("synthetic-billing", "oauth", 20, None),
+            ("synthetic-billing", "oauth", 25, Some(&later)),
+            ("synthetic-billing", "oauth", 30, None),
+            ("synthetic-billing", "future-sign-in", 14, None),
+            (
+                "synthetic-billing",
+                "future-sign-in",
+                15,
+                Some(&other_method),
+            ),
+            ("synthetic-billing", "future-sign-in", 22, None),
+            ("another-provider", "oauth", 10, Some(&other_provider)),
+            ("another-provider", "future-sign-in", 15, None),
+        ] {
+            assert_eq!(facts.credit_at(provider, method, at_ms), expected);
+        }
+    }
+}
+
+#[test]
+fn charge_basis_credit_timeline_keeps_unrecognized_rules() {
+    let known = credit_entry("oauth", 10, Some(20));
+    let later = credit_entry("oauth", 20, None);
+    for unknown in [
+        CreditBillingWire {
+            basis: "other_basis".into(),
+            ..later.clone()
+        },
+        CreditBillingWire {
+            above_context: Some("other_context_rule".into()),
+            ..later.clone()
+        },
+    ] {
+        let mut reply = timeline_reply();
+        reply.credit_billing = vec![known.clone(), unknown];
+        let restored = restore_with_credit(&reply.credit_billing).unwrap();
+        let fresh = ChargeBasisFacts::from_catalog(reply.clone()).unwrap();
+        for facts in [fresh, restored] {
+            assert_eq!(
+                facts.credit_billing.as_deref(),
+                Some(reply.credit_billing.as_slice())
+            );
+            assert_eq!(
+                facts.credit_at("synthetic-billing", "oauth", 19),
+                Some(&known)
+            );
+            assert_eq!(facts.credit_at("synthetic-billing", "oauth", 20), None);
+        }
+    }
+}
+
+#[test]
+fn charge_basis_credit_timeline_rejects_invalid_fresh_and_stored_entries() {
+    let later = credit_entry("oauth", 20, None);
+    for entries in [
+        vec![credit_entry("oauth", 10, Some(10))],
+        vec![credit_entry("oauth", 10, Some(9))],
+        vec![later.clone(), later.clone()],
+        vec![later.clone(), credit_entry("oauth", 10, Some(21))],
+        vec![later, credit_entry("oauth", 10, None)],
+    ] {
+        assert_eq!(
+            restore_with_credit(&entries).err().as_deref(),
+            Some("invalid stored credit billing timeline")
+        );
+        let mut reply = timeline_reply();
+        reply.credit_billing = entries;
+        assert_eq!(
+            ChargeBasisFacts::from_catalog(reply).err(),
+            Some("invalid credit billing timeline")
+        );
+    }
+}
+
+#[test]
+fn charge_basis_credit_timeline_shares_the_combined_fact_limit() {
+    let mut reply = timeline_reply();
+    let remaining = MAX_CATALOG_FACTS - reply.charge_basis.len() - reply.plan_charge_basis.len();
+    let end = i64::try_from(remaining).unwrap();
+    reply.credit_billing = (0..end)
+        .map(|start| credit_entry("oauth", start, Some(start + 1)))
+        .collect();
+    assert!(restore_with_credit(&reply.credit_billing).is_ok());
+    assert!(ChargeBasisFacts::from_catalog(reply.clone()).is_ok());
+
+    reply.credit_billing.push(credit_entry("oauth", end, None));
+    assert_eq!(
+        restore_with_credit(&reply.credit_billing).err().as_deref(),
+        Some("too many stored charge-basis facts")
+    );
+    assert_eq!(
+        ChargeBasisFacts::from_catalog(reply).err(),
+        Some("too many charge-basis facts")
+    );
+}
+
 fn fixture() -> ChargeBasisFacts {
     let mut reply = timeline_reply();
     // Put the pair and plan on the same provider and make their current
@@ -238,4 +398,62 @@ fn charge_basis_reads_the_paying_logins_vault_plan_not_a_hand_plan() {
         "catalog:plan:openai/plus".to_string(),
     );
     assert_eq!(rows, [decided.clone(), decided]);
+}
+
+#[test]
+fn plan_credit_decision_helper_reads_credential_method_and_bypasses_inputs() {
+    use crate::plan_credit::PlanCredit;
+    let conn = crate::test_support::conn();
+    let tx = conn.unchecked_transaction().unwrap();
+    for (provider, credential, method) in [
+        ("openai", "chatgpt:openai:seat", "chatgpt"),
+        ("anthropic", "oauth:anthropic:seat", "oauth"),
+    ] {
+        let mut event: crate::ingest::EventRecordRequest =
+            serde_json::from_value(serde_json::json!({
+                "producer": "broca", "producer_ref": "helper-call", "provider": provider,
+                "auth_selection": "gateway:ignored",
+                "charge_basis": "subscription_included", "occurred_at_ms": TRANSITION,
+            }))
+            .unwrap();
+        event.resolved_credential = Some(credential.to_string());
+        for (paid, provider_paid, expected) in [
+            (true, None, ChargeBasis::MeteredApi),
+            (true, Some(false), ChargeBasis::SubscriptionIncluded),
+            (false, Some(true), ChargeBasis::MeteredApi),
+            (false, Some(false), ChargeBasis::SubscriptionIncluded),
+        ] {
+            let mark = PlanCredit::new(paid, provider_paid).unwrap();
+            event.plan_credit = Some(mark);
+            let decision = plan_credit_decision(&event, mark).unwrap();
+            assert_eq!(decision.basis, expected);
+            assert_eq!(decision.method, method);
+            assert_eq!(decision.source, "producer");
+            assert_eq!(decision.deferral, None);
+
+            // Whereas decide_event with DecisionInputs keeps its existing
+            // deferral / vault behavior for unmarked calls.
+            event.plan_credit = None;
+            let via_inputs = decide_event(
+                &tx,
+                &event,
+                DecisionInputs {
+                    method,
+                    vault: Some(VaultBasis {
+                        basis: ChargeBasis::Unknown,
+                        source: None,
+                    }),
+                    facts: None,
+                    deferral: Some(Deferral {
+                        cause: DeferralCause::Withdrawn,
+                        catalog_judges: true,
+                    }),
+                },
+            )
+            .unwrap()
+            .unwrap();
+            assert!(via_inputs.deferral.is_some());
+            assert_eq!(via_inputs.method, method);
+        }
+    }
 }

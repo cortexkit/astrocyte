@@ -44,6 +44,10 @@ pub(crate) struct WireModelAttempt {
     served_account_ref: Option<String>,
     #[serde(default)]
     charge_basis: ChargeBasis,
+    #[serde(default, deserialize_with = "present_credit_value")]
+    paid_credits: Option<Value>,
+    #[serde(default, deserialize_with = "present_credit_value")]
+    provider_paid_credits: Option<Value>,
     charge_basis_mapping_version: Option<u32>,
     charge_basis_overrides: Option<String>,
     sent_at_ms: Option<u64>,
@@ -67,6 +71,24 @@ struct WireAttemptShare {
     usage: WireUsage,
     served_service_tier: Option<String>,
     segment_fact_id: String,
+    #[serde(
+        default,
+        rename = "paid_credits",
+        deserialize_with = "reject_share_credit"
+    )]
+    _paid_credits: (),
+    #[serde(
+        default,
+        rename = "provider_paid_credits",
+        deserialize_with = "reject_share_credit"
+    )]
+    _provider_paid_credits: (),
+}
+
+fn reject_share_credit<'de, D: Deserializer<'de>>(_: D) -> Result<(), D::Error> {
+    Err(serde::de::Error::custom(
+        "credit marks belong on the attempt, not a usage_by_model share",
+    ))
 }
 
 #[derive(Clone, Copy, Debug, Deserialize)]
@@ -128,6 +150,11 @@ fn stored_integer(value: u64, name: &str) -> Result<i64, String> {
 }
 
 pub(crate) fn map_attempt(wire: WireModelAttempt) -> Result<Attempt, String> {
+    let credit = decode_plan_credit(
+        wire.paid_credits.as_ref(),
+        wire.provider_paid_credits.as_ref(),
+    )
+    .map_err(|error| format!("attempt of fact {}: {error}", wire.fact_id))?;
     // The list covers the whole attempt, but only shares with the counter
     // can carry its mark. Reject the fact if the producer marked no reading.
     let shares = wire.usage_by_model.as_deref().unwrap_or_default();
@@ -185,7 +212,7 @@ pub(crate) fn map_attempt(wire: WireModelAttempt) -> Result<Attempt, String> {
                 .unwrap_or(&sent_service_tier);
             stated_mode_condition(Some(tier)).map(str::to_owned)
         });
-        Ok(AttemptCall {
+        let mut call = AttemptCall {
             estimated_measurements,
             event: EventRecordRequest {
                 producer: BROCA_PRODUCER.into(),
@@ -215,6 +242,7 @@ pub(crate) fn map_attempt(wire: WireModelAttempt) -> Result<Attempt, String> {
                 charge_basis: wire.charge_basis,
                 charge_basis_mapping_version: wire.charge_basis_mapping_version,
                 charge_basis_overrides: wire.charge_basis_overrides.clone(),
+                plan_credit: None,
                 measurements,
                 step_detail: astrocyte_core::ingest::StepDetail {
                     message_id: wire.reply_mid.clone(),
@@ -224,7 +252,9 @@ pub(crate) fn map_attempt(wire: WireModelAttempt) -> Result<Attempt, String> {
             served_service_tier,
             mode,
             segment_fact_id: share.map(|share| share.segment_fact_id.clone()),
-        })
+        };
+        call.event.plan_credit = evidence_for_event(&call.event, credit);
+        Ok(call)
     };
     let calls = match &wire.usage_by_model {
         None => vec![call(0, None)?],

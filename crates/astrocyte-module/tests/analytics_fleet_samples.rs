@@ -208,6 +208,7 @@ fn seed_report(
                 "measurements":[{"role":"input","unit":"token","kind":"billed","source":"fixture",
                     "quantity_units":tokens,"quantity_exponent":0}]
             })).unwrap();
+            call.runner = Some("thalamus".into());
             if matches!(book.plan, Plan::Vault) {
                 call.resolved_credential = Some("oauth:fixture".into());
             }

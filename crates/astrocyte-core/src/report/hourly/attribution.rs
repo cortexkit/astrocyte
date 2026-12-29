@@ -109,17 +109,47 @@ impl MediaAttribution {
     }
 }
 
-pub(super) fn stamps_sql(filter: &str) -> String {
+pub(super) fn stamps_sql(events: &str) -> String {
     format!(
         "SELECT s.event_key,s.agent_id,s.agent_run_id,s.flow_id,s.call_kind
-             FROM (SELECT event_key FROM usage_event WHERE {filter}) e
+             FROM ({events}) e
              CROSS JOIN broca_scope_stamp s ON s.event_key=e.event_key"
     )
 }
 
 pub(super) fn stamps(conn: &Connection, filter: &str) -> Result<ScopeStamps, ReportError> {
-    let mut statement = conn.prepare(&stamps_sql(filter))?;
-    let rows = statement.query_map([], |row| {
+    read_stamps(
+        conn,
+        &format!("SELECT event_key FROM usage_event WHERE {filter}"),
+        &[],
+    )
+}
+
+/// A credit applies only to the keys selected by the allowance reader. Even
+/// one such call in a busy hour used to fetch the owners of the whole hour.
+pub(super) fn credit_stamps(
+    conn: &Connection,
+    ledger: &Ledger,
+) -> Result<ScopeStamps, ReportError> {
+    let ids = ledger
+        .events
+        .iter()
+        .map(|event| event.key)
+        .collect::<Vec<_>>();
+    read_stamps(
+        conn,
+        "SELECT value AS event_key FROM json_each(?1)",
+        &[encode(&ids)?],
+    )
+}
+
+fn read_stamps(
+    conn: &Connection,
+    events: &str,
+    params: &[String],
+) -> Result<ScopeStamps, ReportError> {
+    let mut statement = conn.prepare(&stamps_sql(events))?;
+    let rows = statement.query_map(rusqlite::params_from_iter(params.iter()), |row| {
         Ok((
             row.get(0)?,
             (
@@ -136,10 +166,10 @@ pub(super) fn stamps(conn: &Connection, filter: &str) -> Result<ScopeStamps, Rep
     let mut statement = conn.prepare(&format!(
         "SELECT c.event_key,c.agent_id,c.purpose,
                 CASE WHEN json_type(c.device,'$.name')='text' THEN json_extract(c.device,'$.name') END
-         FROM (SELECT event_key FROM usage_event WHERE {filter}) e
+         FROM ({events}) e
          CROSS JOIN media_caller c ON c.event_key=e.event_key"
     ))?;
-    let rows = statement.query_map([], |row| {
+    let rows = statement.query_map(rusqlite::params_from_iter(params.iter()), |row| {
         Ok((
             row.get(0)?,
             MediaAttribution {
@@ -304,7 +334,7 @@ impl Projection {
             if key.0[Grouping::ChargeBasis as usize].as_deref() == Some("metered_api") {
                 sum(&mut projected.metered, cell.total)?;
             }
-            projected.recorded.cell.merge(cell)?;
+            projected.recorded.cell.merge_recorded(cell)?;
             if disagrees {
                 add_count(&mut projected.stamp_disagreement_calls, cell.events)?;
             }
@@ -459,7 +489,16 @@ pub(super) fn observe(
     filter: &str,
     resolver: &mut crate::attribution::Resolver,
 ) -> Result<usize, ReportError> {
-    let ledger = load_scoped_ledger(conn, &DIMENSIONS, Some(filter))?;
+    let mut credits = credit::LedgerCredits::default();
+    let ledger = load_scoped_ledger_bound(
+        conn,
+        &DIMENSIONS,
+        Some(filter),
+        &[],
+        false,
+        Some(&mut credits),
+    )?;
+    credit::check(&credits)?;
     let stamps = stamps(conn, filter)?;
     let mut groups: BTreeMap<(Attribution, bool), Data> = BTreeMap::new();
     let mut events = HashMap::new();
@@ -469,7 +508,7 @@ pub(super) fn observe(
         groups
             .entry(tuple.clone())
             .or_default()
-            .observe_event(&ledger, event, &key)?;
+            .observe_event(&ledger, event, &key, &credits)?;
         events.insert(
             event.key,
             (
@@ -532,7 +571,7 @@ pub(super) fn observe(
         min(&mut data.first, group.first);
         max(&mut data.last, group.last);
         for (key, cell) in group.cells {
-            data.cells.entry(key).or_default().merge(&cell)?;
+            data.cells.entry(key).or_default().merge_recorded(&cell)?;
         }
         for (key, q) in group.quantities {
             data.quantities.entry(key).or_default().merge(&q)?;

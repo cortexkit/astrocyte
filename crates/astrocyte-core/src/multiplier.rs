@@ -29,8 +29,10 @@ mod measurement;
 mod pace;
 pub mod pools;
 pub mod provider_day;
+mod report;
 use measurement::value_event;
 pub use pace::{multiplier_pace, MultiplierPaceRequest};
+pub use report::multiplier_report_table;
 
 /// Minutes in the 30-day month plan prices are quoted over.
 const MINUTES_PER_MONTH: i64 = 43_200;
@@ -1209,6 +1211,18 @@ const PLAN_CALL_PREDICATE: &str = concat!(
     names_somebody!()
 );
 
+fn managed_event_sql() -> String {
+    crate::usage_origin::columns_sql(
+        crate::usage_origin::Origin::CortexKit,
+        "e.producer",
+        "e.runner",
+    )
+}
+
+fn plan_call_predicate() -> String {
+    format!("{PLAN_CALL_PREDICATE} AND {}", managed_event_sql())
+}
+
 // The same calls, and those of unknown payers that name neither.
 const PLAN_OR_NAMELESS_CALL_PREDICATE: &str = concat!(
     "e.charge_basis IN ('subscription_included', 'unknown') AND (e.charge_basis='unknown' OR ",
@@ -1216,8 +1230,8 @@ const PLAN_OR_NAMELESS_CALL_PREDICATE: &str = concat!(
     ")"
 );
 
-/// The same test as in the queries: a call that names neither an account nor a
-/// sign-in. An app outside CortexKit made it, and nobody can say who paid.
+/// A call that names neither an account nor a sign-in. Its payer is ambiguous
+/// regardless of which runner, if any, recorded it.
 fn names_nobody(account: Option<&str>, payer: Option<&str>) -> bool {
     account.is_none_or(str::is_empty) && payer.is_none_or(str::is_empty)
 }
@@ -1234,10 +1248,14 @@ pub(crate) fn for_events_sql(predicate: &str) -> String {
 /// The scan of a plan's calls that also returns the calls that name nobody. Only
 /// their time, provider and model matter, so their measurements stay unread.
 fn plan_or_nameless_calls_sql() -> String {
-    scan_sql(
-        PLAN_OR_NAMELESS_CALL_PREDICATE,
-        concat!(" AND ", names_somebody!()),
-    )
+    let managed = managed_event_sql();
+    let named = names_somebody!();
+    // Nameless unknown calls still invalidate the quota delta, whatever their
+    // origin. A named outside call neither invalidates it nor contributes value;
+    // the provider's unchanged quota reading may therefore give a low estimate.
+    let predicate =
+        format!("{PLAN_OR_NAMELESS_CALL_PREDICATE} AND ({managed} OR NOT COALESCE({named},0))");
+    scan_sql(&predicate, concat!(" AND ", names_somebody!()))
 }
 
 fn scan_sql(predicate: &str, measured: &str) -> String {
@@ -1830,37 +1848,12 @@ pub fn multiplier_report(
     conn: &Connection,
     request: &MultiplierReportRequest,
 ) -> Result<Value, MultiplierError> {
-    if request.from_ms < 0 || request.from_ms >= request.to_ms {
-        return Err(MultiplierError::Refused {
-            code: "invalid_range",
-            message: format!(
-                "from_ms {} must be non-negative and earlier than to_ms {}",
-                request.from_ms, request.to_ms
-            ),
-        });
-    }
-    let mut latest = observation_rows(
-        conn,
-        &format!(
-            "WITH newest AS (
-                 SELECT quota_provider, MAX(observation_day) AS day
-                 FROM multiplier_provider_day GROUP BY quota_provider)
-             SELECT o.* FROM newest n JOIN multiplier_observation o
-               ON o.quota_provider=n.quota_provider AND o.observation_day=n.day
-             WHERE o.pool_scope IS NOT NULL AND {UNREPLACED} AND {UNRETIRED}
-             ORDER BY o.quota_provider, o.plan, o.window_pool_key"
-        ),
-        &[],
-    )?;
+    report::validate_range(request.from_ms, request.to_ms)?;
+    let mut latest = observation_rows(conn, &report::latest_sql("o.*"), &[])?;
     attach_last_eligible(conn, &mut latest)?;
     let mut series = observation_rows(
         conn,
-        &format!(
-            "SELECT o.* FROM multiplier_observation o
-             WHERE o.interval_end_ms >= ?1 AND o.interval_end_ms < ?2
-               AND {UNREPLACED} AND {UNRETIRED}
-             ORDER BY o.interval_end_ms, o.quota_provider, o.plan, o.window_pool_key"
-        ),
+        &report::series_sql("o.*"),
         &[request.from_ms, request.to_ms],
     )?;
     keep_legacy_only_keys(conn, &mut series)?;
@@ -2004,33 +1997,9 @@ fn observation_rows(
     while let Some(row) = rows.next()? {
         let mut object = serde_json::Map::new();
         for (index, name) in names.iter().enumerate() {
-            use rusqlite::types::ValueRef;
-            let value = match row.get_ref(index)? {
-                ValueRef::Null if name == "fee_api_nanos" || name == "outside_hours" => continue,
-                ValueRef::Null => Value::Null,
-                ValueRef::Integer(value)
-                    if name == "low_resolution" || name == "routing_eligible" =>
-                {
-                    json!(value != 0)
-                }
-                ValueRef::Integer(value) => json!(value),
-                ValueRef::Real(value) => json!(value),
-                ValueRef::Text(text) => {
-                    let text = String::from_utf8_lossy(text);
-                    if JSON_COLUMNS.contains(&name.as_str()) {
-                        serde_json::from_str(&text)
-                            .map_err(|error| MultiplierError::Encode(error.to_string()))?
-                    } else {
-                        json!(text)
-                    }
-                }
-                ValueRef::Blob(_) => {
-                    return Err(MultiplierError::Encode(format!(
-                        "column {name} holds a blob"
-                    )))
-                }
-            };
-            object.insert(name.clone(), value);
+            if let Some(value) = report::column_value(name, row.get_ref(index)?)? {
+                object.insert(name.clone(), value);
+            }
         }
         let pool_id = object["window_pool_key"]
             .as_str()
@@ -2078,6 +2047,7 @@ mod tests {
     include!("multiplier/context_tier_tests.rs");
     include!("multiplier/history_scaling_tests.rs");
     include!("multiplier/lineage_tests.rs");
+    include!("multiplier/report_table_tests.rs");
     use super::*;
     use crate::test_support::conn;
     use fusiform_protocol::{CatalogGetRequest, CatalogGetResponse};
@@ -2205,8 +2175,8 @@ mod tests {
     ) {
         conn.execute(
             "INSERT INTO usage_event (event_id, producer, producer_lineage, producer_ref,
-                 occurred_at_ms, recorded_at_ms, provider, model, charge_basis, account_ref, work_class)
-             VALUES (?1, ?2, 'lineage', ?1, ?3, ?3, ?4, ?5, ?6, 'acct', ?7)",
+                 occurred_at_ms, recorded_at_ms, provider, model, charge_basis, account_ref, work_class, runner)
+             VALUES (?1, ?2, 'lineage', ?1, ?3, ?3, ?4, ?5, ?6, 'acct', ?7, 'thalamus')",
             params![id, producer, at_ms, provider, model, basis, work_class],
         )
         .unwrap();

@@ -145,6 +145,132 @@ fn budget_saved_hours_spare_the_next_start_every_unchanged_call() {
 }
 
 #[test]
+fn budget_saved_hours_upgrade_discards_unmanaged_correction_without_changing_evidence() {
+    use crate::{
+        fact::ChargeBasis,
+        ingest, subscription,
+        test_support::{priced_era, TimelineCatalog},
+    };
+
+    let conn = Connection::open_in_memory().unwrap();
+    crate::store::initialize_connection(&conn).unwrap();
+    for migration in crate::store::MIGRATIONS.iter().filter(|m| m.version < 114) {
+        conn.execute_batch(migration.statements).unwrap();
+    }
+    crate::test_support::add_plan_credit_schema_for_historical_report(&conn);
+    let (now, zone, units) = (at(NOW), chrono_tz::UTC, token_units());
+    let periods = BudgetPeriods::at(now, zone).unwrap();
+    let occurrence = now - MINUTE;
+    let outside = serde_json::from_value(json!({
+        "producer":"pi","producer_ref":"outside","provider":"provider","model":"A",
+        "occurred_at_ms":occurrence,"auth_selection":"key","charge_basis":"unknown",
+        "measurements":[{"role":"input","unit":"token","kind":"billed","source":"fixture","quantity_units":1,"quantity_exponent":0}]
+    })).unwrap();
+    let event_id = {
+        let tx = conn.unchecked_transaction().unwrap();
+        let managed = record(&tx, "managed", &paid_by_key("run"), Some(occurrence), now);
+        price(&tx, managed, "metered_api", "USD", || Some(Some(40)));
+        let event_id = ingest::record_event_in_tx(&tx, &outside, now, DeliveryPath::Read)
+            .unwrap()
+            .event_id;
+        tx.commit().unwrap();
+        event_id
+    };
+    let correction = subscription::read_basis_correction(
+        &conn,
+        &ingest::BasisCorrectRequest {
+            event_id,
+            corrected_basis: ChargeBasis::MeteredApi,
+            reason: "fixture correction".into(),
+        },
+    )
+    .unwrap();
+    let catalog = TimelineCatalog::client(&[(
+        "provider/A",
+        json!({"rate.input":[priced_era(0, None, 120_000_000)]}),
+    )]);
+    let resolved = subscription::resolve_reprice(&correction, &catalog).unwrap();
+    let tx = conn.unchecked_transaction().unwrap();
+    ingest::correct_basis_in_tx(&tx, &correction, &resolved, now).unwrap();
+    let evidence = |conn: &Connection| {
+        conn.query_row("SELECT c.charge_nanos,c.origin,c.charge_key,e.charge_basis,e.pricing_generation
+            FROM priced_charge c JOIN usage_event e USING(event_key) WHERE e.producer_ref='outside'", [],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get::<_, String>(3)?, r.get::<_, i64>(4)?))).unwrap()
+    };
+    let correction_before = evidence(&tx);
+    assert_eq!(correction_before.0, 120);
+    assert_eq!(correction_before.1, "basis_correction");
+    assert_eq!(save(&tx, &mut start(&tx, now, zone, &units)), 1);
+    let body: String = tx
+        .query_row("SELECT body FROM budget_hour_saved", [], |row| row.get(0))
+        .unwrap();
+    let mut legacy: serde_json::Value = serde_json::from_str(&body).unwrap();
+    // Both calls went on the same key and local day in the old cache.
+    legacy["charges"][0]["nanos"] = json!(160);
+    legacy["usage"][0]["days"][0][1] = json!(2 * UNIT_SCALE);
+    legacy["usage"][0]["points"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!([occurrence, 120, UNIT_SCALE]));
+    tx.execute("UPDATE budget_hour_saved SET body=?1", [legacy.to_string()])
+        .unwrap();
+    let gross = |spend: &HourlySpend| {
+        spend.totals(periods, None).unwrap().scopes[&Scope::Overall].month_nanos
+    };
+    // With current-format metadata this same body would take over unchanged.
+    let mut old = HourlySpend::default();
+    old.refresh(&tx, periods, zone, now, &units).unwrap();
+    assert_eq!(old.reads().saved, 1);
+    assert_eq!(gross(&old), 160);
+    tx.execute("UPDATE budget_hour_saved_for SET format=1", [])
+        .unwrap();
+    // Check the format alone before the migration also changes the hour's
+    // attribution revision. Either change must invalidate the saved total.
+    let reread = start(&tx, now, zone, &units);
+    assert_eq!(reread.reads().saved, 0);
+    assert_eq!(gross(&reread), 40);
+    tx.commit().unwrap();
+    conn.execute_batch(
+        crate::store::MIGRATIONS
+            .iter()
+            .find(|m| m.version == 114)
+            .unwrap()
+            .statements,
+    )
+    .unwrap();
+
+    let tx = conn.unchecked_transaction().unwrap();
+    let mut upgraded = start(&tx, now, zone, &units);
+    assert_eq!(upgraded.reads().saved, 0);
+    let check = |spend: &HourlySpend| {
+        assert_eq!(gross(spend), 40);
+        let usage = spend.usage(periods, now).unwrap();
+        assert_eq!(usage["key"].days.values().sum::<i128>(), UNIT_SCALE);
+        let keys = BTreeMap::from([(
+            "key".to_owned(),
+            day_fractions(UNIT_SCALE / 2, &usage["key"].days),
+        )]);
+        let billing = Billing {
+            zone,
+            month: periods.month,
+            keys: &keys,
+        };
+        assert_eq!(
+            spend.totals(periods, Some(&billing)).unwrap().scopes[&Scope::Overall].month_nanos,
+            20
+        );
+    };
+    check(&upgraded);
+    assert_eq!(save(&tx, &mut upgraded), 1);
+    let mut restarted = start(&tx, now, zone, &units);
+    assert_eq!(restarted.reads().saved, 1);
+    check(&restarted);
+    assert!(restarted.rebuild(&tx, periods, now).unwrap().is_empty());
+    check(&restarted);
+    assert_eq!(evidence(&tx), correction_before);
+}
+
+#[test]
 fn budget_saved_hours_are_read_again_for_each_reason_and_saved_anew() {
     let conn = crate::test_support::conn();
     let tx = conn.unchecked_transaction().unwrap();
@@ -219,7 +345,7 @@ fn budget_saved_hours_are_read_again_for_each_reason_and_saved_anew() {
         ("another unit", none, zone, &in_usd, PAID_HOURS),
         (
             "another format",
-            &|| run("UPDATE budget_hour_saved_for SET format=format+1"),
+            &|| run("UPDATE budget_hour_saved_for SET format=1"),
             zone,
             &units,
             PAID_HOURS,
@@ -419,7 +545,7 @@ fn budget_saved_hour_of_fixed_calls_matches_its_format() {
     );
     assert_eq!(
         (FORMAT, body.as_str()),
-        (6, expected.as_str()),
+        (7, expected.as_str()),
         "the same calls now give an hour other contents: raise FORMAT in budget_hours/saved.rs, \
          or a start counts the hours that the earlier version saved, and then update both here"
     );

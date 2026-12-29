@@ -128,6 +128,14 @@ CREATE TABLE payer_record (
   key. NULL when unsure; any other value counts as unknown.
 - `auth_selection`: the vault record id of the login used, as the vault names it.
 - `account_ref`: the provider account id, when known.
+- `paid_credits` and `provider_paid_credits`: optional integer columns when
+  `payer_meta.schema_version` is `'1'` or `'2'`. `paid_credits` is `1` when
+  routing chose purchased credit or extra usage, and NULL otherwise.
+  `provider_paid_credits` is `1` for paid or `0` for not paid if the provider
+  gives an explicit answer for this physical request, and NULL otherwise.
+  Either column can be absent independently;
+  astrocyte reads it as NULL. An invalid value makes the entire row unreadable,
+  so it is set aside as missing spending, not mirrored or used to match a call.
 - `outcome`, `provider_request_id`, `provider_response_id`: informational.
 - `usage_json`: required on every row-less call, including Antigravity `main`
   calls. Transcript-backed `main` rows can use the
@@ -172,6 +180,8 @@ never meet a held file. When the incarnation changes, astrocyte reads again
 from the lowest `seq` and skips every `attempt_id` it already holds. A row
 astrocyte can't read is set aside as evidence with its location and reason,
 and reading continues.
+The mirror keeps the first version of each attempt, including both credit
+columns. A replay with different flags does not replace it.
 
 - **Work class.** Every call in a session declared in `payer_session` takes
   that session's `owner_principal` as its work class, whether or not a payer
@@ -215,6 +225,19 @@ and reading continues.
   call was recorded is ignored and counted. Two payer rows for one call with
   different payer facts are set aside, and the call is recorded with basis
   unknown. Calls recorded before this contract shipped keep basis unknown.
+
+Credit evidence is eligible only when the payer row's normalized provider and
+paying credential name a ChatGPT sign-in (`openai` and `chatgpt:openai[:label]`)
+or a Claude sign-in (`anthropic` and `oauth:anthropic[:label]`). The reader
+uses the existing provider aliases. A plugin selection does not name a provider
+sign-in and is not eligible. A missing session owner does not drop the marks.
+A provider answer overrides the routing mark in either direction. A paid
+attempt is metered but cannot fall back to ordinary API rates; a provider's
+not-paid answer establishes included subscription use.
+When matching payer rows for one step, disagreement about eligible credit
+evidence is a payer conflict; equal evidence does not require the models to
+agree. A late conflicting row still counts as late and the conflicting payer
+rows are still set aside, without changing the recorded call.
 
 ## 4. Deletion (the harness module)
 

@@ -524,7 +524,7 @@ fn resolve_event<'a>(
     }
     // Plan reading committed above; catalog resolution therefore never
     // runs while a SQLite transaction or store mutex is held.
-    let resolve = || astrocyte_core::subscription::resolve_pricing_pass(&plan, catalog);
+    let resolve = || state.resolve_charges_for_pass(&plan, catalog);
     let mut resolved = resolve();
     if matches!(
         resolved,

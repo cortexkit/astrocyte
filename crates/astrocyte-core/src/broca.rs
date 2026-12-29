@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::catalog_client::stated_mode_condition;
 use crate::ingest::{self, DeliveryPath, EventRecordRequest, IngestError, RecordDisposition};
+use crate::plan_credit;
 use crate::store::{read_sql_integer, sql_integer};
 
 mod scope;
@@ -141,7 +142,7 @@ pub struct AttemptRecordOutcome<'a> {
 
 const SEGMENT_HAS_ATTEMPTS: &str =
     "SELECT EXISTS(SELECT 1 FROM broca_attempt_detail WHERE segment_fact_id=?1)";
-const SEGMENT_IS_BILLED: &str = "SELECT EXISTS(SELECT 1 FROM usage_event WHERE event_id=?1)";
+const BILLED_SEGMENT_KEY: &str = "SELECT event_key FROM usage_event WHERE event_id=?1";
 
 /// Check whether an attempt already references an unmarked segment before
 /// recording that segment as a call.
@@ -149,9 +150,12 @@ pub fn segment_has_attempts(conn: &Connection, fact_id: &str) -> rusqlite::Resul
     conn.query_row(SEGMENT_HAS_ATTEMPTS, [fact_id], |row| row.get(0))
 }
 
-fn segment_already_billed(conn: &Connection, fact_id: &str) -> Result<bool, IngestError> {
+fn billed_segment_key(conn: &Connection, fact_id: &str) -> Result<Option<i64>, IngestError> {
     let legacy_event_id = crate::fact::event_id("broca", None, fact_id)?;
-    Ok(conn.query_row(SEGMENT_IS_BILLED, [legacy_event_id], |row| row.get(0))?)
+    Ok(conn
+        .prepare_cached(BILLED_SEGMENT_KEY)?
+        .query_row([legacy_event_id], |row| row.get(0))
+        .optional()?)
 }
 
 /// Whether the ledger holds this fact in any form: as a call, as a request's
@@ -164,7 +168,7 @@ pub fn fact_is_recorded(conn: &Connection, fact_id: &str) -> Result<bool, Ingest
                  OR EXISTS(SELECT 1 FROM broca_segment_evidence WHERE fact_id=?1)",
         )?
         .query_row([fact_id], |row| row.get(0))?
-        || segment_already_billed(conn, fact_id)?)
+        || billed_segment_key(conn, fact_id)?.is_some())
 }
 
 /// An already seen segment is safe to skip only if its evidence is unchanged.
@@ -252,7 +256,13 @@ fn attempt_redelivery<'a>(same: bool) -> AttemptRecordOutcome<'a> {
 
 struct AttemptShares<'a> {
     eligible: Vec<(usize, &'a AttemptCall)>,
-    skipped: Vec<(usize, &'a str)>,
+    skipped: Vec<SkippedShare<'a>>,
+}
+
+struct SkippedShare<'a> {
+    index: usize,
+    segment_fact_id: &'a str,
+    segment_event_key: i64,
 }
 
 fn attempt_shares<'a>(
@@ -263,14 +273,50 @@ fn attempt_shares<'a>(
     let mut eligible = Vec::new();
     for (index, call) in attempt.calls.iter().enumerate() {
         if let Some(segment) = &call.segment_fact_id {
-            if segment_already_billed(tx, segment)? {
-                skipped.push((index, segment.as_str()));
+            if let Some(segment_event_key) = billed_segment_key(tx, segment)? {
+                skipped.push(SkippedShare {
+                    index,
+                    segment_fact_id: segment,
+                    segment_event_key,
+                });
                 continue;
             }
         }
         eligible.push((index, call));
     }
     Ok(AttemptShares { eligible, skipped })
+}
+
+fn record_skipped_share_conflicts(
+    tx: &Transaction<'_>,
+    attempt: &Attempt,
+    skipped: &[SkippedShare<'_>],
+    recorded_at_ms: i64,
+) -> rusqlite::Result<()> {
+    for share in skipped {
+        let event = &attempt.calls[share.index].event;
+        let incoming = plan_credit::evidence_for_event(event, event.plan_credit);
+        if ingest::load_plan_credit(tx, share.segment_event_key)? == incoming {
+            continue;
+        }
+        // Only credit evidence matters on a skipped share. Including any other
+        // share facts would make a replay of the same contradiction look new.
+        let mut payload = serde_json::json!({
+            "fact_id": attempt.fact_id,
+            "share_index": share.index,
+            "segment_fact_id": share.segment_fact_id,
+        });
+        if let Some(credit) = incoming {
+            payload["plan_credit"] = credit.flags_payload();
+        }
+        ingest::record_rejected_delivery_in_tx(
+            tx,
+            share.segment_event_key,
+            &payload.to_string(),
+            recorded_at_ms,
+        )?;
+    }
+    Ok(())
 }
 
 fn compare_recorded_attempt(
@@ -355,9 +401,10 @@ pub fn restates_recorded_attempt(
     Ok(compare_recorded_attempt(tx, attempt, &shares.eligible)?.is_some_and(|(_, same)| same))
 }
 
-/// Compare all eligible shares before inserting any of them. Changes confined
-/// to skipped shares are immaterial; any change to a recorded call, its
-/// detail, or the set of eligible positions quarantines the delivery.
+/// Compare all eligible shares before inserting any of them. Any change to a
+/// recorded call, its detail, or the set of eligible positions quarantines the
+/// delivery. Credit differences on skipped shares are kept against their
+/// billed segment without changing the attempt's disposition.
 pub fn record_attempt_in_tx<'a>(
     tx: &Transaction<'_>,
     attempt: &'a Attempt,
@@ -375,10 +422,8 @@ pub fn record_attempt_with_in_tx<'a>(
     recorded_at_ms: i64,
     mut record_call: impl FnMut(&EventRecordRequest) -> Result<ingest::EventRecordOutcome, IngestError>,
 ) -> Result<AttemptRecordOutcome<'a>, IngestError> {
-    let AttemptShares {
-        eligible,
-        skipped: skipped_shares,
-    } = attempt_shares(tx, attempt)?;
+    let AttemptShares { eligible, skipped } = attempt_shares(tx, attempt)?;
+    record_skipped_share_conflicts(tx, attempt, &skipped, recorded_at_ms)?;
     if let Some((event_key, same)) = compare_recorded_attempt(tx, attempt, &eligible)? {
         if !same {
             ingest::record_rejected_delivery_in_tx(
@@ -408,6 +453,10 @@ pub fn record_attempt_with_in_tx<'a>(
         }
         return Ok(attempt_redelivery(eligible.is_empty()));
     }
+    let skipped_shares = skipped
+        .into_iter()
+        .map(|share| (share.index, share.segment_fact_id))
+        .collect();
     if eligible.is_empty() {
         tx.execute(
             "INSERT INTO broca_empty_attempt(fact_id,recorded_at_ms) VALUES(?1,?2)",
@@ -629,7 +678,7 @@ mod tests {
             conn.execute_batch(migration.statements).unwrap();
         }
         for (sql, index) in [
-            (SEGMENT_IS_BILLED, "sqlite_autoindex_usage_event_1"),
+            (BILLED_SEGMENT_KEY, "sqlite_autoindex_usage_event_1"),
             (SEGMENT_HAS_ATTEMPTS, "broca_attempt_by_segment"),
         ] {
             let plan = conn

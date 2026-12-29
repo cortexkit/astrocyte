@@ -18,8 +18,8 @@ fn calls(
     };
     conn.execute_batch(&format!(
         "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<{total})
-         INSERT INTO usage_event(event_id,producer,producer_ref,provider,model,account_ref,auth_selection,occurred_at_ms,recorded_at_ms,charge_basis,currency,pricing_generation)
-         SELECT '{prefix}-'||i,'opencode','{prefix}-'||i,'provider','A',CASE WHEN {covered} THEN 'account' END,'selected-'||CASE WHEN {distinct} THEN (i-1)%{per_hour} ELSE 0 END,{start}+(i-1)/{per_hour}*{HOUR_MS}+(i-1)%{per_hour},1,'{basis}',NULL,0 FROM n;
+         INSERT INTO usage_event(event_id,producer,producer_ref,provider,model,account_ref,auth_selection,occurred_at_ms,recorded_at_ms,charge_basis,currency,pricing_generation,runner)
+         SELECT '{prefix}-'||i,'opencode','{prefix}-'||i,'provider','A',CASE WHEN {covered} THEN 'account' END,'selected-'||CASE WHEN {distinct} THEN (i-1)%{per_hour} ELSE 0 END,{start}+(i-1)/{per_hour}*{HOUR_MS}+(i-1)%{per_hour},1,'{basis}',NULL,0,'thalamus' FROM n;
          INSERT INTO measurement(event_key,role,unit,kind,source,quantity_units,quantity_exponent)
          SELECT event_key,'input','token','billed','fixture',100,0 FROM usage_event WHERE producer_ref LIKE '{prefix}-%';
          INSERT INTO measurement(event_key,role,unit,kind,source,quantity_units,quantity_exponent)
@@ -225,7 +225,10 @@ unsafe extern "C" fn trace(
     0
 }
 
-pub(super) fn captured<T>(conn: &Connection, read: impl FnOnce() -> T) -> (T, Vec<String>, u64) {
+pub(in crate::report) fn captured<T>(
+    conn: &Connection,
+    read: impl FnOnce() -> T,
+) -> (T, Vec<String>, u64) {
     let mut statements = Box::new(Vec::<String>::new());
     let counter = VmCounter::start(conn);
     unsafe {
@@ -265,7 +268,7 @@ fn valuation_perf_stale_seven_day_statements_do_not_grow_per_cell() {
             timezone: "UTC".into(),
             from_ms: Some(0),
             to_ms: Some(7 * fees::DAY_MS),
-            ..ReportRequest::default()
+            filters: BTreeMap::new(),
         };
         let (report, statements, steps) = captured(&conn, || {
             spend_report(&conn, &request, 8 * fees::DAY_MS).unwrap()
@@ -367,7 +370,7 @@ fn valuation_perf_built_seven_day_report_stays_within_vm_budget() {
                 timezone: "UTC".into(),
                 from_ms: ranged.then_some(0),
                 to_ms: ranged.then_some(7 * fees::DAY_MS),
-                ..ReportRequest::default()
+                filters: BTreeMap::new(),
             };
             let (report, statements, steps) = captured(&conn, || {
                 spend_report(&conn, &request, 8 * fees::DAY_MS).unwrap()
@@ -400,9 +403,17 @@ fn valuation_perf_built_seven_day_report_stays_within_vm_budget() {
                 .collect();
             assert_eq!(
                 lookups.len(),
-                2,
-                "built reader must resolve only cell and quantity dictionary ids"
+                if ranged { 0 } else { 2 },
+                "only an all-time report needs the cell and quantity dictionaries"
             );
+            if ranged {
+                assert!(
+                    !statements
+                        .iter()
+                        .any(|sql| sql.contains("summary_quantity")),
+                    "a bounded report already has the quantities in its valuation cells"
+                );
+            }
             for sql in lookups {
                 let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
                 let plan = stmt

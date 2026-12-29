@@ -12,9 +12,23 @@ use serde_json::{json, Value};
 use subc_protocol::{Flags, Frame, FrameType, Priority};
 use subc_transport::{auth::authenticate_server, write_frame};
 use tokio::io::AsyncWriteExt;
+#[cfg(test)]
+use tokio_util::sync::CancellationToken;
 
 #[cfg(test)]
 mod allowance_vectors;
+#[cfg(test)]
+mod origin;
+#[cfg(test)]
+mod overview;
+#[cfg(test)]
+mod paid_extras_report;
+#[cfg(test)]
+mod runs_summary;
+#[cfg(test)]
+mod shared_credit;
+#[cfg(test)]
+mod shared_runs;
 #[cfg(test)]
 mod synced_allowance;
 
@@ -39,6 +53,8 @@ pub enum Reply {
     Result(Value),
     Refusal(&'static str, &'static str),
     Unavailable(Value),
+    #[cfg(test)]
+    RoutedError(subc_protocol::ErrorBody),
     Invalid,
 }
 
@@ -63,10 +79,19 @@ impl Daemon {
         F: Fn(String, Value) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Reply> + Send + 'static,
     {
+        Self::start_with_close(respond, |_| {})
+    }
+
+    fn start_with_close<F, Fut>(respond: F, closed: impl Fn(&str) + Send + Sync + 'static) -> Self
+    where
+        F: Fn(String, Value) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Reply> + Send + 'static,
+    {
         let (listener, path, connection) = test_support::fake_daemon("fleet", 11, 12);
         let requests = Arc::new(Mutex::new(Vec::new()));
         let received = requests.clone();
         let respond = Arc::new(respond);
+        let closed = Arc::new(closed);
         let (release, mut released) = tokio::sync::oneshot::channel();
         let task = std::thread::spawn(move || {
             tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
@@ -84,6 +109,7 @@ impl Daemon {
                             let daemon_ver = connection.daemon_ver.clone();
                             let received = received.clone();
                             let respond = respond.clone();
+                            let closed = closed.clone();
                             tasks.spawn(async move {
                                 authenticate_server(&mut stream, &key, &daemon_id, &daemon_ver, HANG_GUARD).await.ok()?;
                                 let mut target = String::new();
@@ -106,6 +132,8 @@ impl Daemon {
                                             Reply::Result(result) => (FrameType::Response, json!({"result":result})),
                                             Reply::Refusal(code, message) => (FrameType::Error, json!({"code":code,"message":message})),
                                             Reply::Unavailable(detail) => (FrameType::Error, json!({"code":"target_unavailable","message":"unavailable","detail":detail})),
+                                            #[cfg(test)]
+                                            Reply::RoutedError(error) => (FrameType::Error, json!(error)),
                                             Reply::Invalid => (FrameType::Response, json!({"wrong":7})),
                                         }
                                     };
@@ -114,6 +142,7 @@ impl Daemon {
                                     write_frame(&mut stream, &reply).await.ok()?;
                                     stream.flush().await.ok()?;
                                 }
+                                closed(&target);
                                 Some(())
                             });
                         }
@@ -174,16 +203,12 @@ fn run(state: &SharedState, method: &str, params: Value) -> ops::OpResult {
 
 /// Runs a served read for a caller that is gone once `gone` is set.
 #[cfg(test)]
-fn for_caller<T>(gone: &Arc<AtomicBool>, read: impl FnOnce() -> T) -> T {
+fn for_caller<T>(gone: &CancellationToken, read: impl FnOnce() -> T) -> T {
     use futures_util::FutureExt;
-    let gone = Arc::clone(gone);
     // A fleet read opens a runtime of its own, so it can't run inside another.
-    crate::abandoned_read::stop_reads_when(
-        move || gone.load(Ordering::SeqCst),
-        async move { read() },
-    )
-    .now_or_never()
-    .expect("a dispatch never waits for another task")
+    crate::abandoned_read::stop_reads_when(gone.clone(), async move { read() })
+        .now_or_never()
+        .expect("a dispatch never waits for another task")
 }
 
 #[cfg(test)]
@@ -666,16 +691,16 @@ fn a_cancelled_fleet_read_asks_no_further_computer_and_ends_as_cancelled() {
             (ops::OP_RUNS_DETAIL, detail(OWNER, "run")),
             (ops::OP_QUOTA_HISTORY, quota()),
         ] {
-            let gone = Arc::new(AtomicBool::new(false));
-            let leaving = Arc::clone(&gone);
+            let gone = CancellationToken::new();
+            let leaving = gone.clone();
             let daemon = Daemon::start(move |target, request| {
-                let leaving = Arc::clone(&leaving);
+                let leaving = leaving.clone();
                 async move {
                     if open(&request) {
                         return Reply::Invalid;
                     }
                     if target == cancelled_at {
-                        leaving.store(true, Ordering::SeqCst);
+                        leaving.cancel();
                     }
                     if target == "callosum" {
                         return roster(vec![computer(OWNER, "owner", Value::Null, true, true)]);

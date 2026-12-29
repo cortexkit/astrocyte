@@ -72,7 +72,7 @@ impl RecordedCall {
                     e.charge_basis_overrides,e.currency,e.media_facts,b.budget_request_id,b.agent_id,
                     b.project_id,d.finish,d.context_limit,d.message_entries,m.message_id,r.mode,
                     c.sign_in_method,c.producer_basis,c.decided_basis,c.source,q.catalog_judges,
-                    t.occurred_at_ms
+                    t.occurred_at_ms,p.paid_credits,p.provider_paid_credits
              FROM usage_event e
              LEFT JOIN budget_event_stamp b ON b.event_id=e.event_key
              LEFT JOIN step_detail d USING(event_key)
@@ -81,6 +81,7 @@ impl RecordedCall {
              LEFT JOIN charge_basis_decision c USING(event_key)
              LEFT JOIN charge_basis_deferred q USING(event_key)
              LEFT JOIN chargeability_transition t ON t.event_key=e.event_key AND t.resolved_by='later_record'
+              LEFT JOIN plan_credit p USING(event_key)
              WHERE e.event_key=?1",
         )?.query_row([key], |row| {
             let recorded_basis = basis(23, &row.get::<_, String>(23)?)?;
@@ -126,6 +127,7 @@ impl RecordedCall {
                     charge_basis: decision.as_ref().map_or(recorded_basis, |d| d.producer_basis),
                     charge_basis_mapping_version: row.get(24)?,
                     charge_basis_overrides: row.get(25)?,
+                    plan_credit: crate::plan_credit::PlanCredit::read_joined(row, 42)?,
                     measurements: Vec::new(),
                     budget_request_id: row.get(28)?,
                     owner: (agent_id.is_some() || project_id.is_some()).then_some(EventOwner { agent_id, project_id }),

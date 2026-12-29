@@ -52,14 +52,24 @@ type QuantityKey = (String, String, i32);
 type FrequencyKey = (String, Option<String>, String, i64);
 
 mod exact {
-    use serde::{Deserialize, Deserializer, Serializer};
+    use serde::{de, Deserializer, Serializer};
     pub fn serialize<S: Serializer>(value: &i128, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_str(&value.to_string())
     }
     pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<i128, D::Error> {
-        String::deserialize(deserializer)?
-            .parse()
-            .map_err(serde::de::Error::custom)
+        // An hour contains many exact decimal strings. Parse straight from
+        // the decoder's buffer, including its scratch space for escapes.
+        struct Exact;
+        impl de::Visitor<'_> for Exact {
+            type Value = i128;
+            fn expecting(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                out.write_str("an integer stored as text")
+            }
+            fn visit_str<E: de::Error>(self, value: &str) -> Result<i128, E> {
+                value.parse().map_err(E::custom)
+            }
+        }
+        deserializer.deserialize_str(Exact)
     }
 }
 
@@ -108,6 +118,10 @@ struct Cell {
     subscription_complete: u64,
     subscription_missing_account: u64,
     covered_measurements: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    paid_extras: Option<Box<PaidExtrasSum>>,
+    #[serde(skip)]
+    credit_fault: Option<PaidExtraError>,
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct Quantity {
@@ -240,8 +254,14 @@ impl Data {
         ledger: &Ledger,
         event: &LedgerEvent,
         key: &Key,
+        credits: &credit::LedgerCredits,
     ) -> Result<(), ReportError> {
         let cell = self.cells.entry(key.clone()).or_default();
+        match credits.get(&event.key) {
+            Some(Ok(extra)) => cell.add_paid_extras(extra.sum)?,
+            Some(Err(fault)) => cell.credit_fault = Some(*fault),
+            None => {}
+        }
         add_count(&mut self.events, 1)?;
         add_count(&mut cell.events, 1)?;
         add_count(&mut cell.measurements, event.measurement_rows())?;
@@ -344,7 +364,7 @@ impl Data {
         };
         for (key, cell) in self.cells {
             let key = without_account_payer(key);
-            merged.cells.entry(key).or_default().merge(&cell)?;
+            merged.cells.entry(key).or_default().merge_recorded(&cell)?;
         }
         for ((key, name), quantity) in self.quantities {
             let key = (without_account_payer(key), name);
@@ -356,12 +376,25 @@ impl Data {
         }
         Ok(merged)
     }
-    fn observe(&mut self, conn: &Connection, filter: &str) -> Result<usize, ReportError> {
-        let ledger = load_scoped_ledger(conn, &DIMENSIONS, Some(filter))?;
+    fn observe(
+        &mut self,
+        conn: &Connection,
+        filter: &str,
+        paid_extras: bool,
+    ) -> Result<usize, ReportError> {
+        let mut credits = credit::LedgerCredits::default();
+        let ledger = load_scoped_ledger_bound(
+            conn,
+            &DIMENSIONS,
+            Some(filter),
+            &[],
+            false,
+            paid_extras.then_some(&mut credits),
+        )?;
         let mut event_keys = HashMap::new();
         for event in &ledger.events {
             let key = summary_cell_key(&ledger, event);
-            self.observe_event(&ledger, event, &key)?;
+            self.observe_event(&ledger, event, &key, &credits)?;
             event_keys.insert(
                 event.key,
                 (
@@ -1031,6 +1064,25 @@ fn needs_payers(conn: &Connection, hour: Hour, fresh: &Data) -> Result<bool, Rep
         .into_iter()
         .any(|(provider, account)| plans.summary_needs_payer(provider, account, span)))
 }
+
+/// Invalidate derived answers and leave an hour for normal summary rebuilding.
+fn requeue_summary(tx: &Transaction<'_>, hour: Hour) -> Result<bool, ReportError> {
+    let updated = tx.execute(
+        "INSERT INTO summary_hour(kind,hour_number,revision)
+         SELECT ?1,?2,1 WHERE NOT EXISTS (
+             SELECT 1 FROM summary_dirty_hour WHERE kind=?1 AND hour_number=?2)
+         ON CONFLICT(kind,hour_number) DO UPDATE SET revision=revision+1",
+        params![hour.kind, hour.number],
+    )?;
+    if updated != 0 {
+        tx.execute(
+            "INSERT INTO summary_dirty_hour VALUES(?1,?2)",
+            params![hour.kind, hour.number],
+        )?;
+    }
+    Ok(updated != 0)
+}
+
 impl SummaryMaintenance {
     pub fn has_pending(&self) -> bool {
         self.pending.is_some()
@@ -1142,15 +1194,21 @@ impl SummaryMaintenance {
             Some(last) => {
                 let filter = chunk_filter(build.hour, build.after, last);
                 if build.audit {
-                    build.data.observe(conn, &filter)?
+                    build.data.observe(conn, &filter, true)?
                 } else {
-                    attribution::observe(
+                    let result = attribution::observe(
                         &mut build.data,
                         &mut build.attribution,
                         conn,
                         &filter,
                         &mut build.attribution_resolver,
-                    )?
+                    );
+                    // A fault can leave this as the only dirty hour. Give a
+                    // due audit its turn even if this rebuild never finishes.
+                    if result.as_ref().is_err_and(PaidExtraError::is_integrity) {
+                        self.prefer_audit = true;
+                    }
+                    result?
                 }
             }
             None => 0,
@@ -1244,31 +1302,31 @@ impl SummaryMaintenance {
             )?;
             let metadata=tx.query_row("SELECT built_revision,format_version,events_total FROM summary_hour WHERE kind=?1 AND hour_number=?2",params![build.hour.kind,build.hour.number],|row|Ok((row.get::<_,Option<i64>>(0)?,row.get::<_,Option<i64>>(1)?,read_sql_integer::<u64>(row, 2)?))).optional().ok().flatten();
             // A malformed derived payload is a rebuild request, never a zero total.
-            let cached =
-                if metadata == Some((Some(build.revision), Some(FORMAT), build.data.events)) {
-                    stored(tx, build.hour)
-                        .and_then(|cached| compare_stored(&cached, &build.data))
-                        .unwrap_or(Stored::Wrong)
-                } else {
-                    Stored::Wrong
-                };
+            let credit_fault = build
+                .data
+                .cells
+                .values()
+                .any(|cell| cell.credit_fault.is_some());
+            let cached = if !credit_fault
+                && metadata == Some((Some(build.revision), Some(FORMAT), build.data.events))
+            {
+                stored(tx, build.hour)
+                    .and_then(|cached| compare_stored(&cached, &build.data))
+                    .unwrap_or(Stored::Wrong)
+            } else {
+                Stored::Wrong
+            };
             // Known revision or format staleness is ordinary rebuild work,
             // not evidence that a clean summary differs from base facts.
             let known_stale = metadata.is_some_and(|(revision, format, _)| {
                 revision != Some(build.revision) || format != Some(FORMAT)
             });
             let waiting = dirty || known_stale;
-            if !waiting && (build.revision == 0 || matches!(cached, Stored::Wrong)) {
-                tx.execute(
-                    "INSERT INTO summary_hour(kind,hour_number,revision) VALUES(?1,?2,1)
-                    ON CONFLICT(kind,hour_number) DO UPDATE SET revision=revision+1",
-                    params![build.hour.kind, build.hour.number],
-                )?;
-                tx.execute(
-                    "INSERT OR IGNORE INTO summary_dirty_hour VALUES(?1,?2)",
-                    params![build.hour.kind, build.hour.number],
-                )?;
-                outcome.mismatch = true;
+            if !dirty
+                && (credit_fault
+                    || (!known_stale && (build.revision == 0 || matches!(cached, Stored::Wrong))))
+            {
+                outcome.mismatch = requeue_summary(tx, build.hour)?;
             } else if !waiting
                 && matches!(cached, Stored::WithoutPayers)
                 && needs_payers(tx, build.hour, &build.data)?
@@ -1326,6 +1384,28 @@ fn merge_map(
     Ok(())
 }
 impl Cell {
+    fn add_paid_extras(&mut self, extras: PaidExtrasSum) -> Result<(), ReportError> {
+        self.paid_extras
+            .get_or_insert_with(Default::default)
+            .checked_add(extras)
+    }
+
+    fn merge_recorded(&mut self, other: &Self) -> Result<(), ReportError> {
+        self.merge(other)?;
+        if let Some(extras) = other.paid_extras.as_deref() {
+            self.add_paid_extras(*extras)?;
+        }
+        self.credit_fault = self.credit_fault.or(other.credit_fault);
+        Ok(())
+    }
+
+    fn selected_paid_extras(&self) -> Result<PaidExtrasSum, ReportError> {
+        if let Some(fault) = self.credit_fault {
+            return Err(fault.into());
+        }
+        Ok(self.paid_extras.as_deref().copied().unwrap_or_default())
+    }
+
     fn merge(&mut self, other: &Self) -> Result<(), ReportError> {
         macro_rules! counts {($($field:ident),*)=>{$(add_count(&mut self.$field,other.$field)?;)*};}
         counts!(
@@ -1518,7 +1598,7 @@ fn scoped_frame<'c>(
     }
     let mut live = Data::default();
     if live_data && dirty != "0" {
-        live.observe(conn, &dirty)?;
+        live.observe(conn, &dirty, false)?;
     }
     Ok(Some(Frame {
         cells,
@@ -1610,9 +1690,36 @@ fn weighted_rank(values: &BTreeMap<i64, u64>, percentile: usize) -> Option<i64> 
     None
 }
 pub(super) fn workclass(conn: &Connection) -> Result<Option<WorkClassReport>, ReportError> {
-    let Some(mut frame) = frame(conn, |_, _, _| Ok(false), true, |_| true)? else {
+    let cortexkit_only = |key: &Key| {
+        let producer = key.0[Grouping::Producer as usize]
+            .as_deref()
+            .unwrap_or_default();
+        crate::usage_origin::Origin::CortexKit
+            .includes(producer, key.0[Grouping::Runner as usize].as_deref())
+    };
+    let Some(mut frame) = frame(
+        conn,
+        |hour, key, cell| {
+            if hour.kind != 0 || cell.priced == 0 || key.1.is_none() {
+                return Ok(false);
+            }
+            // Stored cost frequencies do not key by runner, so a clean hour with
+            // a currency-bearing, priced outside cell falls back to a live
+            // reduction of that hour with the origin test in SQL.
+            Ok(!cortexkit_only(key))
+        },
+        false,
+        cortexkit_only,
+    )?
+    else {
         return Ok(None);
     };
+    if frame.dirty != "0" {
+        let origin_sql = usage_origin::event_sql(crate::usage_origin::Origin::CortexKit);
+        frame
+            .live
+            .observe(conn, &format!("({}) AND {origin_sql}", frame.dirty), false)?;
+    }
     type Group = (String, Option<String>, Option<String>);
     let mut groups: BTreeMap<Group, Cell> = BTreeMap::new();
     for (_, _, key, cell) in &frame.cells {
@@ -1743,6 +1850,7 @@ fn calendar_bucket(ms: i64, timezone: Tz, grain: Grain) -> Result<(i64, i64), Re
 struct SpendBucket {
     quantities: Quantities,
     population: Cell,
+    paid_extras: PaidExtrasSum,
     total: i128,
     metered: i128,
 }
@@ -1750,6 +1858,7 @@ pub(super) fn spend(
     conn: &Connection,
     request: &ReportRequest,
     now_ms: i64,
+    paid_extras: bool,
 ) -> Result<Option<SpendReport>, ReportError> {
     use chrono::Offset;
     let parsed = ParsedReport::new(request)?;
@@ -1786,7 +1895,13 @@ pub(super) fn spend(
     else {
         return Ok(None);
     };
-    let base = spend_report_base(conn, request, now_ms, Some(&frame.dirty))?;
+    let base = spend_report_base(
+        conn,
+        request,
+        now_ms,
+        Some(&frame.dirty),
+        paid_extras && frame.dirty != "0",
+    )?;
     let mut buckets: BTreeMap<BucketKey, SpendBucket> = BTreeMap::new();
     for row in base.rows {
         let key = BucketKey {
@@ -1805,6 +1920,7 @@ pub(super) fn spend(
         };
         let bucket = buckets.entry(key).or_default();
         bucket.quantities.merge(&row.quantities)?;
+        bucket.paid_extras.add_reported(row.paid_extras)?;
         sum(&mut bucket.total, i128::from(row.total_nanos))?;
         sum(&mut bucket.metered, i128::from(row.metered_nanos))?;
         let cell = Cell {
@@ -1888,6 +2004,11 @@ pub(super) fn spend(
         add_count(&mut staleness.measurements, cell.measurements)?;
         add_count(&mut staleness.priced_measurements, cell.priced_measurements)?;
         min(&mut staleness.oldest, cell.oldest);
+        let extras = if paid_extras {
+            cell.selected_paid_extras()?
+        } else {
+            PaidExtrasSum::default()
+        };
         if hour.kind == 1 {
             add_count(&mut undated, cell.events)?;
             continue;
@@ -1917,15 +2038,16 @@ pub(super) fn spend(
             sum(&mut bucket.metered, cell.total)?;
         }
         bucket.population.merge(&cell)?;
+        bucket.paid_extras.checked_add(extras)?;
     }
     let mut rows = Vec::new();
     let mut headline: BTreeMap<Option<String>, SpendTotal> = BTreeMap::new();
-    let mut headline_quantities: BTreeMap<Option<String>, Quantities> = BTreeMap::new();
+    let mut headline_figures: BTreeMap<Option<String>, (Quantities, PaidExtrasSum)> =
+        BTreeMap::new();
     for (key, bucket) in buckets {
-        headline_quantities
-            .entry(key.currency.clone())
-            .or_default()
-            .merge(&bucket.quantities)?;
+        let (quantities, extras) = headline_figures.entry(key.currency.clone()).or_default();
+        quantities.merge(&bucket.quantities)?;
+        extras.checked_add(bucket.paid_extras)?;
         let cell = bucket.population;
         let row = SpendRow {
             valuation: Default::default(),
@@ -1937,6 +2059,7 @@ pub(super) fn spend(
             currency: key.currency,
             total_nanos: i64::try_from(bucket.total).map_err(|_| ReportError::Arithmetic)?,
             metered_nanos: i64::try_from(bucket.metered).map_err(|_| ReportError::Arithmetic)?,
+            paid_extras: bucket.paid_extras.finish()?,
             events_total: cell.events,
             events_priced: cell.priced,
             events_unpriced: cell
@@ -1958,6 +2081,7 @@ pub(super) fn spend(
                 currency: row.currency.clone(),
                 total_nanos: 0,
                 metered_nanos: 0,
+                paid_extras: None,
                 events_total: 0,
                 events_priced: 0,
                 events_unpriced: 0,
@@ -1976,11 +2100,12 @@ pub(super) fn spend(
         )?;
         rows.push(row);
     }
-    for (currency, quantities) in headline_quantities {
-        headline
+    for (currency, (quantities, extras)) in headline_figures {
+        let total = headline
             .get_mut(&currency)
-            .ok_or(ReportError::Integrity("headline currency absent"))?
-            .usage = quantities.render()?;
+            .ok_or(ReportError::Integrity("headline currency absent"))?;
+        total.usage = quantities.render()?;
+        total.paid_extras = extras.finish()?;
     }
     let mut reasons = BTreeMap::new();
     if undated > 0 {
@@ -2190,6 +2315,38 @@ pub(super) fn subscription(
         if !is_subscription(&key) {
             continue;
         }
+        let producer = key.0[Grouping::Producer as usize]
+            .as_deref()
+            .unwrap_or_default();
+        let managed = crate::usage_origin::Origin::CortexKit
+            .includes(producer, key.0[Grouping::Runner as usize].as_deref());
+        if !managed {
+            // Outside covered calls keep their period's row and fee (if any)
+            // without adding counts or quantities.
+            if hour.kind == 0 && cell.subscription_complete > 0 {
+                let at = interval(hour)?.0;
+                let plan = key.0[Grouping::Provider as usize]
+                    .as_deref()
+                    .and_then(|provider| {
+                        plans.find(
+                            provider,
+                            key.0[Grouping::Account as usize].as_deref(),
+                            key.2.as_deref(),
+                            at,
+                        )
+                    });
+                if let Some(plan) = plan {
+                    let bucket = plan_key(&plan, at)?;
+                    let bucket_rows = if plan.credential_row {
+                        &mut credential_rows
+                    } else {
+                        &mut rows
+                    };
+                    bucket_rows.entry(bucket).or_default();
+                }
+            }
+            continue;
+        }
         add_count(&mut coverage.events_total, cell.events)?;
         add_count(
             &mut coverage.zero_measurement_events,
@@ -2291,6 +2448,28 @@ mod tests {
     use crate::fact::ChargeBasis;
     use crate::test_support::{conn, AFTER_EVERY_HOUR_MS};
     use crate::{ingest, pricing, subscription};
+
+    #[test]
+    fn hourly_exact_amounts_require_text_and_preserve_every_digit() {
+        for nanos in [i128::MIN, 0, i128::MAX] {
+            let json = format!(r#"{{"nanos":"{nanos}","contributions":1}}"#);
+            let amount: Money = serde_json::from_str(&json).unwrap();
+            assert_eq!(amount.nanos, nanos);
+            assert_eq!(serde_json::to_string(&amount).unwrap(), json);
+        }
+        let parse = |raw: &str| {
+            serde_json::from_str::<Money>(&format!(r#"{{"nanos":{raw},"contributions":1}}"#))
+        };
+        assert_eq!(parse(r#""\u0031\u0032""#).unwrap().nanos, 12);
+        for raw in [
+            "1",
+            "null",
+            r#""1.5""#,
+            r#""170141183460469231731687303715884105728""#,
+        ] {
+            assert!(parse(raw).is_err(), "{raw}");
+        }
+    }
 
     #[test]
     fn media_skipped_local_coverage_is_live_on_base_and_hourly_paths() {
@@ -2466,11 +2645,14 @@ mod tests {
         request
             .filters
             .insert("model".into(), vec![Some("model-0".into())]);
-        let expected = spend_report_base(&conn, &request, 10_000, None).unwrap();
+        request
+            .filters
+            .insert("origin".into(), vec![Some("unmanaged".into())]);
+        let expected = spend_report_base(&conn, &request, 10_000, None, true).unwrap();
         assert!(!expected.rows.is_empty());
         RAW_CELLS.set(Some((0, 0)));
         let counter = crate::store::VmCounter::start(&conn);
-        let served = spend(&conn, &request, 10_000).unwrap().unwrap();
+        let served = spend(&conn, &request, 10_000, true).unwrap().unwrap();
         let steps = counter.steps();
         let (active, peak) = RAW_CELLS.replace(None).unwrap();
         eprintln!("spend model filter: {steps} SQLite VM steps; {peak} buffered payloads at peak");
@@ -2533,12 +2715,17 @@ mod tests {
                 request
                     .filters
                     .insert("harness".into(), vec![Some(harness.into())]);
-                let summary = spend(&conn, &request, 10_000)
+                if runner.is_none() {
+                    request
+                        .filters
+                        .insert("origin".into(), vec![Some("unmanaged".into())]);
+                }
+                let summary = spend(&conn, &request, 10_000, true)
                     .unwrap()
                     .expect("clean summaries must serve these dimensions");
                 equal(
                     &summary,
-                    &spend_report_base(&conn, &request, 10_000, None).unwrap(),
+                    &spend_report_base(&conn, &request, 10_000, None, true).unwrap(),
                 );
                 assert_eq!(summary.totals[0].events_total, count);
                 assert_eq!(summary.totals[0].total_nanos, nanos);
@@ -2598,8 +2785,8 @@ mod tests {
                 ] {
                     let request = request(timezone, grain, grouping);
                     equal(
-                        &recorded_spend_report(conn, &request, 10_000).unwrap(),
-                        &spend_report_base(conn, &request, 10_000, None).unwrap(),
+                        &recorded_spend_report(conn, &request, 10_000, true).unwrap(),
+                        &spend_report_base(conn, &request, 10_000, None, true).unwrap(),
                     );
                 }
             }
@@ -2622,8 +2809,8 @@ mod tests {
                 let mut request = request("UTC", "day", &["producer", "model"]);
                 request.filters.insert(dimension.name().into(), values);
                 equal(
-                    &recorded_spend_report(conn, &request, 10_000).unwrap(),
-                    &spend_report_base(conn, &request, 10_000, None).unwrap(),
+                    &recorded_spend_report(conn, &request, 10_000, true).unwrap(),
+                    &spend_report_base(conn, &request, 10_000, None, true).unwrap(),
                 );
             }
         }
@@ -2645,8 +2832,8 @@ mod tests {
                             .insert("work_class".into(), vec![None, Some("coding".into())]);
                     }
                     equal(
-                        &recorded_spend_report(conn, &request, 10_000).unwrap(),
-                        &spend_report_base(conn, &request, 10_000, None).unwrap(),
+                        &recorded_spend_report(conn, &request, 10_000, true).unwrap(),
+                        &spend_report_base(conn, &request, 10_000, None, true).unwrap(),
                     );
                 }
             }
@@ -2884,14 +3071,14 @@ mod tests {
         observed_record(&mut conn, 2 * HOUR_MS + 1000);
         add_reading(&conn, &id);
         catch_up(&mut conn);
-        assert!(spend(&conn, &request("UTC", "day", &[]), 10_000)
+        assert!(spend(&conn, &request("UTC", "day", &[]), 10_000, true)
             .unwrap()
             .is_some());
         assert!(coverage(&conn, 10_000).unwrap().is_some());
         assert!(workclass(&conn).unwrap().is_some());
         compare(&conn);
         adjust(&mut conn, &id, "USD", -25, "refund");
-        let report = spend(&conn, &request("UTC", "day", &[]), 10_000)
+        let report = spend(&conn, &request("UTC", "day", &[]), 10_000, true)
             .unwrap()
             .unwrap();
         assert_eq!(
@@ -3013,10 +3200,10 @@ mod tests {
         }
         catch_up(&mut conn);
         let request = request("Asia/Kolkata", "day", &[]);
-        let actual = spend(&conn, &request, 10_000).unwrap().unwrap();
+        let actual = spend(&conn, &request, 10_000, true).unwrap().unwrap();
         equal(
             &actual,
-            &spend_report_base(&conn, &request, 10_000, None).unwrap(),
+            &spend_report_base(&conn, &request, 10_000, None, true).unwrap(),
         );
         assert_eq!(actual.rows.len(), 2);
         assert_eq!(actual.rows[0].total_nanos, 100);
@@ -3365,7 +3552,7 @@ mod tests {
         adjust(&mut conn, &id, "USD", -25, "unmarked");
         assert_eq!(dirty(&conn), 0);
         assert_eq!(
-            spend(&conn, &request("UTC", "day", &[]), 10_000)
+            spend(&conn, &request("UTC", "day", &[]), 10_000, true)
                 .unwrap()
                 .unwrap()
                 .totals[0]
@@ -3809,7 +3996,8 @@ mod tests {
             assert!(spend(
                 &conn,
                 &request("UTC", "month", &["provider", "model"]),
-                10_000
+                10_000,
+                true,
             )
             .unwrap()
             .is_some());

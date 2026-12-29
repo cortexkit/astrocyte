@@ -1,0 +1,583 @@
+[
+  {
+    "reply": {
+      "result": {
+        "alfonso": {
+          "example-alfonso": {
+            "day": {
+              "by_computer": {
+                "00000000000000000000000000000001": {
+                  "estimated_nanos": 0,
+                  "held_nanos": 2000000000,
+                  "priced_nanos": 0
+                },
+                "00000000000000000000000000000002": {
+                  "estimated_nanos": 0,
+                  "held_nanos": 0,
+                  "priced_nanos": 0
+                }
+              },
+              "estimated_nanos": 0,
+              "held_nanos": 2000000000,
+              "limit_nanos": 4000000000,
+              "priced_nanos": 0,
+              "reached": false,
+              "resets_at_ms": 1773183600000,
+              "source": "default"
+            },
+            "month": {
+              "by_computer": {
+                "00000000000000000000000000000001": {
+                  "estimated_nanos": 0,
+                  "held_nanos": 2000000000,
+                  "priced_nanos": 0
+                },
+                "00000000000000000000000000000002": {
+                  "estimated_nanos": 0,
+                  "held_nanos": 0,
+                  "priced_nanos": 0
+                }
+              },
+              "estimated_nanos": 0,
+              "held_nanos": 2000000000,
+              "limit_nanos": 8000000000,
+              "priced_nanos": 0,
+              "reached": false,
+              "resets_at_ms": 1774994400000,
+              "source": "override"
+            }
+          }
+        },
+        "alfonso_default": {
+          "day_nanos": 4000000000
+        },
+        "at_limit": "refuse",
+        "computers": [
+          {
+            "computer": "00000000000000000000000000000001",
+            "limits_match": true,
+            "stale": false,
+            "this": true,
+            "time_zone": "Europe/Madrid",
+            "written_at_ms": null
+          },
+          {
+            "computer": "00000000000000000000000000000002",
+            "differs": [],
+            "limits_match": true,
+            "stale": true,
+            "this": false,
+            "time_zone": "Europe/Madrid",
+            "written_at_ms": 1773143640000
+          },
+          {
+            "computer": "00000000000000000000000000000003",
+            "limits_match": true,
+            "stale": true,
+            "this": false,
+            "written_at_ms": 1773144000000
+          }
+        ],
+        "media": [
+          {
+            "covers": "image",
+            "mode": "ask",
+            "rule_id": "example-image-rule",
+            "scope": "overall"
+          }
+        ],
+        "mirror_lag_ms": 0,
+        "overall": {
+          "day": {
+            "by_computer": {
+              "00000000000000000000000000000001": {
+                "estimated_nanos": 0,
+                "held_nanos": 2000000000,
+                "priced_nanos": 0
+              },
+              "00000000000000000000000000000002": {
+                "estimated_nanos": 0,
+                "held_nanos": 1000000000,
+                "priced_nanos": 0
+              }
+            },
+            "estimated_nanos": 0,
+            "held_nanos": 3000000000,
+            "limit_nanos": 10000000000,
+            "priced_nanos": 0,
+            "reached": false,
+            "resets_at_ms": 1773183600000
+          },
+          "month": {
+            "by_computer": {
+              "00000000000000000000000000000001": {
+                "estimated_nanos": 0,
+                "held_nanos": 2000000000,
+                "priced_nanos": 0
+              },
+              "00000000000000000000000000000002": {
+                "estimated_nanos": 0,
+                "held_nanos": 1000000000,
+                "priced_nanos": 0
+              }
+            },
+            "estimated_nanos": 0,
+            "held_nanos": 3000000000,
+            "limit_nanos": 30000000000,
+            "priced_nanos": 0,
+            "reached": false,
+            "resets_at_ms": 1774994400000
+          }
+        },
+        "project": {
+          "example-project": {
+            "day": {
+              "by_computer": {
+                "00000000000000000000000000000001": {
+                  "estimated_nanos": 0,
+                  "held_nanos": 2000000000,
+                  "priced_nanos": 0
+                },
+                "00000000000000000000000000000002": {
+                  "estimated_nanos": 0,
+                  "held_nanos": 0,
+                  "priced_nanos": 0
+                }
+              },
+              "estimated_nanos": 0,
+              "held_nanos": 2000000000,
+              "priced_nanos": 0,
+              "reached": false,
+              "resets_at_ms": 1773183600000
+            },
+            "month": {
+              "by_computer": {
+                "00000000000000000000000000000001": {
+                  "estimated_nanos": 0,
+                  "held_nanos": 2000000000,
+                  "priced_nanos": 0
+                },
+                "00000000000000000000000000000002": {
+                  "estimated_nanos": 0,
+                  "held_nanos": 0,
+                  "priced_nanos": 0
+                }
+              },
+              "estimated_nanos": 0,
+              "held_nanos": 2000000000,
+              "limit_nanos": 12000000000,
+              "priced_nanos": 0,
+              "reached": false,
+              "resets_at_ms": 1774994400000
+            }
+          }
+        },
+        "sign_in": {
+          "apikey:example:work": {
+            "allowance": {
+              "amount": "5",
+              "left": "5",
+              "unit": "request",
+              "used": "0"
+            },
+            "day": {
+              "by_computer": {
+                "00000000000000000000000000000001": {
+                  "estimated_nanos": 0,
+                  "held_nanos": 2000000000,
+                  "priced_nanos": 0
+                },
+                "00000000000000000000000000000002": {
+                  "estimated_nanos": 0,
+                  "held_nanos": 0,
+                  "priced_nanos": 0
+                }
+              },
+              "estimated_nanos": 0,
+              "held_nanos": 2000000000,
+              "priced_nanos": 0,
+              "reached": false,
+              "resets_at_ms": 1773183600000
+            },
+            "month": {
+              "by_computer": {
+                "00000000000000000000000000000001": {
+                  "estimated_nanos": 0,
+                  "held_nanos": 2000000000,
+                  "priced_nanos": 0
+                },
+                "00000000000000000000000000000002": {
+                  "estimated_nanos": 0,
+                  "held_nanos": 0,
+                  "priced_nanos": 0
+                }
+              },
+              "estimated_nanos": 0,
+              "held_nanos": 2000000000,
+              "limit_nanos": 9000000000,
+              "priced_nanos": 0,
+              "reached": false,
+              "resets_at_ms": 1774994400000
+            }
+          }
+        },
+        "status_revision": 1773144000000,
+        "synced_at_ms": null,
+        "time_zone": "Europe/Madrid",
+        "unknown_payer": [
+          {
+            "calls_this_month": 1,
+            "credential_id": "apikey:example:unknown"
+          }
+        ],
+        "unresolved_unmatched_metered_calls": 0,
+        "when_unreachable": "keep_going"
+      }
+    },
+    "request": {
+      "method": "spend.limits.status",
+      "params": {}
+    }
+  },
+  {
+    "reply": {
+      "result": {
+        "alfonso": {
+          "example-alfonso": {
+            "day": {
+              "estimated_nanos": 0,
+              "held_nanos": 2000000000,
+              "limit_nanos": 4000000000,
+              "priced_nanos": 0,
+              "reached": false,
+              "resets_at_ms": 1773183600000,
+              "source": "default"
+            },
+            "month": {
+              "estimated_nanos": 0,
+              "held_nanos": 2000000000,
+              "limit_nanos": 8000000000,
+              "priced_nanos": 0,
+              "reached": false,
+              "resets_at_ms": 1774994400000,
+              "source": "override"
+            }
+          }
+        },
+        "alfonso_default": {
+          "day_nanos": 4000000000
+        },
+        "at_limit": "refuse",
+        "computers": [
+          {
+            "computer": "00000000000000000000000000000001",
+            "limits_match": true,
+            "stale": false,
+            "this": true,
+            "time_zone": "Europe/Madrid",
+            "written_at_ms": null
+          },
+          {
+            "computer": "00000000000000000000000000000002",
+            "differs": [],
+            "limits_match": true,
+            "stale": true,
+            "this": false,
+            "time_zone": "Europe/Madrid",
+            "written_at_ms": 1773143640000
+          },
+          {
+            "computer": "00000000000000000000000000000003",
+            "limits_match": true,
+            "stale": true,
+            "this": false,
+            "written_at_ms": 1773144000000
+          }
+        ],
+        "media": [
+          {
+            "covers": "image",
+            "mode": "ask",
+            "rule_id": "example-image-rule",
+            "scope": "overall"
+          }
+        ],
+        "mirror_lag_ms": 0,
+        "overall": {
+          "day": {
+            "by_computer": {
+              "00000000000000000000000000000001": {
+                "estimated_nanos": 0,
+                "held_nanos": 2000000000,
+                "priced_nanos": 0
+              },
+              "00000000000000000000000000000002": {
+                "estimated_nanos": 0,
+                "held_nanos": 1000000000,
+                "priced_nanos": 0
+              }
+            },
+            "estimated_nanos": 0,
+            "held_nanos": 3000000000,
+            "limit_nanos": 10000000000,
+            "priced_nanos": 0,
+            "reached": false,
+            "resets_at_ms": 1773183600000
+          },
+          "month": {
+            "by_computer": {
+              "00000000000000000000000000000001": {
+                "estimated_nanos": 0,
+                "held_nanos": 2000000000,
+                "priced_nanos": 0
+              },
+              "00000000000000000000000000000002": {
+                "estimated_nanos": 0,
+                "held_nanos": 1000000000,
+                "priced_nanos": 0
+              }
+            },
+            "estimated_nanos": 0,
+            "held_nanos": 3000000000,
+            "limit_nanos": 30000000000,
+            "priced_nanos": 0,
+            "reached": false,
+            "resets_at_ms": 1774994400000
+          }
+        },
+        "project": {
+          "example-project": {
+            "day": {
+              "estimated_nanos": 0,
+              "held_nanos": 2000000000,
+              "priced_nanos": 0,
+              "reached": false,
+              "resets_at_ms": 1773183600000
+            },
+            "month": {
+              "estimated_nanos": 0,
+              "held_nanos": 2000000000,
+              "limit_nanos": 12000000000,
+              "priced_nanos": 0,
+              "reached": false,
+              "resets_at_ms": 1774994400000
+            }
+          }
+        },
+        "sign_in": {
+          "apikey:example:work": {
+            "allowance": {
+              "amount": "5",
+              "left": "5",
+              "unit": "request",
+              "used": "0"
+            },
+            "day": {
+              "estimated_nanos": 0,
+              "held_nanos": 2000000000,
+              "priced_nanos": 0,
+              "reached": false,
+              "resets_at_ms": 1773183600000
+            },
+            "month": {
+              "estimated_nanos": 0,
+              "held_nanos": 2000000000,
+              "limit_nanos": 9000000000,
+              "priced_nanos": 0,
+              "reached": false,
+              "resets_at_ms": 1774994400000
+            }
+          }
+        },
+        "status_revision": 1773144000000,
+        "synced_at_ms": null,
+        "time_zone": "Europe/Madrid",
+        "unknown_payer": [
+          {
+            "calls_this_month": 1,
+            "credential_id": "apikey:example:unknown"
+          }
+        ],
+        "unresolved_unmatched_metered_calls": 0,
+        "when_unreachable": "keep_going"
+      }
+    },
+    "request": {
+      "method": "spend.limits.status",
+      "params": {
+        "view": "budgets"
+      }
+    }
+  },
+  {
+    "reply": {
+      "result": {
+        "computers": [
+          {
+            "computer": "00000000000000000000000000000001",
+            "limits_match": true,
+            "stale": false,
+            "this": true,
+            "time_zone": "Europe/Madrid",
+            "written_at_ms": null
+          },
+          {
+            "computer": "00000000000000000000000000000002",
+            "differs": [],
+            "limits_match": true,
+            "stale": true,
+            "this": false,
+            "time_zone": "Europe/Madrid",
+            "written_at_ms": 1773143640000
+          },
+          {
+            "computer": "00000000000000000000000000000003",
+            "limits_match": true,
+            "stale": true,
+            "this": false,
+            "written_at_ms": 1773144000000
+          }
+        ],
+        "mirror_lag_ms": 0,
+        "overall": {
+          "day": {
+            "by_computer": {
+              "00000000000000000000000000000001": {
+                "estimated_nanos": 0,
+                "held_nanos": 2000000000,
+                "priced_nanos": 0
+              },
+              "00000000000000000000000000000002": {
+                "estimated_nanos": 0,
+                "held_nanos": 1000000000,
+                "priced_nanos": 0
+              }
+            },
+            "estimated_nanos": 0,
+            "held_nanos": 3000000000,
+            "limit_nanos": 10000000000,
+            "priced_nanos": 0,
+            "reached": false,
+            "resets_at_ms": 1773183600000
+          },
+          "month": {
+            "by_computer": {
+              "00000000000000000000000000000001": {
+                "estimated_nanos": 0,
+                "held_nanos": 2000000000,
+                "priced_nanos": 0
+              },
+              "00000000000000000000000000000002": {
+                "estimated_nanos": 0,
+                "held_nanos": 1000000000,
+                "priced_nanos": 0
+              }
+            },
+            "estimated_nanos": 0,
+            "held_nanos": 3000000000,
+            "limit_nanos": 30000000000,
+            "priced_nanos": 0,
+            "reached": false,
+            "resets_at_ms": 1774994400000
+          }
+        },
+        "sign_in": {
+          "apikey:example:work": {
+            "allowance": {
+              "amount": "5",
+              "left": "5",
+              "unit": "request",
+              "used": "0"
+            },
+            "month": {
+              "estimated_nanos": 0,
+              "held_nanos": 2000000000,
+              "limit_nanos": 9000000000,
+              "priced_nanos": 0,
+              "reached": false,
+              "resets_at_ms": 1774994400000
+            }
+          }
+        },
+        "status_revision": 1773144000000,
+        "synced_at_ms": null,
+        "time_zone": "Europe/Madrid",
+        "unknown_payer": [
+          {
+            "calls_this_month": 1,
+            "credential_id": "apikey:example:unknown"
+          }
+        ],
+        "unresolved_unmatched_metered_calls": 0
+      }
+    },
+    "request": {
+      "method": "spend.limits.status",
+      "params": {
+        "view": "sign_ins"
+      }
+    }
+  },
+  {
+    "reply": {
+      "result": {
+        "overall": {
+          "month": {
+            "resets_at_ms": 1774994400000
+          }
+        },
+        "time_zone": "Europe/Madrid"
+      }
+    },
+    "request": {
+      "method": "spend.limits.status",
+      "params": {
+        "view": "period"
+      }
+    }
+  },
+  {
+    "reply": {
+      "result": {
+        "rows": [
+          {
+            "at_ms": 1767340799998,
+            "cursor": "c2",
+            "decision": "refuse",
+            "limit": {
+              "limit_nanos": 2000000000,
+              "period": "day",
+              "resets_at_ms": 1767398400000,
+              "scope": "overall",
+              "spent_nanos": 0
+            },
+            "request_id": "earlier",
+            "spender_module": "unknown"
+          },
+          {
+            "at_ms": 1767340799996,
+            "cursor": "c4",
+            "decision": "refuse",
+            "limit": {
+              "limit_nanos": 4000000000,
+              "period": "day",
+              "resets_at_ms": 1767398400000,
+              "scope": "overall",
+              "spent_nanos": 0
+            },
+            "request_id": "latest",
+            "spender_module": "unknown"
+          }
+        ],
+        "through": "c4"
+      }
+    },
+    "request": {
+      "method": "spend.limits.events",
+      "params": {
+        "limit": 2,
+        "newest": true
+      }
+    }
+  }
+]

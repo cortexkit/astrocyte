@@ -45,7 +45,7 @@ against fusiform. It serves spend and usage diagnostics over subc.
 ## Durable state
 
 The leased SQLite store uses WAL, FULL sync, foreign keys and a 5 s busy timeout.
-The `STORE_CHAIN` in `store.rs` is at version 118 with no harmless steps.
+The `STORE_CHAIN` in `store.rs` is at version 123, with no steps marked safe to downgrade across.
 Startup and Doctor use it to check newer stores. Immutable-table triggers reject
 even `INSERT OR REPLACE`. Internal row IDs stay private. See the
 [data model](docs/data-model.md#tables).
@@ -154,12 +154,12 @@ See [subscription multiplier](docs/subscription-multiplier.md).
 
 ## Cache diagnostics and the step feed
 
-Cache diagnostics report session summaries, step verdicts and dropped prompts.
-`usage.cache.sessions` reads the store; `usage.cache.steps` answers from memory
-(`recent_steps.rs`) when it covers the window, and pages through any chat, also
-Model Runner's. The live step feed keeps a day of steps in `step_feed`, merging
-them with runner events; a recorded row wins. Subscribers get
-the latest feed cursor and fetch rows. `speed.rs` sums an hour in memory.
+`usage.cache.sessions` reads the store. `usage.cache.steps` pages through any
+chat, including Model Runner's, using `recent_steps.rs` for recent windows.
+`step_feed` keeps a day of steps. A recorded step replaces the runner's
+live report of that step.
+`usage.steps.summary` returns charts and their expiry times. Subscribers
+follow changes by cursor. `speed.rs` sums an hour in memory.
 Only local apps and the person's phones and desktops via Callosum may read them.
 
 ## Serving and write ordering
@@ -199,7 +199,8 @@ Reads:
 - multiplier: `spend.multiplier.report`, `spend.multiplier.pace`;
 - usage: `usage.cache.sessions`, `usage.cache.steps`, `usage.runs.list`,
   `usage.runs.rows`, `usage.runs.detail`, `usage.runs.subscribe`,
-  `usage.steps.read`, `usage.steps.subscribe`, `usage.speed.read`;
+  `usage.steps.read`, `usage.steps.summary`, `usage.steps.hosts`, `usage.steps.context`,
+  `usage.steps.subscribe`, `usage.speed.read`;
 - `watermark.get` for THALAMUS and `restore.here` for local restore checks.
 
 Writes: `budget.verdict`, `budget.release`, `budget.withdraw`,

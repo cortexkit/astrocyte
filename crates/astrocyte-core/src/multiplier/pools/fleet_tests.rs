@@ -291,11 +291,23 @@ fn fleet_multiplier_nameless_call_on_another_computer_takes_the_hour() {
     let alone = compute(&day, &rates, &served, &identity, &[]);
     assert_eq!(alone[0].api_nanos, 92_000_000);
 
+    let before = reply(&local, &day, END);
+    super::super::call_tests::call_from(
+        &local,
+        "named-outside",
+        "pi",
+        (Some(CATALOG_PROVIDER), Some("other")),
+        (Some(ACCOUNT.1), None, None),
+        (START + 20, INCLUDED),
+    );
+    assert_eq!(reply(&local, &day, END), before);
+
     // The other computer hasn't loaded a rate for this model.
     for (id, account) in [("terminal-1", None), ("terminal-2", Some(""))] {
-        call(
+        super::super::call_tests::call_from(
             &remote,
             id,
+            "pi",
             (Some(CATALOG_PROVIDER), Some("unloaded")),
             (account, None, None),
             (START + 20, "unknown"),

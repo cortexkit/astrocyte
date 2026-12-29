@@ -15,6 +15,10 @@ const DIR: &str = concat!(
 );
 
 fn fixture() -> SharedState {
+    fixture_with_pi("pi", Some("thalamus"))
+}
+
+fn fixture_with_pi(producer: &str, runner: Option<&str>) -> SharedState {
     let state = test_state();
     state.with_conn(|conn| {
         // No rate is ever published for these models, so their hours stay pending.
@@ -24,7 +28,7 @@ fn fixture() -> SharedState {
                 conn.execute("INSERT INTO measurement(event_key,role,unit,kind,source,quantity_units,quantity_exponent) VALUES((SELECT event_key FROM usage_event WHERE event_id=?1),?2,?3,'billed','synthetic',?4,0)",rusqlite::params![id,role,unit,quantity]).unwrap();
             }
         }
-        conn.execute("INSERT INTO usage_event(event_id,producer,producer_ref,occurred_at_ms,recorded_at_ms,charge_basis) VALUES('unknown','pi','unknown',1,1,'metered_api')",[]).unwrap();
+        conn.execute("INSERT INTO usage_event(event_id,producer,producer_ref,occurred_at_ms,recorded_at_ms,charge_basis,harness,runner) VALUES('unknown',?1,'unknown',1,1,'metered_api','pi',?2)",rusqlite::params![producer,runner]).unwrap();
         conn.execute("INSERT INTO measurement(event_key,role,unit,kind,source) VALUES((SELECT event_key FROM usage_event WHERE event_id='unknown'),'input','token','billed','synthetic')",[]).unwrap();
         Ok(())
     }).unwrap();
@@ -167,7 +171,6 @@ fn vectors() -> Vec<(String, Value)> {
     let mut cases=vec![
         ("one-grouping",json!({"grouping":["producer"]})),
         ("two-groupings",json!({"grouping":["producer","model"]})),
-        ("runner-harness",json!({"grouping":["runner","harness"]})),
         ("hour",json!({"grain":"hour","from_ms":0,"to_ms":7_200_000})),
         ("where-null",json!({"grouping":["producer"],"where":{"work_class":[null],"producer":["broca","pi"]}})),
         ("range",json!({"from_ms":1,"to_ms":2})),
@@ -193,6 +196,17 @@ fn vectors() -> Vec<(String, Value)> {
         .into_iter()
         .map(|(name, q)| (format!("{name}.json"), served(&state, q)))
         .collect();
+    // The published runner example includes a Pi call with no runner label.
+    // A pre-label payer record has that shape. A standalone Pi call would
+    // now belong to Unmanaged instead of appearing on the default report.
+    let legacy = fixture_with_pi("thalamus-harness", None);
+    vectors.insert(
+        2,
+        (
+            "runner-harness.json".into(),
+            served(&legacy, json!({"grouping":["runner","harness"]})),
+        ),
+    );
     let valued = plan_fixture(false, Some("USD"));
     for (name, query) in [
         (

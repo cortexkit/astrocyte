@@ -59,6 +59,10 @@ impl Origin {
             _ => None,
         }
     }
+
+    pub fn includes(self, producer: &str, runner: Option<&str>) -> bool {
+        classify(producer, runner) == self
+    }
 }
 
 pub fn is_unmanaged_producer(producer: &str) -> bool {
@@ -73,6 +77,25 @@ pub fn classify(producer: &str, runner: Option<&str>) -> Origin {
         Origin::Unmanaged
     } else {
         Origin::CortexKit
+    }
+}
+
+/// SQL predicate over `usage_event` columns (`producer`, `runner`) selecting
+/// exactly `origin`'s calls. Uses literal producer names and no bind parameters
+/// so callers can embed it in parameterless and parameterized queries alike.
+pub fn event_sql(origin: Origin) -> String {
+    columns_sql(origin, "producer", "runner")
+}
+
+/// Select by origin given SQL expressions for the producer name and nullable runner name.
+pub(crate) fn columns_sql(origin: Origin, producer: &str, runner: &str) -> String {
+    match origin {
+        Origin::Unmanaged => {
+            format!("({producer} IN ({UNMANAGED_PRODUCERS_SQL}) AND {runner} IS NULL)")
+        }
+        Origin::CortexKit => {
+            format!("({runner} IS NOT NULL OR {producer} NOT IN ({UNMANAGED_PRODUCERS_SQL}))")
+        }
     }
 }
 
@@ -149,5 +172,48 @@ mod tests {
         }
         assert_eq!(Origin::parse("unmanaged-ish"), None);
         assert_eq!(Origin::parse(""), None);
+    }
+
+    #[test]
+    fn sql_predicate_matches_the_rust_classifier_for_events() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE usage_event(producer TEXT NOT NULL, runner TEXT);")
+            .unwrap();
+        let mut samples = Vec::new();
+        for producer in UNMANAGED_PRODUCERS
+            .into_iter()
+            .chain(["broca", "magic-context", "fixture"])
+        {
+            for runner in [None, Some("thalamus"), Some("broca"), Some("")] {
+                samples.push((producer, runner));
+            }
+        }
+        for (producer, runner) in &samples {
+            conn.execute(
+                "INSERT INTO usage_event(producer,runner) VALUES(?1,?2)",
+                rusqlite::params![producer, runner],
+            )
+            .unwrap();
+        }
+        for origin in [Origin::CortexKit, Origin::Unmanaged] {
+            let mut expected: Vec<String> = samples
+                .iter()
+                .filter(|(producer, runner)| origin.includes(producer, *runner))
+                .map(|(producer, _)| (*producer).to_string())
+                .collect();
+            let mut hits: Vec<String> = conn
+                .prepare(&format!(
+                    "SELECT producer FROM usage_event WHERE {}",
+                    event_sql(origin)
+                ))
+                .unwrap()
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            expected.sort();
+            hits.sort();
+            assert_eq!(hits, expected, "usage_event SQL for {origin:?}");
+        }
     }
 }

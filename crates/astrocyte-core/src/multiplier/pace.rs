@@ -291,7 +291,7 @@ pub fn multiplier_pace(
         .collect();
     for_events(
         conn,
-        PLAN_CALL_PREDICATE,
+        &plan_call_predicate(),
         &[SqlValue::Integer(from), SqlValue::Integer(to)],
         |event, paying_credential| {
             let plan = pools::call_logins(

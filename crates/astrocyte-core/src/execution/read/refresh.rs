@@ -186,6 +186,7 @@ pub fn rows(
                     &candidate.identity,
                     Some((range.bounds(), &figures.allocation)),
                     &mut billed,
+                    None,
                 )?;
                 reply
                     .rows

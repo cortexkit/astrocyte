@@ -1592,8 +1592,8 @@ mod multiplier_stage_tests {
             state.ordered_write(|tx| {
                 for day in 1..=7 {
                     let id = format!("event-{day}");
-                    tx.execute("INSERT INTO usage_event(event_id,producer,producer_ref,occurred_at_ms,recorded_at_ms,provider,model,charge_basis,account_ref)
-                                VALUES (?1,'opencode',?1,?2,?2,'openai','m','subscription_included','acct')", params![id, DAY_START - day * DAY_MS]).unwrap();
+                    tx.execute("INSERT INTO usage_event(event_id,producer,producer_ref,occurred_at_ms,recorded_at_ms,provider,model,charge_basis,account_ref,runner)
+                                VALUES (?1,'opencode',?1,?2,?2,'openai','m','subscription_included','acct','thalamus')", params![id, DAY_START - day * DAY_MS]).unwrap();
                     tx.execute("INSERT INTO measurement(event_key,role,unit,kind,source,quantity_units,quantity_exponent)
                                 SELECT event_key,'input','token','billed','usage.input',1000,0 FROM usage_event WHERE event_id=?1", [id]).unwrap();
                 }
@@ -2437,6 +2437,7 @@ mod multiplier_stage_tests {
                 service_tier_models: Vec::new(),
                 charge_basis: Vec::new(),
                 plan_charge_basis: Vec::new(),
+                credit_billing: Vec::new(),
             })
         }
     }
@@ -2509,7 +2510,7 @@ mod multiplier_stage_tests {
             .unwrap();
     }
 
-    /// Dense, unsaturated quota history and 1,000 opencode/openai tokens inside
+    /// Dense, unsaturated quota history and 1,000 tokens from a CortexKit OpenCode chat inside
     /// the seven days before `DAY_START`, with no active reader runtime rows.
     fn seed_usage(state: &SharedState) {
         seed_usage_with(state, true);
@@ -2555,8 +2556,8 @@ mod multiplier_stage_tests {
                 }
                  if with_event {
                  tx.execute(
-                     "INSERT INTO usage_event (event_id,producer,producer_lineage,producer_ref,occurred_at_ms,recorded_at_ms,provider,model,charge_basis,account_ref)
-                      VALUES ('e1','opencode','lineage','e1',?1,?1,'openai','m','subscription_included','acct')",
+                     "INSERT INTO usage_event (event_id,producer,producer_lineage,producer_ref,occurred_at_ms,recorded_at_ms,provider,model,charge_basis,account_ref,runner)
+                      VALUES ('e1','opencode','lineage','e1',?1,?1,'openai','m','subscription_included','acct','thalamus')",
                     [DAY_START - 2 * DAY_MS],
                 )
                 .map_err(|error| error.to_string())?;
@@ -2993,8 +2994,8 @@ mod multiplier_stage_tests {
     fn record_late_usage(state: &SharedState, recorded_at_ms: i64) {
         state.ordered_write(|tx| {
             tx.execute(
-                "INSERT INTO usage_event (event_id,producer,producer_lineage,producer_ref,occurred_at_ms,recorded_at_ms,provider,model,charge_basis,account_ref)
-                 VALUES ('late','opencode','lineage','late',?1,?2,'openai','m','subscription_included','acct')",
+                "INSERT INTO usage_event (event_id,producer,producer_lineage,producer_ref,occurred_at_ms,recorded_at_ms,provider,model,charge_basis,account_ref,runner)
+                  VALUES ('late','opencode','lineage','late',?1,?2,'openai','m','subscription_included','acct','thalamus')",
                 params![DAY_START - DAY_MS, recorded_at_ms],
             ).map_err(|error| error.to_string())?;
             tx.execute(
@@ -3718,8 +3719,8 @@ mod multiplier_stage_tests {
                 ).unwrap();
             }
             tx.execute(
-                "INSERT INTO usage_event(event_id,producer,producer_ref,occurred_at_ms,recorded_at_ms,provider,model,charge_basis,account_ref)
-                 VALUES ('final-hour','opencode','final-hour',?1,?1,'openai','m','subscription_included','acct')",
+                "INSERT INTO usage_event(event_id,producer,producer_ref,occurred_at_ms,recorded_at_ms,provider,model,charge_basis,account_ref,runner)
+                 VALUES ('final-hour','opencode','final-hour',?1,?1,'openai','m','subscription_included','acct','thalamus')",
                 [DAY_START - 60_000],
             ).unwrap();
             tx.execute(

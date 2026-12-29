@@ -126,6 +126,18 @@ fn manifest_prints_the_hello_manifest_and_starts_nothing() {
         .as_array()
         .unwrap()
         .contains(&serde_json::json!("doctor/v1")));
+    assert_eq!(
+        manifest["operation_requires"]["spend.first_recorded"],
+        serde_json::json!(["spend.report"])
+    );
+    assert!(!manifest["capabilities"]["provides"]
+        .as_array()
+        .unwrap()
+        .contains(&serde_json::json!("spend-overview/v1")));
+    assert_eq!(
+        manifest["operation_requires"]["spend.overview"],
+        serde_json::json!(["spend.report"])
+    );
     subc_protocol::manifest::validate_hello_provider_declarations(
         &serde_json::json!({"manifest":&manifest}),
     )
@@ -160,6 +172,9 @@ fn manifest_prints_the_hello_manifest_and_starts_nothing() {
                 {"surface": "management", "name": "usage.cache.sessions", "audience": ["app"]},
                 {"surface": "management", "name": "usage.cache.steps", "audience": ["app", "phone"]},
                 {"surface": "management", "name": "usage.steps.read", "audience": ["app", "phone"]},
+                {"surface": "management", "name": "usage.steps.summary", "audience": ["app"]},
+                {"surface": "management", "name": "usage.steps.hosts", "audience": ["app"]},
+                {"surface": "management", "name": "usage.steps.context", "audience": ["app", "phone"]},
                 {"surface": "management", "name": "usage.steps.subscribe", "audience": ["app", "phone"]},
                 {"surface": "management", "name": "usage.speed.read", "audience": ["app"]},
                 {"surface": "management", "name": "spend.limits.status", "audience": ["app", "phone"]},
@@ -168,6 +183,8 @@ fn manifest_prints_the_hello_manifest_and_starts_nothing() {
                 {"surface": "management", "name": "spend.limits.events", "audience": ["app", "phone"]},
                 {"surface": "management", "name": "spend.limits.subscribe", "audience": ["app", "phone"]},
                 {"surface": "management", "name": "spend.report", "audience": ["app", "phone"]},
+                {"surface": "management", "name": "spend.first_recorded", "audience": ["app"]},
+                {"surface": "management", "name": "spend.overview", "audience": ["app"]},
                 {"surface": "management", "name": "spend.quota.history", "audience": ["app", "phone"]},
                 {"surface": "management", "name": "spend.multiplier.report", "audience": ["app", "phone"]},
                 {"surface": "management", "name": "usage.runs.list", "audience": ["app", "phone"]},
@@ -176,6 +193,18 @@ fn manifest_prints_the_hello_manifest_and_starts_nothing() {
                 {"surface": "management", "name": "usage.runs.subscribe", "audience": ["app", "phone"]}
             ]
         }})
+    );
+    assert_eq!(
+        manifest["operation_requires"]["usage.steps.summary"],
+        serde_json::json!(["usage.steps.read"])
+    );
+    assert_eq!(
+        manifest["operation_requires"]["usage.steps.hosts"],
+        serde_json::json!(["usage.steps.read", "usage.cache.steps"])
+    );
+    assert_eq!(
+        manifest["operation_requires"]["usage.steps.context"],
+        serde_json::json!(["usage.steps.read", "usage.cache.steps"])
     );
     for operation in manifest["provider_declarations"]["callosum"]["phone_operations"]
         .as_array()

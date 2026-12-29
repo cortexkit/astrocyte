@@ -2324,3 +2324,315 @@ fn broca_attempt_double_billing_guard_sets_aside_later_legacy_segment() {
         1
     );
 }
+
+fn credit_segment(id: &str) -> Value {
+    json!({
+        "fact_id": id, "run_id": "credit-run",
+        "session": {"harness": "runner", "session": "example"},
+        "provider": "openai", "model": "gpt-example",
+        "resolved_credential_id": "chatgpt:openai:personal",
+        "charge_basis": "subscription_included",
+        "usage": {"input_tokens": 9}, "occurred_at_ms": 1_000,
+    })
+}
+
+fn credit_attempt(id: &str) -> Value {
+    json!({
+        "kind": "model_attempt", "fact_id": id, "run_id": "credit-run",
+        "session": {"harness": "runner", "session": "example"},
+        "step_id": 1, "attempt": 1, "outcome": "complete",
+        "provider": "openai", "model": "gpt-example",
+        "usage_by_model": [{
+            "provider": "openai", "model": "gpt-example",
+            "segment_fact_id": "segment", "usage": {"input_tokens": 9},
+        }],
+        "reasoning_included_in_output": true, "content_received": true, "response_bytes": 64,
+        "auth_selection": "apikey:openai:routed",
+        "resolved_credential_id": "chatgpt:openai:personal",
+        "charge_basis": "subscription_included", "sent_at_ms": 1_000, "recorded_at_ms": 1_100,
+    })
+}
+
+#[test]
+fn broca_plan_credit_rejects_bad_rows_and_keeps_draining() {
+    let directory = TempDir::new().unwrap();
+    let path = directory.path().join("run-index.db");
+    create_store(&path, "credit-invalid", 1);
+    let mut rows = Vec::new();
+    for (field, value) in [
+        ("paid_credits", json!(null)),
+        ("paid_credits", json!(false)),
+        ("paid_credits", json!(1)),
+        ("provider_paid_credits", json!(null)),
+        ("provider_paid_credits", json!("false")),
+    ] {
+        let mut segment = credit_segment(&format!("bad-segment-{}", rows.len()));
+        let mut attempt = credit_attempt(&format!("bad-attempt-{}", rows.len()));
+        segment[field] = value.clone();
+        attempt[field] = value;
+        rows.extend([segment, attempt]);
+    }
+    for (field, value) in [
+        ("paid_credits", json!(true)),
+        ("provider_paid_credits", Value::Null),
+    ] {
+        let mut attempt = credit_attempt(&format!("bad-share-{}", rows.len()));
+        attempt["usage_by_model"][0][field] = value;
+        rows.push(attempt);
+    }
+    let bad = i64::try_from(rows.len()).unwrap();
+    let mut good = credit_attempt("valid-answer");
+    good["provider_paid_credits"] = json!(false);
+    rows.push(good);
+    append_values(&path, &rows);
+
+    let state = test_state();
+    assert_eq!(drain(&state, &path).consumed_ordinal, Some(bad + 1));
+    assert_eq!(set_aside_rows(&state).len(), usize::try_from(bad).unwrap());
+    assert_eq!(
+        state.set_aside_watch().counted(BROCA_SOURCE_KEY),
+        (u64::try_from(bad).unwrap(), 1)
+    );
+    assert_eq!(
+        read_rows(
+            &state,
+            "SELECT e.producer_ref,e.charge_basis,p.paid_credits,p.provider_paid_credits
+             FROM usage_event e JOIN plan_credit p USING(event_key)",
+            |r| Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?
+            )),
+        ),
+        [(
+            "model_attempt:valid-answer:0".into(),
+            "subscription_included".into(),
+            0,
+            0
+        )],
+    );
+    assert_eq!(count(&state, "usage_event"), 1);
+}
+
+#[test]
+fn broca_plan_credit_bills_only_eligible_shares_and_keeps_hold_ownership() {
+    let directory = TempDir::new().unwrap();
+    let path = directory.path().join("run-index.db");
+    create_store(&path, "credit-shares", 1);
+    let mut mixed = credit_attempt("mixed");
+    mixed["provider"] = json!("google");
+    mixed["paid_credits"] = json!(true);
+    mixed["provider_paid_credits"] = json!(false);
+    mixed["usage_by_model"].as_array_mut().unwrap().push(json!({
+        "provider": "anthropic", "model": "claude-example", "segment_fact_id": "other-segment",
+        "usage": {"input_tokens": 5},
+    }));
+    // Check the reader before the ledger independently removes ineligible marks.
+    let decoded =
+        crate::wire_map::map_attempt(serde_json::from_value(mixed.clone()).unwrap()).unwrap();
+    assert_eq!(decoded.calls.len(), 2);
+    assert_eq!(
+        decoded.calls[0].event.plan_credit,
+        astrocyte_core::plan_credit::PlanCredit::new(true, Some(false))
+    );
+    assert_eq!(decoded.calls[1].event.plan_credit, None);
+    assert_eq!(decoded.calls[0].event.runner.as_deref(), Some("broca"));
+
+    let mut refresh = credit_segment("refresh");
+    refresh["warm"] = json!(true);
+    refresh["admission_id"] = json!("refresh-admission");
+    refresh["paid_credits"] = json!(true);
+    let mut fork = credit_segment("side-answer");
+    fork["run_id"] = json!("fork-run");
+    fork["provider"] = json!("anthropic");
+    fork["model"] = json!("claude-example");
+    fork["resolved_credential_id"] = json!("oauth:anthropic:personal");
+    fork["provider_paid_credits"] = json!(true);
+    append_values(&path, &[mixed, refresh, fork]);
+
+    let state = test_state();
+    let mut config = state.desired_config();
+    config.spend_limits = serde_json::from_value(json!({"overall":{"day_usd":1}})).unwrap();
+    state.publish_desired(config, 1);
+    state.reconcile_budget_in_utc_for_test(1_000);
+    for (request, credential) in [
+        ("credit-run", "run-owner"),
+        ("refresh-admission", "refresh-owner"),
+    ] {
+        let reply = crate::ops::budget_verdict_for_module_with_clock(
+            &state,
+            &json!({"request_id":request, "kind":"model", "est_cost_nanos":100_000,
+                    "credential_id":credential}),
+            "broca",
+            || 1_000,
+        )
+        .unwrap();
+        assert!(reply["hold_id"].is_string(), "{reply:?}");
+    }
+    assert_eq!(drain(&state, &path).events_recorded, 4);
+    assert!(set_aside_rows(&state).is_empty());
+    assert_eq!(
+        read_rows(
+            &state,
+            "SELECT e.producer_ref,e.runner FROM usage_event e JOIN plan_credit USING(event_key)
+             ORDER BY e.producer_ref",
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
+        ),
+        [
+            ("model_attempt:mixed:0".into(), Some("broca".into())),
+            ("refresh".into(), Some("broca".into())),
+            ("side-answer".into(), Some("broca".into())),
+        ]
+    );
+    let ledger = read_rows(&state,
+        "SELECT json_array(e.producer_ref,e.provider,e.charge_basis,m.quantity_units,
+                           p.paid_credits,p.provider_paid_credits,l.request_id,l.credential_id)
+         FROM usage_event e JOIN measurement m USING(event_key) LEFT JOIN plan_credit p USING(event_key)
+         LEFT JOIN budget_event_link l ON l.event_id=e.event_key ORDER BY e.producer_ref",
+        |r| r.get::<_, String>(0),
+    ).into_iter().map(|row| serde_json::from_str::<Value>(&row).unwrap()).collect::<Vec<_>>();
+    assert_eq!(
+        ledger,
+        [
+            json!([
+                "model_attempt:mixed:0",
+                "openai",
+                "subscription_included",
+                9,
+                1,
+                0,
+                "credit-run",
+                "run-owner"
+            ]),
+            json!([
+                "model_attempt:mixed:1",
+                "anthropic",
+                "subscription_included",
+                5,
+                null,
+                null,
+                "credit-run",
+                "run-owner"
+            ]),
+            json!([
+                "refresh",
+                "openai",
+                "metered_api",
+                9,
+                1,
+                null,
+                "refresh-admission",
+                "refresh-owner"
+            ]),
+            json!([
+                "side-answer",
+                "anthropic",
+                "metered_api",
+                9,
+                0,
+                1,
+                null,
+                null
+            ]),
+        ]
+    );
+    crate::charge_basis_cache::read_credit_timeline(&state, 1, json!([])).unwrap();
+    price(&state, false, false);
+    assert_eq!(count(&state, "plan_credit"), 3);
+    assert_eq!(read_rows(&state,
+        "SELECT e.producer_ref,c.unpriced_reason,c.charge_nanos FROM priced_charge c
+         JOIN usage_event e USING(event_key) WHERE e.producer_ref IN ('refresh','side-answer') ORDER BY 1",
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<i64>>(2)?)),
+    ), [("refresh".into(), "no_rate".into(), None), ("side-answer".into(), "no_rate".into(), None)]);
+}
+
+#[test]
+fn broca_plan_credit_does_not_change_api_keys_or_system_one() {
+    let directory = TempDir::new().unwrap();
+    let path = directory.path().join("run-index.db");
+    create_store(&path, "credit-api", 1);
+    let mut control = credit_attempt("control-key");
+    // The resolved key wins over a subscription-looking selection.
+    control["auth_selection"] = json!("chatgpt:openai:personal");
+    control["resolved_credential_id"] = json!("apikey:openai:paid");
+    control["charge_basis"] = json!("metered_api");
+    let mut marked = control.clone();
+    marked["fact_id"] = json!("marked-key");
+    marked["paid_credits"] = json!(true);
+    let mut system_one = crate::wire_map::system_one_fixture();
+    system_one["paid_credits"] = Value::Null;
+    system_one["provider_paid_credits"] = json!({"unknown": true});
+    append_values(&path, &[control, marked, system_one]);
+    let state = test_state();
+    assert_eq!(drain(&state, &path).events_recorded, 3);
+    assert!(set_aside_rows(&state).is_empty());
+    assert_eq!(count(&state, "plan_credit"), 0);
+    price(&state, false, false);
+    assert_eq!(read_rows(&state,
+        "SELECT e.charge_basis,c.outcome,c.charge_nanos FROM usage_event e JOIN priced_charge c USING(event_key)
+         WHERE e.producer_ref LIKE 'model_attempt:%' ORDER BY e.producer_ref",
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?)),
+    ), [("metered_api".into(), "priced".into(), 9_000), ("metered_api".into(), "priced".into(), 9_000)]);
+}
+
+#[test]
+fn broca_plan_credit_ignores_all_marks_on_segment_summaries() {
+    let rows = [json!(true), json!(false), Value::Null, json!([1])]
+        .into_iter()
+        .enumerate()
+        .map(|(i, value)| {
+            let mut segment = credit_segment(&format!("summary-{i}"));
+            segment["usage_in_attempts"] = json!(true);
+            segment["paid_credits"] = value.clone();
+            segment["provider_paid_credits"] = value;
+            segment
+        })
+        .collect::<Vec<_>>();
+    let directory = TempDir::new().unwrap();
+    let path = directory.path().join("run-index.db");
+    create_store(&path, "credit-summary", 1);
+    append_values(&path, &rows);
+    let state = test_state();
+    assert_eq!(drain(&state, &path).consumed_ordinal, Some(4));
+    assert_eq!(count(&state, "broca_segment_evidence"), 4);
+    assert_eq!(count(&state, "broca_segment_measurement"), 4);
+    assert_eq!(count(&state, "usage_event"), 0);
+    assert_eq!(count(&state, "plan_credit"), 0);
+    assert!(set_aside_rows(&state).is_empty());
+    assert_eq!(state.set_aside_watch().counted(BROCA_SOURCE_KEY), (0, 0));
+}
+
+#[test]
+fn broca_plan_credit_keeps_decoder_specific_duplicate_member_handling() {
+    let directory = TempDir::new().unwrap();
+    let path = directory.path().join("run-index.db");
+    create_store(&path, "credit-duplicate", 1);
+    let mut attempt = credit_attempt("duplicate-attempt");
+    attempt["paid_credits"] = json!(true);
+    let mut segment = credit_segment("duplicate-segment");
+    segment["paid_credits"] = json!(true);
+    let old = credit_attempt("unknown-members");
+    for (seq, row, prefix) in [
+        (1, attempt, r#""paid_credits":false,"#),
+        (2, segment, r#""paid_credits":false,"#),
+        (3, old, r#""future_shape":[],"future_shape":null,"#),
+    ] {
+        let body = row.to_string();
+        let body = format!("{{{prefix}{}", body.strip_prefix('{').unwrap());
+        add_segment(&path, seq, row["fact_id"].as_str().unwrap(), &body);
+    }
+    let state = test_state();
+    assert_eq!(drain(&state, &path).consumed_ordinal, Some(3));
+    let aside = set_aside_rows(&state);
+    assert_eq!(aside.len(), 1);
+    assert!(
+        aside[0].1.contains("duplicate field `paid_credits`"),
+        "{aside:?}"
+    );
+    assert_eq!(state.set_aside_watch().counted(BROCA_SOURCE_KEY), (1, 2));
+    assert_eq!(read_rows(&state,
+        "SELECT e.producer_ref,p.paid_credits FROM usage_event e LEFT JOIN plan_credit p USING(event_key) ORDER BY 1",
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?)),
+    ), [("duplicate-segment".into(), Some(1)), ("model_attempt:unknown-members:0".into(), None)]);
+}

@@ -83,6 +83,26 @@ fn analytics_producer_and_where_use_or_and_null_and_bound_strings() {
 }
 
 #[test]
+fn analytics_reused_quantities_match_both_the_role_and_the_unit() {
+    let mut totals = Quantities::default();
+    for (role, unit, value) in [("a", "x", 1), ("b", "x", 2), ("a", "y", 3)] {
+        totals.observe(role, unit, Some((value, 0)), 0).unwrap();
+    }
+    totals.observe("a", "y", None, 2).unwrap();
+    totals.observe("b", "x", Some((1, -1)), 0).unwrap();
+    for i in 0..10 {
+        totals.observe("z", &i.to_string(), None, 1).unwrap();
+    }
+    totals.observe("a", "y", Some((5, 0)), 1).unwrap();
+    assert_eq!(totals.observations().count(), 13);
+    assert_eq!(totals.observations().take(3).collect::<Vec<_>>(), [
+        ("a", "x", Some((1, 0)), 0),
+        ("a", "y", Some((8, 0)), 3),
+        ("b", "x", Some((21, -1)), 0),
+    ]);
+}
+
+#[test]
 fn analytics_tokens_and_exact_media_units_are_additive() {
     let mut conn = conn();
     event(&conn, "a", None, Some(1), "metered_api");
@@ -335,7 +355,7 @@ fn analytics_unknown_quantities_are_not_measured_zero_on_either_path() {
     let q: ReportRequest =
         serde_json::from_value(json!({"grouping":[],"grain":"day","timezone":"UTC"})).unwrap();
     assert!(
-        hourly::spend(&conn, &q, 100).unwrap().is_some(),
+        hourly::spend(&conn, &q, 100, true).unwrap().is_some(),
         "must exercise the summary path"
     );
     for (q, want) in requests.iter().zip(&expected) {
@@ -363,8 +383,8 @@ fn analytics_unknown_quantities_are_not_measured_zero_on_either_path() {
     measurement(&conn, "dirty", "input", "token", 7);
     let q:ReportRequest=serde_json::from_value(json!({"grouping":["producer"],"grain":"day","timezone":"UTC","where":{"work_class":[null]}})).unwrap();
     assert_eq!(
-        serde_json::to_value(recorded_spend_report(&conn, &q, 100).unwrap()).unwrap(),
-        serde_json::to_value(spend_report_base(&conn, &q, 100, None).unwrap()).unwrap()
+        serde_json::to_value(recorded_spend_report(&conn, &q, 100, true).unwrap()).unwrap(),
+        serde_json::to_value(spend_report_base(&conn, &q, 100, None, true).unwrap()).unwrap()
     );
 }
 

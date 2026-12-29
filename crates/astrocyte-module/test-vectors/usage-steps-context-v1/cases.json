@@ -1,0 +1,304 @@
+[
+  {
+    "reply": {
+      "result": {
+        "earlier_steps": true,
+        "harness": "pi",
+        "next": "s1:{\"harness\":\"pi\",\"session\":\"chat\",\"origin\":\"cortexkit\",\"history\":3,\"live\":[3999999999900,3]}",
+        "origin": "cortexkit",
+        "session": "chat",
+        "steps": [
+          {
+            "cache_read": 80,
+            "cursor": 3,
+            "input": 10,
+            "occurred_at_ms": 3999999999800,
+            "output": 3,
+            "prompt": 90,
+            "prompt_dropped": false,
+            "retention": 4.0,
+            "step_ref": "second",
+            "verdict": "stable"
+          },
+          {
+            "cache_read": 50,
+            "cache_write": 30,
+            "cause": "unexplained",
+            "input": 100,
+            "occurred_at_ms": 3999999999900,
+            "output": 20,
+            "prompt": 180,
+            "prompt_dropped": false,
+            "retention": 0.5555555555555556,
+            "step_ref": "third",
+            "verdict": "bust"
+          }
+        ],
+        "through": "c3",
+        "undated_steps": 0
+      }
+    },
+    "request": {
+      "method": "usage.steps.context",
+      "params": {
+        "harness": "pi",
+        "limit": 2,
+        "session": "chat"
+      }
+    }
+  },
+  {
+    "reply": {
+      "result": {
+        "earlier_steps": false,
+        "harness": "pi",
+        "origin": "cortexkit",
+        "session": "chat",
+        "steps": [
+          {
+            "cache_read": 10,
+            "cursor": 1,
+            "input": 10,
+            "occurred_at_ms": 3999800000000,
+            "output": 3,
+            "prompt": 20,
+            "prompt_dropped": false,
+            "step_ref": "first",
+            "verdict": "cold_start"
+          }
+        ],
+        "through": "c4",
+        "undated_steps": 0
+      }
+    },
+    "request": {
+      "method": "usage.steps.context",
+      "params": {
+        "before": "s1:{\"harness\":\"pi\",\"session\":\"chat\",\"origin\":\"cortexkit\",\"history\":3,\"live\":[3999999999900,3]}",
+        "harness": "pi",
+        "limit": 500,
+        "session": "chat"
+      }
+    }
+  },
+  {
+    "reply": {
+      "result": {
+        "next": null,
+        "rows": [
+          {
+            "cache_read": 90,
+            "cursor": "c5",
+            "finished_at_ms": 4000000000000,
+            "harness": "pi",
+            "input": 10,
+            "model": "model",
+            "occurred_at_ms": 3999999999910,
+            "output": 3,
+            "prompt": 100,
+            "prompt_dropped": false,
+            "provider": "anthropic",
+            "retention": 1.0,
+            "session": "chat",
+            "source": "file",
+            "started_at_ms": 3999999999900,
+            "step_ref": "third",
+            "verdict": "stable"
+          },
+          {
+            "cache_read": 100,
+            "cursor": "c6",
+            "harness": "pi",
+            "input": 10,
+            "model": "model",
+            "occurred_at_ms": 3999999999990,
+            "output": 3,
+            "prompt": 110,
+            "prompt_dropped": false,
+            "provider": "anthropic",
+            "retention": 1.0,
+            "session": "chat",
+            "source": "file",
+            "step_ref": "fourth",
+            "verdict": "stable"
+          }
+        ],
+        "through": "c6"
+      }
+    },
+    "request": {
+      "method": "usage.steps.read",
+      "params": {
+        "after": "c3",
+        "harness": "pi",
+        "session": "chat"
+      }
+    }
+  },
+  {
+    "reply": {
+      "result": {
+        "earlier_steps": false,
+        "harness": "pi",
+        "origin": "cortexkit",
+        "session": "chat",
+        "steps": [
+          {
+            "cache_read": 10,
+            "cursor": 1,
+            "input": 10,
+            "occurred_at_ms": 3999800000000,
+            "output": 3,
+            "prompt": 20,
+            "prompt_dropped": false,
+            "step_ref": "first",
+            "verdict": "cold_start"
+          },
+          {
+            "cache_read": 80,
+            "cursor": 3,
+            "input": 10,
+            "occurred_at_ms": 3999999999800,
+            "output": 3,
+            "prompt": 90,
+            "prompt_dropped": false,
+            "retention": 4.0,
+            "step_ref": "second",
+            "verdict": "stable"
+          },
+          {
+            "cache_read": 90,
+            "cursor": 5,
+            "input": 10,
+            "occurred_at_ms": 3999999999910,
+            "output": 3,
+            "prompt": 100,
+            "prompt_dropped": false,
+            "retention": 1.0,
+            "step_ref": "third",
+            "verdict": "stable"
+          },
+          {
+            "cache_read": 100,
+            "cursor": 4,
+            "input": 10,
+            "occurred_at_ms": 3999999999990,
+            "output": 3,
+            "prompt": 110,
+            "prompt_dropped": false,
+            "retention": 1.0,
+            "step_ref": "fourth",
+            "verdict": "stable"
+          }
+        ],
+        "through": "c6",
+        "undated_steps": 0
+      }
+    },
+    "request": {
+      "method": "usage.steps.context",
+      "params": {
+        "harness": "pi",
+        "session": "chat"
+      }
+    }
+  },
+  {
+    "reply": {
+      "result": {
+        "earlier_steps": false,
+        "harness": "pi",
+        "origin": "unmanaged",
+        "session": "chat",
+        "steps": [
+          {
+            "cache_read": 400,
+            "cursor": 2,
+            "input": 10,
+            "occurred_at_ms": 3999999999700,
+            "output": 3,
+            "prompt": 410,
+            "prompt_dropped": false,
+            "step_ref": "outside",
+            "verdict": "cold_start"
+          }
+        ],
+        "through": "c6",
+        "undated_steps": 0
+      }
+    },
+    "request": {
+      "method": "usage.steps.context",
+      "params": {
+        "harness": "pi",
+        "origin": "unmanaged",
+        "session": "chat"
+      }
+    }
+  },
+  {
+    "reply": {
+      "result": {
+        "earlier_steps": false,
+        "harness": "pi",
+        "origin": "cortexkit",
+        "session": "quiet",
+        "steps": [],
+        "through": "c6",
+        "undated_steps": 0
+      }
+    },
+    "request": {
+      "method": "usage.steps.context",
+      "params": {
+        "harness": "pi",
+        "session": "quiet"
+      }
+    }
+  },
+  {
+    "reply": {
+      "result": {
+        "earlier_steps": true,
+        "harness": "pi",
+        "latest_prompt": {
+          "estimated": [
+            "input"
+          ],
+          "occurred_at_ms": 3999999999970,
+          "prompt": 64,
+          "step_ref": "stopped"
+        },
+        "next": "s1:{\"harness\":\"pi\",\"session\":\"stops\",\"origin\":\"cortexkit\",\"live\":[3999999999980,8]}",
+        "origin": "cortexkit",
+        "session": "stops",
+        "steps": [
+          {
+            "occurred_at_ms": 3999999999980,
+            "prompt": 0,
+            "prompt_dropped": false,
+            "step_ref": "failed-1",
+            "verdict": "unknown"
+          },
+          {
+            "occurred_at_ms": 3999999999990,
+            "prompt": 0,
+            "prompt_dropped": false,
+            "step_ref": "failed-2",
+            "verdict": "unknown"
+          }
+        ],
+        "through": "c9",
+        "undated_steps": 0
+      }
+    },
+    "request": {
+      "method": "usage.steps.context",
+      "params": {
+        "harness": "pi",
+        "limit": 2,
+        "session": "stops"
+      }
+    }
+  }
+]

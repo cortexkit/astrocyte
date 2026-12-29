@@ -1,6 +1,6 @@
 use super::*;
 use crate::allowance::BilledFraction;
-use crate::report::allowances::{self, Billing};
+use crate::report::allowances::{self, Adjustment, Projection, ReportBilling};
 
 #[derive(Default)]
 pub(super) struct Credits(BTreeMap<BucketKey, allowances::Credits>);
@@ -60,70 +60,85 @@ impl Credits {
         }
         Ok(())
     }
+}
 
-    pub(super) fn ordinary(
-        &mut self,
-        conn: &Connection,
-        parsed: &ParsedReport,
-        range: (i64, i64),
-        billing: &Billing,
-        cells: &Cells,
-        pending: bool,
-    ) -> Result<(), ReportError> {
-        let (from, to) = range;
-        let metered = |key: &Key| {
-            key.1.as_deref() == Some("USD")
-                && key.0[Grouping::ChargeBasis as usize].as_deref() == Some("metered_api")
+pub(super) fn ordinary(
+    conn: &Connection,
+    parsed: &ParsedReport,
+    range: (i64, i64),
+    billing: ReportBilling<'_>,
+    cells: &Cells,
+    pending: bool,
+    mut observe: impl FnMut(
+        &Key,
+        &PlanMember,
+        NaiveDate,
+        &str,
+        BilledFraction,
+        i128,
+    ) -> Result<(), ReportError>,
+) -> Result<(), ReportError> {
+    if parsed.origin == Origin::Unmanaged {
+        return Ok(());
+    }
+    let (from, to) = range;
+    let metered = |key: &Key| {
+        key_origin(key) == Origin::CortexKit
+            && key.1.as_deref() == Some("USD")
+            && key.0[Grouping::ChargeBasis as usize].as_deref() == Some("metered_api")
+    };
+    if billing.projection.one_local_day(from, to)? {
+        let Some(day) = billing.projection.day(from)? else {
+            return Ok(());
         };
-        if billing.one_local_day(from, to)? {
-            let Some((date, fractions)) = billing.day(from)? else {
-                return Ok(());
-            };
-            // Older cells never named metered payers. An unnamed cell can
-            // conceal an allowance key, so look up the interval's actual calls.
-            if !cells.iter().any(|((key, _), cell)| {
-                metered(key) && key.2.is_none() && cell.recorded.cell.heads != 0
-            }) {
-                let pending_member = PlanMember::non_pool("pending");
-                for ((key, member), cell) in cells {
-                    let member = if pending { &pending_member } else { member };
-                    if !metered(key)
-                        || !selects(parsed, key, member)
-                        || cell.recorded.cell.heads == 0
-                    {
-                        continue;
-                    }
-                    if let Some((payer, &fraction)) = key
-                        .2
-                        .as_ref()
-                        .and_then(|payer| fractions.get_key_value(payer))
-                    {
-                        self.observe(
-                            bucket(parsed, from, key, member)?,
-                            date,
-                            payer,
-                            fraction,
-                            cell.recorded.cell.heads,
-                        )?;
+        // Older cells never named metered payers. An unnamed cell can
+        // conceal an allowance key, so look up the interval's actual calls.
+        if !cells.iter().any(|((key, _), cell)| {
+            metered(key) && key.2.is_none() && cell.recorded.cell.heads != 0
+        }) {
+            let pending_member = PlanMember::non_pool("pending");
+            for ((key, member), cell) in cells {
+                let member = if pending { &pending_member } else { member };
+                if !metered(key) || !selects(parsed, key, member) || cell.recorded.cell.heads == 0 {
+                    continue;
+                }
+                if let Some(payer) = key.2.as_deref() {
+                    match day.lookup(payer) {
+                        Some(Adjustment::Conflict(index)) => billing.hit(index),
+                        Some(Adjustment::Discount(fraction)) => {
+                            observe(
+                                key,
+                                member,
+                                day.date,
+                                payer,
+                                fraction,
+                                cell.recorded.cell.heads,
+                            )?;
+                        }
+                        None => (),
                     }
                 }
-                return Ok(());
             }
+            return Ok(());
         }
-        let member = PlanMember::non_pool(if pending { "pending" } else { "api" });
-        base_calls(conn, range, billing, |call| {
-            if selects(parsed, &call.key, &member) {
-                self.observe(
-                    bucket(parsed, from, &call.key, &member)?,
+    }
+    let member = PlanMember::non_pool(if pending { "pending" } else { "api" });
+    base_calls(conn, range, billing.projection, parsed.origin, |call| {
+        if selects(parsed, &call.key, &member) {
+            match call.adjustment {
+                Adjustment::Conflict(index) => billing.hit(index),
+                Adjustment::Discount(fraction) => observe(
+                    &call.key,
+                    &member,
                     call.date,
                     call.payer,
-                    call.fraction,
+                    fraction,
                     call.event.priced_nanos,
-                )?;
+                )?,
             }
-            Ok(())
-        })
-    }
+        }
+        Ok(())
+    })
 }
 
 fn subtract(value: &mut i64, credit: i128) -> Result<(), ReportError> {
@@ -142,26 +157,38 @@ pub(super) struct Call<'a> {
     pub(super) key: Key,
     pub(super) date: NaiveDate,
     pub(super) payer: &'a str,
-    pub(super) fraction: BilledFraction,
+    pub(super) adjustment: Adjustment,
 }
 
 pub(super) fn base_calls(
     conn: &Connection,
     (from, to): (i64, i64),
-    billing: &Billing,
+    projection: Projection<'_>,
+    origin: Origin,
     mut observe: impl FnMut(Call<'_>) -> Result<(), ReportError>,
 ) -> Result<(), ReportError> {
-    let keys = billing.interval_keys(from, to)?;
+    if origin == Origin::Unmanaged {
+        return Ok(());
+    }
+    let keys = projection.interval_keys(from, to)?;
     if keys.is_empty() {
         return Ok(());
     }
     let ids = serde_json::to_string(&keys)
         .map_err(|_| ReportError::Integrity("invalid allowance key"))?;
+    let managed = crate::usage_origin::event_sql(Origin::CortexKit);
+    let filter = format!(
+        "charge_basis='metered_api' AND occurred_at_ms>=?1 AND occurred_at_ms<?2
+              AND COALESCE(resolved_credential,auth_selection) IN (SELECT value FROM json_each(?3))
+              AND {managed}"
+    );
     let ledger = load_scoped_ledger_bound(
-        conn, &DIMENSIONS,
-        Some("charge_basis='metered_api' AND occurred_at_ms>=?1 AND occurred_at_ms<?2
-              AND COALESCE(resolved_credential,auth_selection) IN (SELECT value FROM json_each(?3))"),
-        &[from.into(), to.into(), ids.into()], false,
+        conn,
+        &DIMENSIONS,
+        Some(&filter),
+        &[from.into(), to.into(), ids.into()],
+        false,
+        None,
     )?;
     for event in &ledger.events {
         if event.priced_nanos == 0 || event.currency.map(|id| ledger.values.name(id)) != Some("USD")
@@ -171,22 +198,22 @@ pub(super) fn base_calls(
         let at = event
             .occurred_at_ms
             .ok_or(ReportError::Integrity("undated call in allowance scan"))?;
-        let Some((date, fractions)) = billing.day(at)? else {
+        let Some(day) = projection.day(at)? else {
             continue;
         };
-        let Some((payer, &fraction)) = event
-            .paying_credential
-            .and_then(|id| fractions.get_key_value(ledger.values.name(id)))
-        else {
+        let Some(payer) = event.paying_credential.map(|id| ledger.values.name(id)) else {
+            continue;
+        };
+        let Some(adjustment) = day.lookup(payer) else {
             continue;
         };
         observe(Call {
             ledger: &ledger,
             event,
             key: valuation_key(&ledger, event),
-            date,
+            date: day.date,
             payer,
-            fraction,
+            adjustment,
         })?;
     }
     Ok(())

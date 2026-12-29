@@ -9,6 +9,7 @@ use crate::attribution::Resolver;
 use crate::broca::ScopeStamp;
 use crate::budget_holds::ReservedSpend;
 use crate::budget_periods::BudgetPeriods;
+use crate::usage_origin::{columns_sql, Origin};
 
 // For Thalamus, auth_selection comes from the attempt's payer record. The
 // hold can already name the next step's sign-in when the bill arrives.
@@ -26,6 +27,7 @@ const METERED: &str = "SELECT event_key,occurred_at_ms FROM usage_event INDEXED 
     WHERE charge_basis='metered_api' AND occurred_at_ms IS NULL AND recorded_at_ms>=?1 AND recorded_at_ms<?2";
 
 pub(crate) fn charge_heads_sql(metered: &str) -> String {
+    let managed = columns_sql(Origin::CortexKit, "e.producer", "e.runner");
     format!(
         "WITH metered(event_key,budget_date) AS ({metered})
 SELECT m.budget_date,c.charge_nanos,
@@ -40,7 +42,7 @@ LEFT JOIN budget_event_link l ON l.event_id=m.event_key
 LEFT JOIN budget_event_stamp s ON s.event_id=m.event_key
 LEFT JOIN broca_scope_stamp b ON b.event_key=m.event_key
 LEFT JOIN media_caller v ON v.event_key=m.event_key
-WHERE c.charge_basis='metered_api' AND c.currency='USD' AND c.charge_nanos IS NOT NULL
+WHERE c.charge_basis='metered_api' AND c.currency='USD' AND c.charge_nanos IS NOT NULL AND {managed}
    AND NOT EXISTS (SELECT 1 FROM priced_charge next WHERE next.supersedes=c.charge_key)"
     )
 }

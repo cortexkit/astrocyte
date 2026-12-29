@@ -113,7 +113,7 @@ pub fn quota_history(
     })
 }
 
-/// Read this computer's quota history and the timestamps used to merge it.
+/// Read this computer's quota history and the evidence used to merge it.
 pub fn quota_part(
     conn: &Connection,
     request: &QuotaHistoryRequest,
@@ -123,9 +123,10 @@ pub fn quota_part(
         windows: history
             .windows
             .into_iter()
-            .map(|(window, last_accepted_ms)| ShareWindow {
+            .map(|(window, meta)| ShareWindow {
                 window: window.into(),
-                last_accepted_ms,
+                last_accepted_ms: meta.last_accepted_ms,
+                same_key: meta.same_key,
             })
             .collect(),
         earliest_sample_ms: history.earliest_sample_ms,
@@ -136,9 +137,15 @@ pub fn quota_part(
 #[derive(Default)]
 #[cfg_attr(test, derive(Debug, PartialEq))]
 struct HistoryRead {
-    windows: Vec<(Window, i64)>,
+    windows: Vec<(Window, WindowMeta)>,
     earliest_sample_ms: Option<i64>,
     data_through_ms: Option<i64>,
+}
+
+#[cfg_attr(test, derive(Debug, PartialEq))]
+struct WindowMeta {
+    last_accepted_ms: i64,
+    same_key: Option<String>,
 }
 
 fn read_history(
@@ -158,7 +165,7 @@ fn read_history_with(
         &Series,
         (i64, i64),
         i64,
-    ) -> rusqlite::Result<Option<(Window, i64)>>,
+    ) -> rusqlite::Result<Option<(Window, WindowMeta)>>,
 ) -> Result<HistoryRead, HistoryError> {
     let (grain_ms, days) = match request.grain {
         Grain::Hour => (HOUR_MS, 31),
@@ -432,8 +439,13 @@ fn predecessor_sql(kind: SeriesKind) -> String {
 
 fn samples_sql(kind: SeriesKind, reset_column: &str) -> String {
     let (table, _) = kind.table_and_identity();
+    let same_key = if kind.credential() {
+        "same_key"
+    } else {
+        "NULL"
+    };
     format!(
-        "SELECT fetched_at_instant,COALESCE(raw_used_percent,used_percent),window_minutes,{reset_column}
+        "SELECT fetched_at_instant,COALESCE(raw_used_percent,used_percent),window_minutes,{reset_column},{same_key}
          FROM {table} s WHERE {}
          AND fetched_at_instant BETWEEN ?5 AND ?6 ORDER BY fetched_at_instant",
         series_predicate(kind)
@@ -598,7 +610,7 @@ fn read_window(
     series: &Series,
     bounds: (i64, i64),
     grain_ms: i64,
-) -> rusqlite::Result<Option<(Window, i64)>> {
+) -> rusqlite::Result<Option<(Window, WindowMeta)>> {
     let [provider, identity, pool, person] = series.key();
     let credential = series.kind().credential();
     let mut last_raw_reset: Option<(_, Vec<u8>, _)> = None;
@@ -651,7 +663,7 @@ fn read_window_with(
     grain_ms: i64,
     reset_column: &str,
     mut reset_at: impl FnMut(&rusqlite::Row<'_>, i64) -> rusqlite::Result<Option<i64>>,
-) -> rusqlite::Result<Option<(Window, i64)>> {
+) -> rusqlite::Result<Option<(Window, WindowMeta)>> {
     // The latest reset time seen so far: the current allowance period's end.
     let mut horizon = None;
     let mut previous = None;
@@ -689,6 +701,7 @@ fn read_window_with(
         resets: Vec::new(),
     };
     let mut last_accepted_ms = None;
+    let mut same_key = None;
     while let Some(row) = rows.next()? {
         let at_ns: i64 = row.get(0)?;
         let used: f64 = row.get(1)?;
@@ -713,6 +726,20 @@ fn read_window_with(
             horizon = horizon.max(reset);
             previous = Some(used);
             continue;
+        }
+        // The first accepted sample can establish proof. A later one can
+        // revoke it, but cannot make up for a missing or different earlier ID.
+        if series.kind().credential() {
+            if last_accepted_ms.is_none() {
+                same_key = row
+                    .get_ref(4)?
+                    .as_str()
+                    .ok()
+                    .filter(|value| crate::capacity::valid_same_key(value))
+                    .map(str::to_owned);
+            } else if same_key.is_some() && row.get_ref(4)?.as_str().ok() != same_key.as_deref() {
+                same_key = None;
+            }
         }
         last_accepted_ms = Some(at_ms);
         window.window_minutes = minutes;
@@ -750,11 +777,20 @@ fn read_window_with(
         horizon = horizon.max(reset);
         previous = Some(used);
     }
-    Ok(last_accepted_ms.map(|last| (window, last)))
+    Ok(last_accepted_ms.map(|last_accepted_ms| {
+        (
+            window,
+            WindowMeta {
+                last_accepted_ms,
+                same_key,
+            },
+        )
+    }))
 }
 
 #[cfg(test)]
 mod tests {
+    mod key_proof;
     mod reset_scan;
 
     use super::*;

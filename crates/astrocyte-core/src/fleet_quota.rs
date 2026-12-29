@@ -5,8 +5,9 @@
 //! the result. The caller uses the parts' `data_through_ms` on its roster entries.
 
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
 
-use crate::quota_history;
+use crate::{capacity::valid_same_key, quota_history};
 
 #[derive(Debug, Deserialize, Serialize)]
 pub struct QuotaPart {
@@ -21,6 +22,8 @@ pub struct ShareWindow {
     #[serde(flatten)]
     pub window: Window,
     pub last_accepted_ms: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub same_key: Option<String>,
 }
 
 impl<'de> Deserialize<'de> for ShareWindow {
@@ -39,6 +42,7 @@ impl<'de> Deserialize<'de> for ShareWindow {
             buckets: Vec<Bucket>,
             resets: Vec<Reset>,
             last_accepted_ms: i64,
+            same_key: Option<serde_json::Value>,
         }
 
         let wire = Wire::deserialize(deserializer)?;
@@ -54,6 +58,10 @@ impl<'de> Deserialize<'de> for ShareWindow {
                 resets: wire.resets,
             },
             last_accepted_ms: wire.last_accepted_ms,
+            same_key: match wire.same_key {
+                Some(serde_json::Value::String(value)) if valid_same_key(&value) => Some(value),
+                _ => None,
+            },
         })
     }
 }
@@ -128,6 +136,10 @@ type SeriesKey<'a> = (
 );
 
 impl Window {
+    fn key_only(&self) -> bool {
+        self.account.is_none() && self.person.is_none() && self.credential.is_some()
+    }
+
     fn key(&self) -> SeriesKey<'_> {
         // Account-backed series sort before account-less ones (`account.is_none()`
         // is the second key), the same order `quota_history` uses on one computer.
@@ -159,23 +171,65 @@ pub struct FleetHistory {
 pub fn merge<'a>(parts: impl IntoIterator<Item = (&'a str, QuotaPart)>) -> FleetHistory {
     let mut earliest_sample_ms = None;
     let mut windows = Vec::new();
+    let mut proved = BTreeMap::<_, Vec<_>>::new();
     for (computer, part) in parts {
         earliest_sample_ms = earliest_sample_ms
             .into_iter()
             .chain(part.earliest_sample_ms)
             .min();
-        windows.extend(part.windows.into_iter().map(|window| (computer, window)));
+        for share in part.windows {
+            let window = &share.window;
+            if let Some(proof) = share
+                .same_key
+                .as_ref()
+                .filter(|value| window.key_only() && valid_same_key(value))
+            {
+                proved
+                    .entry((
+                        window.quota_provider.clone(),
+                        window.pool.clone(),
+                        proof.clone(),
+                    ))
+                    .or_default()
+                    .push((computer, share));
+            } else {
+                windows.push((computer, share));
+            }
+        }
     }
-    // Ordering within a series puts the winner first, even if its older
-    // history is shorter or its bucket maxima are lower than the loser's.
-    windows.sort_unstable_by(|(a_id, a), (b_id, b)| {
-        a.window
-            .key()
-            .cmp(&b.window.key())
-            .then_with(|| b.last_accepted_ms.cmp(&a.last_accepted_ms))
+    let freshest = |(a_id, a): &(&str, ShareWindow), (b_id, b): &(&str, ShareWindow)| {
+        b.last_accepted_ms
+            .cmp(&a.last_accepted_ms)
             .then_with(|| a_id.cmp(b_id))
+    };
+    for group in proved.into_values() {
+        let mut computers = BTreeSet::new();
+        if group
+            .iter()
+            .all(|(computer, _)| computers.insert(*computer))
+        {
+            windows.extend(group.into_iter().min_by(freshest));
+        } else {
+            // If one computer names more than one local series for this
+            // proof, the remote readings cannot pick between them.
+            windows.extend(group);
+        }
+    }
+    windows.sort_unstable_by(|(a_id, a), (b_id, b)| {
+        a.window.key().cmp(&b.window.key()).then_with(|| {
+            if a.window.key_only() {
+                a_id.cmp(b_id)
+            } else {
+                // Account and person series keep their original freshness rule.
+                b.last_accepted_ms
+                    .cmp(&a.last_accepted_ms)
+                    .then_with(|| a_id.cmp(b_id))
+            }
+        })
     });
-    windows.dedup_by(|(_, a), (_, b)| a.window.key() == b.window.key());
+    windows.dedup_by(|(a_id, a), (b_id, b)| {
+        a.window.key() == b.window.key() && (!a.window.key_only() || a_id == b_id)
+    });
     FleetHistory {
         windows: windows
             .into_iter()
@@ -214,6 +268,7 @@ mod tests {
     fn window(account: Option<&str>, credential: &str, accepted: i64, percent: f64) -> ShareWindow {
         ShareWindow {
             last_accepted_ms: accepted,
+            same_key: None,
             window: Window {
                 quota_provider: "quota-provider".into(),
                 account: account.map(str::to_owned),
@@ -229,6 +284,14 @@ mod tests {
                 resets: vec![],
             },
         }
+    }
+
+    const KEY: &str = "9f2c41d07be85a36c1d4e0f7382b6a95";
+
+    fn proved(credential: &str, accepted: i64, percent: f64, proof: &str) -> ShareWindow {
+        let mut share = window(None, credential, accepted, percent);
+        share.same_key = Some(proof.into());
+        share
     }
 
     fn part(
@@ -320,7 +383,7 @@ mod tests {
                     Some(20),
                     100,
                     vec![
-                        window(None, "credential-1", 75, 25.0),
+                        proved("credential-1", 75, 25.0, KEY),
                         window(None, "credential-2", 100, 40.0),
                     ],
                 ),
@@ -331,7 +394,7 @@ mod tests {
                     Some(15),
                     75,
                     vec![
-                        window(None, "credential-1", 75, 20.0),
+                        proved("credential-1", 75, 20.0, KEY),
                         window(Some("account"), "credential-1", 65, 50.0),
                     ],
                 ),
@@ -366,11 +429,180 @@ mod tests {
     }
 
     #[test]
+    fn accountless_credentials_merge_only_exact_proofs_in_the_same_provider_and_pool() {
+        let mut other_pool = proved("same-name", 80, 85.0, KEY);
+        other_pool.window.pool = "daily".into();
+        let mut other_provider = proved("same-name", 80, 86.0, KEY);
+        other_provider.window.quota_provider = "separate-provider".into();
+        let mut old = proved("same-name", 50, 95.0, KEY);
+        old.window.resets.push(Reset {
+            at_ms: 10,
+            from_percent: 100.0,
+            to_percent: 95.0,
+        });
+        let fleet = merge([
+            ("a", part(None, 100, vec![old])),
+            (
+                "b",
+                part(
+                    None,
+                    80,
+                    vec![
+                        proved("same-name", 70, 72.0, "3b80e5a1f6974c2d8e0a5d61c7f4b392"),
+                        proved("renamed", 65, 10.0, KEY),
+                        other_pool,
+                        other_provider,
+                    ],
+                ),
+            ),
+            (
+                "c",
+                part(
+                    None,
+                    65,
+                    vec![proved("same-name", 65, 12.0, &KEY.to_ascii_uppercase())],
+                ),
+            ),
+        ]);
+        let wire = serde_json::to_value(fleet).unwrap();
+        let rows: Vec<_> = wire["windows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|w| {
+                assert!(w.get("same_key").is_none());
+                assert_eq!(w["resets"], json!([]));
+                assert_eq!(w["buckets"][0]["samples"], 1);
+                json!([
+                    w["computer"],
+                    w["quota_provider"],
+                    w["credential"],
+                    w["pool"],
+                    w["buckets"][0]["used_percent_max"]
+                ])
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                json!(["b", "quota-provider", "renamed", "weekly", 10.0]),
+                json!(["b", "quota-provider", "same-name", "daily", 85.0]),
+                json!(["b", "quota-provider", "same-name", "weekly", 72.0]),
+                json!(["c", "quota-provider", "same-name", "weekly", 12.0]),
+                json!(["b", "separate-provider", "same-name", "weekly", 86.0]),
+            ]
+        );
+    }
+
+    #[test]
+    fn accountless_credentials_with_ambiguous_or_invalid_proofs_do_not_merge() {
+        let invalid = |value| {
+            let mut share = serde_json::to_value(window(None, "same-name", 90, 90.0)).unwrap();
+            share["same_key"] = value;
+            let decoded: ShareWindow = serde_json::from_value(share).unwrap();
+            assert!(decoded.same_key.is_none());
+            decoded
+        };
+        let fleet = merge([
+            (
+                "a",
+                part(
+                    None,
+                    90,
+                    vec![
+                        proved("one", 20, 20.0, KEY),
+                        proved("two", 60, 60.0, KEY),
+                        invalid(json!(13)),
+                    ],
+                ),
+            ),
+            (
+                "b",
+                part(
+                    None,
+                    90,
+                    vec![proved("one", 80, 80.0, KEY), invalid(json!("bad-id"))],
+                ),
+            ),
+        ]);
+        let rows: Vec<_> = fleet
+            .windows
+            .iter()
+            .map(|w| (w.window.credential.as_deref(), w.computer.as_str()))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                (Some("one"), "a"),
+                (Some("one"), "b"),
+                (Some("same-name"), "a"),
+                (Some("same-name"), "b"),
+                (Some("two"), "a")
+            ]
+        );
+    }
+
+    #[test]
+    fn accountless_credentials_require_a_complete_hex_id() {
+        for invalid in [
+            KEY.to_ascii_uppercase(),
+            KEY[..31].to_owned(),
+            format!("{KEY}0"),
+            format!("{}g", &KEY[..31]),
+        ] {
+            let share = proved("same-name", 90, 90.0, &invalid);
+            let wire = serde_json::to_string(&share).unwrap();
+            let decoded: ShareWindow = serde_json::from_str(&wire).unwrap();
+            assert_eq!(decoded.same_key, None);
+            assert_eq!(decoded.last_accepted_ms, 90);
+        }
+    }
+
+    #[test]
+    fn accountless_credentials_with_no_proof_keep_both_older_peer_windows() {
+        // An older reply has only a local credential name, which can refer
+        // to different keys on different computers.
+        let older = |accepted, percent| {
+            let reply = part(
+                None,
+                accepted,
+                vec![window(None, "same-name", accepted, percent)],
+            );
+            let wire = serde_json::to_value(reply).unwrap();
+            assert!(wire["windows"][0].get("same_key").is_none());
+            serde_json::from_value(wire).unwrap()
+        };
+        let fleet = merge([("b", older(90, 90.0)), ("a", older(60, 60.0))]);
+        let wire = serde_json::to_value(fleet).unwrap();
+        let rows: Vec<_> = wire["windows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|w| {
+                json!([
+                    w["computer"],
+                    w["credential"],
+                    w["buckets"][0]["used_percent_max"]
+                ])
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                json!(["a", "same-name", 60.0]),
+                json!(["b", "same-name", 90.0])
+            ]
+        );
+    }
+
+    #[test]
     fn each_persons_series_comes_from_the_computer_with_its_newest_reading() {
         let person = |person: Option<&str>, accepted, percent| {
             let mut share = window(Some("workspace"), "sign-in", accepted, percent);
             share.window.person = person.map(str::to_owned);
             share.window.credential = None;
+            // Even a peer sending a proof on an account window cannot change its identity.
+            share.same_key = Some(KEY.into());
             share
         };
         // A part travels as JSON, so the member has to survive the wire.

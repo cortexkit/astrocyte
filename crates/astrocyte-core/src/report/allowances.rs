@@ -1,19 +1,24 @@
 //! Whole-month usage and the fractions applied by spend reports and Runs.
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use chrono::{DateTime, Datelike, Months, NaiveDate, Offset};
 use chrono_tz::Tz;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
-use super::{
-    analytics, hourly::valuation::fees::Fraction, ParsedReport, ReportError, ReportRequest,
-};
+use super::{analytics, hourly::valuation::fees::Fraction, ReportError, ReportRequest};
 use crate::allowance::{
     billed_fraction, format_quantity, parse_quantity, BilledFraction, Days, Setting,
 };
 use crate::budget_periods::PeriodBounds;
 use crate::calendar::{local_date, local_midnight_ms};
+
+mod projection;
+pub mod shared;
+
+pub(super) use projection::ReportBilling;
+pub(crate) use projection::{Adjustment, Projection};
 
 const MAX_KEYS: usize = 64;
 const MAX_MONTHS: u32 = 14;
@@ -160,7 +165,7 @@ pub struct AllowancePart {
     fractions: BTreeMap<String, BTreeMap<String, [String; 2]>>,
 }
 
-type DayFractions = BTreeMap<String, BilledFraction>;
+type DayFractions = BTreeMap<Arc<str>, BilledFraction>;
 type BillingDay<'a> = (NaiveDate, &'a DayFractions);
 
 #[derive(Clone)]
@@ -192,6 +197,7 @@ impl Billing {
             if key.is_empty() || dates.is_empty() {
                 return Err("empty allowance key or dates");
             }
+            let key: Arc<str> = key.into();
             for (date, [billed, total]) in dates {
                 let date = date.parse().map_err(|_| "invalid allowance date")?;
                 let billed = billed.parse().map_err(|_| "invalid allowance numerator")?;
@@ -203,7 +209,7 @@ impl Billing {
                     .days
                     .entry(date)
                     .or_default()
-                    .insert(key.clone(), BilledFraction { billed, total })
+                    .insert(Arc::clone(&key), BilledFraction { billed, total })
                     .is_some()
                 {
                     return Err("duplicate allowance date");
@@ -217,10 +223,10 @@ impl Billing {
         if self.days.is_empty() {
             return None;
         }
-        let mut fractions = BTreeMap::<_, BTreeMap<_, _>>::new();
+        let mut fractions = BTreeMap::<&str, BTreeMap<_, _>>::new();
         for (date, keys) in &self.days {
             for (key, fraction) in keys {
-                fractions.entry(key.clone()).or_default().insert(
+                fractions.entry(key).or_default().insert(
                     date.to_string(),
                     [fraction.billed.to_string(), fraction.total.to_string()],
                 );
@@ -228,8 +234,81 @@ impl Billing {
         }
         Some(AllowancePart {
             time_zone: self.zone.name().into(),
+            fractions: fractions
+                .into_iter()
+                .map(|(key, days)| (key.to_owned(), days))
+                .collect(),
+        })
+    }
+
+    /// A sparse wire view for size checks and remote requests. It borrows keys
+    /// and fractions rather than allocating the encoded day values in advance.
+    pub fn part_ref(&self) -> Option<impl Serialize + '_> {
+        #[derive(Serialize)]
+        struct Wire<'a> {
+            time_zone: &'static str,
+            fractions: BTreeMap<&'a str, Dates<'a>>,
+        }
+
+        #[derive(Default)]
+        struct Dates<'a>(Vec<(NaiveDate, &'a BilledFraction)>);
+        impl Serialize for Dates<'_> {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                serializer.collect_map(self.0.iter().map(|(date, fraction)| {
+                    (
+                        AsString(date),
+                        [AsString(fraction.billed), AsString(fraction.total)],
+                    )
+                }))
+            }
+        }
+
+        struct AsString<T>(T);
+        impl<T: std::fmt::Display> Serialize for AsString<T> {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                serializer.collect_str(&self.0)
+            }
+        }
+
+        if self.days.is_empty() {
+            return None;
+        }
+        let mut fractions = BTreeMap::<_, Dates<'_>>::new();
+        for (&date, keys) in &self.days {
+            for (key, fraction) in keys {
+                fractions
+                    .entry(key.as_ref())
+                    .or_default()
+                    .0
+                    .push((date, fraction));
+            }
+        }
+        Some(Wire {
+            time_zone: self.zone.name(),
             fractions,
         })
+    }
+
+    fn apply_month(
+        &mut self,
+        key: &Arc<str>,
+        amount: i128,
+        usage: impl IntoIterator<Item = (NaiveDate, i128)>,
+    ) -> Result<(), ReportError> {
+        let mut before = 0_i128;
+        for (day, quantity) in usage {
+            let fraction = billed_fraction(amount, before, quantity);
+            before = before
+                .checked_add(quantity)
+                .ok_or(ReportError::Arithmetic)?;
+            if fraction.billed < fraction.total {
+                self.days
+                    .entry(day)
+                    .or_default()
+                    .insert(Arc::clone(key), fraction);
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn in_zone(zone: Tz) -> Self {
@@ -268,7 +347,7 @@ impl Billing {
     pub(crate) fn keys(&self) -> BTreeSet<&str> {
         self.days
             .values()
-            .flat_map(|keys| keys.keys().map(String::as_str))
+            .flat_map(|keys| keys.keys().map(AsRef::as_ref))
             .collect()
     }
 
@@ -284,13 +363,7 @@ impl Billing {
         if self.days.is_empty() {
             return Ok(true);
         }
-        let first = DateTime::from_timestamp_millis(from).ok_or(ReportError::Calendar)?;
-        let last = DateTime::from_timestamp_millis(to - 1).ok_or(ReportError::Calendar)?;
-        // Even when the endpoints are on the same date, a clock change near
-        // midnight can visit another date in the middle of the hour.
-        Ok(first.with_timezone(&self.zone).offset().fix()
-            == last.with_timezone(&self.zone).offset().fix()
-            && local_date(from, self.zone) == local_date(to - 1, self.zone))
+        one_local_day(self.zone, from, to)
     }
 
     pub(super) fn interval_keys(&self, from: i64, to: i64) -> Result<BTreeSet<&str>, ReportError> {
@@ -298,23 +371,39 @@ impl Billing {
             return Ok(self
                 .day(from)?
                 .into_iter()
-                .flat_map(|(_, keys)| keys.keys().map(String::as_str))
+                .flat_map(|(_, keys)| keys.keys().map(AsRef::as_ref))
                 .collect());
         }
-        // An IANA offset is less than a day in either direction. Include every
-        // possible local date, then look up each stored call's actual local date.
-        let first = local_date(from, chrono_tz::UTC)
-            .and_then(|date| date.pred_opt())
-            .ok_or(ReportError::Calendar)?;
-        let last = local_date(to - 1, chrono_tz::UTC)
-            .and_then(|date| date.succ_opt())
-            .ok_or(ReportError::Calendar)?;
+        let (first, last) = possible_local_dates(from, to)?;
         Ok(self
             .days
             .range(first..=last)
-            .flat_map(|(_, keys)| keys.keys().map(String::as_str))
+            .flat_map(|(_, keys)| keys.keys().map(AsRef::as_ref))
             .collect())
     }
+}
+
+fn one_local_day(zone: Tz, from: i64, to: i64) -> Result<bool, ReportError> {
+    let first = DateTime::from_timestamp_millis(from).ok_or(ReportError::Calendar)?;
+    let last = DateTime::from_timestamp_millis(to - 1).ok_or(ReportError::Calendar)?;
+    // Even when the endpoints are on the same date, a clock change near
+    // midnight can visit another date in the middle of the hour.
+    Ok(
+        first.with_timezone(&zone).offset().fix() == last.with_timezone(&zone).offset().fix()
+            && local_date(from, zone) == local_date(to - 1, zone),
+    )
+}
+
+fn possible_local_dates(from: i64, to: i64) -> Result<(NaiveDate, NaiveDate), ReportError> {
+    // An IANA offset is less than a day in either direction. Include every
+    // possible local date, then look up each stored call's actual local date.
+    let first = local_date(from, chrono_tz::UTC)
+        .and_then(|date| date.pred_opt())
+        .ok_or(ReportError::Calendar)?;
+    let last = local_date(to - 1, chrono_tz::UTC)
+        .and_then(|date| date.succ_opt())
+        .ok_or(ReportError::Calendar)?;
+    Ok((first, last))
 }
 
 /// List prices of the calls that an allowance pays for in part or in full, by local
@@ -397,6 +486,25 @@ pub struct Plan {
     settings: BTreeMap<NaiveDate, BTreeMap<String, Setting>>,
 }
 
+fn month_starts(
+    zone: Tz,
+    first: NaiveDate,
+    from: Option<i64>,
+    last: i64,
+) -> Result<impl Iterator<Item = NaiveDate>, ReportError> {
+    let first = match from {
+        Some(from) => first.max(month_at(zone, from)?),
+        None => first,
+    };
+    let last = month_at(zone, last)?;
+    // Like a single report, use the local months at the bounds. A rollback
+    // that briefly enters another month and returns doesn't add that month.
+    Ok(std::iter::successors(Some(first), |month| {
+        month.checked_add_months(Months::new(1))
+    })
+    .take_while(move |month| *month <= last))
+}
+
 impl Plan {
     pub fn load(
         conn: &Connection,
@@ -404,19 +512,7 @@ impl Plan {
         zone: Tz,
         fleet_now: Option<i64>,
     ) -> Result<Self, ReportError> {
-        let mut ordinary = request.clone();
-        if ordinary.grain == "range" {
-            ordinary.grain = "day".into();
-        }
-        if analytics::attribution_request(request)? {
-            ordinary
-                .grouping
-                .retain(|name| !analytics::is_attribution_dimension(name));
-            ordinary
-                .filters
-                .retain(|name, _| !analytics::is_attribution_dimension(name));
-        }
-        let parsed = ParsedReport::new(&ordinary)?;
+        let (parsed, _) = analytics::validate(request)?;
         if let Some((from, to)) = parsed.range {
             return Self::between(conn, zone, from, to);
         }
@@ -463,22 +559,43 @@ impl Plan {
         Self::months(conn, zone, None, now)
     }
 
+    /// Each span is already widened to its report's bucket boundaries. Count
+    /// months in the allowance calendar, with no usage requests for the gaps.
+    pub(super) fn for_spans(
+        conn: &Connection,
+        zone: Tz,
+        spans: impl IntoIterator<Item = (i64, i64)>,
+    ) -> Result<Self, ReportError> {
+        let Some(first) = first_month(conn)? else {
+            return Ok(Self::empty(zone));
+        };
+        let mut months = BTreeSet::new();
+        for (from, to) in spans {
+            months.extend(month_starts(zone, first, Some(from), to - 1)?);
+        }
+        Self::load_months(conn, zone, months)
+    }
+
     fn months(
         conn: &Connection,
         zone: Tz,
         from: Option<i64>,
         last: i64,
     ) -> Result<Self, ReportError> {
-        let mut plan = Self::empty(zone);
-        let Some(mut month) = first_month(conn)? else {
-            return Ok(plan);
+        let Some(first) = first_month(conn)? else {
+            return Ok(Self::empty(zone));
         };
-        if let Some(from) = from {
-            month = month.max(month_at(zone, from)?);
-        }
-        let last = month_at(zone, last)?;
+        Self::load_months(conn, zone, month_starts(zone, first, from, last)?)
+    }
+
+    fn load_months(
+        conn: &Connection,
+        zone: Tz,
+        months: impl IntoIterator<Item = NaiveDate>,
+    ) -> Result<Self, ReportError> {
+        let mut plan = Self::empty(zone);
         let mut batches = BTreeMap::<Vec<UsageKey>, (NaiveDate, usize)>::new();
-        while month <= last {
+        for month in months {
             let settings = crate::allowance::settings_at(conn, &month.format("%Y-%m").to_string())?;
             let next = month
                 .checked_add_months(Months::new(1))
@@ -515,7 +632,6 @@ impl Plan {
             if !settings.is_empty() {
                 plan.settings.insert(month, settings);
             }
-            month = next;
         }
         Ok(plan)
     }
@@ -599,20 +715,12 @@ impl Plan {
                 let Some(days) = usage.get(key) else {
                     continue;
                 };
-                let mut before = 0_i128;
-                for (&day, &quantity) in days.range(*month..end) {
-                    let fraction = billed_fraction(amount, before, quantity);
-                    before = before
-                        .checked_add(quantity)
-                        .ok_or(ReportError::Arithmetic)?;
-                    if fraction.billed < fraction.total {
-                        billing
-                            .days
-                            .entry(day)
-                            .or_default()
-                            .insert(key.clone(), fraction);
-                    }
-                }
+                billing.apply_month(
+                    &Arc::from(key.as_str()),
+                    amount,
+                    days.range(*month..end)
+                        .map(|(&day, &quantity)| (day, quantity)),
+                )?;
             }
         }
         Ok(billing)

@@ -21,9 +21,10 @@ fn allowance_hourly_spend_matches_a_full_base_row_scan_in_the_shared_zone() {
         ("d", "2025-01-04T19:10:00Z", "free", 1),
         ("e", "2025-01-05T19:10:00Z", "free", 9),
         ("f", "2025-01-04T20:10:00Z", "no-allowance", 5),
+        ("outside", "2025-01-04T18:20:00Z", "free", 33),
     ] {
         let mut call: ingest::EventRecordRequest = serde_json::from_value(serde_json::json!({
-            "producer":"fixture","producer_ref":id,"provider":"provider","occurred_at_ms":instant(at),
+            "producer":if id == "outside" { "pi" } else { "fixture" },"producer_ref":id,"provider":"provider","occurred_at_ms":instant(at),
             "charge_basis":"metered_api","auth_selection":"alias",
             "measurements":[{"role":"input","unit":"token","kind":"billed","source":"fixture","quantity_units":1,"quantity_exponent":0},
                             {"role":"output","unit":"token","kind":"billed","source":"fixture","quantity_units":0,"quantity_exponent":0}]
@@ -44,7 +45,7 @@ fn allowance_hourly_spend_matches_a_full_base_row_scan_in_the_shared_zone() {
                 date(occurred_at_ms/1000,'unixepoch','+330 minutes'),
                 resolved_credential,SUM(charge_nanos)
          FROM priced_charge JOIN usage_event USING(event_key)
-         WHERE outcome='priced' GROUP BY 1,2,3",
+         WHERE outcome='priced' AND producer_ref<>'outside' GROUP BY 1,2,3",
         )
         .unwrap();
     let mut base = BTreeMap::<i64, (i64, i64)>::new();
@@ -71,7 +72,7 @@ fn allowance_hourly_spend_matches_a_full_base_row_scan_in_the_shared_zone() {
     );
     let zone = chrono_tz::Asia::Kolkata;
     for grouping in [vec![], vec!["workspace".into()]] {
-        let request = ReportRequest {
+        let mut request = ReportRequest {
             grouping,
             ..request.clone()
         };
@@ -90,6 +91,24 @@ fn allowance_hourly_spend_matches_a_full_base_row_scan_in_the_shared_zone() {
         assert_eq!(
             report.totals[0].allowance_credit,
             AllowanceCredit::usd(credit)
+        );
+        request
+            .filters
+            .insert("origin".into(), vec![Some("unmanaged".into())]);
+        let outside = spend_report_in_zone(&conn, &request, request.to_ms.unwrap(), zone).unwrap();
+        assert_eq!(outside.rows.len(), 1);
+        assert_eq!(outside.rows[0].total_nanos, 33);
+        assert_eq!(outside.rows[0].metered_nanos, 33);
+        assert_eq!(outside.totals[0].allowance_credit, None);
+        assert_eq!(
+            outside.totals[0]
+                .valuation
+                .row
+                .deduced
+                .as_ref()
+                .unwrap()
+                .nanos,
+            33
         );
     }
 }

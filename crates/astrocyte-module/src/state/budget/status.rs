@@ -3,6 +3,7 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use astrocyte_core::budget_totals::Scope;
+use astrocyte_core::paid_extras::{PaidExtras, PaidExtrasSum};
 use cortexkit_role_budget::{Period, Scope as WireScope, SpendLimit, MAX_NANOS};
 use serde::Serialize;
 use serde_json::Value;
@@ -10,9 +11,12 @@ use subc_protocol::MachineId;
 use tokio::sync::watch;
 
 use super::fleet::{configured_scopes, ComputerStatus, FleetTotals, LocalSpend, Spend, WideSpend};
+use super::paid_extras::{LocalExtra, LocalPaidExtras};
 use super::unknown_payer::{MonthPayers, UnknownPayer};
 use super::{admission::wire_amount, now_ms, BudgetLedger, BudgetPeriods, Published, SharedState};
 use crate::config::{AtLimit, PeriodLimits, SpendLimits, WhenUnreachable};
+
+mod screen;
 
 #[derive(Clone, Copy)]
 pub(crate) struct BudgetNotice {
@@ -21,6 +25,8 @@ pub(crate) struct BudgetNotice {
 }
 
 pub(super) struct StatusWatch(watch::Sender<BudgetNotice>);
+
+pub(super) type PaidExtrasOverflows = BTreeSet<(Scope, &'static str, i64)>;
 
 impl Default for StatusWatch {
     fn default() -> Self {
@@ -37,19 +43,21 @@ fn revision_clock(now: i64) -> u64 {
 
 #[derive(PartialEq, Eq, Serialize)]
 pub(super) struct StatusBody {
-    time_zone: &'static str,
-    at_limit: AtLimit,
-    when_unreachable: WhenUnreachable,
-    synced_at_ms: Option<i64>,
-    computers: Vec<ComputerStatus>,
-    overall: StatusRow,
-    alfonso_default: EffectiveLimits,
+    #[serde(flatten)]
+    common: CommonStatus,
+    #[serde(flatten)]
+    budgets: BudgetDetails,
     alfonso: BTreeMap<String, StatusRow>,
     project: BTreeMap<String, StatusRow>,
     sign_in: BTreeMap<String, StatusRow>,
-    // Always present, even with no rules, so the phone can tell a Tracker
-    // with no media rules apart from one without media support.
-    media: Vec<Value>,
+}
+
+#[derive(PartialEq, Eq, Serialize)]
+struct CommonStatus {
+    time_zone: &'static str,
+    synced_at_ms: Option<i64>,
+    computers: Vec<ComputerStatus>,
+    overall: StatusRow,
     unresolved_unmatched_metered_calls: i64,
     /// Left out at zero, so replies without such requests are unchanged.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -59,6 +67,16 @@ pub(super) struct StatusBody {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     unknown_payer: Vec<UnknownPayer>,
     mirror_lag_ms: i64,
+}
+
+#[derive(PartialEq, Eq, Serialize)]
+struct BudgetDetails {
+    at_limit: AtLimit,
+    when_unreachable: WhenUnreachable,
+    alfonso_default: EffectiveLimits,
+    // Always present, even with no rules, so the phone can tell a Tracker
+    // with no media rules apart from one without media support.
+    media: Vec<Value>,
 }
 
 #[derive(Default, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -95,14 +113,30 @@ struct StatusRow {
 #[derive(PartialEq, Eq, Serialize)]
 struct PeriodStatus {
     #[serde(flatten)]
+    amounts: PeriodAmounts,
+    by_computer: BTreeMap<MachineId, ComputerSpend>,
+}
+
+#[derive(PartialEq, Eq, Serialize)]
+struct PeriodAmounts {
+    #[serde(flatten)]
     totals: Spend,
-    by_computer: BTreeMap<MachineId, Spend>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    paid_extras: Option<PaidExtras>,
     #[serde(skip_serializing_if = "Option::is_none")]
     limit_nanos: Option<u64>,
     resets_at_ms: i64,
     reached: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     source: Option<LimitSource>,
+}
+
+#[derive(PartialEq, Eq, Serialize)]
+struct ComputerSpend {
+    #[serde(flatten)]
+    spend: Spend,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    paid_extras: Option<PaidExtras>,
 }
 
 #[derive(PartialEq, Eq, Serialize)]
@@ -179,8 +213,9 @@ impl SharedState {
             reservations: &reservations,
             periods,
         };
-        let rows = RowSpend {
+        let mut rows = RowSpend {
             local: &local,
+            paid_extras: None,
             ledger: &published.ledger,
             fleet: &published.fleet,
             now,
@@ -202,12 +237,13 @@ impl SharedState {
         let mut ordinary = Vec::new();
         let mut add = |scope: &str, id: Option<&str>, row: StatusRow| {
             for (period, row) in [("day", row.day), ("month", row.month)] {
-                if let Some(cap) = row.limit_nanos {
+                if let Some(cap) = row.amounts.limit_nanos {
                     // A past refusal keeps `reached` true even after the
                     // reservation that caused it has ended. Only current
                     // amounts reduce the balance available for another job.
-                    let remaining =
-                        cap.saturating_sub(wire_amount(row.totals.counted()).unwrap_or(MAX_NANOS));
+                    let remaining = cap.saturating_sub(
+                        wire_amount(row.amounts.totals.counted()).unwrap_or(MAX_NANOS),
+                    );
                     let mut value = json!(row);
                     value["period"] = json!(period);
                     value["scope"] = json!(scope);
@@ -242,17 +278,7 @@ impl SharedState {
 
     pub(crate) fn read_budget_status(&self, now: i64) -> Result<Value, String> {
         let (status_revision, body) = self.refresh_budget_status(now)?;
-        #[derive(Serialize)]
-        struct Reply<'a> {
-            status_revision: u64,
-            #[serde(flatten)]
-            status: &'a StatusBody,
-        }
-        serde_json::to_value(Reply {
-            status_revision,
-            status: &body,
-        })
-        .map_err(|error| error.to_string())
+        status_reply(status_revision, body.as_ref())
     }
 
     pub(crate) fn open_budget_watch(&self) -> Result<watch::Receiver<BudgetNotice>, String> {
@@ -315,9 +341,23 @@ impl SharedState {
     }
 }
 
+fn status_reply(status_revision: u64, status: impl Serialize) -> Result<Value, String> {
+    #[derive(Serialize)]
+    struct Reply<T> {
+        status_revision: u64,
+        #[serde(flatten)]
+        status: T,
+    }
+    serde_json::to_value(Reply {
+        status_revision,
+        status,
+    })
+    .map_err(|error| error.to_string())
+}
+
 impl Published {
     fn status(
-        &self,
+        &mut self,
         settings: &SpendLimits,
         unknown_payers: Option<MonthPayers>,
         now: i64,
@@ -344,11 +384,16 @@ impl Published {
             .collect();
         configured_scopes(settings, &mut scopes);
 
-        let row = |key: &Scope, caps: Option<&PeriodLimits>, default| {
+        let mut overflows = PaidExtrasOverflows::new();
+        let mut row = |key: &Scope, caps: Option<&PeriodLimits>, default| {
             let caps = caps.map(EffectiveLimits::from).unwrap_or_default();
             RowSpend {
                 ledger: &self.ledger,
                 local: &local,
+                paid_extras: Some(StatusPaidExtras {
+                    local: &self.paid_extras,
+                    overflows: &mut overflows,
+                }),
                 fleet: &self.fleet,
                 now,
             }
@@ -356,40 +401,44 @@ impl Published {
         };
         let alfonso_default = EffectiveLimits::from(&settings.alfonso_default);
         let mut status = StatusBody {
-            time_zone,
-            at_limit: settings.at_limit,
-            when_unreachable: settings.when_unreachable,
-            synced_at_ms: self.fleet.synced_at_ms(),
-            computers: self
-                .fleet
-                .computers(settings, time_zone, periods, now)
-                .collect(),
-            overall: row(&Scope::Overall, Some(&settings.overall), None),
-            alfonso_default,
+            common: CommonStatus {
+                time_zone,
+                synced_at_ms: self.fleet.synced_at_ms(),
+                computers: self
+                    .fleet
+                    .computers(settings, time_zone, periods, now)
+                    .collect(),
+                overall: row(&Scope::Overall, Some(&settings.overall), None),
+                unresolved_unmatched_metered_calls: self.unresolved_unmatched_metered_calls,
+                unknown_cost_requests: NonZeroUsize::new(self.ledger.holds.unknown_cost_requests(
+                    &self.matched,
+                    periods.month,
+                    now,
+                )),
+                // A count from before a new month or another time zone says nothing
+                // about the month shown here.
+                unknown_payer: unknown_payers
+                    .filter(|counted| counted.month == periods.month)
+                    .map(|counted| counted.payers)
+                    .unwrap_or_default(),
+                mirror_lag_ms: self.ledger.mirror_lag_ms(now),
+            },
+            budgets: BudgetDetails {
+                at_limit: settings.at_limit,
+                when_unreachable: settings.when_unreachable,
+                alfonso_default,
+                media: settings
+                    .media
+                    .iter()
+                    .map(|rule| {
+                        self.media_row(rule, periods, now)
+                            .map(|row| row.as_status())
+                    })
+                    .collect::<Result<Vec<_>, _>>()?,
+            },
             alfonso: BTreeMap::new(),
             project: BTreeMap::new(),
             sign_in: BTreeMap::new(),
-            media: settings
-                .media
-                .iter()
-                .map(|rule| {
-                    self.media_row(rule, periods, now)
-                        .map(|row| row.as_status())
-                })
-                .collect::<Result<Vec<_>, _>>()?,
-            unresolved_unmatched_metered_calls: self.unresolved_unmatched_metered_calls,
-            unknown_cost_requests: NonZeroUsize::new(self.ledger.holds.unknown_cost_requests(
-                &self.matched,
-                periods.month,
-                now,
-            )),
-            // A count from before a new month or another time zone says nothing
-            // about the month shown here.
-            unknown_payer: unknown_payers
-                .filter(|counted| counted.month == periods.month)
-                .map(|counted| counted.payers)
-                .unwrap_or_default(),
-            mirror_lag_ms: self.ledger.mirror_lag_ms(now),
         };
         for key in scopes {
             match &key {
@@ -418,6 +467,14 @@ impl Published {
                 }
             }
         }
+        for (scope, period, _) in overflows.difference(&self.merged_paid_extras_overflows) {
+            tracing::warn!(
+                ?scope,
+                period,
+                "Fleet paid extras exceed the spend limit display range"
+            );
+        }
+        self.merged_paid_extras_overflows = overflows;
         Ok(status)
     }
 }
@@ -425,13 +482,19 @@ impl Published {
 struct RowSpend<'a> {
     ledger: &'a BudgetLedger,
     local: &'a LocalSpend<'a>,
+    paid_extras: Option<StatusPaidExtras<'a>>,
     fleet: &'a FleetTotals,
     now: i64,
 }
 
+struct StatusPaidExtras<'a> {
+    local: &'a LocalPaidExtras,
+    overflows: &'a mut PaidExtrasOverflows,
+}
+
 impl RowSpend<'_> {
     fn row(
-        &self,
+        &mut self,
         key: &Scope,
         caps: EffectiveLimits,
         default: Option<EffectiveLimits>,
@@ -443,16 +506,55 @@ impl RowSpend<'_> {
             Scope::SignIn(id) => (WireScope::SignIn, Some(id)),
         };
         let periods = self.local.periods;
-        let period_status = |(kind, resets_at_ms), local: WideSpend, cap, fallback| {
+        let mut period_status = |(kind, resets_at_ms), local: WideSpend, cap, fallback| {
             let mut totals = local.as_status();
+            let local_extra = self
+                .paid_extras
+                .as_ref()
+                .map(|extras| extras.local.get(key, &kind, periods));
+            let paid_extras = local_extra.and_then(LocalExtra::reported);
+            let merge = local_extra.is_some_and(|extra| extra != LocalExtra::OutOfRange);
+            let mut merged =
+                merge.then(|| paid_extras.map_or_else(PaidExtrasSum::default, Into::into));
             let mut by_computer = BTreeMap::new();
             if let Some(own) = self.fleet.own() {
-                by_computer.insert(own.clone(), totals);
+                by_computer.insert(
+                    own.clone(),
+                    ComputerSpend {
+                        spend: totals,
+                        paid_extras,
+                    },
+                );
             }
-            for (computer, spend) in self.fleet.contributions(key, &kind, periods, self.now) {
+            for (computer, spend, peer_extra) in
+                self.fleet.contributions(key, &kind, periods, self.now)
+            {
                 totals = totals.add(spend);
-                by_computer.insert(computer.clone(), spend);
+                let paid_extras = peer_extra.filter(|_| self.paid_extras.is_some());
+                if let Some(extras) = paid_extras {
+                    merged = merged
+                        .and_then(|mut sum| sum.checked_add(extras.into()).ok().map(|()| sum));
+                }
+                by_computer.insert(computer.clone(), ComputerSpend { spend, paid_extras });
             }
+            let paid_extras = match merged
+                .filter(|sum| wire_amount(sum.nanos).is_some())
+                .and_then(|sum| sum.finish().ok())
+            {
+                Some(reported) => reported,
+                None if merge => {
+                    if let Some(extras) = &mut self.paid_extras {
+                        let (period, start) = match kind {
+                            Period::Day => ("day", periods.day.start_ms),
+                            Period::Month => ("month", periods.month.start_ms),
+                            _ => unreachable!("status renders only day and month"),
+                        };
+                        extras.overflows.insert((key.clone(), period, start));
+                    }
+                    None
+                }
+                None => None,
+            };
             let source = default.map(|_| match (cap, fallback) {
                 (Some(_), _) => LimitSource::Override,
                 (None, Some(_)) => LimitSource::Default,
@@ -474,12 +576,15 @@ impl RowSpend<'_> {
                 self.ledger.limit_reached(&limit, periods)
             });
             PeriodStatus {
-                totals,
+                amounts: PeriodAmounts {
+                    totals,
+                    paid_extras,
+                    limit_nanos,
+                    resets_at_ms,
+                    reached,
+                    source,
+                },
                 by_computer,
-                limit_nanos,
-                resets_at_ms,
-                reached,
-                source,
             }
         };
         StatusRow {

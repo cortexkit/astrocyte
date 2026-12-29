@@ -1,0 +1,1086 @@
+{
+  "cutoff_outside_window": {
+    "reply": {
+      "code": "invalid_range",
+      "message": "from_ms and to_ms must be supplied together, with from_ms < to_ms"
+    },
+    "request": {
+      "method": "spend.overview",
+      "params": {
+        "compare_grain": "hour",
+        "current": {
+          "compare_to_ms": 1736899200000,
+          "from_ms": 1736899200001,
+          "to_ms": 1736985600000
+        },
+        "grain": "day",
+        "lists": [
+          "provider",
+          "alfonso"
+        ],
+        "previous": {
+          "compare_to_ms": 1736726400001,
+          "from_ms": 1736726400001,
+          "to_ms": 1736812800000
+        },
+        "split": "model",
+        "timezone": "UTC"
+      }
+    }
+  },
+  "empty_unmanaged": {
+    "reply": {
+      "result": {
+        "changes": {
+          "calls": {
+            "rows": [],
+            "unvalued": false
+          },
+          "deduced": {
+            "rows": [],
+            "unvalued": false
+          },
+          "list": {
+            "rows": [],
+            "unvalued": false
+          },
+          "paid": {
+            "rows": [],
+            "unvalued": false
+          },
+          "saved": {
+            "rows": [],
+            "unvalued": false
+          },
+          "tokens": {
+            "rows": [],
+            "unvalued": false
+          }
+        },
+        "current": {
+          "rows": [],
+          "totals": []
+        },
+        "lists": {
+          "provider": {
+            "rows": []
+          }
+        }
+      }
+    },
+    "request": {
+      "method": "spend.overview",
+      "params": {
+        "current": {
+          "compare_to_ms": 1736985600000,
+          "from_ms": 1736899200001,
+          "to_ms": 1736985600000
+        },
+        "grain": "day",
+        "lists": [
+          "provider"
+        ],
+        "previous": {
+          "compare_to_ms": 1736726400001,
+          "from_ms": 1736726400001,
+          "to_ms": 1736812800000
+        },
+        "split": "model",
+        "timezone": "UTC",
+        "where": {
+          "origin": [
+            "unmanaged"
+          ]
+        }
+      }
+    }
+  },
+  "fleet_paths": {
+    "reply": {
+      "result": {
+        "changes": {
+          "calls": {
+            "rows": [
+              {
+                "current": 1,
+                "key": "/example/demo",
+                "previous": 0
+              },
+              {
+                "current": 1,
+                "key": null,
+                "previous": 0
+              }
+            ],
+            "unvalued": false
+          },
+          "deduced": {
+            "rows": [
+              {
+                "current": 20000,
+                "key": "/example/demo",
+                "previous": 0
+              }
+            ],
+            "unvalued": true
+          },
+          "list": {
+            "rows": [],
+            "unvalued": true
+          },
+          "paid": {
+            "rows": [
+              {
+                "current": 20000,
+                "key": "/example/demo",
+                "previous": 0
+              }
+            ],
+            "unvalued": false
+          },
+          "saved": {
+            "rows": [],
+            "unvalued": true
+          },
+          "tokens": {
+            "rows": [
+              {
+                "current": 30,
+                "key": null,
+                "previous": 0
+              },
+              {
+                "current": 20,
+                "key": "/example/demo",
+                "previous": 0
+              }
+            ],
+            "unvalued": false
+          }
+        },
+        "computers": [
+          {
+            "computer": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "included": true,
+            "name": null
+          },
+          {
+            "computer": "00000000000000000000000000000001",
+            "included": true,
+            "name": "Sample peer"
+          },
+          {
+            "computer": "00000000000000000000000000000002",
+            "included": false,
+            "name": "Older peer",
+            "reason": "older_build"
+          }
+        ],
+        "current": {
+          "totals": [
+            {
+              "currency": "EUR",
+              "events_total": 1,
+              "events_unpriced": 0,
+              "list_value": {
+                "nanos": 0,
+                "not_yet_valued_hours": 1,
+                "unvalued": {
+                  "measurements": 0
+                }
+              },
+              "tokens": {
+                "input": 30
+              },
+              "total_nanos": 30000
+            },
+            {
+              "currency": "USD",
+              "deduced": {
+                "nanos": 20000,
+                "pending_days": 0
+              },
+              "deduced_conflict_plans": 0,
+              "deduced_non_usd_plans": 0,
+              "deduced_unspread_nanos": 0,
+              "events_total": 1,
+              "events_unpriced": 0,
+              "list_value": {
+                "nanos": 0,
+                "not_yet_valued_hours": 1,
+                "unvalued": {
+                  "measurements": 0
+                }
+              },
+              "tokens": {
+                "input": 20
+              },
+              "total_nanos": 20000
+            }
+          ]
+        },
+        "first_recorded_ms": 1736730000001,
+        "lists": {
+          "provider": {
+            "rows": [
+              {
+                "currency": "EUR",
+                "events_total": 1,
+                "events_unpriced": 0,
+                "list_value": {
+                  "nanos": 0,
+                  "not_yet_valued_hours": 1,
+                  "unvalued": {
+                    "measurements": 0
+                  }
+                },
+                "provider": "sample-provider",
+                "tokens": {
+                  "input": 30
+                },
+                "total_nanos": 30000
+              },
+              {
+                "currency": "USD",
+                "deduced": {
+                  "nanos": 20000,
+                  "pending_days": 0
+                },
+                "events_total": 1,
+                "events_unpriced": 0,
+                "list_value": {
+                  "nanos": 0,
+                  "not_yet_valued_hours": 1,
+                  "unvalued": {
+                    "measurements": 0
+                  }
+                },
+                "provider": "sample-provider",
+                "tokens": {
+                  "input": 20
+                },
+                "total_nanos": 20000
+              }
+            ]
+          }
+        },
+        "paths": {
+          "calls": {
+            "bars": [
+              {
+                "bucket_end_ms": 1736985600000,
+                "bucket_start_ms": 1736899200000,
+                "cells": [
+                  {
+                    "amount": 1,
+                    "bound": false,
+                    "has_calls": true
+                  },
+                  {
+                    "amount": 1,
+                    "bound": false,
+                    "has_calls": true
+                  }
+                ],
+                "pending_days": 0,
+                "whole": {
+                  "amount": 2,
+                  "bound": false,
+                  "has_calls": true
+                }
+              }
+            ],
+            "keys": [
+              "/example/demo",
+              null
+            ]
+          },
+          "deduced": {
+            "bars": [
+              {
+                "bucket_end_ms": 1736985600000,
+                "bucket_start_ms": 1736899200000,
+                "cells": [
+                  {
+                    "amount": 20000,
+                    "bound": false,
+                    "has_calls": true
+                  },
+                  {
+                    "amount": null,
+                    "bound": false,
+                    "has_calls": true
+                  }
+                ],
+                "pending_days": 0,
+                "whole": {
+                  "amount": 20000,
+                  "bound": false,
+                  "has_calls": true
+                }
+              }
+            ],
+            "keys": [
+              "/example/demo",
+              null
+            ]
+          },
+          "list": {
+            "bars": [
+              {
+                "bucket_end_ms": 1736985600000,
+                "bucket_start_ms": 1736899200000,
+                "cells": [
+                  {
+                    "amount": null,
+                    "bound": false,
+                    "has_calls": true
+                  },
+                  {
+                    "amount": null,
+                    "bound": false,
+                    "has_calls": true
+                  }
+                ],
+                "pending_days": 0,
+                "whole": {
+                  "amount": null,
+                  "bound": false,
+                  "has_calls": true
+                }
+              }
+            ],
+            "keys": [
+              "/example/demo",
+              null
+            ]
+          },
+          "paid": {
+            "bars": [
+              {
+                "bucket_end_ms": 1736985600000,
+                "bucket_start_ms": 1736899200000,
+                "cells": [
+                  {
+                    "amount": 20000,
+                    "bound": false,
+                    "has_calls": true
+                  },
+                  {
+                    "amount": 0,
+                    "bound": false,
+                    "has_calls": true
+                  }
+                ],
+                "pending_days": 0,
+                "whole": {
+                  "amount": 20000,
+                  "bound": false,
+                  "has_calls": true
+                }
+              }
+            ],
+            "keys": [
+              "/example/demo",
+              null
+            ]
+          },
+          "saved": {
+            "bars": [
+              {
+                "bucket_end_ms": 1736985600000,
+                "bucket_start_ms": 1736899200000,
+                "cells": [
+                  {
+                    "amount": null,
+                    "bound": false,
+                    "has_calls": true
+                  },
+                  {
+                    "amount": null,
+                    "bound": false,
+                    "has_calls": true
+                  }
+                ],
+                "pending_days": 0,
+                "whole": {
+                  "amount": null,
+                  "bound": false,
+                  "has_calls": true
+                }
+              }
+            ],
+            "keys": [
+              "/example/demo",
+              null
+            ]
+          },
+          "tokens": {
+            "bars": [
+              {
+                "bucket_end_ms": 1736985600000,
+                "bucket_start_ms": 1736899200000,
+                "cells": [
+                  {
+                    "amount": 20,
+                    "bound": false,
+                    "has_calls": true
+                  },
+                  {
+                    "amount": 30,
+                    "bound": false,
+                    "has_calls": true
+                  }
+                ],
+                "pending_days": 0,
+                "whole": {
+                  "amount": 50,
+                  "bound": false,
+                  "has_calls": true
+                }
+              }
+            ],
+            "keys": [
+              "/example/demo",
+              null
+            ]
+          }
+        }
+      }
+    },
+    "request": {
+      "method": "spend.overview",
+      "params": {
+        "computers": "fleet",
+        "current": {
+          "compare_to_ms": 1736985600000,
+          "from_ms": 1736899200001,
+          "to_ms": 1736985600000
+        },
+        "grain": "day",
+        "lists": [
+          "provider"
+        ],
+        "previous": {
+          "compare_to_ms": 1736726400001,
+          "from_ms": 1736726400001,
+          "to_ms": 1736812800000
+        },
+        "split": "project",
+        "timezone": "UTC"
+      }
+    }
+  },
+  "invalid_origin": {
+    "reply": {
+      "code": "invalid_filter",
+      "message": "filter 'origin' must contain at least one value"
+    },
+    "request": {
+      "method": "spend.overview",
+      "params": {
+        "compare_grain": "hour",
+        "current": {
+          "compare_to_ms": 1736985600000,
+          "from_ms": 1736899200001,
+          "to_ms": 1736985600000
+        },
+        "grain": "day",
+        "lists": [
+          "provider",
+          "alfonso"
+        ],
+        "previous": {
+          "compare_to_ms": 1736726400001,
+          "from_ms": 1736726400001,
+          "to_ms": 1736812800000
+        },
+        "split": "model",
+        "timezone": "UTC",
+        "where": {
+          "origin": [
+            null
+          ]
+        }
+      }
+    }
+  },
+  "local_compare": {
+    "reply": {
+      "result": {
+        "changes": {
+          "calls": {
+            "rows": [
+              {
+                "current": 1,
+                "key": "sample-model",
+                "previous": 0
+              }
+            ],
+            "unvalued": false
+          },
+          "deduced": {
+            "rows": [
+              {
+                "current": 20000,
+                "key": "sample-model",
+                "previous": 0
+              }
+            ],
+            "unvalued": false
+          },
+          "list": {
+            "rows": [],
+            "unvalued": true
+          },
+          "paid": {
+            "rows": [
+              {
+                "current": 20000,
+                "key": "sample-model",
+                "previous": 0
+              }
+            ],
+            "unvalued": false
+          },
+          "saved": {
+            "rows": [],
+            "unvalued": true
+          },
+          "tokens": {
+            "rows": [
+              {
+                "current": 20,
+                "key": "sample-model",
+                "previous": 0
+              }
+            ],
+            "unvalued": false
+          }
+        },
+        "compare": {
+          "rows": [
+            {
+              "bucket_end_ms": 1736733600000,
+              "bucket_start_ms": 1736730000000,
+              "currency": "USD",
+              "deduced": {
+                "nanos": 10000,
+                "pending_days": 0
+              },
+              "events_total": 1,
+              "events_unpriced": 0,
+              "list_value": {
+                "nanos": 0,
+                "not_yet_valued_hours": 1,
+                "unvalued": {
+                  "measurements": 0
+                }
+              },
+              "tokens": {
+                "input": 10
+              },
+              "total_nanos": 10000
+            }
+          ],
+          "totals": [
+            {
+              "currency": "USD",
+              "deduced": {
+                "nanos": 10000,
+                "pending_days": 0
+              },
+              "deduced_conflict_plans": 0,
+              "deduced_non_usd_plans": 0,
+              "deduced_unspread_nanos": 0,
+              "events_total": 1,
+              "events_unpriced": 0,
+              "list_value": {
+                "nanos": 0,
+                "not_yet_valued_hours": 1,
+                "unvalued": {
+                  "measurements": 0
+                }
+              },
+              "tokens": {
+                "input": 10
+              },
+              "total_nanos": 10000
+            }
+          ]
+        },
+        "current": {
+          "rows": [
+            {
+              "bucket_end_ms": 1736985600000,
+              "bucket_start_ms": 1736899200000,
+              "currency": "USD",
+              "deduced": {
+                "nanos": 20000,
+                "pending_days": 0
+              },
+              "events_total": 1,
+              "events_unpriced": 0,
+              "list_value": {
+                "nanos": 0,
+                "not_yet_valued_hours": 1,
+                "unvalued": {
+                  "measurements": 0
+                }
+              },
+              "model": "sample-model",
+              "tokens": {
+                "input": 20
+              },
+              "total_nanos": 20000
+            }
+          ],
+          "totals": [
+            {
+              "currency": "USD",
+              "deduced": {
+                "nanos": 20000,
+                "pending_days": 0
+              },
+              "deduced_conflict_plans": 0,
+              "deduced_non_usd_plans": 0,
+              "deduced_unspread_nanos": 0,
+              "events_total": 1,
+              "events_unpriced": 0,
+              "list_value": {
+                "nanos": 0,
+                "not_yet_valued_hours": 1,
+                "unvalued": {
+                  "measurements": 0
+                }
+              },
+              "tokens": {
+                "input": 20
+              },
+              "total_nanos": 20000
+            }
+          ]
+        },
+        "first_recorded_ms": 1736730000001,
+        "lists": {
+          "alfonso": {
+            "attribution_coverage": {
+              "attributed_calls": 0,
+              "unattributed_calls": 1
+            },
+            "rows": [
+              {
+                "alfonso": null,
+                "currency": "USD",
+                "deduced": {
+                  "nanos": 20000,
+                  "pending_days": 0
+                },
+                "events_total": 1,
+                "events_unpriced": 0,
+                "list_value": {
+                  "nanos": 0,
+                  "not_yet_valued_hours": 1,
+                  "unvalued": {
+                    "measurements": 0
+                  }
+                },
+                "tokens": {
+                  "input": 20
+                },
+                "total_nanos": 20000
+              }
+            ]
+          },
+          "provider": {
+            "rows": [
+              {
+                "currency": "USD",
+                "deduced": {
+                  "nanos": 20000,
+                  "pending_days": 0
+                },
+                "events_total": 1,
+                "events_unpriced": 0,
+                "list_value": {
+                  "nanos": 0,
+                  "not_yet_valued_hours": 1,
+                  "unvalued": {
+                    "measurements": 0
+                  }
+                },
+                "provider": "sample-provider",
+                "tokens": {
+                  "input": 20
+                },
+                "total_nanos": 20000
+              }
+            ]
+          }
+        }
+      }
+    },
+    "request": {
+      "method": "spend.overview",
+      "params": {
+        "compare_grain": "hour",
+        "current": {
+          "compare_to_ms": 1736985600000,
+          "from_ms": 1736899200001,
+          "to_ms": 1736985600000
+        },
+        "grain": "day",
+        "lists": [
+          "provider",
+          "alfonso"
+        ],
+        "previous": {
+          "compare_to_ms": 1736726400001,
+          "from_ms": 1736726400001,
+          "to_ms": 1736812800000
+        },
+        "split": "model",
+        "timezone": "UTC"
+      }
+    }
+  },
+  "null_compare": {
+    "reply": {
+      "code": "malformed",
+      "message": "spend.overview: invalid type: null, expected a string"
+    },
+    "request": {
+      "method": "spend.overview",
+      "params": {
+        "compare_grain": null,
+        "current": {
+          "compare_to_ms": 1736985600000,
+          "from_ms": 1736899200001,
+          "to_ms": 1736985600000
+        },
+        "grain": "day",
+        "lists": [
+          "provider",
+          "alfonso"
+        ],
+        "previous": {
+          "compare_to_ms": 1736726400001,
+          "from_ms": 1736726400001,
+          "to_ms": 1736812800000
+        },
+        "split": "model",
+        "timezone": "UTC"
+      }
+    }
+  },
+  "paid_extras": {
+    "reply": {
+      "result": {
+        "changes": {
+          "calls": {
+            "rows": [
+              {
+                "current": 3,
+                "key": "sample-model",
+                "previous": 0
+              }
+            ],
+            "unvalued": false
+          },
+          "deduced": {
+            "rows": [
+              {
+                "current": 175000000,
+                "key": "sample-model",
+                "previous": 0
+              }
+            ],
+            "unvalued": false
+          },
+          "list": {
+            "rows": [],
+            "unvalued": true
+          },
+          "paid": {
+            "rows": [
+              {
+                "current": 175000000,
+                "key": "sample-model",
+                "previous": 0
+              }
+            ],
+            "unvalued": false
+          },
+          "saved": {
+            "rows": [],
+            "unvalued": true
+          },
+          "tokens": {
+            "rows": [
+              {
+                "current": 3000,
+                "key": "sample-model",
+                "previous": 0
+              }
+            ],
+            "unvalued": false
+          }
+        },
+        "current": {
+          "rows": [
+            {
+              "bucket_end_ms": 1736985600000,
+              "bucket_start_ms": 1736899200000,
+              "currency": null,
+              "deduced": {
+                "nanos": 0,
+                "pending_days": 0
+              },
+              "events_total": 1,
+              "events_unpriced": 1,
+              "list_value": {
+                "nanos": 0,
+                "not_yet_valued_hours": 1,
+                "unvalued": {
+                  "measurements": 0
+                }
+              },
+              "model": "sample-model",
+              "tokens": {
+                "input": 1000
+              },
+              "total_nanos": 0
+            },
+            {
+              "bucket_end_ms": 1736985600000,
+              "bucket_start_ms": 1736899200000,
+              "currency": "USD",
+              "deduced": {
+                "nanos": 175000000,
+                "pending_days": 0
+              },
+              "events_total": 2,
+              "events_unpriced": 0,
+              "list_value": {
+                "nanos": 0,
+                "not_yet_valued_hours": 1,
+                "unvalued": {
+                  "measurements": 0
+                }
+              },
+              "model": "sample-model",
+              "tokens": {
+                "input": 2000
+              },
+              "total_nanos": 175000000
+            }
+          ],
+          "totals": [
+            {
+              "currency": null,
+              "events_total": 1,
+              "events_unpriced": 1,
+              "list_value": {
+                "nanos": 0,
+                "not_yet_valued_hours": 1,
+                "unvalued": {
+                  "measurements": 0
+                }
+              },
+              "paid_extras": {
+                "calls": 1,
+                "estimated_calls": 0,
+                "estimated_nanos": 0,
+                "nanos": 0,
+                "unpriced_calls": 1
+              },
+              "tokens": {
+                "input": 1000
+              },
+              "total_nanos": 0
+            },
+            {
+              "currency": "USD",
+              "deduced": {
+                "nanos": 175000000,
+                "pending_days": 0
+              },
+              "deduced_conflict_plans": 0,
+              "deduced_non_usd_plans": 0,
+              "deduced_unspread_nanos": 0,
+              "events_total": 2,
+              "events_unpriced": 0,
+              "list_value": {
+                "nanos": 0,
+                "not_yet_valued_hours": 1,
+                "unvalued": {
+                  "measurements": 0
+                }
+              },
+              "paid_extras": {
+                "calls": 2,
+                "estimated_calls": 1,
+                "estimated_nanos": 50000000,
+                "nanos": 175000000,
+                "unpriced_calls": 0
+              },
+              "tokens": {
+                "input": 2000
+              },
+              "total_nanos": 175000000
+            }
+          ]
+        },
+        "first_recorded_ms": 1736902800000,
+        "lists": {
+          "alfonso": {
+            "attribution_coverage": {
+              "attributed_calls": 0,
+              "unattributed_calls": 3
+            },
+            "rows": [
+              {
+                "alfonso": null,
+                "currency": null,
+                "deduced": {
+                  "nanos": 0,
+                  "pending_days": 0
+                },
+                "events_total": 1,
+                "events_unpriced": 1,
+                "list_value": {
+                  "nanos": 0,
+                  "not_yet_valued_hours": 1,
+                  "unvalued": {
+                    "measurements": 0
+                  }
+                },
+                "tokens": {
+                  "input": 1000
+                },
+                "total_nanos": 0
+              },
+              {
+                "alfonso": null,
+                "currency": "USD",
+                "deduced": {
+                  "nanos": 175000000,
+                  "pending_days": 0
+                },
+                "events_total": 2,
+                "events_unpriced": 0,
+                "list_value": {
+                  "nanos": 0,
+                  "not_yet_valued_hours": 1,
+                  "unvalued": {
+                    "measurements": 0
+                  }
+                },
+                "tokens": {
+                  "input": 2000
+                },
+                "total_nanos": 175000000
+              }
+            ]
+          },
+          "provider": {
+            "rows": [
+              {
+                "currency": null,
+                "deduced": {
+                  "nanos": 0,
+                  "pending_days": 0
+                },
+                "events_total": 1,
+                "events_unpriced": 1,
+                "list_value": {
+                  "nanos": 0,
+                  "not_yet_valued_hours": 1,
+                  "unvalued": {
+                    "measurements": 0
+                  }
+                },
+                "provider": "openai",
+                "tokens": {
+                  "input": 1000
+                },
+                "total_nanos": 0
+              },
+              {
+                "currency": "USD",
+                "deduced": {
+                  "nanos": 175000000,
+                  "pending_days": 0
+                },
+                "events_total": 2,
+                "events_unpriced": 0,
+                "list_value": {
+                  "nanos": 0,
+                  "not_yet_valued_hours": 1,
+                  "unvalued": {
+                    "measurements": 0
+                  }
+                },
+                "provider": "openai",
+                "tokens": {
+                  "input": 2000
+                },
+                "total_nanos": 175000000
+              }
+            ]
+          }
+        }
+      }
+    },
+    "request": {
+      "method": "spend.overview",
+      "params": {
+        "current": {
+          "compare_to_ms": 1736985600000,
+          "from_ms": 1736899200001,
+          "to_ms": 1736985600000
+        },
+        "grain": "day",
+        "lists": [
+          "provider",
+          "alfonso"
+        ],
+        "previous": {
+          "compare_to_ms": 1736726400001,
+          "from_ms": 1736726400001,
+          "to_ms": 1736812800000
+        },
+        "split": "model",
+        "timezone": "UTC"
+      }
+    }
+  },
+  "split_in_lists": {
+    "reply": {
+      "code": "invalid_grouping",
+      "message": "duplicate grouping dimension 'model'"
+    },
+    "request": {
+      "method": "spend.overview",
+      "params": {
+        "compare_grain": "hour",
+        "current": {
+          "compare_to_ms": 1736985600000,
+          "from_ms": 1736899200001,
+          "to_ms": 1736985600000
+        },
+        "grain": "day",
+        "lists": [
+          "model"
+        ],
+        "previous": {
+          "compare_to_ms": 1736726400001,
+          "from_ms": 1736726400001,
+          "to_ms": 1736812800000
+        },
+        "split": "model",
+        "timezone": "UTC"
+      }
+    }
+  }
+}

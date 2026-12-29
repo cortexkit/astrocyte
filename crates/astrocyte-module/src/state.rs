@@ -2636,7 +2636,7 @@ mod read_connection_tests {
     /// caller's cancellation must not stop it.
     #[test]
     fn a_reader_serves_the_next_read_after_a_stopped_one() {
-        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio_util::sync::CancellationToken;
         let directory = tempfile::TempDir::new().unwrap();
         let state = leased_test_state(&directory);
         let count = |conn: &Connection| {
@@ -2648,17 +2648,16 @@ mod read_connection_tests {
             )
             .map_err(|error| ("internal".to_string(), error.to_string()))
         };
-        let gone = Arc::new(AtomicBool::new(false));
-        let caller_gone = Arc::clone(&gone);
+        let gone = CancellationToken::new();
         let stopped = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap()
             .block_on(crate::abandoned_read::stop_reads_when(
-                move || caller_gone.load(Ordering::Relaxed),
+                gone.clone(),
                 async {
                     state.with_read_op(|conn| {
                         assert_eq!(count(conn), Ok(100_000), "the caller still waits");
-                        gone.store(true, Ordering::Relaxed);
+                        gone.cancel();
                         count(conn)
                     })
                 },

@@ -89,12 +89,12 @@ impl Builder {
     pub(in crate::report::hourly::valuation) fn observe(
         &mut self,
         conn: &Connection,
-        ledger: &Ledger,
-        event: &LedgerEvent,
+        call: LoadedCall<'_>,
         stamps: &attribution::ScopeStamps,
         member: &PlanMember,
         value: Option<&ListValue>,
     ) -> Result<(), ReportError> {
+        let LoadedCall { ledger, event, .. } = call;
         let (atom, runner, producer) =
             self.owners
                 .remove(&event.key)
@@ -118,7 +118,7 @@ impl Builder {
             .cells
             .entry((owner, atoms::event_model(ledger, event), tuple))
             .or_default();
-        cell.recorded.observe(ledger, event)?;
+        call.record(&mut cell.recorded)?;
         if let Some(value) = value {
             sum(&mut cell.numerator, value.numerator)?;
             cell.base_tokens = checked_add(cell.base_tokens, value.base_rate_tier_untested_tokens)?;

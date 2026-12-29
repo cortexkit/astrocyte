@@ -34,8 +34,8 @@ fn pace_counts_unknown_basis_only_on_a_plan_login() {
     ] {
         conn.execute(
             "INSERT INTO usage_event (event_id, producer, producer_lineage, producer_ref,
-                 occurred_at_ms, recorded_at_ms, provider, model, charge_basis, account_ref)
-             VALUES (?1, 'opencode', 'lineage', ?1, 100, 100, 'openai', 'large', ?2, ?3)",
+                 occurred_at_ms, recorded_at_ms, provider, model, charge_basis, account_ref, runner)
+             VALUES (?1, 'opencode', 'lineage', ?1, 100, 100, 'openai', 'large', ?2, ?3, 'thalamus')",
             params![id, basis, account],
         )
         .unwrap();

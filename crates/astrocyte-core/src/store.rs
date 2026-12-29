@@ -796,6 +796,26 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 118,
         statements: migrations::v100_v119::V118,
     },
+    Migration {
+        version: 119,
+        statements: migrations::v100_v119::V119,
+    },
+    Migration {
+        version: 120,
+        statements: migrations::v120_v139::V120,
+    },
+    Migration {
+        version: 121,
+        statements: migrations::v120_v139::V121,
+    },
+    Migration {
+        version: 122,
+        statements: migrations::v120_v139::V122,
+    },
+    Migration {
+        version: 123,
+        statements: migrations::v120_v139::V123,
+    },
 ];
 
 pub const STORE_CHAIN: MarkedChain<'static> = MarkedChain::new(MIGRATIONS, &[]);
@@ -896,6 +916,9 @@ mod tests {
     include!("store/v114_tests.rs");
     include!("store/v116_tests.rs");
     include!("store/v118_tests.rs");
+    include!("store/v119_tests.rs");
+    include!("store/v120_tests.rs");
+    include!("store/upgrade_schema_tests.rs");
 
     #[test]
     fn vm_counter_measures_transaction_before_connection_closes() {
@@ -1481,6 +1504,45 @@ mod tests {
         let path = directory.path().join("store.sqlite");
         let store = open_sqlite(&storage_descriptor_at_store(&path.to_string_lossy())).unwrap();
         (directory, store)
+    }
+
+    #[test]
+    fn quota_history_migration_120_preserves_credential_samples_and_their_keys() {
+        let (_directory, store) = migration_store();
+        let (before, _) = migration_parts(123);
+        assert_eq!(store.migrate("astrocyte", before).unwrap().recorded, 122);
+        const INSERT: &str = "INSERT INTO credential_window_sample
+            (provider,credential_ref,pool_key,fetched_at_instant,used_percent)
+            VALUES ('deepseek','local-key','primary',1,42)";
+        store.with_conn(|conn| conn.execute(INSERT, [])).unwrap();
+        let outcome = store
+            .migrate("astrocyte", &MIGRATIONS[..=before.len()])
+            .unwrap();
+        assert_eq!((outcome.applied, outcome.recorded), (1, 123));
+        store
+            .with_conn(|conn| {
+                let row = conn.query_row(
+                    "SELECT credential_ref,used_percent=42,same_key FROM credential_window_sample",
+                    [],
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, bool>(1)?,
+                            row.get::<_, Option<String>>(2)?,
+                        ))
+                    },
+                )?;
+                assert_eq!(row, ("local-key".into(), true, None));
+                assert!(conn.execute(INSERT, []).is_err());
+                let error = conn
+                    .execute("UPDATE credential_window_sample SET same_key='new'", [])
+                    .unwrap_err();
+                assert!(error
+                    .to_string()
+                    .contains("credential_window_sample is append-only"));
+                Ok(())
+            })
+            .unwrap();
     }
 
     #[test]
@@ -3341,6 +3403,7 @@ mod tests {
             account_ref: event.account_ref,
             auth_selection: event.auth_selection,
             resolved_credential: None,
+            plan_credit: None,
             budget_request_id: None,
             owner: None,
             charge_basis: event.charge_basis,

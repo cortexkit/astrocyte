@@ -1,0 +1,220 @@
+[
+  {
+    "reply": {
+      "result": {
+        "as_of_ms": 4000000000000,
+        "newest_ms": 3999999999996,
+        "newest_valid_until_ms": 4000086400001,
+        "sessions": [
+          {
+            "latest": {
+              "harness": "pi",
+              "model": "example",
+              "occurred_at_ms": 3999999999996,
+              "order": 1,
+              "provider": "demo"
+            },
+            "oldest_ms": 3999999999996,
+            "session": "before",
+            "steps": [
+              {
+                "harness": "pi",
+                "occurred_at_ms": 3999999999996,
+                "order": 1,
+                "prompt": 10,
+                "source": "runner",
+                "step_ref": "shared",
+                "verdict": "unknown"
+              }
+            ],
+            "valid_until_ms": 4000086400001
+          },
+          {
+            "session": "after",
+            "steps": []
+          }
+        ],
+        "through": "c1"
+      }
+    },
+    "request": {
+      "method": "usage.steps.summary",
+      "params": {
+        "sessions": [
+          "before",
+          "after"
+        ]
+      }
+    }
+  },
+  {
+    "reply": {
+      "result": {
+        "as_of_ms": 4000000000000,
+        "newest_ms": 3999999999997,
+        "newest_valid_until_ms": 4000086400001,
+        "next": null,
+        "refresh": [
+          "before"
+        ],
+        "rows": [
+          {
+            "committed_at_ms": 4000000000000,
+            "harness": "pi",
+            "model": "example",
+            "occurred_at_ms": 3999999999997,
+            "order": 1,
+            "prompt": 20,
+            "provider": "demo",
+            "session": "after",
+            "source": "runner",
+            "step_ref": "shared",
+            "verdict": "unknown"
+          }
+        ],
+        "through": "c2"
+      }
+    },
+    "request": {
+      "method": "usage.steps.read",
+      "params": {
+        "after": "c1",
+        "view": "changes"
+      }
+    }
+  },
+  {
+    "reply": {
+      "result": {
+        "as_of_ms": 4000000000000,
+        "newest_ms": 3999999999998,
+        "newest_valid_until_ms": 4000086400001,
+        "sessions": [
+          {
+            "session": "before",
+            "steps": []
+          }
+        ],
+        "through": "c4"
+      }
+    },
+    "request": {
+      "method": "usage.steps.summary",
+      "params": {
+        "sessions": [
+          "before"
+        ]
+      }
+    }
+  },
+  {
+    "reply": {
+      "result": {
+        "as_of_ms": 4000000000000,
+        "next": "c3",
+        "refresh": [],
+        "rows": [
+          {
+            "committed_at_ms": 4000000000000,
+            "harness": "pi",
+            "model": "example",
+            "occurred_at_ms": 3999999999998,
+            "order": 3,
+            "prompt": 0,
+            "provider": "demo",
+            "session": "after",
+            "source": "runner",
+            "step_ref": "zero",
+            "verdict": "unknown"
+          }
+        ],
+        "through": "c4"
+      }
+    },
+    "request": {
+      "method": "usage.steps.read",
+      "params": {
+        "after": "c2",
+        "limit": 1,
+        "until": "c4",
+        "view": "changes"
+      }
+    }
+  },
+  {
+    "reply": {
+      "result": {
+        "as_of_ms": 4000000000000,
+        "next": null,
+        "refresh": [
+          "after"
+        ],
+        "rows": [],
+        "through": "c4"
+      }
+    },
+    "request": {
+      "method": "usage.steps.read",
+      "params": {
+        "after": "c3",
+        "limit": 1,
+        "until": "c4",
+        "view": "changes"
+      }
+    }
+  },
+  {
+    "reply": {
+      "result": {
+        "as_of_ms": 4000000000000,
+        "newest_ms": 3999999999999,
+        "newest_valid_until_ms": 4000086400001,
+        "next": null,
+        "refresh": [],
+        "rows": [
+          {
+            "committed_at_ms": 4000000000000,
+            "harness": "pi",
+            "model": "example",
+            "occurred_at_ms": 3999999999999,
+            "order": 5,
+            "prompt": 30,
+            "provider": "demo",
+            "session": "before",
+            "source": "runner",
+            "step_ref": "later",
+            "verdict": "unknown"
+          }
+        ],
+        "through": "c5"
+      }
+    },
+    "request": {
+      "method": "usage.steps.read",
+      "params": {
+        "after": "c4",
+        "view": "changes"
+      }
+    }
+  },
+  {
+    "reply": {
+      "result": {
+        "as_of_ms": 4000000000000,
+        "newest_ms": 3999999999999,
+        "newest_valid_until_ms": 4000086400001,
+        "next": null,
+        "refresh": [],
+        "rows": [],
+        "through": "c5"
+      }
+    },
+    "request": {
+      "method": "usage.steps.read",
+      "params": {
+        "after": "c5",
+        "view": "changes"
+      }
+    }
+  }
+]

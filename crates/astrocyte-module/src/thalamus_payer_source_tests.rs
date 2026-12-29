@@ -210,3 +210,207 @@ fn unread_payer_rows_degrade_health_only_when_they_outnumber_the_rows_read() {
         assert_eq!(state.set_aside_watch().counted(SOURCE_KEY), (0, 0));
     }
 }
+
+#[test]
+fn thalamus_payer_credit_match_uses_eligible_evidence_without_model_agreement() {
+    let (_home, source, store, state) = super::tests::fixture();
+    store
+        .execute_batch(
+            "ALTER TABLE payer_record ADD COLUMN paid_credits INTEGER;
+         ALTER TABLE payer_record ADD COLUMN provider_paid_credits INTEGER;",
+        )
+        .unwrap();
+    for (attempt, step) in [
+        ("alias", "agreed"),
+        ("normalized", "agreed"),
+        ("unmapped-marked", "unmapped"),
+        ("unmapped-plain", "unmapped"),
+        ("mode-alias", "mode"),
+        ("mode-other", "mode"),
+    ] {
+        insert_main(&store, "opencode", attempt, step);
+    }
+    store.execute_batch(
+        "UPDATE payer_session SET owner_principal=NULL WHERE harness='opencode';
+         UPDATE payer_record SET auth_selection='oauth:anthropic:personal', paid_credits=1;
+         UPDATE payer_record SET provider='anthropic-platform' WHERE attempt_id='alias';
+         UPDATE payer_record SET model='model-b' WHERE attempt_id IN ('normalized','mode-other');
+         UPDATE payer_record SET provider='anthropic-local' WHERE step_ref='unmapped';
+         UPDATE payer_record SET paid_credits=NULL WHERE attempt_id='unmapped-plain';
+         UPDATE payer_record SET usage_json='{\"service_tier_applied\":\"fast\"}' WHERE step_ref='mode';",
+    ).unwrap();
+    source
+        .drain_for_health(&state, 2000, &AtomicBool::new(false))
+        .unwrap();
+    state
+        .ordered_write(|tx| {
+            let agreed = payer_match(tx, "opencode", "session-a", "agreed")?;
+            let PayerMatch::Found {
+                plan_credit: Some(credit),
+                provider_model: None,
+                requested_mode: None,
+                ..
+            } = agreed
+            else {
+                panic!("expected payer evidence without an agreed model, found {agreed:?}");
+            };
+            assert_eq!(credit.0, "anthropic");
+            assert_eq!(
+                credit.1,
+                PlanCredit {
+                    paid_credits: true,
+                    provider_paid_credits: None
+                }
+            );
+            assert!(matches!(
+                payer_match(tx, "opencode", "session-a", "unmapped")?,
+                PayerMatch::Found {
+                    plan_credit: None,
+                    ..
+                }
+            ));
+            assert_eq!(
+                payer_match(tx, "opencode", "session-a", "mode")?,
+                PayerMatch::Conflict
+            );
+            Ok(((), false))
+        })
+        .unwrap();
+}
+
+#[test]
+fn thalamus_payer_credit_late_conflict_sets_both_rows_aside_without_changing_the_call() {
+    let (_home, source, store, state) = super::tests::fixture();
+    let stop = AtomicBool::new(false);
+    store
+        .execute_batch(
+            "ALTER TABLE payer_record ADD COLUMN paid_credits INTEGER;
+         ALTER TABLE payer_record ADD COLUMN provider_paid_credits INTEGER;",
+        )
+        .unwrap();
+    insert_main(&store, "opencode", "first", "call");
+    store
+        .execute_batch("UPDATE payer_record SET auth_selection='oauth:anthropic',paid_credits=1")
+        .unwrap();
+    source.drain_for_health(&state, 2000, &stop).unwrap();
+    state
+        .ordered_write(|tx| {
+            record_event_in_tx(
+                tx,
+                &transcript_request("opencode", "call"),
+                2000,
+                DeliveryPath::Read,
+            )
+            .unwrap();
+            Ok(((), true))
+        })
+        .unwrap();
+
+    // Both rows say the attempt was paid, but one is routing and the other is a provider answer.
+    insert_main(&store, "opencode", "late", "call");
+    store.execute_batch("UPDATE payer_record SET auth_selection='oauth:anthropic',provider_paid_credits=1 WHERE attempt_id='late'").unwrap();
+    source.drain_for_health(&state, 3000, &stop).unwrap();
+    state
+        .ordered_write(|tx| {
+            assert_eq!(
+                payer_match(tx, "opencode", "session-a", "call")?,
+                PayerMatch::Conflict
+            );
+            let rows = |sql| -> Vec<String> {
+                tx.prepare(sql)
+                    .unwrap()
+                    .query_map([], |row| row.get::<_, String>(0))
+                    .unwrap()
+                    .collect::<Result<_, _>>()
+                    .unwrap()
+            };
+            assert_eq!(
+                rows("SELECT locator FROM set_aside_record ORDER BY locator"),
+                ["payer.db:attempt:first", "payer.db:attempt:late"]
+            );
+            assert_eq!(
+                rows("SELECT identity FROM thalamus_payer_coverage WHERE kind='late'"),
+                ["late"]
+            );
+            assert_eq!(
+                rows("SELECT charge_basis FROM usage_event WHERE producer_ref='call'"),
+                ["unknown"]
+            );
+            for sql in [
+                "SELECT COUNT(*) FROM plan_credit",
+                "SELECT COUNT(*) FROM rejected_delivery",
+            ] {
+                assert_eq!(
+                    tx.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap(),
+                    0
+                );
+            }
+            Ok(((), false))
+        })
+        .unwrap();
+}
+
+#[test]
+fn thalamus_payer_credit_reread_keeps_the_authoritative_marks() {
+    let (home, source, store, state) = super::tests::fixture();
+    let stop = AtomicBool::new(false);
+    store
+        .execute_batch(
+            "ALTER TABLE payer_record ADD COLUMN paid_credits INTEGER;
+         INSERT INTO payer_record(attempt_id,harness,session,request_kind,recorded_at_ms,
+             provider,model,charge_basis,auth_selection,usage_json,paid_credits)
+         VALUES ('warm','pi','session-a','new-kind',1000,'anthropic','model-a',
+             'subscription_included','oauth:anthropic','{\"usage\":{\"input_tokens\":17}}',1);",
+        )
+        .unwrap();
+    source.drain_for_health(&state, 2000, &stop).unwrap();
+    harness_drain::assert_set_aside(&state, SOURCE_KEY, 1);
+    state
+        .with_conn(|conn| {
+            assert_eq!(
+                conn.query_row("SELECT COUNT(*) FROM usage_event", [], |row| row
+                    .get::<_, i64>(0))
+                    .unwrap(),
+                0
+            );
+            // Simulate a reader upgrade that can now recognize this kind of row-less call.
+            conn.execute_batch(
+                "DROP TRIGGER thalamus_payer_record_no_update;
+             UPDATE thalamus_payer_record SET request_kind='keep_warm' WHERE attempt_id='warm';",
+            )
+            .map_err(sql)
+        })
+        .unwrap();
+    store.execute("DELETE FROM payer_record", []).unwrap();
+    ThalamusPayerSource::from_data_home(home.path().to_owned())
+        .drain_for_health(&state, 3000, &stop)
+        .unwrap();
+    state
+        .with_conn(|conn| {
+            assert_eq!(
+                conn.query_row(
+                    "SELECT COUNT(*) FROM usage_event JOIN plan_credit USING(event_key)
+             WHERE producer_ref='warm' AND charge_basis='metered_api'
+             AND paid_credits=1 AND provider_paid_credits IS NULL",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap(),
+                1
+            );
+            assert_eq!(
+                conn.query_row(
+                    "SELECT runner FROM usage_event JOIN plan_credit USING(event_key)
+                     WHERE producer_ref='warm'",
+                    [],
+                    |row| row.get::<_, Option<String>>(0),
+                )
+                .unwrap()
+                .as_deref(),
+                Some("thalamus")
+            );
+            Ok(())
+        })
+        .unwrap();
+    harness_drain::assert_set_aside(&state, SOURCE_KEY, 1);
+}

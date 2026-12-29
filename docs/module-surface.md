@@ -86,8 +86,9 @@ see [operations](operations.md).
 - Except for the budget operations and `spend.share.read`, every other operation on a flow route
   is refused `flow_scopes_unsupported` before dispatch, including every ledger
   write and the principal-checked reads
-  `usage.steps.subscribe`, `usage.steps.read`, `usage.speed.read`, `usage.runs.subscribe` and
-  `watermark.get`. Without a flow, the step feed and the output speed admit only
+  `usage.steps.subscribe`, `usage.steps.read`, `usage.steps.summary`,
+  `usage.steps.hosts`, `usage.steps.context`, `usage.speed.read`, `usage.runs.subscribe` and `watermark.get`.
+  Without a flow, the step feed and the output speed admit only
   local apps and Callosum phones and desktops, and `watermark.get` admits only `thalamus-harness`. `budget.verdict`,
   `budget.release`, `budget.withdraw` and `spend.share.read` refuse flows with
   `not_permitted`. Tests:
@@ -124,29 +125,34 @@ Test: `every_operation_name_reaches_its_own_handler`.
 | `budget.verdict` | admission | `request_id`, `kind`, `est_cost_nanos?`, `max_cost_nanos?`, `agent_id?`, `project_id?`, `credential_id?`, `decision_id?`, `hold_id?`, `media?`, `card?`, `est_covers?`, `strict_placement?`, `run_id?` |
 | `budget.release` | admission | `hold_id`, `ended_run_id?` |
 | `budget.withdraw` | admission | `request_id` |
- | `spend.limits.status` | read | none |
+ | `spend.limits.status` | read | `view?` |
  | `allowance.left` | read | 1–64 `credentials` |
  | `spend.limits.media_check` | read | `agent_id`, `project_id?` |
-| `spend.limits.events` | read | `after?`, `limit?` |
+| `spend.limits.events` | read | `after?` or `newest: true`, `limit?` |
 | `spend.limits.subscribe` | read, watch | none |
-| `spend.report` | read | `grouping` (string array), `grain`, `timezone`; optional paired `from_ms`/`to_ms`, `where`, `computers` |
+| `spend.report` | read | `grouping` (string array), `grain`, `timezone`; optional paired `from_ms`/`to_ms`, `where`, `computers`, `credit_history` |
+| `spend.first_recorded` | read | `computers?` (`this` or `fleet`), `origin?` (`cortexkit` or `unmanaged`) |
+| `spend.overview` | read | `timezone`, `current`, `previous`, `grain`, `split`, `lists`; optional `where`, `computers`, `compare_grain`, `credit_history` |
 | `spend.share.read` | peer read | `v: 1`, `part` and fields per part (see §4.6) |
 | `spend.subscription.report` | read | none |
 | `spend.workclass.report` | read | none |
 | `spend.ledger.coverage` | read | none |
 | `spend.charge.explain` | read | `event_id` |
 | `spend.reconcile` | read | `statement_id` |
-| `spend.multiplier.report` | read | `from_ms`, `to_ms` |
+| `spend.multiplier.report` | read | `from_ms`, `to_ms`, `view?` |
 | `spend.multiplier.pace` | read | `quota_provider`, `from_ms`, `to_ms`, `plan?`, `pool?` |
 | `usage.cache.sessions` | read | `origin?`, `since_ms?`, `harness?`, `limit?` |
 | `usage.cache.steps` | read | `origin?`, `harness`, `session`, `limit?`, `after_cursor?` or `before_cursor?` |
-| `usage.runs.list` | read | `v: 2`, `from_ms`, `to_ms`, `where?`, `include_unmanaged?`, `limit?`, `after?`, `computers?` |
+| `usage.runs.list` | read | `v: 2`, `from_ms`, `to_ms`, `where?`, `include_unmanaged?`, `limit?`, `after?`, `computers?`, `credit_history?` |
 | `usage.runs.rows` | read | `v: 2`, `keys`, `from_ms`, `to_ms`, `where?`, `include_unmanaged?` |
-| `usage.runs.detail` | read | `v: 2`, `key`, `limit?`, `after?`, `computers?`; optional `from_ms` and `to_ms` together |
+| `usage.runs.detail` | read | `v: 2`, `key`, `computers?`, `credit_history?`, `limit?`, `after?`; optional `from_ms` and `to_ms` together. `view: "summary"` replaces both page members. |
 | `usage.runs.subscribe` | read, watch | `v: 2` |
 | `spend.quota.history` | read | `from_ms`, `to_ms`, `grain`, `quota_providers?`, `computers?` |
 | `usage.steps.subscribe` | read, watch | `harness?`, `session?` |
-| `usage.steps.read` | read | `origin?`, `after?`, `limit?`, `harness?`, `session?` |
+| `usage.steps.read` | read | `origin?`, `after?`, `limit?`, `harness?`, `session?`; or `view:"changes"`, `after`, `until?`, `limit?` |
+| `usage.steps.summary` | read | `sessions`, `limit?` |
+| `usage.steps.hosts` | read | `session`, `origin?` |
+| `usage.steps.context` | read | `harness`, `session`, `origin?`, `limit?`, `before?` |
 | `usage.speed.read` | read | none |
 | `watermark.get` | read | none |
 | `restore.here` | read | none |
@@ -370,6 +376,10 @@ appends a new head for every billed measurement, replacing any existing head.
 Both resolve against the catalog (or the subscription in force) before the write
 transaction, then re-check that nothing moved. Reply: `event_id`,
 `pricing_generation`, `measurements_repriced`, `measurements_preserved`.
+A catalog that cannot answer gives `internal` and nothing is written, so the same
+request can succeed later. The same holds for a call paid with plan credit while
+the catalog's [credit billing rules](data-model.md#schema-119-credit-marks-on-plan-sign-in-calls)
+have not been read.
 
 | Code | Condition |
 |---|---|
@@ -436,15 +446,17 @@ Reads never write. A refusal on a read is one of the codes below.
 
 ### Fleet reads
 
-`spend.report`, `spend.quota.history`, `usage.runs.list` and
-`usage.runs.detail` accept `computers: "this"` or `computers: "fleet"`.
+`spend.report`, `spend.first_recorded`, `spend.overview`, `spend.quota.history`,
+`usage.runs.list` and `usage.runs.detail` accept `computers: "this"` or `computers: "fleet"`.
 Omitting `computers` is the same as `"this"`: the reply is byte-for-byte the
 local reply, and no discovery or peer request runs. `"fleet"` needs this
 computer's attested box ID and a successful Connected Devices roster. If
 either is unavailable the read refuses `fleet_unavailable`; a successful
 roster with no other participating computers still gives a fleet reply.
-Callosum's paired phone and app routes (`fed-phone:` and `fed-app:`) can request
-`"fleet"`, as can local apps. Other `reserved:callosum` relay routes, including
+Local apps can request `"fleet"`, as can Callosum's paired desktop app routes
+(`fed-app:`). Paired phone routes (`fed-phone:`) can also request `"fleet"` for
+the reads they can call, which do not include `spend.first_recorded` or
+`spend.overview`. Other `reserved:callosum` relay routes, including
 `fed-computer:` share routes, get `not_permitted` before discovery. Where an
 operation already admits flows, flow routes can still read `"this"` but get
 `not_permitted` for `"fleet"`. For exact request and reply samples, see
@@ -469,8 +481,9 @@ sharing is switched off. Only subscription measurement treats this like no
 fleet. Fleet reports remain unavailable and the Tracker keeps the computers
 it knows about for shared allowances. An update, a restore, a timeout, a
 malformed reply or another discovery failure with no valid cached roster is
-transient. Peer reads run in parallel with one three-second
-deadline per computer, including route open. If a share reply is oversized, its
+transient. Peer reads run in parallel. Each batch has a three-second deadline
+including route open, except that `spend.overview` uses a single 15-second
+deadline across discovery and all share phases. If a share reply is oversized, its
 computer is excluded with `reason: "error"`. If the merged fleet reply is
 oversized, the read refuses `reply_too_large` rather than truncating it or
 dropping a successful computer.
@@ -489,7 +502,119 @@ dropping a successful computer.
  fresh, reachable empty listings at least two minutes apart before reporting
  `not_shared`. A failed discovery or offline listing restarts that wait.
 
+ ### Shared monthly credit history
+
+ `spend.report`, `spend.overview`, `usage.runs.list` and `usage.runs.detail`
+ (including `view: "summary"`) accept `credit_history: "shared"` only with
+ `computers: "fleet"` and CortexKit origin (explicit or default). Omit the
+ member for the existing calculation and reply shape. Explicit `null`, other
+ values, this-computer reads and Unmanaged-only reads cannot opt in. Runs list
+ can still include Unmanaged usage with `include_unmanaged: true`. That usage
+ stays in the totals at its recorded cost, does not create run rows and does
+ not affect credit or warnings.
+
+ An opted-in reply always contains `credit_warnings`, an array sorted by the
+ asking Tracker's spending-calendar month. Each entry is `{month: "YYYY-MM",
+ keys: N}`, where `N` is the positive number of distinct disputed recorded key
+ references with priced metered usage in the selected figures. Those figures
+ keep the recorded charge without credit for the affected keys and months. For
+ Overview, either selected window can witness a dispute. Runs detail uses the
+ whole run on every page and in the summary. Runs list uses the selected range
+ totals on every page, plus the whole figures of the runs returned on that page.
+ A clean or empty selection has `credit_warnings: []`. The array never
+ identifies credentials, accounts, calls, or computers, and does not change
+ how unavailable computers are reported.
+
+ Send the same `credit_history` choice on every page of a Runs walk. The cursor
+ does not remember it: each page uses its own request and the current cached
+ roster for credit, even when a newly paired computer is not part of the walk.
+
+ If the local calendar, the combined history plan or a required outbound
+ request exceeds its size bounds, the read refuses `credit_history_too_large`
+ with the message "The monthly credit history is too large to combine." No
+ partial reply is returned and the Tracker does not fall back to the previous
+ calculation. A peer with invalid or oversized evidence is excluded instead.
+
+ See the [shared credit history samples](../crates/astrocyte-module/test-vectors/shared-credit-history-v1/README.md)
+ for exact served requests and replies using synthetic records, including a
+ dispute, an incomplete computer and a two-page Runs walk.
+
+### Paid extras in served figures
+
+`paid_extras` is an optional object with `nanos`, `estimated_nanos`, `calls`,
+`estimated_calls` and `unpriced_calls`, all present together when the subset
+is reported. It counts metered calls with [paid plan credit evidence](data-model.md#paid-extras-in-reports).
+An estimated payer or a priced measurement with an estimated price makes the
+call estimated; an incomplete billed total makes it unpriced. A call can
+count in both. Estimated money is the part of the recorded charges with an
+estimated payer or price, not a sum of the two kinds of estimate.
+
+Both amounts are signed 64-bit integers in the reply, with
+`0 <= estimated_nanos <= nanos`. Counts are unsigned 64-bit integers. The
+object is omitted when `calls` is zero. When calls exist, `nanos` can be zero
+even if none of the calls has a price. Check `unpriced_calls` before treating
+zero as a complete amount.
+
+| Reply | Where the optional object appears |
+|---|---|
+| `spend.report` | Each `totals` and `rows` entry and each computer's `totals` entries. |
+| `usage.runs.list`, `usage.runs.rows` | Each row's `whole` and `range`, the same figures for each of its `models`, `totals`, and each `totals.earlier_calls` entry. |
+| `usage.runs.detail` | `row.whole` and `row.range`, and the same figures for each of `row.models`. Qualifying `items` instead have `paid_extra: {payer_is_estimated, price_is_estimated}`. Both flags can be false. |
+| `spend.limits.status` | `day` and `month` on `overall` and each `alfonso`, `project` and `sign_in` row, including each period's `by_computer` entries. The `budgets` and `sign_ins` views keep the subset on the periods they return. |
+
+Spend reports use the enclosing figure's currency. Runs and Budgets aggregates
+count USD or currency-less calls only; a currency-less call contributes no
+priced money. Runs detail items can have flags even when their calls are
+unpriced or in a currency other than USD.
+
+`nanos` and `estimated_nanos` in the object are recorded before adjustments
+and allowances. They can exceed the net total: never subtract the subset from
+a net total or add it again. Budgets' period-level `estimated_nanos` is a
+reservation fallback for unresolved usage, separate from the billed estimate
+inside `paid_extras`. The Budgets object is a known subtotal, so absence does
+not prove there were no extras. It does not select or create scope rows:
+Overall may count a call that no other row shows. It is not part of admission
+or `spend.limits.media_check`.
+
 ### Spending and other reads
+
+- `spend.first_recorded` reads only when the first dated call in the selected
+  population occurred. `origin` defaults to `cortexkit`; `unmanaged` selects
+  unmanaged harness calls. `computers` defaults to `this`. Unknown members,
+  explicit nulls and values other than the listed selections are `malformed`.
+  The reply omits `first_recorded_ms` if there is no dated call and preserves
+  zero and negative dates. Only `fleet` returns `computers`, with the usual
+  inclusion and reason fields and no report figures. It takes the earliest date
+  from this computer and peers answering the `first_recorded` share for the same
+  origin. A peer with an explicit null date is still included; an invalid reply
+  or unsupported part is not an empty store and never falls back to a report.
+  The local read uses the same first date as `spend.report` for that origin,
+  independent of the report's range. The public operation is available locally
+  and to paired desktop apps with `spend.report` permission through Callosum,
+  never to phones, flows or peer computers. See
+  [first-recorded-v1](../crates/astrocyte-module/test-vectors/first-recorded-v1/README.md).
+
+- `spend.overview` reads the current split chart, leading changes, and whole-period
+  breakdowns for one selection. Its two required windows each have `from_ms`,
+  `to_ms` and `compare_to_ms`; the cutoffs affect only changes. An optional
+  `compare_grain` adds the ungrouped previous chart. The operation has the same
+  population default and filter syntax as `spend.report`. A fleet reply includes
+  only computers that contributed to every result and uses the same `computers`
+  fields as `spend.first_recorded`. When `computers` is `fleet`, the list of
+  computers, their allowance usage and their charts share one 15-second deadline
+  for remote work. Discovery still has its own shorter limit. A known offline
+  computer does not delay a reply. A computer that misses the deadline has
+  `included: false` and `reason: "timeout"`. Local reporting and returning the
+  combined result to the app can take additional time. Other reads keep their
+  own deadlines. A complete allowance usage reply still
+  affects the shared allowance if that computer fails to return its Overview
+  figures. Only `current.totals` includes `paid_extras`, when present, for
+  each currency including null. It is part of the cost, not an additional fee.
+  The operation is available to local desktop
+  apps and through Callosum to paired desktops with `spend.report` permission,
+  never to phones, flows or peer computers. Clients must not call `spend.overview`
+  unless `capabilities.provides` includes `spend-overview/v1`. See the
+  [Overview samples](../crates/astrocyte-module/test-vectors/spend-overview-v1/README.md).
 
 - `spend.report`, served to local apps and to paired phones and desktop apps
   through Callosum: `totals`, `rows`, `undated`, `ingest_freshness`,
@@ -503,7 +628,6 @@ dropping a successful computer.
   `invalid_timezone`. Test: `spend_report_refusal_keeps_its_code`.
   Event exclusion reasons in spend, work-class and ledger coverage include
   `observed_only` when a producer reported readings but no billed quantity.
-  The work-class report's populations and producer labels are unchanged.
 
   Optional `from_ms` and `to_ms` must be supplied together, with `from_ms < to_ms`,
   or the read refuses `invalid_range`. They select a half-open interval widened
@@ -545,12 +669,13 @@ dropping a successful computer.
   samples](../crates/astrocyte-module/test-vectors/analytics-allowance-v1/README.md).
 
   `runner` groups calls by the recorded runner (`broca`, `thalamus` or
-  `colliculus`); null identifies unmanaged calls. The label is recorded once,
+  `colliculus`); null means no runner was recorded. The label is recorded once,
   not derived from current session declarations.
   `harness` names the host loop: the event's harness for `thalamus-harness`
   payer rows, and its producer otherwise. A BROCA call therefore has harness
   `broca`, regardless of its event's harness field. Both dimensions support
-  `where`; `{"runner":[null]}` selects unmanaged calls.
+  `where`; `{"runner":[null]}` selects calls without a runner within the
+  selected origin, not unmanaged calls specifically.
 
   `where` is an optional object mapping any supported grouping name to a
   nonempty list of strings or JSON null. Values are ORed within each dimension,
@@ -561,15 +686,33 @@ dropping a successful computer.
   `dimension_unavailable` in grouping and where. Unknown request members remain
   `malformed`.
 
-  `first_recorded_ms` is the earliest call occurrence in the ledger as an integer
-  UTC millisecond timestamp, independent of the requested range and filters. It
-  is omitted if there is no dated call. A fleet reply takes the earliest date
-  reported by any included computer; missing computers and older peers that
-  omit the field do not contribute a date.
+  `analytics-origin/v1` in `capabilities.provides` marks support for selecting
+  an origin in `spend.report`, `spend.first_recorded`, `usage.cache.sessions`,
+  `usage.cache.steps` and `usage.steps.read`. Check the operation grant separately.
+  Never retry a refused selection without its filter: older versions can return
+  both populations together.
+
+  `where.origin` selects the population. Omit it or use `["cortexkit"]` for
+  CortexKit calls; `["unmanaged"]` reports only the outside calls defined in
+  [Runs](#44-runs-cost-reads). Exactly one of these strings is required when the
+  filter is present; an empty list, null entry, unrecognized value or multiple
+  entries refuses `invalid_filter`. Origin is not a grouping dimension or a
+  root field and does not count toward grouping or filter combination limits.
+  Unmanaged reports show list value and any recorded charges, including
+  corrections, but no allowance credit, plan membership or plan fees. For an
+  unmanaged call, `plan` is `api` if the recorded basis is metered and `none`
+  otherwise. An hour not yet valued still shows `pending`.
+
+  `first_recorded_ms` is the earliest dated call in the selected origin as an
+  integer UTC millisecond timestamp, independent of the requested range and
+  all other filters. It is omitted if the origin has no dated call. A fleet reply
+  takes the earliest date reported by an included computer. For an unbounded
+  report, the starting hour for the report and its fee span still comes from
+  the first dated hour of either origin.
 
   `undated` and `rate_staleness` describe the selected population, so a ranged
   report's zero undated count does not claim the ledger has no undated events;
-  `ingest_freshness` remains global because it describes the sources.
+  `ingest_freshness` and `hierarchy_resolution` remain global.
 
   Attribution dimensions are `alfonso`, `parent_alfonso`, `workload`,
   `project_id`, `workspace` and `device`. Up to two distinct attribution dimensions may
@@ -793,8 +936,7 @@ dropping a successful computer.
   holding pool calls on any included computer is pending for the fleet.
   Fee days are UTC even when the report buckets use another time zone. Without
   bounds, the fee window spans the included computers' fee windows, including
-  days between them. Fleet plan-fee figures are served only by `spend.report`,
-  not by fleet Runs reads.
+  days between them. Fleet Runs reads do not include plan-fee figures.
 
   An invalid `computers` value (including null) is `malformed`.
   A fleet request can also be refused `fleet_unavailable` or `not_permitted`
@@ -806,9 +948,12 @@ dropping a successful computer.
   covered_measurements, quantities}`, and the additive
   `coverage.events_covered_by_credential` counts the account-less events those
   plans cover. Such events are not counted in `coverage.events_unpriced`;
-  `coverage.events_without_account` still counts every dated event with no
-  account. In an hour where a plan or billing period changes, only the calls of
-  the logins it affects are read from the ledger rather than the hourly
+  `coverage.events_without_account` counts dated CortexKit events with no
+  account. Only CortexKit calls count in coverage, covered events, covered
+  measurements and quantities. A period with only unmanaged covered calls still
+  has its row and fee, with zero counts and empty quantities; a period with no
+  covered calls still has no row. In an hour where a plan or billing period
+  changes, only the calls of the logins it affects are read from the ledger rather than the hourly
   summary (see [Rebuilding and reading](data-model.md#rebuilding-and-reading)).
   Tests: `vault_key_only_plan_covers_past_calls_by_paying_credential` and
   `credential_plan_boundaries_still_reduce_only_the_matching_seam_hours`.
@@ -842,7 +987,8 @@ dropping a successful computer.
   `vault_hand_plan_is_untouched_and_difference_is_reported`,
   `vault_unpriced_raw_tier_is_reported_and_later_price_records_plan` and
   `vault_shared_account_uses_latest_record_without_tick_order_churn`.
-- `spend.workclass.report`: `rows`, `producers`.
+- `spend.workclass.report`: `rows`, `producers`. Counts CortexKit calls only,
+  with no origin parameter.
 - `spend.ledger.coverage`: `set_aside_by_source`, `skipped_local_by_source`, `events_total`,
   `events_unpriced`, `events_undated`, `zero_measurement_events`,
   `unpriced_events_by_reason`, `unpriced_measurements_by_reason`,
@@ -891,6 +1037,15 @@ dropping a successful computer.
   and `mode: "flex"` even though its charges use standard rates. If there is no
   non-standard mode, both members are omitted. A call priced from the base of
   its `<base>-<mode>` model name shows that mode as `requested`.
+  A call with recorded credit evidence also has `plan_credit`. It contains
+  `paid_credits: true` when routing selected paid credit and
+  `provider_paid_credits: true` or `false` when the provider explicitly answered
+  for the call. Absent markers are omitted. `payer_is_estimated` is true exactly
+  when the provider answer is absent; a balance does not confirm the payer.
+  A charge priced by the Model Catalog's credit billing rule has
+  `catalog_entry.credit_billing`: the rule's `provider_id`, `auth_method` and
+  `established_at_ms`, and `price_is_estimated`, which is true or false. The two
+  estimates are independent.
   A Voice and Media call without vendor end-of-call totals, or a failed or
   cancelled job with known gaps in reported usage, shows `event.incomplete: true`.
   The Tracker declares `media-usage-incomplete/v1` to receive the job flag.
@@ -926,6 +1081,43 @@ dropping a successful computer.
   `[from_ms, to_ms)`. Historical rows appear there only for keys without pool
   observations since migration 68. Refusal: `invalid_range` (`from_ms`
   negative or not before `to_ms`).
+
+  Omitting `view` serves this full diagnostic, unchanged, for every caller
+  (local apps, paired phones and desktops, flow routes and bus callers).
+  Passing `view: "table"` selects the Plans table view. It returns the same
+  top-level object `{latest, series}` with exactly the same heads, ranges,
+  order, legacy-key filtering and retirement and supersession filtering as
+  the full report — `latest` still comes from each provider's newest recorded
+  day and is independent of `from_ms` and `to_ms`, and `series` still holds
+  daily points of pools that have no head in `latest`. Each row is projected
+  to an exact member set:
+  - `latest` rows carry `quota_provider`, `plan`, `window_pool_key`,
+    `pool_scope`, `pool_models`, `window_minutes`, `fee_paid_nanos`,
+    `fee_multiplier`, `multiplier`, `low_resolution` and `eligibility_reasons`.
+  - `series` rows carry `quota_provider`, `plan`, `window_pool_key`,
+    `pool_scope`, `observation_day` and `fee_multiplier`.
+
+  Values, units, precision and nulls are identical to the corresponding
+  member of the full row: `low_resolution` is a boolean, `fee_paid_nanos` is
+  integer nanos, the multipliers are numbers or null without rounding, and
+  `pool_models` is the same array or null. Table rows never carry
+  `last_eligible`, `pool_id` or account evidence, and `window_pool_key` keeps
+  its stored spelling. `series` keeps the full report's order by
+  `(interval_end_ms, quota_provider, plan, window_pool_key)` even though
+  `interval_end_ms` is not in a table row. The table is read by selecting only
+  its columns, without decoding account evidence or building `last_eligible`,
+  so 9 `latest` heads and 244 `series` points fit under 60 KB on the wire.
+
+  The advertised params schema stays closed with required `from_ms` and
+  `to_ms` and advertises `view` as an optional `{"enum": ["table"]}` member.
+  Explicit `"view": null`, `view: "full"` or any other view name, a non-string
+  `view` and any unknown field are refused `malformed` under both the decoder
+  and the schema. `invalid_range` is unchanged. Synthetic request and reply
+  vectors live in
+  `crates/astrocyte-module/test-vectors/plans-table-v1/`. Tests:
+  `plans_table_view_decoder_and_schema_parity`,
+  `plans_table_live_dispatch_matches_full_projection` and
+  `plans_table_vectors_pin_real_dispatch_and_checksums`.
 
   `pool_id` is insula's slot name (`primary`, `secondary`, `tertiary`) or
   the raw ID of an extra window, not its stored `window_pool_key`. A historical
@@ -1265,8 +1457,8 @@ It is always read from the store. Test:
 
 ### 4.2 Live step feed (contract v1)
 
-Apps follow cache diagnostics live through two operations: a subscription
-that only says new steps exist, and a paged read that returns them. Apps talk
+Apps follow cache diagnostics with a subscription that says new steps exist
+and a paged read that returns them. They can start with a summary. Apps talk
 only to astrocyte. Astrocyte combines the steps it reads from harness files
 with the `step.finished.v1` events agent runners publish on the bus. A step a
 runner announces is in the feed within seconds; billing still comes only from
@@ -1279,9 +1471,11 @@ or `fed-app:<fingerprint>`). Every other
 principal is refused `not_permitted`, simulators (`fed-sim:`) and other
 computers (`fed-computer:`) included.
 
-Astrocyte declares `usage.cache.steps`, `usage.steps.read` and
+Astrocyte declares `usage.cache.steps`, `usage.steps.read`, `usage.steps.context` and
 `usage.steps.subscribe` to Callosum for paired phones and desktop apps, and
-`usage.cache.sessions` and `usage.speed.read` for paired desktop apps only. The Analytics operations
+`usage.cache.sessions`, `usage.steps.summary`, `usage.steps.hosts` and
+`usage.speed.read` for paired desktop apps only.
+The summary requires access to `usage.steps.read` on the same device. The Analytics operations
 in the same `phone_operations` declaration are `spend.report`,
 `spend.quota.history`, `spend.multiplier.report`, `usage.runs.list`,
 `usage.runs.rows`, `usage.runs.detail` and the `usage.runs.subscribe` watch.
@@ -1336,7 +1530,129 @@ Opening refusals: `not_permitted`, `subscription_capacity` (the shared limit of 
 open step and Runs subscriptions), `draining` (astrocyte is stopping), `malformed`, and
 `invalid_request` (only one filter member was supplied).
 
+#### `usage.steps.summary`
+
+`usage-steps-summary/v1` means the Tracker implements `usage.steps.summary`,
+`usage.steps.hosts` and the compact changes view below. It does not grant
+access. A relay can hide an operation or omit the list of capabilities.
+Do not retry a refusal as a request for all steps.
+
+At startup, ask once per computer for the current chats. Subscribe first.
+Send `sessions` as a list of distinct nonempty session IDs, at most 200, and
+optionally `limit` (steps per chat, 1–1,000, default 50). The product of
+the two bounds may not exceed 10,000. The normal reply size limit applies.
+An empty list returns the feed position without any chats.
+
+`through` is the feed cursor from the same snapshot. `newest_ms`, absent on
+an empty feed, is the latest occurrence time in the retained CortexKit feed,
+including other sessions. Each entry of `sessions` in request order gives
+`session` and the most recent `steps`, oldest first. These are positive prompts
+within a day of `newest_ms`. The newest row per harness and step reference
+wins before filtering. Across harnesses a file beats a runner for the same
+reference, then the later first arrival wins. `occurred_at_ms` orders steps;
+`order` (first feed cursor as an integer) breaks ties. Each step also gives
+`harness`, `step_ref`, `source`, `prompt`, `verdict`, and `cache_read` and
+`estimated` when available. `latest` gives the newest positive step's harness
+and occurrence time, with the latest known model and provider together, before
+combining references across harnesses. It is absent without a positive step.
+`latest.order` breaks ties. If the model came from a different step,
+`latest.model_at_ms` and `latest.model_order` identify its position.
+
+Two clocks can remove a bar:
+
+- The Tracker keeps a row for 24 hours after committing it. `as_of_ms` is the
+  Tracker's clock at the read. Refresh each chat at its `valid_until_ms`, even
+  without a notice. Schedule from the difference, not from the device's clock.
+- The chart covers a day ending at `newest_ms`. Refresh a chat when the start
+  of that day passes its `oldest_ms`. These bounds include steps that affect
+  a header or hide a competing bar. Empty chats omit both bounds.
+
+At `newest_valid_until_ms` check the global clock again, even if the newest
+step belongs to a chat off screen. If the cutoff moves backwards, the feed
+becomes empty, or the Tracker's clock goes back, reload all selected chats.
+
+Continue `usage.steps.read` from `through`, not from a notice or `order`.
+Keep one position per computer. A partial refresh must not advance other
+chats' positions. On an expired cursor, reload the selected chats. Use
+`usage.cache.steps` for history; the summary is not a history page.
+
+#### `usage.steps.context`
+
+Open one chat with `{"harness":"pi","session":"session-id"}`. The default origin
+is `cortexkit`; `unmanaged` selects only requests made outside CortexKit. The default page size is
+200 steps. Set `limit` to an integer from 1 to 500. A paired phone or desktop
+must have access to both `usage.cache.steps` and `usage.steps.read`.
+
+The result names the `harness`, `session` and `origin`. It lists `steps` oldest
+first within the newest page. Each step has a `step_ref`, `occurred_at_ms`,
+`verdict`, `prompt` and `prompt_dropped`. It can also have `input`, `output`,
+`cache_read`, `cache_write`, `estimated`, `retention`, `cause` and `view_version`.
+A recorded step keeps its history `cursor`. A live step without a recorded
+counterpart has none. A step that appears in both sources occurs only once.
+`undated_steps` counts recorded steps without a time, outside the list.
+If the newest step with a nonzero `prompt` precedes the opening page,
+`latest_prompt` identifies it separately. Do not count it as a step on this page.
+
+Subscribe for the pair before opening it. Every subsequent addition or
+correction to the live feed has a cursor above the opening page's `through`.
+Continue `usage.steps.read` after that position, even for an empty first page.
+If `earlier_steps` is true, use `next` as `before` with the same pair and origin
+to read older steps. That position is not a feed cursor. An older page must not
+advance the live position or undo a newer change to the same `step_ref`.
+On `cursor_expired`, start again with this chat only.
+
+#### `usage.steps.hosts`
+
+When opening one chat's detail, send `{"session":"session-id"}`. The session
+must be a nonempty string. Optionally select `"origin":"unmanaged"`; the default
+is `"cortexkit"`. Null, unknown members and other origin values are refused
+`malformed`; an empty session is refused `invalid_request`.
+
+```json
+{"result":{"through":"c1824004","live":["broca","pi"],"history":["opencode","pi"]}}
+```
+
+`through` is the feed-wide cursor from the same read snapshot as both lists.
+`live` lists the hosts with retained rows in `usage.steps.read` for this
+session and origin, after newer rows have superseded older identities even
+across sessions or origins. `history` lists the hosts with steps or undated
+steps counted by `usage.cache.steps`. It includes steps that reported no
+cache counts or had zero prompt tokens. Each list is present even when empty;
+its distinct names are sorted case-sensitively and use the exact names served
+by the pair reads (for example `opencode`, not `opencode2`). Fetch rows with
+those same `session`, `harness` and `origin` values in the corresponding read.
+
+This operation is not served to flows or exposed as a model tool. Paired
+desktop apps need both `usage.steps.read` and `usage.cache.steps` to use it.
+
 #### `usage.steps.read`
+
+**Chart changes.** After a summary, send `{"view":"changes","after":"c4"}`.
+This form follows all CortexKit chats. It accepts no `harness`, `session` or
+`origin`. A `limit` bounds the number of feed entries examined, including
+replaced and hidden ones. `rows` contains the changes in feed order with the
+same fields as a summary bar, plus `session`, `committed_at_ms`, and the model
+and provider when known. A zero prompt can invalidate an open detail but is
+not a bar. `refresh` lists chats whose earlier rows can no longer be trusted,
+for example when a step moves to another chat. Reload those that are open.
+Do not drop an invalidation because the replacement is off screen.
+
+The first page supplies `through`, `as_of_ms` and the summary's global time
+bounds if present. To finish that interval, send `after` from `next` and
+`until` from the first page's `through`. Even a page with no rows can have
+`next`. Stop only at `next:null`. A bounded page ends at the exact requested
+`through`, omits the global bounds and does not reconstruct past states.
+Keep the original bounds through the last page. Replace a chart row by its
+harness and step reference; apply all pages before redrawing. The first
+expiry of an incoming row is `committed_at_ms + 86,400,001`.
+
+When a subset refresh returns a newer position, read from the previous
+global position **until** the subset's position. Update the other charts only
+in that interval, then resume all charts together. Invalidate affected detail
+views throughout. Never compare cursor strings to decide which is newer.
+For `cursor_expired`, start again from the selected summaries.
+
+**Full steps.** Omit `view` and `until` to read complete rows.
 
 The request is `{"after": "<cursor>", "limit": 200, "harness": "pi", "session": "session-id"}`.
 All members are optional. `harness` and `session` must come together; one alone
@@ -1834,10 +2150,12 @@ recorded before runner labels existed.
 a key with a monthly allowance it is the recorded price less the free part of each
 local day, with the same daily fractions. `totals` includes `allowance_credit
 {currency: "USD", nanos}` when that free part is nonzero, with the meaning it has
-in `spend.report`. For the same range and filters, `totals.cost` equals the
-report's total: totals, `earlier_calls` and `unmanaged` round each key's day once,
-as the report does. A row and its models keep exact sums and round once, so rows
-can differ from the totals by a few nanos. `whole` uses the allowances of the
+in `spend.report`. For the same range and filters, `totals.cost` matches the
+CortexKit report with unmanaged hidden, and the sum of both origins when unmanaged
+is shown. Only CortexKit calls use allowances or receive plan fees. Totals and
+`earlier_calls` round each key's day once, as the report does. A row and its
+models keep exact sums and round once, so rows can differ from the totals by a
+few nanos. `whole` uses the allowances of the
 months its calls are in, and an undated call stays at its recorded price. `deduced`
 is the billed cost plus the share of plan fees. `list_value` and the amounts of a
 detail's items stay at full price. Tests:
@@ -1908,6 +2226,25 @@ list default to 50 items and allow 1–200. Continue with the same key and range
 on detail or the same range and filters on list; a mismatched cursor is
 `invalid_request`. Detail refuses a key with no execution as `not_found`.
 
+With `view: "summary"`, detail returns `{v: 2, row, whole_pricing}` instead of a
+call page. The row is the same under the same selection; `whole_pricing` has
+three nonnegative integer counts: `calls` (equal to `row.whole.calls`),
+`unpriced_measurements` and `pending_measurements`. The last two count
+measurements, not calls, across every detail page in the snapshot, including
+undated calls and calls outside the requested range. Observed and other
+unpriced measurements count as unpriced even when the quantity is zero;
+covered and priced measurements do not count as gaps. Any other state counts
+as pending. A call with no measurements adds no gaps. The row remains the
+source of cost and currency figures.
+
+Omit `view` for a normal page. `view` cannot be null or any value besides
+`"summary"`. A summary request cannot include `limit` or `after`, even if null.
+Only ask for the summary where `usage-runs-summary/v1` is supported; it still
+uses the `usage.runs.detail` grant. When opening the calls, start a new normal
+detail read at its first page. Do not combine counts from an earlier summary
+with the row of a different snapshot or treat an incomplete page walk as
+evidence that pricing is complete.
+
 Items are `{step_ref | segment_ref, reply_mid?, occurred_at_ms, provider, model,
 measurements}`, sorted oldest first, with undated (`occurred_at_ms: null`) items
 first and stable ledger order for ties. Missing provider or model identity is
@@ -1960,6 +2297,9 @@ computers. An unknown owner is `not_found`; a known but unavailable owner is
 `computer_unavailable` with its reason in the message. An available owner's
 `not_found` or `invalid_request` passes through. Detail has no `revision`,
 including in its entries, and no per-computer totals or `data_through_ms`.
+The owner must return the requested view. A mismatched or incomplete reply,
+including a summary whose call count disagrees with its row, is
+`computer_unavailable`, not a zero-count summary.
 
 In fleet list and detail, a key's allowance is shared by all computers, as in a
 fleet `spend.report`; `rows` and a list or detail without `computers` count only
@@ -1970,14 +2310,17 @@ detail whose owner doesn't is `computer_unavailable`. Test:
 
 Fleet list and detail omit fee-derived figures and pending-fee markers from rows,
 models and totals, including `fee_share`, `deduced` and `totals.unspread_fees`.
-Fleet plan-fee figures are available only in fleet `spend.report`.
+Use fleet `spend.report` or a supported `spend.overview` read for fee-derived
+figures across computers.
 
 See [usage-runs-v2.2](../crates/astrocyte-module/test-vectors/usage-runs-v2.2/README.md)
 for exact replies with recorded costs, allocated fees and transcript locators,
 [usage-runs-v2.5](../crates/astrocyte-module/test-vectors/usage-runs-v2.5/README.md)
 for a key with a monthly allowance, on one computer and on several,
 and [usage-runs-v2](../crates/astrocyte-module/test-vectors/usage-runs-v2/README.md)
-for filter examples and matching row counts. The directory names identify
+for filter examples and matching row counts. See
+[usage-runs-summary-v1](../crates/astrocyte-module/test-vectors/usage-runs-summary-v1/README.md)
+for page and summary pairs and summary refusals. The directory names identify
 sample sets; requests for all of them use `v: 2`.
 
 #### `usage.runs.subscribe`
@@ -2081,11 +2424,20 @@ Each included entry carries `data_through_ms` when known: its latest accepted
 sample across all selected providers, regardless of the interval and even if
 that provider has no window in range. Entries carry no per-computer totals or
 revision. `earliest_sample_ms` is the minimum non-null value from included
-computers. Readings are never added: for each series (quota provider, account,
-person, credential and pool), the entire window, buckets and resets come from the
-computer with the latest accepted reading in the widened interval. A tie goes
-to the lowest box ID. Each fleet window adds `computer`, the source's box ID;
-its ordering is unchanged. For `"this"` the response above is unchanged.
+computers. Account and person series match as on one computer. Key-only series
+from different computers match only within the same quota provider and pool and
+with the same valid key proof, even if their local credential names differ. A
+proof qualifies only if every accepted reading in the widened interval carries
+the same value. An absent, invalid or changed proof leaves the series local to
+its computer; equal local credential names alone are not evidence of a match.
+If the same proof identifies several local series in the same provider and pool
+on one computer, every series in that group stays separate.
+
+Readings are never added: for a matching series the entire window, buckets and
+resets come from the computer with the latest accepted reading in the widened
+interval. A tie goes to the lowest box ID. Each fleet window adds `computer`,
+the source's box ID, as the last sort key. Neither key proofs nor display labels
+are exposed in quota history. For `"this"` the response above is unchanged.
 An invalid `computers` value (including null) is `malformed`; a fleet request
 can also be refused `fleet_unavailable` or `not_permitted`.
 
@@ -2127,15 +2479,78 @@ accepts no `computers`, and refuses explicit null for optional members. An
 unknown member or wrong field type is `malformed`. An unsupported version or
 unknown part tag is `malformed` with a message starting `share_part_unsupported`.
 See the [share-read-v1 schema and request vectors](../crates/astrocyte-module/test-vectors/share-read-v1/README.md).
+The [origin samples](../crates/astrocyte-module/test-vectors/analytics-origin-v1/README.md)
+show the current requirements for `report` and `allowance_usage`.
 
 | Part | Request fields besides `v` and `part` | Local reply |
 |---|---|---|
-| `report` | Public `spend.report` fields except `computers`, plus `now_ms` and optional `allowance`. | Report figures before plan fees, with exact list-value numerators, the fee span, plan records with applicable hand-account aliases and, for a vault plan, the optional `person` that the vault states for its sign-in, whole-day and row weights, non-current pool-days and fetch status. Includes `data_through_ms` and `first_recorded_ms` when known. Older peers may omit `first_recorded_ms`. |
-| `quota` | Public `spend.quota.history` fields except `computers`. | Quota windows, with the optional `person` of [4.5](#45-quota-history-spendquotahistory), and their last accepted sample times, `earliest_sample_ms` and `data_through_ms` when known. |
+| `report` | Public `spend.report` fields except `computers`, plus `now_ms`. `where.origin` is required. Only CortexKit shares accept optional `allowance`. | Report figures before plan fees, exact list-value numerators, the fee span and plan records. Manually entered plans include matching account aliases. Vault plans can include the `person` for the sign-in. The reply gives whole-day and row weights, the days when each plan's valuation is not current, fetch status, and `data_through_ms` and `first_recorded_ms` when known. |
+| `first_recorded` | Required `origin` (`cortexkit` or `unmanaged`). | Both `origin` (echoed) and `first_recorded_ms` (signed integer or null if no dated call) are required. No peer fan-out. The caller excludes a reply with a missing field, invalid type or wrong origin as `error`. |
+| `overview` | `now_ms`, `timezone`, `where` with explicit `origin`, `current` and `previous` windows, `grain`, `split` and `lists`. Optional `compare_grain` and, for CortexKit only, `allowance` as in `report`. | Local figures before plan fee allocation, from one snapshot without peer fan-out. The reply format is internal to Spending Tracker and may change. |
+| `quota` | Public `spend.quota.history` fields except `computers`. | Quota windows, with the optional `person` of [4.5](#45-quota-history-spendquotahistory), their last accepted sample times, optional `same_key` for proved key-only windows, and `earliest_sample_ms` and `data_through_ms` when known. |
 | `runs_list` | V2 list fields except `v`, `computers` and `after`, plus `now_ms`, optional `position`, `first_revision`, `figures_only` and `allowance`. | Page after the optional fleet order tuple `{sort_start_ms, kind, id, computer}`, with revision, retirements and exact totals. `figures_only: true` requests figures but no rows; omission means false. `first_revision` is the baseline from the first reply. |
-| `runs_detail` | V2 detail fields except `v` and `computers`, plus `now_ms` and optional `allowance`. | Local detail; a key owned by another computer is `not_found`. |
+| `runs_detail` | V2 detail fields except `v` and `computers`, plus `now_ms` and optional `allowance`. The summary view takes neither page member. | The requested local detail variant; a key owned by another computer is `not_found`. |
 | `multiplier_hours` | `provider`, `interval_start_ms`, `interval_end_ms`, `snapshot_at_ms`, optional `cuts_ms`. | Local slices by account, payer, provider, model and UTC hour or cut, with a unique alias login when known, exact usage and fee figures, diagnostics, slice state (`dirty`, `pending`, `clean`) and the calls' caught-up time. |
-| `allowance_usage` | `keys` (1–64 distinct `{credential, unit}` entries), `time_zone`, `from_ms`, `to_ms` (1–14 whole local months, end exclusive). | An object keyed by credential, with per-local-date `["YYYY-MM-DD", usage]` pairs. Usage is an exact decimal string in the requested unit (`usd` is nanos). Keys with no usage have an empty array. |
+| `allowance_usage` | `keys` (1–64 distinct `{credential, unit}` entries), `time_zone`, `from_ms`, `to_ms` (1–14 whole local months, end exclusive) and the top-level scalar `origin: "cortexkit"`. | An object keyed by credential, with per-local-date `["YYYY-MM-DD", usage]` pairs for CortexKit usage only. Usage is an exact decimal string in the requested unit (`usd` is nanos). Keys with no usage have an empty array. |
+| `allowance_calendar` | `origin: "cortexkit"`, an IANA `time_zone`, and `spans` (1–16 sorted, nonoverlapping `{first, last}` month spans, inclusive). Only a single unbounded span may omit `first`. | `{periods:[{credential,first,last}]}`. Each interval is a maximal run of requested months with a positive locally recorded setting, even if its amount or unit changes. The reply contains neither setting amounts nor usage. |
+| `allowance_evidence` | `origin: "cortexkit"`, an IANA `time_zone`, `first` and `last` (1–14 whole months, inclusive), and `credentials` (1–64 distinct, nonempty recorded references). | `{months:[{month,entries}]}`. Every requested month has one entry for every requested credential, including ones with no usage. |
+
+The quota share's `same_key` is an opaque string of 32 lowercase hex digits.
+Computers compare it exactly, without changing its case. Older replies and
+windows without proof omit it; account and person windows never send it.
+
+A report share without `where.origin` is refused with `malformed` and the
+message `share_part_unsupported: report requires where.origin`. An older peer
+that refuses `origin` in a report share with `invalid_grouping` is unavailable
+with reason `error`. There is no unfiltered retry. An unmanaged report does not
+ask for allowance usage, and an unmanaged share with `allowance` is `malformed`
+with the message `share read params: allowance is not allowed with unmanaged origin`.
+
+For `overview`, each window has integer `from_ms`, `to_ms` and `compare_to_ms`.
+The cutoff is inside its own interval (either endpoint is allowed). `grain` and
+`compare_grain` accept `hour` or `day`. `split` accepts `model`, `alfonso`,
+`parent_alfonso`, `workload`, `project_id`, `workspace`, `runner`, `harness`,
+`provider`, `account`, `charge_basis`, `plan` or `project`. `lists` is an ordered
+array of at most four distinct names from `model`, `alfonso`, `workload`,
+`project_id`, `provider` and `harness`, excluding the split. `where.origin` must
+be present as a one-element array containing `cortexkit` or `unmanaged`.
+Missing or null origin is `malformed`; an empty array, `[null]`, an unknown
+origin name or more than one origin is `invalid_filter`. For `unmanaged`, omit
+`allowance`. For either origin, a null allowance is `malformed`.
+The [Overview samples](../crates/astrocyte-module/test-vectors/spend-overview-v1/README.md)
+include the schema for this part's request, but not its private reply.
+
+For `allowance_calendar` and `allowance_evidence`, months are `YYYY-MM` with
+years from `0001` through `9999`. Evidence entries have `credential` and `state`.
+`unused` means no eligible metered call for that month; `missing` and `removed`
+distinguish no applicable setting from an explicit removal on a computer that
+made calls. An `active` entry also has decimal-string `amount`, `unit`, and
+`days`, a sparse array of `["YYYY-MM-DD", quantity]` pairs in the shared zone.
+Quantities are positive strings in the given unit, or integer nanos for `usd`.
+An active entry can have no matching quantities and return `days: []`. The
+caller uses a computer's evidence only if all its requested batches succeed.
+A calendar with more than 4,096 intervals is refused with
+`credit_history_too_large`. A reply that exceeds the frame limit, regardless
+of interval count, uses `reply_too_large` with the exact encoded body size.
+
+The four figure parts (`report`, `overview`, `runs_list`, `runs_detail`) keep
+their ordinary reply shapes when there are no disputes. If there are disputes,
+the asker adds `credit_conflicts:{time_zone,pairs}`. Each pair is
+`[credential,"YYYY-MM"]`, ordered by credential bytes and then month. The
+nonempty array is unique and contains at most 65,536 pairs. Any accompanying
+`allowance` must use the same zone and cannot give a fraction to a disputed
+pair. Unmanaged-only report and Overview shares refuse `credit_conflicts`;
+`runs_list` may still include Unmanaged usage at its recorded cost, without
+counting it as a witness.
+
+Only a share that requests `credit_conflicts` gets the closed reply envelope
+`{figures,credit_hits}`. `figures` keeps the part's ordinary format, and
+`credit_hits` lists zero-based pair indices witnessed by the returned figures.
+`runs_list` also requires `row_hits`, one hit array per candidate row in row
+order; its `credit_hits` covers the range totals. Every hit array may be empty
+and contains only unique, in-range integer indices. The same index may appear
+in separate arrays. Neither the peer envelope nor the recorded references it
+indexes go to apps.
 
 When the plan records of all computers together name two or more people for one
 account, each person's plan has its own fee. The same person's plans on several
@@ -2145,13 +2560,17 @@ an overlapping record with the same credential ID, and otherwise counts as a
 copy of the plan that started first. When the records name at most one person,
 the member changes nothing. It never appears in a reply to an app.
 
-For fleet allowance reports and Runs, the asker uses its allowance history to ask
+For CortexKit fleet reports and Runs, the asker uses its allowance history to ask
 each computer for the whole months needed to price the selected rows. A computer
 that doesn't answer is excluded, as it is after a failed report read: its rows
-are left out and it is listed as unavailable. It still uses up the shared
-allowance for the current month with the usage it last synced in that month's
-totals record, for a month that started at the same moment, in the same unit. A live answer replaces the synced
-usage. For past months only live answers count. From this usage the asker
+are left out and it is listed as unavailable. If an allowance share omits
+`origin`, it is refused with `share_part_unsupported`; a value other than the
+scalar `"cortexkit"` is `malformed`. An older peer that refuses the field as
+unknown is unavailable with reason `older_build`, without an unfiltered retry.
+Only totals marked `managed_usage: true` count for a report or Runs when an answer
+is missing, in the same current month and unit. A live answer replaces the synced
+usage and counts even when the subsequent report read fails. For past months
+only live answers count. From this usage the asker
 computes the keyed, per-date fractions
 and sends `allowance {time_zone, fractions}` with each `report`, `runs_list` and
 `runs_detail` request. An older version refuses the member in a Runs request as
@@ -2176,8 +2595,12 @@ such calls were looked for. If one counted reply lacks it, the asker's rows omit
 provider; an older version finds no login for the slice and ignores it. The provider
 and the model are as recorded, and the asker translates them. A `multiplier_hours`
 interval longer than 25 hours is `malformed` with the message "multiplier hours
-cover at most one day". Exact list-value, fee-weight and multiplier numerators
-travel as decimal strings. The callee does not discover or contact other
+cover at most one day". Unmanaged calls contribute neither quota value nor plan
+charges. A corrected unmanaged call that names an account or sign-in does not
+exclude its hour. The provider's quota reading may include the call, so the
+multiplier can read low. Older peers can still include such corrections in their
+multiplier slices, and the asker cannot detect that. Exact list-value, fee-weight
+and multiplier numerators travel as decimal strings. The callee does not discover or contact other
 computers, forward a request, or read an outbound catalog. A part that would
 exceed the frame limit refuses `reply_too_large`.
 
@@ -2198,8 +2621,8 @@ this kind was `none`. A prior refusal or open approval still stands.
 See [When the owner is absent or slow](https://docs.rs/crate/cortexkit-role-budget/0.1.21/source/CONTRACT.md).
 
 Limits count current USD charges for
-`metered_api` calls and counted reservations. Subscription-included calls do not
-count. Periods follow `spend_limits.time_zone` or, when unset, the computer's
+CortexKit `metered_api` calls and counted reservations. Subscription-included
+and unmanaged calls do not count in newly computed totals. Periods follow `spend_limits.time_zone` or, when unset, the computer's
 system time zone, including daylight saving.
 For each scope and period, Astrocyte adds the latest known spend from other
 computers whose period started at the same moment as the local one. The names
@@ -2215,7 +2638,10 @@ is too large without them isn't published. Tests:
 `budget_fleet_limit_set_on_one_computer_counts_what_another_spent_on_it`,
 `budget_fleet_full_record_leaves_out_the_smallest_scopes_without_a_limit`.
 The last known totals survive a restart and a hub change. Loading saved totals
-does not count as having synced with the hub.
+does not count as having synced with the hub. A new totals record with
+`allowance_usage` marks it with `managed_usage: true`. Live limits still count
+unmarked last-known totals until refreshed, even if they include an unmanaged
+correction. Missing totals are not treated as zero.
 When a ledger moves, its record can include `replaces`, a list of up to eight
 earlier IDs with `computer` and `until_ms`. A reader leaves another computer's
 record out of totals, computer lists and missing-allowance checks when its local
@@ -2730,7 +3156,7 @@ an ordinary limit through the ordinary `totals_unsynced` path. Without an
 ordinary limit, a media allowance checks the last known matching totals even
 in `stop` mode.
 
-- `spend.limits.status` returns `status_revision`, `time_zone` (the IANA name in
+- `spend.limits.status {}` returns `status_revision`, `time_zone` (the IANA name in
   use), `at_limit` (`refuse` or `card`), `when_unreachable` (`keep_going` or
   `stop`), `synced_at_ms`, `computers`, `overall`, `alfonso_default`, `alfonso`,
    `project`, `sign_in`, `media`, `unresolved_unmatched_metered_calls`, `mirror_lag_ms`
@@ -2806,6 +3232,22 @@ in `stop` mode.
   `reached` means the amount counted meets the limit or a crossing event has
   already occurred for that period and limit value. `mirror_lag_ms` is the age
   of the oldest unflushed acknowledgement (zero if there is none).
+
+  The marker for compact status views and newest events is `budget-screen/v1`
+  in `capabilities.provides`. A client tries the new view only with this marker.
+  It still needs permission for the operation. Without the marker, use the
+  original request. A status `view` must be one of the following strings;
+  `null` is malformed.
+
+  | `view` | Result |
+  |---|---|
+  | `budgets` | The full status except `by_computer` is omitted from the day and month of each `alfonso`, `project` and `sign_in` row. `overall`, computer coverage, settings differences and media are unchanged. |
+  | `sign_ins` | `status_revision`, `time_zone`, `synced_at_ms`, `computers`, `overall`, `sign_in`, `unknown_payer`, `unknown_cost_requests`, `unresolved_unmatched_metered_calls` and `mirror_lag_ms`, with the same optional members as the full status. Each sign-in is still keyed by credential ID and contains only `month` (without `by_computer`) and its `allowance`, if present. A missing sign-in is not zero spend. |
+  | `period` | Only `{time_zone, overall: {month: {resets_at_ms}}}`, using the same clock and calendar as status without refreshing the spending snapshot. |
+
+  Budgets and Sign-ins use the same snapshot and `status_revision` as the
+  full answer. These views are for display, not for limit checks, approvals
+  or account choice.
 - `allowance.left` takes `credentials`, an array of 1–64 credential IDs. It
   is available to the status audience and to Service Connections
   (`reserved:plexus`). It returns `{month, time_zone, keys}` for the current
@@ -2861,13 +3303,20 @@ in `stop` mode.
   200 and the maximum is 1,000; zero or an invalid cursor returns
   `invalid_request` and a limit above the maximum returns `range_too_large`.
   The first crossing per scope, period and limit value records one event;
-  events are retained for 90 days. Page from the last row's `cursor`, not
-  `through`, until caught up.
-- `spend.limits.subscribe` starts with `{status_revision, events_cursor}`.
+   events are retained for 90 days. In forward reads, page from the last row's
+   `cursor`, not `through`, until caught up. `newest: true` instead returns the
+   last `limit` retained rows in ascending cursor order, with `through` from the
+   same snapshot. `newest` cannot be combined with `after` (even `after: null`)
+   and must be omitted rather than set to `false` or `null`. A client that
+   deliberately keeps only the newest window can resume forward from `through`,
+   even after an empty result. A client that shows older history still needs
+   the forward read until it can page back.
+- `spend.limits.subscribe {}` starts with `{status_revision, events_cursor}`.
   Further frames are at least five seconds apart. A burst ends with a frame
   carrying the newest values. Changes to status, including fleet totals, can advance `status_revision`
   without advancing `events_cursor`, which only tracks committed events.
-  Re-read status and page events from the last cursor the client has read.
+  Re-read status and page events from the cursor the client has already read;
+  the watch is a trigger, not a cursor to jump to.
 
 `unknown_payer` in `spend.limits.status` is an array of `{credential_id,
 calls_this_month}`, for example `[{"credential_id": "apikey:nano-gpt",
@@ -2914,6 +3363,8 @@ be read, or that has been asleep, in `budget-fleet-v1.6/`.
 Media card and status examples are in `crates/astrocyte-module/test-vectors/budget-media-v1.7/`.
 Status examples with `unknown_payer` are in
 `crates/astrocyte-module/test-vectors/budget-unknown-payer-v1/`.
+Full and compact status examples and the newest event window are in
+`crates/astrocyte-module/test-vectors/budget-screen-v1/`.
 
 ## 5. Calls astrocyte makes
 

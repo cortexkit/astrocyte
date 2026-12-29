@@ -103,6 +103,7 @@ struct RowSum {
     recorded: i128,
     metered: i128,
     deduced: i128,
+    paid_extras: PaidExtrasSum,
 }
 
 impl RowSum {
@@ -110,6 +111,8 @@ impl RowSum {
         let mut units = Units::default();
         units.merge(std::mem::take(&mut row.usage.units))?;
         row.quantities = Quantities::default();
+        let mut paid_extras = PaidExtrasSum::default();
+        paid_extras.add_reported(row.paid_extras.take())?;
         Ok(Self {
             units,
             recorded: i128::from(row.total_nanos),
@@ -119,6 +122,7 @@ impl RowSum {
                 .deduced
                 .as_ref()
                 .map_or(0, |d| i128::from(d.nanos)),
+            paid_extras,
             row,
         })
     }
@@ -127,6 +131,7 @@ impl RowSum {
         let row = &mut self.row;
         sum(&mut self.recorded, i128::from(day.total_nanos))?;
         sum(&mut self.metered, i128::from(day.metered_nanos))?;
+        self.paid_extras.add_reported(day.paid_extras)?;
         add_count(&mut row.events_total, day.events_total)?;
         add_count(&mut row.events_priced, day.events_priced)?;
         add_count(&mut row.events_unpriced, day.events_unpriced)?;
@@ -196,6 +201,7 @@ impl RowSum {
         row.bucket_end_ms = end;
         row.total_nanos = money(self.recorded)?;
         row.metered_nanos = money(self.metered)?;
+        row.paid_extras = self.paid_extras.finish()?;
         row.usage.units = self.units.finish()?;
         if let Some(deduced) = &mut row.valuation.deduced {
             deduced.nanos = money(self.deduced)?;

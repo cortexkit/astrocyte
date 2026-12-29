@@ -18,6 +18,8 @@ mod plans;
 pub use plans::{PlanBook, PlanRecord};
 pub mod surface;
 
+use crate::usage_origin::{classify, Origin};
+
 /// The immutable primary key of a record in either subscription ledger.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct PlanRecordId {
@@ -42,6 +44,23 @@ impl PlanMember {
             record: None,
         }
     }
+
+    fn unmanaged(basis: &str) -> Self {
+        Self::non_pool(if basis == "metered_api" {
+            "api"
+        } else {
+            "none"
+        })
+    }
+}
+
+fn key_origin(key: &Key) -> Origin {
+    classify(
+        key.0[Grouping::Producer as usize]
+            .as_deref()
+            .unwrap_or_default(),
+        key.0[Grouping::Runner as usize].as_deref(),
+    )
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -116,7 +135,7 @@ pub(crate) fn reduce(
     filter: &str,
     cells: &mut Cells,
 ) -> Result<(usize, bool), ReportError> {
-    reduce_with_book(conn, filter, &PlanBook::load(conn)?, cells)
+    reduce_with_book(conn, filter, &PlanBook::load(conn)?, cells, true)
 }
 
 fn measurement_sql(filter: &str) -> String {
@@ -137,24 +156,80 @@ fn reduce_with_book(
     filter: &str,
     book: &PlanBook,
     cells: &mut Cells,
+    paid_extras: bool,
 ) -> Result<(usize, bool), ReportError> {
-    reduce_both(conn, filter, book, cells, None, None, None)
+    reduce_both(
+        conn,
+        filter,
+        book,
+        cells,
+        Reduction {
+            paid_extras: if paid_extras {
+                CreditRead::Selected
+            } else {
+                CreditRead::None
+            },
+            ..Default::default()
+        },
+    )
+}
+
+#[derive(Clone, Copy)]
+struct LoadedCall<'a> {
+    ledger: &'a Ledger,
+    event: &'a LedgerEvent,
+    credit: Option<&'a Result<crate::paid_extras::PaidExtraContribution, PaidExtraError>>,
+}
+
+impl LoadedCall<'_> {
+    fn record(self, figures: &mut super::atoms::Figures) -> Result<(), ReportError> {
+        figures.observe(self.ledger, self.event)?;
+        if let Some(Ok(extra)) = self.credit {
+            if self
+                .event
+                .currency
+                .is_none_or(|id| self.ledger.values.name(id) == "USD")
+            {
+                figures.add_paid_extras(extra.sum)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 type VisitCall<'a> =
-    dyn FnMut(&Ledger, &LedgerEvent, PlanMember, Option<ListValue>) -> Result<(), ReportError> + 'a;
+    dyn FnMut(LoadedCall<'_>, PlanMember, Option<ListValue>) -> Result<(), ReportError> + 'a;
+
+#[derive(Default, PartialEq, Eq)]
+enum CreditRead {
+    #[default]
+    None,
+    Selected,
+    Publish,
+}
+
+#[derive(Default)]
+struct Reduction<'a> {
+    projection: Option<(
+        &'a mut attribution::ValuationProjection,
+        &'a mut crate::attribution::Resolver,
+    )>,
+    visit: Option<&'a mut VisitCall<'a>>,
+    runs: Option<&'a mut execution::cells::Builder>,
+    paid_extras: CreditRead,
+}
 
 fn reduce_both(
     conn: &Connection,
     filter: &str,
     book: &PlanBook,
     cells: &mut Cells,
-    projection: Option<(
-        &mut attribution::ValuationProjection,
-        &mut crate::attribution::Resolver,
-    )>,
-    mut visit: Option<&mut VisitCall<'_>>,
-    mut runs: Option<&mut execution::cells::Builder>,
+    Reduction {
+        projection,
+        mut visit,
+        mut runs,
+        paid_extras,
+    }: Reduction<'_>,
 ) -> Result<(usize, bool), ReportError> {
     let explore = visit.is_none() && runs.is_none();
     let (mut projection, mut maps) = projection.map_or((None, None), |(projection, maps)| {
@@ -163,11 +238,18 @@ fn reduce_both(
     use crate::multiplier::ModelResolution;
     use crate::rate_era::{catalog_identity, ModelTimeline};
     use crate::valuation::MeasuredRole;
-    let ledger = if visit.is_some() || runs.is_some() {
-        load_scoped_ledger_bound(conn, &DIMENSIONS, Some(filter), &[], true)?
-    } else {
-        load_scoped_ledger(conn, &DIMENSIONS, Some(filter))?
-    };
+    let mut credits = credit::LedgerCredits::default();
+    let ledger = load_scoped_ledger_bound(
+        conn,
+        &DIMENSIONS,
+        Some(filter),
+        &[],
+        !explore,
+        (paid_extras != CreditRead::None).then_some(&mut credits),
+    )?;
+    if paid_extras == CreditRead::Publish {
+        credit::check(&credits)?;
+    }
     if let Some(runs) = runs.as_deref_mut() {
         runs.begin_chunk(conn, filter)?;
     }
@@ -275,19 +357,24 @@ fn reduce_both(
                 .map(|(role, _, _)| role.clone())
                 .collect(),
         };
-        let member = plan_member(
-            book,
-            &tokens.provider,
-            key.0[Grouping::ChargeBasis as usize]
-                .as_deref()
-                .unwrap_or_default(),
-            key.0[Grouping::Account as usize].as_deref(),
-            payer.as_deref(),
-            event.occurred_at_ms,
-        );
+        let basis = key.0[Grouping::ChargeBasis as usize]
+            .as_deref()
+            .unwrap_or_default();
+        let member = if key_origin(&key) == Origin::Unmanaged {
+            PlanMember::unmanaged(basis)
+        } else {
+            plan_member(
+                book,
+                &tokens.provider,
+                basis,
+                key.0[Grouping::Account as usize].as_deref(),
+                payer.as_deref(),
+                event.occurred_at_ms,
+            )
+        };
         if explore {
             let data = members.entry((member.clone(), tuple.clone())).or_default();
-            data.observe_event(&ledger, event, &key)?;
+            data.observe_event(&ledger, event, &key, &credits)?;
             if let Some(projected) = projection.as_deref_mut().filter(|_| disagrees) {
                 let cell = projected
                     .entry((
@@ -323,14 +410,19 @@ fn reduce_both(
             (Some(Err(_)), Some(_)) => (Some(&valuation_error), None),
             _ => (None, None),
         };
+        let call = LoadedCall {
+            ledger: &ledger,
+            event,
+            credit: credits.get(&event.key),
+        };
         // Only a rate that can still arrive holds the hour back.
         if identity.is_some() && (resolution.is_none() || event.occurred_at_ms.is_none()) {
             fetched = false;
             if let Some(runs) = runs.as_deref_mut() {
-                runs.observe(conn, &ledger, event, &stamps, &member, None)?;
+                runs.observe(conn, call, &stamps, &member, None)?;
             }
             if let Some(visit) = visit.as_deref_mut() {
-                visit(&ledger, event, member, None)?;
+                visit(call, member, None)?;
             }
             continue;
         }
@@ -376,10 +468,10 @@ fn reduce_both(
             }
         }
         if let Some(runs) = runs.as_deref_mut() {
-            runs.observe(conn, &ledger, event, &stamps, &member, Some(&value))?;
+            runs.observe(conn, call, &stamps, &member, Some(&value))?;
         }
         if let Some(visit) = visit.as_deref_mut() {
-            visit(&ledger, event, member, Some(value))?;
+            visit(call, member, Some(value))?;
             continue;
         }
         if !explore {
@@ -435,14 +527,14 @@ fn reduce_both(
                     sum(&mut cell.metered, recorded.total)?;
                 }
                 cell.original_keys.insert(key.clone());
-                cell.value.recorded.cell.merge(&recorded)?;
+                cell.value.recorded.cell.merge_recorded(&recorded)?;
             }
             cells
                 .entry((key, member.clone()))
                 .or_default()
                 .recorded
                 .cell
-                .merge(&recorded)?;
+                .merge_recorded(&recorded)?;
         }
         for ((key, quantity_key), quantity) in data.quantities {
             if let Some(projected) = projection.as_deref_mut() {
@@ -547,6 +639,13 @@ fn generations(conn: &Connection) -> Result<Generations, ReportError> {
     )?)
 }
 
+#[derive(PartialEq, Eq)]
+enum BuildState {
+    Reading,
+    Ready,
+    CreditFault,
+}
+
 struct Pending {
     hour: Hour,
     revision: i64,
@@ -559,7 +658,7 @@ struct Pending {
     after: Option<i64>,
     cells: Cells,
     fetched: bool,
-    ready: bool,
+    state: BuildState,
 }
 
 /// Independent cursor and queue; callers assign this builder its own time budget.
@@ -618,11 +717,39 @@ impl ValuationMaintenance {
         }
         if self.pending.is_none() {
             let read = |after: Option<Hour>| -> rusqlite::Result<Option<Hour>> {
-                let main=conn.query_row(&format!("SELECT v.kind,v.hour_number FROM valuation_hour v JOIN summary_hour s USING(kind,hour_number) WHERE v.state='dirty' AND s.built_revision=s.revision AND s.format_version={FORMAT} AND (?1 IS NULL OR (v.kind,v.hour_number)>(?1,?2)) ORDER BY v.kind,v.hour_number LIMIT 1"),params![after.map(|h|h.kind),after.map(|h|h.number)],|r|Ok(Hour {kind:r.get(0)?,number:r.get(1)?})).optional()?;
+                let (kind, number) = (after.map(|h| h.kind), after.map(|h| h.number));
+                let parameters = params![kind, number, FORMAT];
+                let read_hour = |row: &rusqlite::Row<'_>| {
+                    Ok(Hour {
+                        kind: row.get(0)?,
+                        number: row.get(1)?,
+                    })
+                };
+                let main = conn
+                    .query_row(
+                        &format!(
+                            "SELECT v.kind,v.hour_number FROM valuation_hour v
+                     JOIN summary_hour s USING(kind,hour_number)
+                     WHERE v.state='dirty' AND {CURRENT_SUMMARY}
+                       AND (?1 IS NULL OR (v.kind,v.hour_number)>(?1,?2))
+                     ORDER BY v.kind,v.hour_number LIMIT 1"
+                        ),
+                        parameters,
+                        read_hour,
+                    )
+                    .optional()?;
                 if main.is_some() {
                     return Ok(main);
                 }
-                conn.query_row(&format!("SELECT a.kind,a.hour_number FROM attribution_hour a INDEXED BY attribution_valuation_stale JOIN summary_hour s USING(kind,hour_number) WHERE (a.valuation_revision IS NULL OR a.valuation_attribution_revision IS NOT a.revision) AND s.built_revision=s.revision AND s.format_version={FORMAT} AND (?1 IS NULL OR (a.kind,a.hour_number)>(?1,?2)) ORDER BY a.kind,a.hour_number LIMIT 1"),params![after.map(|h|h.kind),after.map(|h|h.number)],|r|Ok(Hour {kind:r.get(0)?,number:r.get(1)?})).optional()
+                conn.query_row(
+                    &format!("SELECT a.kind,a.hour_number FROM attribution_hour a INDEXED BY attribution_valuation_stale
+                     JOIN summary_hour s USING(kind,hour_number)
+                     WHERE (a.valuation_revision IS NULL OR a.valuation_attribution_revision IS NOT a.revision)
+                       AND {CURRENT_SUMMARY} AND (?1 IS NULL OR (a.kind,a.hour_number)>(?1,?2))
+                     ORDER BY a.kind,a.hour_number LIMIT 1"),
+                    parameters,
+                    read_hour,
+                ).optional()
             };
             let hour = read(self.after)?.or(read(None)?);
             let Some(hour) = hour else {
@@ -645,7 +772,7 @@ impl ValuationMaintenance {
                 after: None,
                 cells: Cells::new(),
                 fetched: true,
-                ready: false,
+                state: BuildState::Reading,
             });
         }
         let mut pending = self
@@ -667,22 +794,36 @@ impl ValuationMaintenance {
             r.get::<_, Option<i64>>(0)
         })?;
         let count = if let Some(last) = last {
-            let (count, fetched) = reduce_both(
+            let result = reduce_both(
                 conn,
                 &chunk_filter(pending.hour, pending.after, last),
                 &PlanBook::load(conn)?,
                 &mut pending.cells,
-                Some((&mut pending.attribution, &mut pending.attribution_resolver)),
-                None,
-                None,
-            )?;
+                Reduction {
+                    projection: Some((&mut pending.attribution, &mut pending.attribution_resolver)),
+                    paid_extras: CreditRead::Publish,
+                    ..Default::default()
+                },
+            );
+            if result.as_ref().is_err_and(PaidExtraError::is_integrity) {
+                // A revaluation can discover a fault before the summary audit.
+                // Queue a revision-checked invalidation instead of retrying the
+                // same hour ahead of unrelated valuation and Runs work.
+                pending.state = BuildState::CreditFault;
+                self.pending = Some(pending);
+                return Ok(true);
+            }
+            let (count, fetched) = result?;
             pending.fetched &= fetched;
             count
         } else {
             0
         };
         pending.after = last;
-        pending.ready = count < CHUNK;
+        let ready = count < CHUNK;
+        if ready {
+            pending.state = BuildState::Ready;
+        }
         // Bound publication just as summaries do. An oversized hour remains
         // pending rather than monopolizing the writer with an unbounded commit.
         let main_rows = pending
@@ -700,7 +841,6 @@ impl ValuationMaintenance {
         {
             return Ok(false);
         }
-        let ready = pending.ready;
         self.pending = Some(pending);
         Ok(ready)
     }
@@ -714,7 +854,7 @@ impl ValuationMaintenance {
         };
         let attribution_changed =
             pending.attribution_revision != attribution::own_revision(tx, pending.hour)?;
-        if !pending.ready
+        if pending.state == BuildState::Reading
             || pending.revision != valuation_revision(tx, pending.hour)?
             || (attribution_changed && !pending.main)
             || pending.generations != generations(tx)?
@@ -724,6 +864,10 @@ impl ValuationMaintenance {
             return Ok(false);
         }
         let h = pending.hour;
+        if pending.state == BuildState::CreditFault {
+            requeue_summary(tx, h)?;
+            return Ok(false);
+        }
         // A rebuild for a new owner can discover a withdrawn rate before its
         // replacement arrives. Retire the ordinary weights in the same commit.
         if pending.main || !pending.fetched {
@@ -771,8 +915,17 @@ fn cache_generation(conn: &Connection) -> Result<i64, ReportError> {
 
 // The model-to-hour invalidation lookup uses summary cells. Persisting a
 // valuation ahead of its summary could hide a newly added model from that lookup.
+// An already queued summary must rebuild first even if it kept its revision.
+const CURRENT_SUMMARY: &str = "s.built_revision IS s.revision AND s.format_version IS ?3
+    AND NOT EXISTS (SELECT 1 FROM summary_dirty_hour d
+                    WHERE d.kind=s.kind AND d.hour_number=s.hour_number)";
+
 fn summary_current(conn: &Connection, hour: Hour) -> Result<bool, ReportError> {
-    Ok(conn.query_row("SELECT built_revision IS revision AND format_version IS ?3 FROM summary_hour WHERE kind=?1 AND hour_number=?2",params![hour.kind,hour.number,FORMAT],|r|r.get(0))?)
+    Ok(conn.query_row(
+        &format!("SELECT {CURRENT_SUMMARY} FROM summary_hour s WHERE kind=?1 AND hour_number=?2"),
+        params![hour.kind, hour.number, FORMAT],
+        |r| r.get(0),
+    )?)
 }
 
 fn valuation_revision(conn: &Connection, hour: Hour) -> Result<i64, ReportError> {
@@ -785,3 +938,6 @@ fn valuation_revision(conn: &Connection, hour: Hour) -> Result<i64, ReportError>
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+pub(in crate::report) use tests::capture_report_sql;

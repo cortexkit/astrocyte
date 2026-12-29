@@ -52,6 +52,7 @@ fn prices(quota_pools: Vec<QuotaPoolWire>) -> PlanPricesResponse {
         service_tier_models: Vec::new(),
         charge_basis: Vec::new(),
         plan_charge_basis: Vec::new(),
+        credit_billing: Vec::new(),
     }
 }
 

@@ -33,6 +33,8 @@ pub mod money;
 pub mod multiplier;
 pub mod opencode_compaction;
 pub mod opencode_provider;
+pub mod paid_extras;
+pub mod plan_credit;
 pub mod pricing;
 mod project_root;
 pub mod quota_history;

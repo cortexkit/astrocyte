@@ -993,6 +993,9 @@ impl ModuleHandler for AstrocyteHandler {
         {
             return refused;
         }
+        if let Some(refused) = fleet_admission::refuse_device_read(&request.method, &route) {
+            return refused;
+        }
         if let Some(refused) = refuse_budget_principal(&request.method, route.principal.as_ref())
             .or_else(|| refuse_ledger_writer(&request.method, route.principal.as_ref()))
         {
@@ -1060,6 +1063,9 @@ impl ModuleHandler for AstrocyteHandler {
             request.method.as_str(),
             ops::OP_STEPS_SUBSCRIBE
                 | ops::OP_STEPS_READ
+                | ops::OP_STEPS_SUMMARY
+                | ops::OP_STEPS_HOSTS
+                | ops::OP_STEPS_CONTEXT
                 | ops::OP_SPEED_READ
                 | ops::OP_RUNS_LIST
                 | ops::OP_RUNS_ROWS
@@ -1096,8 +1102,7 @@ impl ModuleHandler for AstrocyteHandler {
         let outcome = if is_mutating_operation(method) {
             answer.await
         } else {
-            let cancelled = ctx.cancellation_token();
-            abandoned_read::stop_reads_when(move || cancelled.is_cancelled(), answer).await
+            abandoned_read::stop_reads_when(ctx.cancellation_token(), answer).await
         };
         route_reply::finish(method, outcome)
     }
@@ -1143,6 +1148,7 @@ impl ModuleHandler for AstrocyteHandler {
                     },
                 ),
                 principal: request.principal.clone(),
+                paired_device: fleet_admission::paired_device(request),
                 is_computer_peer: fleet_admission::is_computer_peer(request),
                 is_from_computer: fleet_admission::is_from_computer(request),
             },
@@ -1645,6 +1651,12 @@ fn manifest(module_id: &str) -> ModuleManifest {
                      "title": "Cache use of a chat", "description": "Show for each request how much of the prompt came from the cache."},
                     {"surface": "management", "name": ops::OP_STEPS_READ, "audience": ["app", "phone"],
                      "title": "Recent requests", "description": "Read the latest model requests of the chats, with tokens and cache use."},
+                    {"surface": "management", "name": ops::OP_STEPS_SUMMARY, "audience": ["app"],
+                     "title": "Recent chat activity", "description": "Read recent activity and cache use for the selected chats."},
+                    {"surface": "management", "name": ops::OP_STEPS_HOSTS, "audience": ["app"],
+                     "title": "Chat history hosts", "description": "Find the hosts that have recent requests or history for one chat."},
+                    {"surface": "management", "name": ops::OP_STEPS_CONTEXT, "audience": ["app", "phone"],
+                     "title": "Chat context", "description": "Show recent and earlier requests together with their cache use."},
                     {"surface": "management", "name": ops::OP_STEPS_SUBSCRIBE, "audience": ["app", "phone"],
                      "title": "New requests", "description": "Tell when a chat has made another model request."},
                     {"surface": "management", "name": ops::OP_SPEED_READ, "audience": ["app"],
@@ -1661,6 +1673,10 @@ fn manifest(module_id: &str) -> ModuleManifest {
                      "title": "Limit updates", "description": "Tell when spending or a limit has changed."},
                     {"surface": "management", "name": ops::OP_REPORT, "audience": ["app", "phone"],
                      "title": "Spending report", "description": "Read spending totals and trends."},
+                    {"surface": "management", "name": ops::OP_FIRST_RECORDED, "audience": ["app"],
+                     "title": "First recorded request", "description": "Read when request tracking began."},
+                    {"surface": "management", "name": ops::OP_OVERVIEW, "audience": ["app"],
+                     "title": "Spending overview", "description": "Read spending charts, changes and breakdowns for the selected periods."},
                     {"surface": "management", "name": ops::OP_QUOTA_HISTORY, "audience": ["app", "phone"],
                      "title": "Quota history", "description": "Read recorded quota usage over time."},
                     {"surface": "management", "name": ops::OP_MULTIPLIER_REPORT, "audience": ["app", "phone"],
@@ -1670,7 +1686,7 @@ fn manifest(module_id: &str) -> ModuleManifest {
                     {"surface": "management", "name": ops::OP_RUNS_ROWS, "audience": ["app", "phone"],
                      "title": "Selected runs", "description": "Refresh usage and costs for selected runs."},
                     {"surface": "management", "name": ops::OP_RUNS_DETAIL, "audience": ["app", "phone"],
-                     "title": "Run details", "description": "Read the usage and cost breakdown for a run."},
+                     "title": "Run details", "description": "Read a run's usage and costs with call pages or a whole-run pricing summary."},
                     {"surface": "management", "name": ops::OP_RUNS_SUBSCRIBE, "audience": ["app", "phone"],
                      "title": "Run updates", "description": "Watch for changes to runs and their costs."}
                 ]
@@ -1706,6 +1722,24 @@ fn manifest(module_id: &str) -> ModuleManifest {
             observability: Vec::new(),
             identity_scope: Vec::new(),
         }])
+        // A device with step access switched off must not regain it through
+        // the smaller read when the computer is upgraded.
+        .operation_requires(ops::OP_STEPS_SUMMARY, vec![ops::OP_STEPS_READ.into()])
+        .expect("the summary and the feed read are management operations")
+        .operation_requires(
+            ops::OP_STEPS_HOSTS,
+            vec![ops::OP_STEPS_READ.into(), ops::OP_CACHE_STEPS.into()],
+        )
+        .expect("the host inventory and both pair reads are management operations")
+        .operation_requires(
+            ops::OP_STEPS_CONTEXT,
+            vec![ops::OP_STEPS_READ.into(), ops::OP_CACHE_STEPS.into()],
+        )
+        .expect("the context page requires both history and live steps")
+        .operation_requires(ops::OP_FIRST_RECORDED, vec![ops::OP_REPORT.into()])
+        .expect("spend.first_recorded has a valid spend.report requirement")
+        .operation_requires(ops::OP_OVERVIEW, vec![ops::OP_REPORT.into()])
+        .expect("spend.overview has a valid spend.report requirement")
         // Watches hold a request until cancellation; all other reads are unary.
         .operation_delivery(std::collections::BTreeMap::from([
             (
@@ -1741,6 +1775,10 @@ fn manifest(module_id: &str) -> ModuleManifest {
                 cortexkit_role_budget::BUDGET_STRICT_PLACEMENT_CAPABILITY.to_string(),
                 cortexkit_role_budget::BUDGET_RUN_APPROVAL_CAPABILITY.to_string(),
                 cortexkit_role_budget::LIMITS_KNOWN_CAPABILITY.to_string(),
+                "usage-steps-summary/v1".to_string(),
+                "usage-runs-summary/v1".to_string(),
+                "analytics-origin/v1".to_string(),
+                "budget-screen/v1".to_string(),
                 subc_protocol::scope::BIND_NO_PROJECT_CAPABILITY.to_string(),
                 subc_protocol::scope::FLOW_SCOPES_CAPABILITY.to_string(),
                 subc_protocol::scope::SCOPE_FEDERATED_CAPABILITY.to_string(),
@@ -2055,6 +2093,7 @@ mod tests {
     #[cfg(unix)]
     mod registration_shutdown;
     mod restore_here;
+    mod step_hosts;
     mod store_compatibility;
     use crate::test_support::{self as refresher, test_state, HANG_GUARD};
 
@@ -2881,6 +2920,7 @@ mod tests {
             std::collections::BTreeSet::from([
                 "allowance.left",
                 "spend.charge.explain",
+                "spend.first_recorded",
                 "spend.ledger.coverage",
                 "spend.limits.events",
                 "spend.limits.media_check",
@@ -2888,6 +2928,7 @@ mod tests {
                 "spend.limits.subscribe",
                 "spend.multiplier.pace",
                 "spend.multiplier.report",
+                "spend.overview",
                 "spend.reconcile",
                 "spend.report",
                 "spend.share.read",
@@ -2902,11 +2943,59 @@ mod tests {
                 "spend.quota.history",
                 "usage.speed.read",
                 "usage.steps.read",
+                "usage.steps.summary",
+                "usage.steps.hosts",
+                "usage.steps.context",
                 "usage.steps.subscribe",
                 "watermark.get",
                 "restore.here",
             ])
         );
+    }
+
+    #[test]
+    fn manifest_overview_publishes_the_operation_schema_without_the_capability() {
+        let manifest = manifest("astrocyte");
+        let (operations, schema) = manifest
+            .provides
+            .iter()
+            .find_map(|role| match role {
+                ProviderRole::ManagementSurface {
+                    operations,
+                    config_schema,
+                    ..
+                } => Some((operations, config_schema)),
+                _ => None,
+            })
+            .unwrap();
+        assert!(operations
+            .iter()
+            .any(|operation| operation.name == ops::OP_OVERVIEW));
+        let params = &schema["operations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|operation| operation["name"] == ops::OP_OVERVIEW)
+            .unwrap()["params"];
+        assert_eq!(
+            params["required"],
+            serde_json::json!(["timezone", "current", "previous", "grain", "split", "lists"])
+        );
+        assert_eq!(
+            params["properties"]["computers"]["enum"],
+            serde_json::json!(["this", "fleet"])
+        );
+        let wire = serde_json::to_value(manifest).unwrap();
+        assert_eq!(
+            wire["operation_requires"][ops::OP_OVERVIEW],
+            serde_json::json!([ops::OP_REPORT])
+        );
+        assert!(!wire["capabilities"]["provides"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|capability| capability == "spend-overview/v1"
+                || capability == "shared-credit-history/v1"));
     }
 
     #[test]
@@ -3548,6 +3637,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_flow_stamped_feed_read_is_refused_before_dispatch() {
         assert_flow_read_refused(ops::OP_STEPS_READ, Principal::Direct).await;
+        assert_flow_read_refused(ops::OP_STEPS_SUMMARY, Principal::Direct).await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -4373,6 +4463,10 @@ mod tests {
                 "budget-strict-placement/v1",
                 "budget-run-approval/v1",
                 "budget-limits-known/v1",
+                "usage-steps-summary/v1",
+                "usage-runs-summary/v1",
+                "analytics-origin/v1",
+                "budget-screen/v1",
                 "bind-no-project/v1",
                 "flow-scopes/v1",
                 "scope-federated/v1"
@@ -4380,6 +4474,7 @@ mod tests {
         );
         subc_protocol::manifest::validate_manifest_capability_grammar(&wire).unwrap();
         assert!(ops::PUBLIC_OPERATION_NAMES.contains(&ops::OP_WATERMARK_GET));
+        assert!(ops::PUBLIC_OPERATION_NAMES.contains(&ops::OP_STEPS_SUMMARY));
     }
 
     #[test]
@@ -4514,6 +4609,19 @@ mod tests {
         let body: Value = serde_json::from_slice(&reply.body).unwrap();
         assert_eq!(reply.header.ty, FrameType::Response, "{body}");
         assert_eq!(body["result"]["sessions"][0]["session"], "s-1");
+        send(
+            &mut stream,
+            request_frame(7, 23, ops::OP_STEPS_SUMMARY, json!({"sessions":["s-1"]})),
+        )
+        .await;
+        let reply = frame_for(&mut stream, 7, 23).await;
+        let body: Value = serde_json::from_slice(&reply.body).unwrap();
+        assert_eq!(reply.header.ty, FrameType::Response, "{body}");
+        assert_eq!(body["result"]["through"], newest);
+        assert_eq!(
+            body["result"]["sessions"][0]["steps"][0]["step_ref"],
+            "s-1:1"
+        );
         drop(stream);
         let _ = served(serving, "serving did not end at EOF").await;
     }
@@ -4564,6 +4672,12 @@ mod tests {
                 request_frame(*channel, corr + 3, ops::OP_RUNS_DETAIL, missing_run()),
                 request_frame(*channel, corr + 4, ops::OP_RUNS_SUBSCRIBE, json!({"v":2})),
                 request_frame(*channel, corr + 6, ops::OP_SPEED_READ, json!({})),
+                request_frame(
+                    *channel,
+                    corr + 7,
+                    ops::OP_STEPS_SUMMARY,
+                    json!({"sessions":["s-1"]}),
+                ),
                 request_frame(
                     *channel,
                     corr + 5,

@@ -5,6 +5,7 @@ use astrocyte_core::allowance::Days;
 use astrocyte_core::budget_fleet::{LedgerComputer, UnreadableRecord};
 use astrocyte_core::budget_holds::ReservedSpend;
 use astrocyte_core::budget_totals::{BudgetTotals, Scope};
+use astrocyte_core::paid_extras::PaidExtras;
 use cortexkit_role_budget::{Period, MAX_NANOS};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -56,6 +57,26 @@ struct Received {
     record: Record,
     text: String,
     received_at_ms: i64,
+}
+
+pub(crate) struct RetainedAllowanceUsage {
+    received: Arc<Received>,
+    days: Vec<Option<Days>>,
+}
+
+impl RetainedAllowanceUsage {
+    pub(crate) fn computer(&self) -> &str {
+        self.received.record.computer.as_str()
+    }
+
+    pub(crate) fn keys(&self) -> impl Iterator<Item = (&str, &Days)> {
+        self.received
+            .record
+            .allowance_usage
+            .keys()
+            .zip(&self.days)
+            .filter_map(|(key, days)| Some((key.as_str(), days.as_ref()?)))
+    }
 }
 
 struct Publication {
@@ -218,6 +239,16 @@ impl FleetTotals {
                 < (prior.record.written_at_ms, prior.received_at_ms)
         }) {
             return None;
+        }
+        // A replay of the retained record, including one restored from disk,
+        // must not log the same bad display member again.
+        if prior.is_none_or(|prior| prior.text != received.text) && record.has_invalid_paid_extras()
+        {
+            tracing::warn!(
+                computer = %record.computer,
+                written_at_ms = record.written_at_ms,
+                "Ignored invalid paid extras in fleet spend totals"
+            );
         }
         let replacements_changed = prior.map_or(!record.replaces.is_empty(), |prior| {
             prior.record.replaces != record.replaces
@@ -405,7 +436,7 @@ impl FleetTotals {
         })
     }
 
-    /// Each other computer's spend in the current period. It counts when its
+    /// Each other computer's spend and display subtotal in the current period. They count when its
     /// period started at the same moment as ours, whatever its zone is called.
     pub(super) fn contributions<'a>(
         &'a self,
@@ -413,20 +444,26 @@ impl FleetTotals {
         period: &'a Period,
         periods: BudgetPeriods,
         now: i64,
-    ) -> impl Iterator<Item = (&'a MachineId, Spend)> {
+    ) -> impl Iterator<Item = (&'a MachineId, Spend, Option<PaidExtras>)> {
         self.counted_remotes()
             .filter_map(move |(computer, record)| {
                 let scope = record.scopes.get(key);
-                let spend = match period {
-                    Period::Day if record.day_start_ms == periods.day.start_ms => {
-                        scope.and_then(|scope| scope.day)
-                    }
-                    Period::Month if record.month_start_ms == periods.month.start_ms => {
-                        scope.and_then(|scope| scope.month)
-                    }
+                let (spend, paid_extras) = match period {
+                    Period::Day if record.day_start_ms == periods.day.start_ms => (
+                        scope.and_then(|scope| scope.day),
+                        scope.and_then(|scope| scope.day_paid_extras),
+                    ),
+                    Period::Month if record.month_start_ms == periods.month.start_ms => (
+                        scope.and_then(|scope| scope.month),
+                        scope.and_then(|scope| scope.month_paid_extras),
+                    ),
                     _ => return None,
                 };
-                Some((computer, record.still_held(spend.unwrap_or_default(), now)))
+                Some((
+                    computer,
+                    record.still_held(spend.unwrap_or_default(), now),
+                    paid_extras,
+                ))
             })
     }
 
@@ -449,7 +486,7 @@ impl FleetTotals {
     ) -> WideSpend {
         self.contributions(key, &period, periods, now).fold(
             WideSpend::default(),
-            |total, (_, spend)| WideSpend {
+            |total, (_, spend, _)| WideSpend {
                 priced_nanos: total.priced_nanos + i128::from(spend.priced_nanos),
                 held_nanos: total.held_nanos + i128::from(spend.held_nanos),
                 estimated_nanos: total.estimated_nanos + i128::from(spend.estimated_nanos),
@@ -755,8 +792,9 @@ impl SharedState {
         }
     }
 
-    /// This month's allowance usage as last synced by each computer outside
-    /// `answered`, for a fleet report. `keys` pairs each credential with its unit.
+    /// This month's managed allowance usage as last synced by each computer
+    /// outside `answered`, for report and Runs reads. Live limits also count
+    /// older unsplit records elsewhere to keep enforcing the last known totals.
     pub(crate) fn synced_allowance_usage(
         &self,
         answered: &BTreeSet<String>,
@@ -770,7 +808,9 @@ impl SharedState {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .fleet
             .counted_remotes()
-            .filter(|(computer, _)| !answered.contains(computer.as_str()))
+            .filter(|(computer, record)| {
+                record.managed_usage && !answered.contains(computer.as_str())
+            })
             .map(|(_, record)| {
                 keys.iter()
                     .filter_map(|&(id, unit)| {
@@ -778,6 +818,44 @@ impl SharedState {
                         Some((id.to_owned(), days))
                     })
                     .collect()
+            })
+            .collect()
+    }
+
+    /// Keep the eligible records from a single instant. Borrow their keys so
+    /// planning can check the credential-byte limit before copying any text.
+    pub(crate) fn retained_allowance_usage(
+        &self,
+        periods: BudgetPeriods,
+    ) -> Vec<RetainedAllowanceUsage> {
+        let records: Vec<_> = {
+            let published = self
+                .0
+                .budget
+                .published
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            published
+                .fleet
+                .counted_remotes()
+                .filter(|(_, record)| {
+                    record.managed_usage && record.month_start_ms == periods.month.start_ms
+                })
+                .map(|(id, _)| Arc::clone(&published.fleet.remotes[id]))
+                .collect()
+        };
+        records
+            .into_iter()
+            .filter_map(|received| {
+                let days: Vec<_> = received
+                    .record
+                    .allowance_usage
+                    .values()
+                    .map(|row| row.decode_days().filter(|days| !days.is_empty()))
+                    .collect();
+                days.iter()
+                    .any(Option::is_some)
+                    .then_some(RetainedAllowanceUsage { received, days })
             })
             .collect()
     }
@@ -830,7 +908,7 @@ impl SharedState {
         name: Option<String>,
         publish_allowances: bool,
     ) -> Result<Option<Record>, String> {
-        let (settings, totals, reservations, zone, computer, replaces, media, usage) = {
+        let (settings, totals, reservations, zone, computer, replaces, media, usage, paid_extras) = {
             let desired = self
                 .0
                 .desired
@@ -885,6 +963,7 @@ impl SharedState {
                 } else {
                     BTreeMap::new()
                 },
+                published.paid_extras.clone(),
             )
         };
         let local = LocalSpend {
@@ -895,8 +974,10 @@ impl SharedState {
         let build = || {
             let mut record = Record::build(computer, name, now, zone, &settings, &local, media)?;
             record.allowance_usage = usage;
+            record.managed_usage = !record.allowance_usage.is_empty();
             record.replaces = replaces;
             let left_out = record.add_unlimited_scopes(&local)?;
+            record.add_paid_extras(&paid_extras, local.periods)?;
             Ok((record, left_out))
         };
         let (record, left_out) = build().map_err(|error| match error {

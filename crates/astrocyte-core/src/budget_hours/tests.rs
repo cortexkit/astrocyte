@@ -87,14 +87,25 @@ fn record(
     occurred: Option<i64>,
     recorded: i64,
 ) -> i64 {
+    record_with_origin(tx, reference, call, occurred, recorded, false)
+}
+
+fn record_with_origin(
+    tx: &Transaction<'_>,
+    reference: &str,
+    call: &Call<'_>,
+    occurred: Option<i64>,
+    recorded: i64,
+    unmanaged: bool,
+) -> i64 {
     let mut request: EventRecordRequest = serde_json::from_value(json!({
-        "producer":"push", "producer_ref":reference, "run_ref":call.run,
+        "producer":if unmanaged { "pi" } else { "push" }, "producer_ref":reference, "run_ref":call.run,
         "session":call.session, "auth_selection":call.selected,
         "charge_basis":call.basis, "occurred_at_ms":occurred, "measurements":call.measurements,
         "owner":call.owner.map(|(agent, project)| json!({"agent_id":agent,"project_id":project})),
     }))
     .unwrap();
-    request.runner = Some("broca".into());
+    request.runner = (!unmanaged).then(|| "broca".into());
     request.flow_ref = call.flow.map(str::to_owned);
     request.resolved_credential = call.paid_by.map(str::to_owned);
     let id = record_event_in_tx(tx, &request, recorded, DeliveryPath::Pushed)
@@ -843,6 +854,68 @@ fn budget_hours_count_unresolved_calls_of_the_current_local_month() {
     // reads them again.
     assert_eq!(refresh("2026-06-15T00:00:00Z"), (0, 0));
     assert_eq!(refresh("2026-03-31T18:29:00Z"), (3, 2));
+}
+
+#[test]
+fn budget_hours_exclude_unmanaged_spend_usage_and_unpriced_at_period_boundary() {
+    let conn = crate::test_support::conn();
+    let tx = conn.unchecked_transaction().unwrap();
+    let zone = "Asia/Kolkata".parse().unwrap();
+    let now = at("2026-04-01T01:00:00Z");
+    let periods = BudgetPeriods::at(now, zone).unwrap();
+    let boundary = at("2026-03-31T18:30:00Z");
+    assert_eq!(periods.month.start_ms, boundary);
+    let units = BTreeMap::from([("key".to_owned(), "token")]);
+    for (unmanaged, nanos) in [(false, 40), (true, 220)] {
+        let call = Call {
+            paid_by: Some("key"),
+            ..plain_call("run")
+        };
+        for offset in [-1, 0, 1] {
+            let event = record_with_origin(
+                &tx,
+                &format!("priced-{unmanaged}-{offset}"),
+                &call,
+                Some(boundary + offset),
+                now,
+                unmanaged,
+            );
+            price(&tx, event, "metered_api", "USD", || Some(Some(nanos)));
+        }
+        let event = record_with_origin(
+            &tx,
+            &format!("unpriced-{unmanaged}"),
+            &plain_call("run"),
+            Some(boundary),
+            now,
+            unmanaged,
+        );
+        price(&tx, event, "metered_api", "USD", || Some(None));
+    }
+    let mut spend = HourlySpend::default();
+    spend.refresh(&tx, periods, zone, now, &units).unwrap();
+    let usage = spend.usage(periods, now).unwrap();
+    let days = &usage["key"].days;
+    assert_eq!(days.values().sum::<i128>(), 2 * UNIT_SCALE);
+    assert_eq!(
+        read_usage(&tx, periods, zone, now, &units).unwrap()["key"].days,
+        *days
+    );
+    assert_eq!(spend.unresolved_unmatched(periods).unwrap(), 1);
+    assert_eq!(store::count_unresolved_unmatched(&tx, periods).unwrap(), 1);
+    let gross = spend.totals(periods, None).unwrap();
+    assert_eq!(gross.scopes[&Scope::Overall].day_nanos, 80);
+    assert_eq!(gross.scopes[&Scope::Overall].month_nanos, 80);
+    assert_eq!(read_priced(&tx, periods).unwrap(), gross);
+    let keys = BTreeMap::from([("key".to_owned(), day_fractions(UNIT_SCALE, days))]);
+    let billing = Billing {
+        zone,
+        month: periods.month,
+        keys: &keys,
+    };
+    let net = spend.totals(periods, Some(&billing)).unwrap();
+    assert_eq!(net.scopes[&Scope::Overall].month_nanos, 40);
+    assert_eq!(read_billed(&tx, periods, &billing).unwrap(), net);
 }
 
 #[test]

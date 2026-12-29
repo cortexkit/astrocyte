@@ -3,6 +3,9 @@ use super::*;
 use crate::attribution::Publisher;
 use crate::broca::{record_scope_in_tx, CallKind, ScopeStamp};
 
+#[path = "attribution_batch_tests.rs"]
+mod batch_tests;
+
 fn record_call(
     conn: &mut Connection,
     id: &str,
@@ -37,6 +40,11 @@ fn call(
     quantity: i64,
 ) -> i64 {
     let key = record_call(conn, id, at, session, model, basis, quantity);
+    price(conn, key, basis, quantity);
+    key
+}
+
+fn price(conn: &Connection, key: i64, basis: &str, quantity: i64) {
     conn.execute(
         "UPDATE usage_event SET pricing_generation=1,currency='USD' WHERE event_key=?1",
         [key],
@@ -53,7 +61,6 @@ fn call(
     } else {
         conn.execute("INSERT INTO priced_charge(event_key,role,unit,pricing_generation,outcome,charge_basis,basis_covered,currency,charge_nanos,rate_units,rate_exponent,floor_state,catalog_source,resolved_at_ms,catalog_entry,origin,recorded_at_ms) VALUES(?1,'input','token',1,'priced',?2,0,'USD',?3,1,9,'unknown','fusiform',100,'{}','pricing_pass',100)",params![key,basis,nanos]).unwrap();
     }
-    key
 }
 fn facts(conn: &mut Connection) {
     let page:crate::attribution::Page=serde_json::from_value(json!({"facts":[
@@ -769,7 +776,7 @@ fn attribution_report_broca_scope_join_seeks_stamps_by_call_key() {
     let plan = conn
         .prepare(&format!(
             "EXPLAIN QUERY PLAN {}",
-            stamps_sql("occurred_at_ms>=0 AND occurred_at_ms<3600000")
+            stamps_sql("SELECT event_key FROM usage_event WHERE occurred_at_ms>=0 AND occurred_at_ms<3600000")
         ))
         .unwrap()
         .query_map([], |row| row.get::<_, String>(3))
@@ -870,8 +877,8 @@ fn unknown_basis_derived_and_stored_heads_have_identical_reader_replies() {
                 spend_report(new, &request, DAY_MS).unwrap(),
             );
             same_bytes(
-                spend_report_base(old, &request, DAY_MS, None).unwrap(),
-                spend_report_base(new, &request, DAY_MS, None).unwrap(),
+                spend_report_base(old, &request, DAY_MS, None, true).unwrap(),
+                spend_report_base(new, &request, DAY_MS, None, true).unwrap(),
             );
         }
         same_bytes(
@@ -1367,22 +1374,24 @@ fn attribution_report_query_plans_seek_split_hour_cells_for_each_required_shape(
             ["SEARCH attribution_valuation_cell USING INDEX sqlite_autoindex_attribution_valuation_cell_1 (kind=? AND hour_number=?)"],
             "{name}"
         );
-        let hours = conn
-            .prepare(&format!("EXPLAIN QUERY PLAN {}", hours_sql()))
-            .unwrap()
-            .query_map(params![0, days * 24], |row| row.get::<_, String>(3))
-            .unwrap()
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .unwrap();
-        assert!(
-            hours.iter().any(|step| step
-                == "SEARCH s USING PRIMARY KEY (kind=? AND hour_number>? AND hour_number<?)"),
-            "{name}: {hours:?}"
-        );
-        assert!(
-            !hours.iter().any(|step| step.contains("usage_event")),
-            "{name}: {hours:?}"
-        );
+        for refreshing in [false, true] {
+            let hours = conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {}", hours_sql(refreshing)))
+                .unwrap()
+                .query_map(params![0, days * 24], |row| row.get::<_, String>(3))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            assert!(
+                hours.iter().any(|step| step
+                    == "SEARCH s USING PRIMARY KEY (kind=? AND hour_number>? AND hour_number<?)"),
+                "{name}: {hours:?}"
+            );
+            assert!(
+                !hours.iter().any(|step| step.contains("usage_event")),
+                "{name}: {hours:?}"
+            );
+        }
     }
 }
 

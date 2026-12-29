@@ -30,6 +30,8 @@ use crate::ops::decode::{typed, Refusal};
 use crate::speed::FedStep;
 use crate::state::SharedState;
 
+pub(crate) mod hosts;
+
 /// Subscriptions open at once. Each holds a request slot of the serve
 /// helper for as long as it is open; one more is refused
 /// `subscription_capacity`.
@@ -93,8 +95,53 @@ pub(crate) fn decode_subscribe(params: Value) -> Result<FeedSubscribeRequest, Re
     typed(params, "steps subscribe")
 }
 
-pub(crate) fn decode_read(params: Value) -> Result<FeedReadRequest, Refusal> {
-    typed(params, "steps read")
+pub(crate) enum ReadView {
+    Full(FeedReadRequest),
+    Changes(feed::changes::Request),
+}
+
+pub(crate) fn decode_read(params: Value) -> Result<ReadView, Refusal> {
+    if params.get("view").is_some() {
+        typed(params, "step changes").map(ReadView::Changes)
+    } else {
+        typed(params, "steps read").map(ReadView::Full)
+    }
+}
+
+pub(crate) fn decode_summary(params: Value) -> Result<feed::startup::Request, Refusal> {
+    typed(params, "steps summary")
+}
+
+pub(crate) fn decode_context(params: Value) -> Result<feed::context::Request, Refusal> {
+    if !params.is_object() {
+        return Err((
+            "malformed".into(),
+            "steps context: expected an object".into(),
+        ));
+    }
+    typed(params, "steps context")
+}
+
+pub(crate) fn context(state: &SharedState, params: Value) -> crate::ops::OpResult {
+    let request = decode_context(params)?;
+    let page = read_snapshot(state, |conn, now| feed::context::read(conn, now, request))
+        .map_err(|error| (error.code, error.message))?;
+    Ok(json!(page))
+}
+
+pub(crate) fn summary(state: &SharedState, params: Value) -> crate::ops::OpResult {
+    let request = decode_summary(params)?;
+    let snapshot = state.with_read_op(|conn| {
+        feed::startup::read(conn, state.step_feed().now_ms(), request).map_err(
+            |error| match error {
+                FeedError::Refused(r) => (r.code.to_owned(), r.message),
+                FeedError::Store(error) => {
+                    ("internal".to_owned(), format!("steps summary: {error}"))
+                }
+            },
+        )
+    })?;
+    Ok(json!(snapshot))
 }
 
 struct Subscriber {
@@ -589,18 +636,31 @@ pub struct ReadRefusal {
     pub detail: Option<Value>,
 }
 
-/// Serve one `usage.steps.read` from the read-only connection, in one
-/// snapshot. The caller has already checked the route's principal.
+/// Read a full page, including its evidence. Compact updates never request it.
 pub fn read(state: &SharedState, params: Value) -> Result<FeedPage, ReadRefusal> {
-    let plain = |(code, message)| ReadRefusal {
+    let request = typed(params, "steps read").map_err(plain_refusal)?;
+    full_page(state, request)
+}
+
+fn full_page(state: &SharedState, request: FeedReadRequest) -> Result<FeedPage, ReadRefusal> {
+    read_snapshot(state, |conn, now| feed::read(conn, now, request))
+}
+
+fn plain_refusal((code, message): Refusal) -> ReadRefusal {
+    ReadRefusal {
         code,
         message,
         detail: None,
-    };
-    let request = decode_read(params).map_err(plain)?;
+    }
+}
+
+fn read_snapshot<T>(
+    state: &SharedState,
+    operation: impl FnOnce(&Connection, i64) -> Result<T, FeedError>,
+) -> Result<T, ReadRefusal> {
     let page = state
-        .with_read_op(|conn| Ok(feed::read(conn, state.step_feed().now_ms(), request)))
-        .map_err(plain)?;
+        .with_read_op(|conn| Ok(operation(conn, state.step_feed().now_ms())))
+        .map_err(plain_refusal)?;
     page.map_err(|error| match error {
         FeedError::Refused(refused) => ReadRefusal {
             code: refused.code.into(),
@@ -615,11 +675,38 @@ pub fn read(state: &SharedState, params: Value) -> Result<FeedPage, ReadRefusal>
     })
 }
 
-/// [`read`] as the serve helper's outcome: `{"result": <page>}`, or the
+/// The first page fixes the end and the clock for a whole walk. When the
+/// caller supplies the end, that position's clock is already on the client.
+pub(crate) fn read_view(state: &SharedState, params: Value) -> Result<Value, ReadRefusal> {
+    let request = match decode_read(params).map_err(plain_refusal)? {
+        ReadView::Full(req) => return full_page(state, req).map(|page| json!(page)),
+        ReadView::Changes(req) => req,
+    };
+    let first = request.until.is_none();
+    let (page, clock) = read_snapshot(state, |conn, now| {
+        let page = feed::changes::read(conn, now, request)?;
+        let clock = first.then(|| feed::startup::clock(conn, now)).transpose()?;
+        Ok((page, clock))
+    })?;
+    let mut answer = json!(page);
+    if let Some(feed::startup::Clock {
+        newest_ms: Some(at),
+        newest_valid_until_ms,
+        ..
+    }) = clock
+    {
+        answer["newest_ms"] = json!(at);
+        answer["newest_valid_until_ms"] = json!(newest_valid_until_ms);
+    }
+    Ok(answer)
+}
+
+/// [`read_view`] as the serve helper's outcome: `{"result": <page>}`, or the
 /// refusal with its detail.
 pub fn read_outcome(state: &SharedState, params: Value) -> HandlerOutcome {
-    match read(state, params) {
-        Ok(page) => match serde_json::to_vec(&json!({ "result": page })) {
+    match read_view(state, params) {
+        Ok(page) => match serde_json::to_vec(&std::collections::BTreeMap::from([("result", page)]))
+        {
             Ok(body) => HandlerOutcome::Response(body),
             Err(error) => refusal("internal", format!("steps read reply: {error}")),
         },
@@ -700,6 +787,7 @@ pub(crate) fn record_steps_with_runner_for_test(
             account_ref: None,
             auth_selection: None,
             resolved_credential: None,
+            plan_credit: None,
             budget_request_id: None,
             owner: None,
             charge_basis: ChargeBasis::Unknown,
@@ -789,6 +877,9 @@ pub(crate) fn assert_message_ids_for_test(
 #[cfg(test)]
 #[path = "step_feed_commit_tests.rs"]
 mod commit_tests;
+
+#[cfg(test)]
+mod change_vectors;
 
 #[cfg(test)]
 pub(crate) mod tests {

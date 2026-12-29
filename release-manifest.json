@@ -1,7 +1,7 @@
 {
   "requires_core": "0.25.37",
   "stores": {
-    "store.db": 118
+    "store.db": 123
   },
   "restore": {"how": "command", "copies": true}
 }

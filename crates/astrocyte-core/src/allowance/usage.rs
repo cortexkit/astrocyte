@@ -4,17 +4,20 @@ use rusqlite::{params, Connection};
 
 use super::{local_day, Days};
 use crate::budget_periods::BudgetPeriods;
+use crate::usage_origin::{event_sql, Origin};
 
 // Reuse the budget date indexes, then look up only the allowance keys' measurements
 // and current USD heads. An unpriced measurement still consumes units.
 // The hold link is one primary-key lookup per call.
-pub(super) const USAGE_SQL: &str = "WITH keys AS MATERIALIZED (SELECT key,value FROM json_each(?3)),
+pub(super) fn usage_sql() -> String {
+    let managed = event_sql(Origin::CortexKit);
+    format!("WITH keys AS MATERIALIZED (SELECT key,value FROM json_each(?3)),
 metered(event_key,budget_date) AS (
     SELECT event_key,occurred_at_ms FROM usage_event INDEXED BY usage_event_budget_occurred
-    WHERE charge_basis='metered_api' AND occurred_at_ms>=?1 AND occurred_at_ms<?2
+    WHERE charge_basis='metered_api' AND occurred_at_ms>=?1 AND occurred_at_ms<?2 AND {managed}
     UNION ALL
     SELECT event_key,recorded_at_ms FROM usage_event INDEXED BY usage_event_budget_undated_recorded
-    WHERE charge_basis='metered_api' AND occurred_at_ms IS NULL AND recorded_at_ms>=?1 AND recorded_at_ms<?2
+    WHERE charge_basis='metered_api' AND occurred_at_ms IS NULL AND recorded_at_ms>=?1 AND recorded_at_ms<?2 AND {managed}
 ), calls AS (
     SELECT m.event_key,m.budget_date,keys.value AS unit,keys.key AS credential
     FROM metered m CROSS JOIN usage_event e ON e.event_key=m.event_key
@@ -26,7 +29,8 @@ LEFT JOIN priced_charge c ON c.event_key=m.event_key AND c.role=m.role AND c.uni
     AND c.charge_basis='metered_api' AND c.currency='USD' AND c.outcome='priced'
     AND NOT EXISTS (SELECT 1 FROM priced_charge next WHERE next.supersedes=c.charge_key)
 LEFT JOIN budget_event_link l ON l.event_id=calls.event_key
-WHERE m.kind<>'observed' AND (calls.unit='usd' OR m.unit=calls.unit)";
+WHERE m.kind<>'observed' AND (calls.unit='usd' OR m.unit=calls.unit)")
+}
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct RecentPrice {
@@ -96,7 +100,7 @@ pub fn read_usage(
     let since = recent_window_start_ms(now);
     let month = periods.month.start_ms..periods.month.resets_at_ms;
     let json = serde_json::to_string(units).map_err(|error| error.to_string())?;
-    let mut statement = sql(conn.prepare_cached(USAGE_SQL))?;
+    let mut statement = sql(conn.prepare_cached(&usage_sql()))?;
     let mut rows = sql(statement.query(params![since.min(month.start), month.end, json]))?;
     let mut keys = BTreeMap::<String, KeyUsage>::new();
     while let Some(row) = sql(rows.next())? {
@@ -139,7 +143,7 @@ pub(crate) fn read_dates(
     units: &BTreeMap<&str, &str>,
 ) -> Result<BTreeMap<String, BTreeMap<chrono::NaiveDate, i128>>, String> {
     let json = serde_json::to_string(units).map_err(|error| error.to_string())?;
-    let mut statement = sql(conn.prepare_cached(USAGE_SQL))?;
+    let mut statement = sql(conn.prepare_cached(&usage_sql()))?;
     let mut rows = sql(statement.query(params![from, to, json]))?;
     let mut keys = BTreeMap::<_, BTreeMap<_, _>>::new();
     while let Some(row) = sql(rows.next())? {

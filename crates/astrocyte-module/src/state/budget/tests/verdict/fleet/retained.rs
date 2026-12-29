@@ -180,6 +180,7 @@ fn budget_fleet_moved_ledger_counts_once_unless_old_computer_writes_later() {
     let allowance = json!({"example-credential":{"unit":"request","days":[[1,"2"]]}});
     let mut a = peer_record(OWN, NOW + 1, 6);
     a["allowance_usage"] = allowance.clone();
+    a["managed_usage"] = json!(true);
     assert!(receive(&b, &a, NOW + 1).unwrap());
     assert_eq!(
         verdict(&b, request("before-move", 5), NOW + 1)["decision"],
@@ -190,6 +191,7 @@ fn budget_fleet_moved_ledger_counts_once_unless_old_computer_writes_later() {
     let bytes = c.fleet_totals_record(NOW + 1, None).unwrap().unwrap();
     let mut c_record: Value = serde_json::from_slice(&bytes).unwrap();
     c_record["allowance_usage"] = allowance;
+    c_record["managed_usage"] = json!(true);
     c_record["replaces"].as_array_mut().unwrap().extend([
         json!({"computer":OWN,"until_ms":"not a time"}),
         json!({"computer":"not a machine id","until_ms":NOW + 1}),
@@ -254,6 +256,7 @@ fn budget_fleet_computer_that_returned_after_a_move_counts_after_a_restart() {
         let mut record = peer_record(OWN, when, 6);
         record["allowance_usage"] =
             json!({"example-credential":{"unit":"request","days":[[1,"2"]]}});
+        record["managed_usage"] = json!(true);
         record
     };
     let mut replacing = peer_record(OTHER, NOW + 1, 5);
@@ -290,6 +293,13 @@ fn budget_fleet_computer_that_returned_after_a_move_counts_after_a_restart() {
         let before = counted(&b);
         assert_eq!(before.0[OWN], amounts(6, 0, 0));
         assert_eq!(before.0[OTHER], amounts(5, 0, 0));
+        assert_eq!(
+            before.2,
+            [BTreeMap::from([(
+                "example-credential".into(),
+                BTreeMap::from([(1, 2_000_000_000)])
+            )])]
+        );
         drop(b);
 
         let b = leased_test_state(&dir);

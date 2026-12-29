@@ -157,8 +157,9 @@ fn resolve_call(
             ))) => return Ok(Outcome::Settled),
             Err(error) => return Err(describe(&error)),
         };
-    let resolved =
-        subscription::resolve_reprice(&plan, catalog).map_err(|error| describe(&error))?;
+    let resolved = state
+        .resolve_charges(&plan, Some(catalog))
+        .map_err(|error| describe(&error))?;
     Ok(Outcome::Correct(Box::new((plan, resolved))))
 }
 

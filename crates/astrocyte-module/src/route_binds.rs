@@ -17,6 +17,7 @@ pub(super) struct RouteBind {
     /// The caller the daemon attested at bind. `watermark.get` answers for
     /// this principal only (see `ops::watermark_get`).
     pub(super) principal: Option<Principal>,
+    pub(super) paired_device: Option<subc_protocol::scope::FederatedPeerClass>,
     /// Callosum relays this route from a paired computer with matching
     /// harness and scope facts, so it may read the spending-figures share.
     pub(super) is_computer_peer: bool,

@@ -1,4 +1,5 @@
 use super::*;
+use astrocyte_core::report::overview::OverviewPart;
 use astrocyte_core::{ingest, rate_era};
 use sha2::{Digest, Sha256};
 use std::path::Path;
@@ -12,28 +13,84 @@ pub(super) const NOW: i64 = AT + 86_400_000;
 pub(super) const KEY: &str = "apikey:anthropic:fixture-allowance";
 
 pub(super) fn seed(state: &SharedState, allowance: bool) {
+    seed_metered(state, allowance, 6_000_000, "broca");
+}
+
+pub(super) fn seed_metered(state: &SharedState, allowance: bool, nanos: i64, producer: &str) {
+    seed_call(
+        state,
+        allowance,
+        producer,
+        &format!("fixture-call-{producer}"),
+        Call {
+            nanos,
+            ..Call::default()
+        },
+    );
+}
+
+pub(super) struct Call<'a> {
+    pub at: i64,
+    pub nanos: i64,
+    pub model: &'a str,
+    pub key: &'a str,
+    pub run: Option<&'a str>,
+    pub request: bool,
+}
+
+impl Default for Call<'_> {
+    fn default() -> Self {
+        Self {
+            at: AT,
+            nanos: 6_000_000,
+            model: "sample-model",
+            key: KEY,
+            run: None,
+            request: false,
+        }
+    }
+}
+
+pub(super) fn seed_call(
+    state: &SharedState,
+    allowance: bool,
+    producer: &str,
+    id: &str,
+    call: Call<'_>,
+) {
+    let recorded = NOW.max(call.at);
     state.ordered_write(|tx| {
         if allowance {
             tx.execute("INSERT INTO vault_allowance_history VALUES(?1,'2025-01','0.01','usd',?2)", (KEY, AT))
                 .unwrap();
         }
         let history = serde_json::from_value(json!({
-            "source":"fixture","provider_id":"anthropic","model_id":"sample-model","fact_prefix":"rate.",
+            "source":"fixture","provider_id":"anthropic","model_id":call.model,"fact_prefix":"rate.",
             "eras":[],"served_by_key":{"rate.input":[{"from_ms":0,"until_ms":null,"state":"value",
-                "value":{"state":"priced","units":6000000,"exponent":9,"currency":"USD","unit_provenance":{"kind":"stated"}}}]}
+                "value":{"state":"priced","units":call.nanos,"exponent":9,"currency":"USD","unit_provenance":{"kind":"stated"}}}]}
         })).unwrap();
-        let fetched = rate_era::fetched(history, "anthropic", "sample-model", None).unwrap();
+        let fetched = rate_era::fetched(history, "anthropic", call.model, None).unwrap();
         rate_era::publish(tx, &fetched, 1).unwrap();
         let mut event: ingest::EventRecordRequest = serde_json::from_value(json!({
-            "producer":"broca","producer_ref":"fixture-call","provider":"anthropic","model":"sample-model",
-            "occurred_at_ms": AT,"charge_basis":"metered_api","auth_selection":"fixture-alias",
+            "producer":producer,"producer_ref":id,"provider":"anthropic","model":call.model,
+            "occurred_at_ms":call.at,"charge_basis":"metered_api","auth_selection":"fixture-alias",
+            "session":call.run,"run_ref":call.run,
             "measurements":[{"role":"input","unit":"token","kind":"billed","source":"fixture","quantity_units":1000000,"quantity_exponent":0}]
         })).unwrap();
-        event.resolved_credential = Some(KEY.into());
-        let id = ingest::record_event_in_tx(tx, &event, NOW, ingest::DeliveryPath::Read).unwrap().event_id;
+        if call.request {
+            event.measurements.push(ingest::MeasurementInput {
+                role: "requests".into(), unit: "request".into(), kind: "billed".into(), source: "fixture".into(),
+                quantity_units: Some(1), quantity_exponent: Some(0),
+            });
+        }
+        event.resolved_credential = Some(call.key.into());
+        let id = ingest::record_event_in_tx(tx, &event, recorded, ingest::DeliveryPath::Read).unwrap().event_id;
         tx.execute("UPDATE usage_event SET pricing_generation=1,currency='USD' WHERE event_id=?1", [&id]).unwrap();
         tx.execute("INSERT INTO priced_charge(event_key,role,unit,pricing_generation,outcome,charge_basis,basis_covered,currency,charge_nanos,rate_units,rate_exponent,floor_state,catalog_source,resolved_at_ms,catalog_entry,origin,recorded_at_ms)
-            SELECT event_key,'input','token',1,'priced','metered_api',0,'USD',6000000,6000000,9,'none','fixture',?2,'{}','pricing_pass',?2 FROM usage_event WHERE event_id=?1", (&id, NOW)).unwrap();
+            SELECT event_key,'input','token',1,'priced','metered_api',0,'USD',?3,?3,9,'none','fixture',?2,'{}','pricing_pass',?2 FROM usage_event WHERE event_id=?1", (&id, recorded, call.nanos)).unwrap();
+        if call.run.is_some() {
+            astrocyte_core::execution::drain_batch(tx)?;
+        }
         Ok(((), true))
     }).unwrap();
 }
@@ -106,11 +163,16 @@ fn samples() -> [(&'static str, String); 2] {
         .filter(|(target, _)| target == "fed:owner:astrocyte")
         .collect();
     assert_eq!(peer_requests[0].1["params"]["part"], "allowance_usage");
+    assert_eq!(peer_requests[0].1["params"]["origin"], "cortexkit");
     assert_eq!(
         peer_requests[0].1["params"]["keys"],
         json!([{"credential":KEY,"unit":"usd"}])
     );
     assert_eq!(peer_requests[1].1["params"]["part"], "report");
+    assert_eq!(
+        peer_requests[1].1["params"]["where"]["origin"],
+        json!(["cortexkit"])
+    );
     assert_eq!(
         peer_requests[1].1["params"]["allowance"]["fractions"][KEY]
             .as_object()
@@ -146,6 +208,43 @@ fn checksums(samples: &[(&str, String)]) -> String {
         .iter()
         .map(|(name, bytes)| format!("{:x}  {name}\n", Sha256::digest(bytes)))
         .collect()
+}
+
+#[test]
+fn overview_share_uses_the_askers_fraction_even_without_a_local_allowance() {
+    let peer = state(OWNER);
+    seed(&peer, false);
+    let window = json!({"from_ms":AT,"to_ms":AT+1,"compare_to_ms":AT});
+    let mut params = json!({
+        "part":"overview", "v":1, "now_ms":NOW, "timezone":"UTC",
+        "where":{"origin":["cortexkit"]},"current":window,"previous":window,
+        "grain":"day","split":"model","lists":["provider","alfonso"],"compare_grain":"hour"
+    });
+    for (fraction, expected) in [(None, 6_000_000), (Some(["1", "3"]), 2_000_000)] {
+        if let Some(fraction) = fraction {
+            params["allowance"] = json!({
+                "time_zone":"UTC", "fractions":{(KEY):{"2025-01-15":fraction}}
+            });
+        }
+        let reply = dispatch_share_read(&peer, params.clone()).unwrap();
+        let part = OverviewPart::decode_compact(reply["overview_v1"].as_str().unwrap()).unwrap();
+        let part = serde_json::to_value(part).unwrap();
+        let reports = part["reports"].as_array().unwrap();
+        assert_eq!(reports.len(), 5);
+        for entry in reports {
+            let report = &entry["report"];
+            assert_eq!(
+                report["rows"][0]["metered_nanos"], expected,
+                "{}",
+                entry["slot"]
+            );
+            assert_eq!(
+                report["totals"][0]["metered_nanos"], expected,
+                "{}",
+                entry["slot"]
+            );
+        }
+    }
 }
 
 #[test]

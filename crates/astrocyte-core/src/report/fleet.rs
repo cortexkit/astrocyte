@@ -12,6 +12,8 @@ use crate::report::valuation::surface::{self, ListValue, RowValuation};
 use crate::report::valuation::{PlanMember, PlanRecord, PlanRecordId};
 use crate::runs::Quantity;
 
+mod compact;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FeeSpan {
     pub start_ms: i64,
@@ -261,7 +263,7 @@ impl ShareTotal {
         }
     }
 
-    fn render(self) -> Result<SpendTotal, ReportError> {
+    fn render(self, paid_extras: Option<PaidExtras>) -> Result<SpendTotal, ReportError> {
         let mut f = self.figures;
         let usage = f.take_usage();
         Ok(SpendTotal {
@@ -276,6 +278,7 @@ impl ShareTotal {
             usage,
             total_nanos: f.total_nanos,
             metered_nanos: f.metered_nanos,
+            paid_extras,
             allowance_credit: AllowanceCredit::usd(f.allowance_credit_nanos),
             events_total: f.events_total,
             events_priced: f.events_priced,
@@ -460,6 +463,47 @@ impl From<SpendReport> for Disclosures {
     }
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct PartPaidExtras {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    rows: Vec<(usize, PaidExtras)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    totals: Vec<(usize, PaidExtras)>,
+}
+
+impl PartPaidExtras {
+    fn is_empty(&self) -> bool {
+        self.rows.is_empty() && self.totals.is_empty()
+    }
+
+    fn indexed<'a>(
+        entries: &[(usize, PaidExtras)],
+        currency: impl Fn(usize) -> Option<&'a Option<String>>,
+    ) -> Result<BTreeMap<usize, PaidExtras>, ReportError> {
+        let mut indexed = BTreeMap::new();
+        for &(position, extras) in entries {
+            let currency = currency(position).ok_or(ReportError::Integrity(
+                "fleet paid extras position is out of range",
+            ))?;
+            if extras.calls == 0
+                || extras.estimated_calls > extras.calls
+                || extras.unpriced_calls > extras.calls
+                || !(0..=extras.nanos).contains(&extras.estimated_nanos)
+                || (extras.estimated_nanos > 0 && extras.estimated_calls == 0)
+                || (currency.is_none() && extras.nanos != 0)
+            {
+                return Err(ReportError::Integrity("invalid fleet paid extras"));
+            }
+            if indexed.insert(position, extras).is_some() {
+                return Err(ReportError::Integrity(
+                    "duplicate fleet paid extras position",
+                ));
+            }
+        }
+        Ok(indexed)
+    }
+}
+
 /// A report share has day rows for `grain: "range"`; only the asker folds them.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReportPart {
@@ -474,6 +518,10 @@ pub struct ReportPart {
     not_current: Vec<NotCurrent>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub data_through_ms: Option<i64>,
+    // Older share rows decode all unknown keys as string grouping values.
+    // Index the sparse objects outside the row and total arrays instead.
+    #[serde(default, skip_serializing_if = "PartPaidExtras::is_empty")]
+    paid_extras: PartPaidExtras,
 }
 
 impl ReportPart {
@@ -481,19 +529,116 @@ impl ReportPart {
         report: SpendReport,
         rows: Vec<ShareRow>,
         totals: Vec<ShareTotal>,
-        fee_span: Option<FeeSpan>,
-        records: impl Iterator<Item = FleetPlanRecord>,
-        day: DayWeights,
-        data_through_ms: Option<i64>,
+        fees: PartFees,
     ) -> Self {
         Self {
             totals,
             rows,
+            paid_extras: PartPaidExtras {
+                rows: report
+                    .rows
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, row)| row.paid_extras.map(|extra| (i, extra)))
+                    .collect(),
+                totals: report
+                    .totals
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, total)| total.paid_extras.map(|extra| (i, extra)))
+                    .collect(),
+            },
             disclosures: report.into(),
-            fee_span,
+            fee_span: fees.span,
+            records: fees.records,
+            weights: fees.weights,
+            not_current: fees.not_current,
+            data_through_ms: fees.data_through_ms,
+        }
+    }
+
+    pub(super) fn first_recorded_ms(&self) -> Option<i64> {
+        self.disclosures.first_recorded_ms
+    }
+
+    pub(super) fn has_attribution_coverage(&self) -> bool {
+        self.disclosures.attribution_coverage.is_some()
+    }
+
+    pub(super) fn check_buckets(
+        &self,
+        grouping: &[String],
+        (start, end): (i64, i64),
+        timezone: Tz,
+        grain: Grain,
+    ) -> Result<(), ReportError> {
+        if self.fee_span
+            != Some(FeeSpan {
+                start_ms: start,
+                end_ms: end,
+            })
+        {
+            return Err(ReportError::Integrity(
+                "overview fee span differs from its request",
+            ));
+        }
+        let mut rows = BTreeSet::new();
+        for row in &self.rows {
+            let edges = (row.bucket_start_ms, row.bucket_end_ms);
+            if edges.0 < start
+                || edges.1 > end
+                || analytics::bounds(edges.0, timezone, grain)? != edges
+            {
+                return Err(ReportError::Integrity(
+                    "overview row is outside its report buckets",
+                ));
+            }
+            if row.grouping.len() != grouping.len()
+                || !grouping.iter().all(|key| row.grouping.contains_key(key))
+            {
+                return Err(ReportError::Integrity(
+                    "overview row has unexpected grouping keys",
+                ));
+            }
+            if !rows.insert((edges, &row.grouping, row.currency.as_deref())) {
+                return Err(ReportError::Integrity("overview slot repeats a row"));
+            }
+        }
+        let mut currencies = BTreeSet::new();
+        if !self
+            .totals
+            .iter()
+            .all(|total| currencies.insert(total.currency.as_deref()))
+        {
+            return Err(ReportError::Integrity(
+                "overview slot repeats a currency total",
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+pub(in crate::report) struct PartFees {
+    span: Option<FeeSpan>,
+    records: Vec<Record>,
+    weights: Vec<Weight>,
+    not_current: Vec<NotCurrent>,
+    data_through_ms: Option<i64>,
+}
+
+impl PartFees {
+    pub(in crate::report) fn new(
+        fee_span: Option<FeeSpan>,
+        records: impl Iterator<Item = FleetPlanRecord>,
+        day: &DayWeights,
+        data_through_ms: Option<i64>,
+    ) -> Self {
+        Self {
+            span: fee_span,
             records: records.map(Record::from).collect(),
             weights: Weight::wire(&day.weights),
-            not_current: day.not_current.into_iter().map(NotCurrent).collect(),
+            not_current: day.not_current.iter().cloned().map(NotCurrent).collect(),
             data_through_ms,
         }
     }
@@ -515,6 +660,28 @@ pub fn read_billed_part(
     now_ms: i64,
     billing: &allowances::Billing,
 ) -> Result<ReportPart, ReportError> {
+    read_projected_part(conn, request, now_ms, billing.into())
+}
+
+/// Read the same figures and report the disputed pairs witnessed by selected rows.
+pub fn read_billed_part_with_hits(
+    conn: &Connection,
+    request: &ReportRequest,
+    now_ms: i64,
+    billing: &allowances::Billing,
+    conflicts: &allowances::shared::CreditConflicts,
+) -> Result<(ReportPart, Vec<usize>), ReportError> {
+    allowances::ReportBilling::collect(billing, conflicts, |projection| {
+        read_projected_part(conn, request, now_ms, projection)
+    })
+}
+
+pub(super) fn read_projected_part(
+    conn: &Connection,
+    request: &ReportRequest,
+    now_ms: i64,
+    billing: allowances::ReportBilling<'_>,
+) -> Result<ReportPart, ReportError> {
     let daily;
     let request = if request.grain == "range" {
         daily = ReportRequest {
@@ -533,6 +700,17 @@ pub fn read_billed_part(
     read.into_part(conn, request)
 }
 
+/// Read compatible attribution breakdowns in the caller's snapshot, keeping
+/// exact fee inputs for the fleet merger. A range report still has day rows.
+pub fn read_billed_attribution_parts(
+    conn: &Connection,
+    requests: &[ReportRequest],
+    now_ms: i64,
+    billing: &allowances::Billing,
+) -> Result<Vec<ReportPart>, ReportError> {
+    surface::attribution_report::Batch::new(requests)?.parts(conn, now_ms, billing.into())
+}
+
 #[derive(Debug, Serialize)]
 pub struct ComputerFigures {
     pub totals: Vec<SpendTotal>,
@@ -547,6 +725,19 @@ pub struct FleetReport {
     pub rows: Vec<SpendRow>,
     #[serde(flatten)]
     disclosures: Disclosures,
+}
+
+impl FleetReport {
+    pub fn first_recorded_ms(&self) -> Option<i64> {
+        self.disclosures.first_recorded_ms
+    }
+
+    pub fn attribution_coverage(&self) -> Option<&AttributionCoverage> {
+        self.disclosures
+            .attribution_coverage
+            .as_ref()
+            .map(|coverage| &coverage.0)
+    }
 }
 
 pub struct MergedReport {
@@ -668,6 +859,7 @@ struct FigureSum {
     total_nanos: i128,
     metered_nanos: i128,
     allowance_credit_nanos: i128,
+    paid_extras: PaidExtrasSum,
 }
 
 impl FigureSum {
@@ -723,8 +915,14 @@ struct RowSum<'a> {
 }
 
 impl<'a> RowSum<'a> {
-    fn add(&mut self, computer: &'a str, row: &ShareRow) -> Result<(), ReportError> {
+    fn add(
+        &mut self,
+        computer: &'a str,
+        row: &ShareRow,
+        paid_extras: Option<PaidExtras>,
+    ) -> Result<(), ReportError> {
         self.figures.add(&row.figures)?;
+        self.figures.paid_extras.add_reported(paid_extras)?;
         add_count(&mut self.measurements_total, row.measurements_total)?;
         sum_counts(
             &mut self.unpriced_events_by_reason,
@@ -741,6 +939,7 @@ impl<'a> RowSum<'a> {
     }
 
     fn finish(self, key: BucketKey, fees: &FleetFees) -> Result<(SpendRow, bool), ReportError> {
+        let paid_extras = self.figures.paid_extras.finish()?;
         let mut f = self.figures.finish()?;
         let usage = f.take_usage();
         let (share, pending) = fees.row(
@@ -767,6 +966,7 @@ impl<'a> RowSum<'a> {
                 currency: key.currency,
                 total_nanos: f.total_nanos,
                 metered_nanos: f.metered_nanos,
+                paid_extras,
                 events_total: f.events_total,
                 events_priced: f.events_priced,
                 events_unpriced: f.events_unpriced,
@@ -828,10 +1028,9 @@ impl Disclosures {
     }
 }
 
-fn fee_span(parts: &BTreeMap<String, ReportPart>) -> (i64, i64) {
+fn fee_span<'a>(parts: impl Iterator<Item = (&'a str, &'a ReportPart)>) -> (i64, i64) {
     parts
-        .values()
-        .filter_map(|part| part.fee_span)
+        .filter_map(|(_, part)| part.fee_span)
         .fold(None, |hull, span| {
             Some(
                 hull.map_or((span.start_ms, span.end_ms), |(start, end): (i64, i64)| {
@@ -850,9 +1049,37 @@ pub fn merge(
     local_id: &str,
     parts: BTreeMap<String, ReportPart>,
 ) -> Result<MergedReport, ReportError> {
-    let local = parts.get(local_id).ok_or(ReportError::Integrity(
-        "fleet report is missing its local part",
-    ))?;
+    merge_parts(
+        request,
+        now_ms,
+        local_id,
+        parts.iter().map(|(id, part)| (id.as_str(), part)),
+    )
+}
+
+/// Exercise every check the merger makes for one computer, including fee
+/// allocation and rendering, without copying the input part.
+pub(super) fn check_single_part(
+    request: &ReportRequest,
+    now_ms: i64,
+    computer: &str,
+    part: &ReportPart,
+) -> Result<(), ReportError> {
+    merge_parts(request, now_ms, computer, std::iter::once((computer, part))).map(|_| ())
+}
+
+fn merge_parts<'a>(
+    request: &ReportRequest,
+    now_ms: i64,
+    local_id: &str,
+    parts: impl ExactSizeIterator<Item = (&'a str, &'a ReportPart)> + Clone,
+) -> Result<MergedReport, ReportError> {
+    let local = parts
+        .clone()
+        .find_map(|(id, part)| (id == local_id).then_some(part))
+        .ok_or(ReportError::Integrity(
+            "fleet report is missing its local part",
+        ))?;
     let bounds = if request.from_ms.is_some() || request.to_ms.is_some() {
         let span = local.fee_span.ok_or(ReportError::Integrity(
             "bounded report part is missing its fee span",
@@ -862,7 +1089,7 @@ pub fn merge(
         None
     };
     let fee_inputs = parts
-        .iter()
+        .clone()
         .map(|(computer, part)| {
             let records = part
                 .records
@@ -873,7 +1100,7 @@ pub fn merge(
                 weights: Weight::checked_weights(&part.weights)?,
                 not_current: part.not_current.iter().map(|d| d.0.clone()).collect(),
             };
-            Ok((computer.as_str(), records, day))
+            Ok((computer, records, day))
         })
         .collect::<Result<Vec<_>, ReportError>>()?;
     let fee_parts = fee_inputs
@@ -886,7 +1113,7 @@ pub fn merge(
         .collect::<Vec<_>>();
     let fees = FleetFees::new(
         &fee_parts,
-        bounds.unwrap_or_else(|| fee_span(&parts)),
+        bounds.unwrap_or_else(|| fee_span(parts.clone())),
         now_ms,
     )?;
 
@@ -894,29 +1121,37 @@ pub fn merge(
     let mut row_sums = BTreeMap::<BucketKey, RowSum<'_>>::new();
     let mut total_sums = BTreeMap::<Option<String>, FigureSum>::new();
     let mut computers = BTreeMap::new();
-    for (computer, part) in &parts {
+    let multiple = parts.len() > 1;
+    for (computer, part) in parts {
         if computer != local_id {
             disclosures.add(&part.disclosures)?;
         }
-        for row in &part.rows {
+        let row_extras = PartPaidExtras::indexed(&part.paid_extras.rows, |i| {
+            part.rows.get(i).map(|row| &row.currency)
+        })?;
+        let total_extras = PartPaidExtras::indexed(&part.paid_extras.totals, |i| {
+            part.totals.get(i).map(|total| &total.currency)
+        })?;
+        for (i, row) in part.rows.iter().enumerate() {
             row_sums
                 .entry(row.key(&request.grouping)?)
                 .or_default()
-                .add(computer, row)?;
+                .add(computer, row, row_extras.get(&i).copied())?;
         }
         let totals = part
             .totals
             .iter()
-            .map(|total| {
-                total_sums
-                    .entry(total.currency.clone())
-                    .or_default()
-                    .add(&total.figures)?;
-                total.clone().render()
+            .enumerate()
+            .map(|(i, total)| {
+                let paid_extras = total_extras.get(&i).copied();
+                let sum = total_sums.entry(total.currency.clone()).or_default();
+                sum.add(&total.figures)?;
+                sum.paid_extras.add_reported(paid_extras)?;
+                total.clone().render(paid_extras)
             })
             .collect::<Result<_, _>>()?;
         computers.insert(
-            computer.clone(),
+            computer.to_owned(),
             ComputerFigures {
                 totals,
                 ingest_freshness: part.disclosures.ingest_freshness.clone(),
@@ -930,7 +1165,7 @@ pub fn merge(
         .oldest_resolved_at_ms
         .map(|old| now_ms.saturating_sub(old));
 
-    let totals = fleet_totals(request, &fees, &row_sums, total_sums, parts.len() > 1)?;
+    let totals = fleet_totals(request, &fees, &row_sums, total_sums, multiple)?;
     let rows = fleet_rows(request, &fees, row_sums, bounds)?;
     Ok(MergedReport {
         report: FleetReport {
@@ -962,11 +1197,12 @@ fn fleet_totals(
     totals
         .into_iter()
         .map(|(currency, figures)| {
+            let paid_extras = figures.paid_extras.finish()?;
             let mut total = ShareTotal {
                 currency,
                 figures: figures.finish()?,
             }
-            .render()?;
+            .render(paid_extras)?;
             if total.currency.as_deref() == Some("USD") {
                 // Recorded currency doesn't determine which calls earn a USD plan share.
                 let (share, pending) = fees.row(
@@ -1067,15 +1303,87 @@ mod tests {
             report,
             vec![],
             vec![],
-            span.map(|(start_ms, end_ms)| FeeSpan { start_ms, end_ms }),
-            std::iter::empty(),
-            DayWeights::default(),
-            None,
+            PartFees::new(
+                span.map(|(start_ms, end_ms)| FeeSpan { start_ms, end_ms }),
+                std::iter::empty(),
+                &DayWeights::default(),
+                None,
+            ),
         )
     }
 
     fn round_trip(part: &ReportPart) -> ReportPart {
         serde_json::from_slice(&serde_json::to_vec(part).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn spend_report_paid_extras_share_is_ignored_by_released_flattened_rows() {
+        #[derive(Serialize, Deserialize)]
+        struct ReleasedReportPart {
+            totals: Vec<ShareTotal>,
+            rows: Vec<ShareRow>,
+            #[serde(flatten)]
+            disclosures: Disclosures,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            fee_span: Option<FeeSpan>,
+            records: Vec<Record>,
+            weights: Vec<Weight>,
+            not_current: Vec<NotCurrent>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            data_through_ms: Option<i64>,
+        }
+
+        let query = request("day", &["provider"]);
+        let mut part = empty_part(None);
+        part.rows = vec![usage_row("USD", 40, None), usage_row("EUR", 11, None)];
+        totals_from_rows(&mut part);
+        let old = serde_json::to_vec(&part).unwrap();
+        let extras = PaidExtras {
+            nanos: 11,
+            estimated_nanos: 0,
+            calls: 1,
+            estimated_calls: 0,
+            unpriced_calls: 0,
+        };
+        part.paid_extras.rows.push((1, extras));
+        part.paid_extras.totals.push((0, extras));
+        let new = serde_json::to_vec(&part).unwrap();
+        let released: ReleasedReportPart = serde_json::from_slice(&new).unwrap();
+        assert_eq!(serde_json::to_vec(&released).unwrap(), old);
+        let merged = merge(
+            &query,
+            DAY_MS,
+            "local",
+            BTreeMap::from([("local".into(), round_trip(&part))]),
+        )
+        .unwrap();
+        assert_eq!(merged.report.totals[0].currency.as_deref(), Some("EUR"));
+        assert_eq!(merged.report.totals[0].paid_extras, Some(extras));
+        assert_eq!(merged.report.totals[1].paid_extras, None);
+
+        for invalid in [
+            (1, extras),
+            (usize::MAX, extras),
+            (0, PaidExtras { calls: 0, ..extras }),
+        ] {
+            let mut invalid_part = part.clone();
+            invalid_part.paid_extras.rows.push(invalid);
+            assert!(matches!(
+                merge(
+                    &query,
+                    DAY_MS,
+                    "local",
+                    BTreeMap::from([("local".into(), invalid_part)])
+                ),
+                Err(ReportError::Integrity(_))
+            ));
+        }
+        let mut malformed = serde_json::to_value(&part).unwrap();
+        malformed["paid_extras"]["rows"][0][1]
+            .as_object_mut()
+            .unwrap()
+            .remove("nanos");
+        assert!(serde_json::from_value::<ReportPart>(malformed).is_err());
     }
 
     #[test]
@@ -1494,12 +1802,13 @@ mod tests {
         }
     }
 
-    fn record_call(conn: &mut Connection, id: &str, at: Option<i64>) {
-        let event = serde_json::from_value(json!({
+    fn record_call(conn: &mut Connection, id: &str, at: Option<i64>, runner: Option<&str>) {
+        let mut event: ingest::EventRecordRequest = serde_json::from_value(json!({
             "producer":"opencode", "producer_ref":id, "provider":"vendor", "model":"A",
             "account_ref":"login", "occurred_at_ms":at, "charge_basis":"subscription_included",
             "measurements":[{"role":"input","unit":"token","kind":"billed","source":"fixture","quantity_units":1,"quantity_exponent":0}]
         })).unwrap();
+        event.runner = runner.map(str::to_owned);
         ingest::record_event(conn, &event, 1).unwrap();
     }
 
@@ -1537,12 +1846,14 @@ mod tests {
         let mut b = conn();
         for computer in [&mut a, &mut b] {
             crate::rate_era::publish(computer, &view, 1).unwrap();
-            record_call(computer, "call", Some(1));
+            record_call(computer, "call", Some(1), None);
             // No summary hour is built for this call, so the read values it from
             // the loaded rates rather than from a published summary.
         }
         for grouping in [&["provider"][..], &["alfonso"][..]] {
-            let req = request("day", grouping);
+            let mut req = request("day", grouping);
+            req.filters
+                .insert("origin".into(), vec![Some("unmanaged".into())]);
             let a = read(&a, &req, DAY_MS);
             let b = read(&b, &req, DAY_MS);
             assert_eq!(a.rows[0].figures.list_value.numerator, 400_000);
@@ -1599,7 +1910,7 @@ mod tests {
         )
         .unwrap();
         tx.commit().unwrap();
-        record_call(&mut conn, "excluded", Some(DAY_MS + 1));
+        record_call(&mut conn, "excluded", Some(DAY_MS + 1), Some("thalamus"));
         summaries(&mut conn);
         let mut req = request("day", &["provider"]);
         req.filters
@@ -1640,16 +1951,18 @@ mod tests {
         let mut a = conn();
         let mut b = conn();
         let edge = DAY_MS - 330 * 60_000;
-        record_call(&mut a, "past-side", Some(edge - 1));
-        record_call(&mut a, "undated", None);
-        record_call(&mut a, "future-side", Some(edge + 1));
-        record_call(&mut b, "far-future", Some(2 * DAY_MS));
+        record_call(&mut a, "past-side", Some(edge - 1), None);
+        record_call(&mut a, "undated", None, None);
+        record_call(&mut a, "future-side", Some(edge + 1), None);
+        record_call(&mut b, "far-future", Some(2 * DAY_MS), None);
         summaries(&mut a);
         summaries(&mut b);
         let now = 12 * HOUR;
         for grouping in [&["provider"][..], &["alfonso", "provider"][..]] {
             let mut req = request("day", grouping);
             req.timezone = "Asia/Kolkata".into();
+            req.filters
+                .insert("origin".into(), vec![Some("unmanaged".into())]);
             let a = read(&a, &req, now);
             let b = read(&b, &req, now);
             assert_eq!(
@@ -1677,13 +1990,18 @@ mod tests {
         }
     }
 
-    #[test]
-    fn report_fleet_one_matches_local_plan_pending_and_attributed_reports() {
+    pub(super) fn pending_plan_fixture() -> Connection {
         let mut conn = conn();
         conn.execute("INSERT INTO account_subscription(account_ref,provider,plan_name,recurring_cost_minor,currency,amount_exponent,period,effective_from_ms) VALUES('login','vendor','plan',20,'USD',0,'month',0)", []).unwrap();
-        record_call(&mut conn, "selected", Some(1));
-        record_call(&mut conn, "outside", Some(2 * DAY_MS));
+        record_call(&mut conn, "selected", Some(1), Some("thalamus"));
+        record_call(&mut conn, "outside", Some(2 * DAY_MS), None);
         summaries(&mut conn);
+        conn
+    }
+
+    #[test]
+    fn report_fleet_one_matches_local_plan_pending_and_attributed_reports() {
+        let conn = pending_plan_fixture();
         let now = 3 * DAY_MS;
         for grouping in [&["plan", "plan_account"][..], &["alfonso"][..]] {
             let mut req = request("range", grouping);

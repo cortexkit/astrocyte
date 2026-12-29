@@ -17,6 +17,17 @@ pub(super) const MATERIAL: i64 = 23_000;
 pub(super) fn call(
     conn: &Connection,
     id: &str,
+    model: (Option<&str>, Option<&str>),
+    payer: (Option<&str>, Option<&str>, Option<&str>),
+    time: (i64, &str),
+) -> i64 {
+    call_from(conn, id, "fixture-producer", model, payer, time)
+}
+
+pub(super) fn call_from(
+    conn: &Connection,
+    id: &str,
+    producer: &str,
     (provider, model): (Option<&str>, Option<&str>),
     (account, resolved, selected): (Option<&str>, Option<&str>, Option<&str>),
     (at, basis): (i64, &str),
@@ -26,9 +37,9 @@ pub(super) fn call(
             "INSERT INTO usage_event (event_id, producer, producer_ref, occurred_at_ms,
                     recorded_at_ms, provider, model, account_ref, resolved_credential,
                     auth_selection, charge_basis)
-             VALUES (?1, 'fixture-producer', ?1, ?2, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             VALUES (?1, ?9, ?1, ?2, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
              RETURNING event_key",
-            params![id, at, provider, model, account, resolved, selected, basis],
+            params![id, at, provider, model, account, resolved, selected, basis, producer],
             |row| row.get(0),
         )
         .unwrap();
@@ -59,7 +70,7 @@ fn selected_ids(day: &PoolDayCapture, pool: &PlannedPool<'_>) -> Vec<i64> {
 
 #[test]
 fn sql_plan_login_filter_accepts_a_payer_even_with_an_empty_account() {
-    use crate::multiplier::{for_events, PLAN_CALL_PREDICATE};
+    use crate::multiplier::{for_events, plan_call_predicate};
 
     let conn = fixture();
     let states = [None, Some(""), Some("login")];
@@ -83,7 +94,7 @@ fn sql_plan_login_filter_accepts_a_payer_even_with_an_empty_account() {
     let mut actual = Vec::new();
     for_events(
         &conn,
-        PLAN_CALL_PREDICATE,
+        &plan_call_predicate(),
         &[
             rusqlite::types::Value::Integer(START),
             rusqlite::types::Value::Integer(END),
