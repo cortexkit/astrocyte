@@ -210,7 +210,7 @@ impl CatalogConnection for Rates {
         Ok(
             serde_json::from_value(json!({"source":"fixture","resolved_at_ms":request.at_ms,
             "catalog_version":1,"models":{"anthropic/claude-haiku-5-5":rates,
-                "probe/probe":rates},"withheld":[],"uncertain":[],"overridden":[]}))
+                "openai/example-model":rates,"probe/probe":rates},"withheld":[],"uncertain":[],"overridden":[]}))
             .unwrap(),
         )
     }
@@ -527,25 +527,42 @@ fn thalamus_payer_credit_joins_an_older_sign_in_before_or_after_its_transcript()
     }
 }
 
+/// The store comes from the THALAMUS writer itself, with synthetic attempts:
+/// both sign-in facts, only the provider, neither, both beside a credential
+/// name that says nothing, and a fork that has no transcript.
 #[test]
-fn thalamus_payer_credit_replays_producer_sign_in_preview() {
+fn thalamus_payer_credit_replays_the_writers_own_sign_in_facts() {
     let replay = Replay::new();
+    replay
+        .state
+        .install_catalog(Some(CatalogClient::connect(Arc::new(Rates)).unwrap()))
+        .unwrap();
+    crate::charge_basis_cache::read_credit_timeline(
+        &replay.state,
+        1,
+        json!([{
+            "provider_id":"openai", "auth_method":"chatgpt", "basis":"list_price",
+            "established_at_ms":1, "source":{"ref":"fixture","quote":"Synthetic rule."}
+        }]),
+    )
+    .unwrap();
     let payer_path = replay
         .home
         .join("cortexkit/thalamus-harness/payer/payer.db");
     drop(replay.db);
     let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/vectors/payer-sign-in-v1-preview2/payer.db");
+        .join("tests/vectors/payer-sign-in-v1/payer.db");
     fs::copy(fixture, &payer_path).unwrap();
     let replay = Replay {
         db: Connection::open(payer_path).unwrap(),
         ..replay
     };
     let session = "synthetic-head";
-    let messages: Vec<_> = (1..=4).map(|seq| json!({
-        "id":format!("preview-message-{seq}"),"session_id":session,"type":"assistant",
+    let answers = ["both", "provider-only", "neither", "older-name"];
+    let messages: Vec<_> = (1..).zip(answers).map(|(seq, answer)| json!({
+        "id":format!("entry-{answer}"),"session_id":session,"type":"assistant",
         "seq":seq,"time_created":1000,"time_updated":1050,
-        "data":{"type":"assistant","model":{"providerID":"openai","id":"fixture-model"},
+        "data":{"type":"assistant","model":{"providerID":"openai","id":"example-model"},
              "finish":"stop","time":{"created":1000,"completed":1050},"tokens":{"input":13,"output":2}}
     })).collect();
     write_opencode(
@@ -558,19 +575,28 @@ fn thalamus_payer_credit_replays_producer_sign_in_preview() {
     replay.drain(&host, AT);
     assert_eq!(
         replay.column("SELECT attempt_id FROM thalamus_payer_record ORDER BY seq"),
-        [
-            "preview-both",
-            "preview-provider-only",
-            "preview-neither",
-            "preview-older-name"
-        ]
+        ["both", "provider-only", "neither", "older-name", "fork"]
     );
-    assert_eq!(replay.column("SELECT producer_ref FROM usage_event JOIN plan_credit USING(event_key) ORDER BY producer_ref"), [
-        "preview-message-1", "preview-message-2", "preview-message-3", "preview-message-4"
-    ]);
     assert!(replay
         .column("SELECT identity FROM thalamus_payer_coverage WHERE kind='set_aside'")
         .is_empty());
+
+    // Thirteen input tokens at 1,000 nanos and two output tokens at 2,000.
+    replay.price(AT);
+    assert_eq!(
+        replay.column(
+            "SELECT producer_ref || '=' || SUM(charge_nanos)
+             FROM usage_event JOIN plan_credit USING(event_key) JOIN priced_charge USING(event_key)
+             GROUP BY event_key ORDER BY producer_ref"
+        ),
+        [
+            "entry-both=17000",
+            "entry-neither=17000",
+            "entry-older-name=17000",
+            "entry-provider-only=17000",
+            "fork=17000"
+        ]
+    );
 }
 
 #[test]
