@@ -650,7 +650,13 @@ mod tests {
             .unwrap();
             tx.commit().unwrap();
         }
-        conn.execute_batch(upgrade.statements).unwrap();
+        // A start runs every later migration, too, before a call can come again.
+        let later = crate::store::MIGRATIONS
+            .iter()
+            .filter(|migration| migration.version >= upgrade.version);
+        for migration in later {
+            conn.execute_batch(migration.statements).unwrap();
+        }
         let tx = conn.transaction().unwrap();
         let deliver = |wire: &UsageRecord, expected| {
             let (event, evidence) = map_record(wire).unwrap().unwrap();

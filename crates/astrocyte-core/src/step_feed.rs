@@ -1397,11 +1397,13 @@ mod tests {
                 }
                 conn.execute_batch(migration.statements).unwrap();
             };
-            // Today's recorder reads the charge-basis decision of every repeated
-            // call and writes how many turns a step had. Later migrations add
-            // that table and that column, so stand in for them here.
+            // Today's recorder reads the charge-basis decision and the credit
+            // marks of every repeated call and writes how many turns a step had.
+            // Later migrations add those tables and that column, so stand in for
+            // them here.
             conn.execute_batch(
                 "CREATE TABLE charge_basis_decision(event_key INTEGER PRIMARY KEY, producer_basis TEXT);
+                 CREATE TABLE plan_credit(event_key INTEGER PRIMARY KEY, paid_credits INTEGER, provider_paid_credits INTEGER);
                  ALTER TABLE step_detail ADD COLUMN message_entries INTEGER;",
             )
             .unwrap();
