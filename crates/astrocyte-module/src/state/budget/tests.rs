@@ -59,9 +59,18 @@ pub(super) fn assert_unsettled(
 #[test]
 fn health_says_what_is_wrong_with_the_limits_in_one_sentence() {
     let state = test_state();
-    let says = |start: &str| {
-        let summary = state.public_projection().health(NOW).summary.unwrap();
-        assert!(summary.starts_with(start), "{summary}");
+    state
+        .ordered_write(|tx| {
+            tx.execute("DELETE FROM source_runtime", [])
+                .map_err(|error| error.to_string())?;
+            Ok(((), true))
+        })
+        .unwrap();
+    let says = |detail, summary| {
+        let health = state.public_projection().health(NOW);
+        assert_eq!(health.status.as_str(), "degraded");
+        assert_eq!(health.degraded_reason.as_deref(), Some(detail));
+        assert_eq!(health.summary.as_deref(), Some(summary));
     };
     let publish = |change: fn(&mut Published)| {
         change(&mut state.0.budget.published.write().unwrap());
@@ -70,15 +79,33 @@ fn health_says_what_is_wrong_with_the_limits_in_one_sentence() {
         published.zone = BudgetTimezone::UtcFallback;
         published.problem = published.zone.health_detail().map(LimitProblem::TimeZone);
     });
-    says("The time zone of this computer is unknown");
+    says(
+        "The system time zone is unavailable for spend limits; using UTC.",
+        "The time zone of this computer is unknown, so the days and months of spending limits start at midnight UTC.",
+    );
     publish(|published| published.card_unavailable = true);
-    says("You can't be asked at a spending limit");
+    let approvals = "You can't be asked at a spending limit, because Approvals isn't available. Paid work over a limit is refused until it is.";
+    says(
+        "The system time zone is unavailable for spend limits; using UTC.; Spend limit cards require a serving Cingulate with card-requester-astrocyte/v1",
+        approvals,
+    );
+    publish(|published| published.problem = None);
+    says(
+        "Spend limit cards require a serving Cingulate with card-requester-astrocyte/v1",
+        approvals,
+    );
     publish(|published| {
         published.problem = Some(LimitProblem::Reconciliation(
             "Spend limit reconciliation failed: disk".into(),
-        ));
+        ))
     });
-    says("Spending limits could not be brought up to date");
+    let limits = "Spending limits could not be brought up to date, so they may be checked with earlier totals. To see why, run `ck health astrocyte --verbose`";
+    says(
+        "Spend limit reconciliation failed: disk; Spend limit cards require a serving Cingulate with card-requester-astrocyte/v1",
+        limits,
+    );
+    publish(|published| published.card_unavailable = false);
+    says("Spend limit reconciliation failed: disk", limits);
 }
 
 #[test]

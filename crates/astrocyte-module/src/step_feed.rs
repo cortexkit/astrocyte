@@ -1221,6 +1221,28 @@ pub(crate) mod tests {
         let refused = read(&state, json!({"after": "c0"})).err().unwrap();
         assert_eq!(refused.code, "cursor_expired");
         assert_eq!(refused.detail, Some(json!({"through": held["through"]})));
+        let reply = crate::route_reply::finish(
+            crate::ops::OP_STEPS_READ,
+            read_outcome(&state, json!({"after": "c0"})),
+        );
+        let HandlerOutcome::ErrorWithDetail {
+            code,
+            message,
+            detail,
+        } = reply
+        else {
+            panic!("a read from an expired cursor must be refused with the newest cursor");
+        };
+        assert_eq!(code, "cursor_expired");
+        assert_eq!(
+            message,
+            "after is older than the rows the feed still holds, or newer than its newest one; \
+             reload history with usage.cache.steps and read from through"
+        );
+        assert_eq!(
+            detail,
+            json!({"through":held["through"], "causes":[{"code":"step_position_expired", "group":"wait"}]})
+        );
         let fresh = read_page(&state, json!({}));
         assert_eq!(fresh["rows"], json!([]));
         assert_eq!(fresh["through"], held["through"]);

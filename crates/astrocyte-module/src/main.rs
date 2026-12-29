@@ -27,13 +27,13 @@ use cortexkit_store_types::module_store_path;
 use futures_util::{future::BoxFuture, FutureExt};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use state::{now_ms, PublicProjection, SharedState};
+use state::{now_ms, SharedState};
 use subc_client_rs::{
     async_trait,
     config::{
         ConfigDeclareRequest, ConfigReviewReply, ConfigReviewRequest, ConfigState, ConfigView,
     },
-    BindDecision, ConnectionEnd, HandlerOutcome, HealthReport, HealthStatus, ModuleHandler,
+    BindDecision, ConnectionEnd, HandlerOutcome, HealthAnswer, HealthReport, ModuleHandler,
     ModuleStopHandle, RequestClass, RequestCtx, RequestPools, RouteBindRequest, RouteCloseReason,
     RouteHandle, ServeOptions, SubcModuleError,
 };
@@ -53,6 +53,7 @@ use config::DEFAULT_MODULE_ID;
 mod copy_restore;
 mod doctor;
 mod fleet_admission;
+mod health;
 mod route_binds;
 use route_binds::{RouteBind, RouteBinds};
 
@@ -1154,7 +1155,11 @@ impl ModuleHandler for AstrocyteHandler {
     }
 
     async fn health(&self) -> HealthReport {
-        health_report(&self.state.public_projection())
+        self.health_answer().await.into_parts().0
+    }
+
+    async fn health_answer(&self) -> HealthAnswer {
+        health::answer(&self.state.public_projection())
     }
 
     async fn on_connection_end(&self, end: ConnectionEnd) {
@@ -1289,48 +1294,6 @@ fn decimal(units: i64, exponent: u64) -> String {
     let (whole, fraction) = digits.split_at(digits.len() - places);
     let sign = if units < 0 { "-" } else { "" };
     format!("{sign}{whole}.{:0<2}", fraction.trim_end_matches('0'))
-}
-
-fn health_report(public_projection: &PublicProjection) -> HealthReport {
-    let now_ms = now_ms();
-    let health = public_projection.health(now_ms);
-    let status = match health.status {
-        astrocyte_module::state::SpendHealth::Ok => HealthStatus::Ok,
-        astrocyte_module::state::SpendHealth::Degraded => HealthStatus::Degraded,
-    };
-    let metrics = health_metrics(&health);
-    HealthReport {
-        status,
-        detail: health.degraded_reason,
-        metrics: Some(metrics),
-        summary: health.summary,
-    }
-}
-
-/// The health metrics object. `degradedReason` is present only when there is
-/// a reason. Readers such as `ck health` show a null metric as "unknown"
-/// (not measured), so a healthy module must omit the member rather than send
-/// null.
-fn health_metrics(health: &astrocyte_module::state::Health) -> Value {
-    let mut metrics = serde_json::Map::new();
-    if let Some(reason) = &health.degraded_reason {
-        metrics.insert("degradedReason".into(), json!(reason));
-    }
-    if let Some(reason) = &health.multiplier_plan_refusal {
-        metrics.insert(
-            "multiplier".into(),
-            json!({"state": "retrying", "reason": reason}),
-        );
-    }
-    if let Some(waiting) = &health.catalog_trust {
-        metrics.insert("catalogTrust".into(), waiting.clone());
-    }
-    metrics.insert("capacityRuntime".into(), health.capacity_runtime.clone());
-    metrics.insert(
-        "spendLastAttemptMs".into(),
-        json!(health.spend_last_attempt_ms),
-    );
-    Value::Object(metrics)
 }
 
 mod request_params {
@@ -2086,7 +2049,9 @@ mod tests {
     use super::*;
     mod budget_clean_close;
     mod budget_run_approval;
+    mod health_wire;
     mod ledger_confirmation;
+    mod legacy_app_read_errors;
     #[cfg(unix)]
     mod registration_shutdown;
     mod restore_here;
@@ -2095,6 +2060,7 @@ mod tests {
 
     #[test]
     fn healthy_metrics_omit_degraded_reason_and_degraded_metrics_carry_it() {
+        use crate::health::health_metrics;
         use astrocyte_module::state::{Health, SpendHealth};
         let healthy = health_metrics(&Health {
             status: SpendHealth::Ok,
@@ -4749,8 +4715,10 @@ mod tests {
             )
             .await;
             let reply = frame_for(&mut stream, channel, 101).await;
+            assert_eq!(reply.header.ty, FrameType::Error);
             let body: ErrorBody = serde_json::from_slice(&reply.body).unwrap();
             assert_eq!(body.code, "not_found");
+            assert_eq!(body.message, "runs request refused: not_found");
         }
         drop(stream);
         let _ = served(serving, "serving did not end at EOF").await;

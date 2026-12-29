@@ -21,6 +21,11 @@ permissions. Neither command changes files or offers fixes.
 `ck-astrocyte doctor manifest` prints the embedded log-template manifest
 without opening the store.
 
+The service's `health.check` reply keeps the English summary and diagnostic
+detail. When the Tracker reports a problem, it also sends `causes` for apps
+to translate. These codes and values come from the same in-memory snapshot,
+not from parsing the diagnostic text. With no problem the field is absent.
+
 ## 1. Transport
 
 astrocyte runs under subc, the subconscious daemon, which supervises local

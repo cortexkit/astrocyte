@@ -56,6 +56,10 @@ fn nine_unread_records_are_fine_and_ten_are_not() {
              missing. Updating CortexKit usually fixes this."
         )
     );
+    assert_eq!(
+        state.public_projection().health(NOW).summary.as_deref(),
+        Some("New records of Pi could not be read, so spending may be missing. Updating CortexKit usually fixes this.")
+    );
 }
 
 /// The comparison is what tells a changed form from a long history with some
