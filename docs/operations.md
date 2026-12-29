@@ -307,13 +307,13 @@ read. Tests: `a_time_in_the_future_is_due`,
 `vault_plans_are_compared_again_after_the_clock_was_set_back`,
 `a_success_dated_after_now_is_late_like_an_old_one`.
 
-## 8. Going back from 0.1.1 to 0.1.0
+## 8. Going back to an earlier version
 
-Version 0.1.1 records which schema step a build must know; every step through
-113 is required. Startup and `ck doctor` use that record to check newer stores.
-Version 0.1.0 does not read it and refuses any store newer than 109, including
-113. `ck upgrade --undo` and automatic rollback to 0.1.0 still restore the copy
-made before the update. The Tracker reads each source again from its saved
+Since 0.1.1 a store records which schema step a build must know; every step
+through 118 is required. Startup and `ck doctor` use that record to check newer
+stores. So 0.1.1 refuses a store of 0.1.2, and 0.1.0, which does not read the
+record, refuses any store newer than 109. `ck upgrade --undo` and automatic
+rollback still restore the copy made before the update. The Tracker reads each source again from its saved
 position. It cannot recover:
 
 - calls of chats whose files were deleted in between. Third-Party Harnesses deletes
@@ -330,7 +330,9 @@ The copy also restores the reservations and approval cards that the Tracker
 knew about before the update. It can check those cards again. A card first
 filed after the update can still be in Approvals even though the Tracker no
 longer knows about it. If the same request comes in again, the Tracker may
-ask again. Check whether the job already ran before approving a repeat.
+ask again. Check whether the job already ran before approving a repeat. An
+approval for a whole run that was given after the update is forgotten.
+
 ## 9. Restoring from a backup, and taking it back
 
 `ck` restores the ledger through this program (`"how": "command"` in the release
