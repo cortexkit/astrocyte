@@ -3559,6 +3559,55 @@ mod tests {
     }
 
     #[test]
+    fn plan_credit_refusal_without_a_row_is_not_queued_again_by_a_cached_list_price() {
+        let mut conn = conn();
+        let ids =
+            [("paid", PlanCredit::new(true, None)), ("ordinary", None)].map(|(name, credit)| {
+                record_credit_fixture(
+                    &mut conn,
+                    name,
+                    Some(700),
+                    Some("claude"),
+                    credit,
+                    vec![measurement("input", Some(10))],
+                )
+            });
+        let plans = ids.map(|id| read_reprice(&conn, &id).unwrap());
+        // The rate cache learns a price for the time of both calls while the
+        // catalog still has no row for their model.
+        crate::rate_era::publish(
+            &conn,
+            &crate::rate_era::FetchedModel {
+                provider: "anthropic".into(),
+                model: "claude".into(),
+                reference: None,
+                segments: serde_json::from_value(json!({"rate.input": [
+                    crate::test_support::priced_era(500, None, 3_000)
+                ]}))
+                .unwrap(),
+            },
+            1,
+        )
+        .unwrap();
+        conn.execute("DELETE FROM pricing_pending", []).unwrap();
+        let queued = plans.map(|plan| {
+            let tx = conn.unchecked_transaction().unwrap();
+            requeue_if_dated_price_arrived(&tx, &plan, &without_row(&plan)).unwrap();
+            tx.query_row(
+                "SELECT count(*) FROM pricing_pending WHERE event_key=?1",
+                [plan.event_key],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap()
+        });
+        assert_eq!(
+            queued,
+            [0, 1],
+            "only the list price of an API call is ready"
+        );
+    }
+
+    #[test]
     fn plan_credit_pricing_errors_if_current_schema_loses_evidence_table() {
         let mut conn = conn();
         let id = record_credit_fixture(
