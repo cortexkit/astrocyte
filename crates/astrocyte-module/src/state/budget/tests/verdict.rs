@@ -5,6 +5,7 @@ mod broca_samples;
 mod card_balance;
 mod events;
 pub(super) mod fleet;
+mod limit_room;
 mod mc_spend_samples;
 mod placement;
 mod plan_extras;
