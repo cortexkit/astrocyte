@@ -14,14 +14,34 @@ pub(super) fn identity(module: &str, run_id: String) -> Option<RunIdentity> {
     })
 }
 
-pub(super) fn requested(ask: &VerdictAsk, module: &str) -> Option<RunIdentity> {
-    let (run, credential) = match ask {
-        VerdictAsk::Priced(ask) => (&ask.run_id, &ask.credential_id),
-        VerdictAsk::Unpriced(ask) => (&ask.run_id, &ask.credential_id),
-        _ => return None,
+/// The run that a request is for: a runner's own step names `run_id`, and Routing
+/// names the runner and its run for a hold that it places. A runner that isn't
+/// known here makes an ordinary request, so its `run` is taken out. Otherwise
+/// a strict repeat would differ from what is saved about the first request.
+pub(super) fn requested(
+    ask: &mut VerdictAsk,
+    module: &str,
+) -> Result<Option<RunIdentity>, (String, String)> {
+    let (placed_for, step_of, credential) = match ask {
+        VerdictAsk::Priced(ask) => (&mut ask.run, &ask.run_id, &ask.credential_id),
+        VerdictAsk::Unpriced(ask) => (&mut ask.run, &ask.run_id, &ask.credential_id),
+        _ => return Ok(None),
     };
-    credential.as_ref().filter(|id| !id.is_empty())?;
-    identity(module, run.clone()?)
+    if placed_for.is_some() && module != ROUTING_MODULE {
+        return Err(malformed("run"));
+    }
+    if credential.as_ref().is_none_or(String::is_empty) {
+        *placed_for = None;
+        return Ok(None);
+    }
+    if let Some(run) = placed_for {
+        let named = identity(&run.runner, run.run_id.clone());
+        if named.is_none() {
+            *placed_for = None;
+        }
+        return Ok(named);
+    }
+    Ok(step_of.clone().and_then(|id| identity(module, id)))
 }
 
 pub(super) fn conflicting_owner(request: &Ask, owner: &HoldOwner) -> bool {
@@ -118,6 +138,10 @@ impl Published {
             return;
         };
         let computer = computer.as_str().to_owned();
+        let asked_by_runner = card
+            .filing_request
+            .as_ref()
+            .is_some_and(|request| request.spender_module == run.runner.as_str());
         let question = crossing
             .filter(|_| request.run_retry.as_ref().is_none_or(|retry| retry.proved))
             .and_then(|crossing| {
@@ -137,6 +161,15 @@ impl Published {
         }
         let proof = card.proof.as_mut().expect("new card proof is readable");
         proof.target = SavedField::Valid(target_proof);
+        // A question holds no runner. If another module asked, the mark says whose
+        // run it is.
+        if question.is_none() || !asked_by_runner {
+            proof.run_mark = SavedField::Valid(RunMark {
+                run: run.clone(),
+                computer,
+                resets_at_ms: i64::try_from(resets_at_ms).ok(),
+            });
+        }
         if let Some(question) = question {
             proof.participants = SavedField::Valid(
                 self.ledger
@@ -157,12 +190,6 @@ impl Published {
                 .as_mut()
                 .expect("new filing request")
                 .run = SavedField::Valid(question);
-        } else {
-            proof.run_mark = SavedField::Valid(RunMark {
-                run: run.clone(),
-                computer,
-                resets_at_ms: i64::try_from(resets_at_ms).ok(),
-            });
         }
     }
 

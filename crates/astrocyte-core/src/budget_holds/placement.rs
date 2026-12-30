@@ -70,6 +70,10 @@ impl<T: Serialize> Serialize for SavedField<T> {
     }
 }
 
+/// AI Model Routing. It places a hold for a run that a runner then takes, so the
+/// module that asked is never the runner there.
+pub const ROUTING_MODULE: &str = "striatum";
+
 pub fn valid_run_id(id: &str) -> bool {
     !id.is_empty() && id.chars().count() <= 512 && !id.chars().any(char::is_control)
 }
@@ -105,8 +109,8 @@ pub struct RunIdentity {
     pub run_id: String,
 }
 
-impl RunIdentity {
-    pub(super) fn is_valid(&self) -> bool {
+impl CheckSaved for RunIdentity {
+    fn is_valid(&self) -> bool {
         valid_run_id(&self.run_id)
     }
 }
@@ -181,7 +185,7 @@ impl CheckSaved for PlacementTerms {
     fn is_valid(&self) -> bool {
         !self.spender_module.is_empty()
             && !self.spender_module.chars().any(char::is_control)
-            && (!self.strict || self.spender_module == "striatum")
+            && (!self.strict || self.spender_module == ROUTING_MODULE)
     }
 }
 
@@ -265,7 +269,7 @@ impl Hold {
     pub fn placed_by_routing(&self) -> bool {
         self.placement_terms()
             .and_then(|terms| terms.placement.as_ref())
-            .is_some_and(|terms| terms.spender_module == "striatum")
+            .is_some_and(|terms| terms.spender_module == ROUTING_MODULE)
     }
 
     pub fn placement_id(&self) -> PlacementId {

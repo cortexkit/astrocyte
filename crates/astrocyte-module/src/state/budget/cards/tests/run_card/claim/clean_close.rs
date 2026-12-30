@@ -1,5 +1,6 @@
 use super::*;
 
+mod placement;
 mod restart;
 
 fn start(directory: &tempfile::TempDir) -> SharedState {

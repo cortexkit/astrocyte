@@ -11,7 +11,7 @@ mod placement;
 pub mod store;
 pub use placement::{
     valid_run_id, PlacementId, PlacementKind, PlacementTerms, PredecessorSummary, RunBinding,
-    RunIdentity, RunSpender, SavedField,
+    RunIdentity, RunSpender, SavedField, ROUTING_MODULE,
 };
 
 /// How long a hold stays open after its last grant if nothing else ends it.
@@ -81,6 +81,10 @@ pub struct RequestTerms {
     pub stack_media: bool,
     #[serde(default, skip_serializing_if = "SavedField::is_absent")]
     pub placement: SavedField<PlacementTerms>,
+    /// The run that AI Model Routing named for the hold it asked to place. A repeat
+    /// is compared with it, also when no limit applied and so nothing bound the hold.
+    #[serde(default, skip_serializing_if = "SavedField::is_absent")]
+    pub placed_for: SavedField<RunIdentity>,
     #[serde(default, skip_serializing_if = "SavedField::is_absent")]
     pub run_binding: SavedField<RunBinding>,
     /// A price through this instant cannot be for the new step. Saved only

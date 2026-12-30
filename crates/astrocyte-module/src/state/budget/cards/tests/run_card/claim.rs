@@ -4,6 +4,7 @@ mod clean_close;
 mod end_evidence;
 mod one_question;
 mod pause;
+mod placement;
 mod proof;
 mod recheck;
 mod replay;

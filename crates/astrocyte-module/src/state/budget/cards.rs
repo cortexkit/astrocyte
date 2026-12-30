@@ -7,7 +7,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use astrocyte_core::budget_holds::store::{
     BudgetCard, CardBalance, CardFilingRequest, CardFormat, CardWaitWording, LimitKey,
 };
-use astrocyte_core::budget_holds::{HoldOwner, MediaDetails};
+use astrocyte_core::budget_holds::{HoldOwner, MediaDetails, RunIdentity, ROUTING_MODULE};
 use cortexkit_role_budget::{Mode, SpendLimit, Verdict};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -343,6 +343,11 @@ fn run_question(card: &BudgetCard) -> Option<&astrocyte_core::budget_holds::stor
     card.filing_request.as_ref()?.run.as_ref()
 }
 
+/// A runner asks for its own runs. Routing asks for the run of either runner.
+fn can_ask_for(module: &str, run: &RunIdentity) -> bool {
+    module == run.runner.as_str() || module == ROUTING_MODULE
+}
+
 pub(super) fn damaged_saved_authority(card: &BudgetCard) -> bool {
     use astrocyte_core::budget_holds::store::{CardProof, CardTarget};
 
@@ -361,20 +366,31 @@ pub(super) fn damaged_saved_authority(card: &BudgetCard) -> bool {
         return true;
     }
     let mark = proof.and_then(|proof| proof.run_mark.as_ref());
+    let for_routing = card.names_run_for_routing();
     if mark.is_some_and(|mark| {
-        question.is_some()
+        // A runner's own question already says whose run it is.
+        (question.is_some() && !for_routing)
             || subc_protocol::MachineId::parse(&mark.computer).is_err()
             || card
                 .filing_request
                 .as_ref()
-                .is_none_or(|request| request.spender_module != mark.run.runner.as_str())
+                .is_none_or(|request| !can_ask_for(&request.spender_module, &mark.run))
     }) || (card.first_use().is_some()
         && (card.state != "approved" || !question.is_some_and(|q| q.reusable)))
     {
         return true;
     }
-    let strict = proof
-        .and_then(|proof| proof.request_terms.as_ref())
+    let terms = proof.and_then(|proof| proof.request_terms.as_ref());
+    if for_routing
+        && (terms.and_then(|terms| terms.placed_for.as_ref()) != mark.map(|mark| &mark.run)
+            || !matches!(
+                proof.and_then(|proof| proof.target.as_ref()),
+                Some(CardTarget::New { .. })
+            ))
+    {
+        return true;
+    }
+    let strict = terms
         .and_then(|terms| terms.placement.as_ref())
         .is_some_and(|placement| placement.strict);
     match proof.and_then(|proof| proof.target.as_ref()) {

@@ -51,8 +51,12 @@ fn typed_as<T: DeserializeOwned>(params: Value, code: &str, label: &str) -> Resu
 
 pub(super) fn verdict(params: &Value) -> Result<VerdictAsk, Refusal> {
     // The role decoder accepts the pair, but only routing can opt into strict
-    // placement, and only the direct runners can name a run.
-    if params.get("strict_placement").is_some() && params.get("run_id").is_some() {
+    // placement, and only a runner can name the run of its own step. Beside
+    // routing's own `run`, the decoder already refuses `run_id` and names `run`.
+    if params.get("strict_placement").is_some()
+        && params.get("run_id").is_some()
+        && params.get("run").is_none()
+    {
         return Err((MALFORMED.into(), "strict_placement".into()));
     }
     decode_verdict_ask(params).map_err(|error| (error.code.to_owned(), error.field))
