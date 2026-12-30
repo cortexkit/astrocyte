@@ -51,6 +51,110 @@ fn busy_feed() -> Connection {
 }
 
 #[test]
+fn expired_feed_reads_do_not_walk_the_backlog() {
+    let conn = busy_feed();
+    let at = NOW + FEED_WINDOW_MS + 1;
+    let floor = at - FEED_WINDOW_MS;
+    let tx = conn.unchecked_transaction().unwrap();
+    let through = encode_cursor(through(&tx).unwrap());
+    let summary = || {
+        startup::read(
+            &tx,
+            at,
+            serde_json::from_value(json!({"sessions":[]})).unwrap(),
+        )
+        .unwrap()
+    };
+    let changes = |after: &str| {
+        changes::read_with_clock(
+            &tx,
+            at,
+            serde_json::from_value(json!({"view":"changes","after":after})).unwrap(),
+        )
+    };
+    let counter = crate::store::VmCounter::start(&tx);
+    let empty_summary = summary();
+    let (empty_changes, empty_clock) = changes(&through).unwrap();
+    let empty_page = read(&tx, at, request(10, false)).unwrap();
+    let work = counter.steps();
+    assert_eq!(
+        json!(empty_summary),
+        json!({"as_of_ms":at,"through":through,"sessions":[]})
+    );
+    assert_eq!(
+        json!(empty_changes),
+        json!({"as_of_ms":at,"through":through,"next":null,"rows":[],"refresh":[]})
+    );
+    assert_eq!(json!(empty_clock), json!({"as_of_ms":at}));
+    assert_eq!(
+        json!(empty_page),
+        json!({"through":through,"next":null,"rows":[]})
+    );
+    let Err(FeedError::Refused(error)) = changes("c7999") else {
+        panic!("the cursor before the expired prefix must be refused");
+    };
+    assert_eq!(error.code, "cursor_expired");
+    assert_eq!(error.detail, Some(json!({"through":through})));
+
+    tx.execute(
+        "INSERT INTO step_feed(harness,step_ref,source,session,committed_at_ms,row_json)
+         SELECT harness,'at-floor',source,session,?1,json_set(row_json,'$.step_ref','at-floor',
+             '$.occurred_at_ms',?2) FROM step_feed WHERE feed_cursor=1",
+        params![floor, NOW - 1],
+    )
+    .unwrap();
+    assert_eq!(
+        json!(summary()),
+        json!({"as_of_ms":at,"through":"c8001","sessions":[],
+        "newest_ms":NOW - 1,"newest_valid_until_ms":at + 1})
+    );
+    let page = read(&tx, at, request(10, false)).unwrap();
+    let expected = legacy_page_at(&tx, at, &request(10, false)).unwrap();
+    assert_eq!(json!(&page), json!(expected));
+    assert_eq!(page.rows.len(), 1);
+    assert_eq!(page.rows[0]["cursor"], "c8001");
+    let (changes, clock) = changes(&through).unwrap();
+    assert_eq!(
+        json!(clock),
+        json!({"as_of_ms":at,"newest_ms":NOW - 1,"newest_valid_until_ms":at + 1})
+    );
+    assert_eq!(
+        json!(changes),
+        json!({"through":"c8001","next":null,"as_of_ms":at,"refresh":[],"rows":[{
+            "harness":"opencode","session":"chosen","step_ref":"at-floor","source":"runner",
+            "occurred_at_ms":NOW - 1,"order":8001,"prompt":110,"cache_read":100,"verdict":"rewrite",
+            "committed_at_ms":floor,"provider":"anthropic","model":"synthetic"
+        }]})
+    );
+    assert!(
+        work < 1_000,
+        "expired feed reads used {work} SQLite VM steps"
+    );
+}
+
+#[test]
+fn expired_feed_cursor_keeps_pruned_mark_and_exclusive_end() {
+    let conn = conn();
+    for (cursor, step) in [(9, "old"), (i64::MAX, "end")] {
+        conn.execute(
+            "INSERT INTO step_feed(feed_cursor,harness,step_ref,source,session,committed_at_ms,row_json)
+             VALUES (?1,'pi',?2,'runner','chat',0,'{}')",
+            params![cursor, step],
+        )
+        .unwrap();
+    }
+    for (pruned, expected) in [(7, 9), (12, 12)] {
+        conn.execute("UPDATE step_feed_state SET pruned_through=?1", [pruned])
+            .unwrap();
+        let legacy: i64 = conn
+            .query_row(EXPIRED_THROUGH_SQL, [1], |row| row.get(0))
+            .unwrap();
+        assert_eq!(legacy, expected);
+        assert_eq!(expired_through(&conn, 1).unwrap(), legacy);
+    }
+}
+
+#[test]
 fn step_feed_read_evidence_statement_work_does_not_grow_per_row() {
     let mut conn = busy_feed();
     // The authorizer runs at prepare time. With no statement cache, repeated
@@ -89,6 +193,14 @@ fn step_feed_read_evidence_statement_work_does_not_grow_per_row() {
 // The previous read path, for valid requests: select and trim the page, then
 // look up evidence and cause separately for each returned identity.
 fn legacy_page(conn: &Connection, request: &FeedReadRequest) -> rusqlite::Result<FeedPage> {
+    legacy_page_at(conn, NOW, request)
+}
+
+fn legacy_page_at(
+    conn: &Connection,
+    now: i64,
+    request: &FeedReadRequest,
+) -> rusqlite::Result<FeedPage> {
     macro_rules! legacy_sql {
         ($filter:literal) => {
             concat!(
@@ -102,8 +214,8 @@ fn legacy_page(conn: &Connection, request: &FeedReadRequest) -> rusqlite::Result
         };
     }
     let through = through(conn)?;
-    let window_start = NOW - FEED_WINDOW_MS;
-    let expired = expired_through(conn, window_start)?;
+    let window_start = now - FEED_WINDOW_MS;
+    let expired = conn.query_row(EXPIRED_THROUGH_SQL, [window_start], |row| row.get(0))?;
     let after = request
         .after
         .as_deref()
@@ -138,7 +250,7 @@ fn legacy_page(conn: &Connection, request: &FeedReadRequest) -> rusqlite::Result
         .map(|(cursor, body)| {
             let mut row = decode_read_row(cursor, &body)?;
             apply_read_file_fields(&mut recorded, &mut row)?;
-            evidence::hydrate(conn, &mut row, NOW)?;
+            evidence::hydrate(conn, &mut row, now)?;
             row.remove("cause");
             if let Some(cause) = evidence::cause(
                 conn,

@@ -743,3 +743,100 @@ fn fast_reports_by_model_read_finished_days_and_stay_the_same() {
         assert_eq!(&reply, expected);
     }
 }
+
+#[test]
+fn all_time_ordinary_reports_read_finished_days_without_changing_json() {
+    let mut conn = conn();
+    let now = 2 * DAY_MS;
+    allowance(&conn, "payer", "1", "request");
+    plan(&conn, PlanLedger::Account, "provider", "account", 0, None);
+    let owned = paid_call(&mut conn, "early", Some(HOUR_MS), "payer", 1);
+    paid_call(&mut conn, "later", Some(9 * HOUR_MS), "payer", 2);
+    paid_call(&mut conn, "outside", Some(9 * HOUR_MS), "payer", 4);
+    paid_call(&mut conn, "undated", None, "payer", 8);
+    call(
+        &mut conn,
+        "covered",
+        5 * HOUR_MS,
+        "session-b",
+        "b",
+        "subscription_included",
+        3,
+    );
+    rate(&conn, "b", 1_000_000_000);
+    summary_fixture(&mut conn);
+    assert!(span_step(
+        &mut conn,
+        &mut SummaryMaintenance::default(),
+        DAY_MS,
+        Tz::UTC
+    ));
+    // The finished day and a later, not yet summarized hour are in one reply.
+    paid_call(&mut conn, "live", Some(DAY_MS + 1), "payer", 16);
+
+    let check = |ready: bool| {
+        for grain in ["range", "day", "week", "month"] {
+            for (grouping, filters) in [
+                (json!([]), json!({})),
+                (json!(["provider"]), json!({})),
+                (json!(["model"]), json!({"provider":["provider"]})),
+                (json!(["provider", "model"]), json!({"model":["a"]})),
+                (json!(["model"]), json!({"origin":["unmanaged"]})),
+                (json!(["model"]), json!({"model":["absent"]})),
+                (json!(["account"]), json!({})),
+            ] {
+                let query = request(json!({"grouping":grouping,"where":filters,"grain":grain,
+                    "from_ms":null,"to_ms":null}));
+                let daily = ReportRequest {
+                    grain: if grain == "range" {
+                        "day".into()
+                    } else {
+                        grain.into()
+                    },
+                    ..query.clone()
+                };
+                let tx = conn.unchecked_transaction().unwrap();
+                let billing = crate::report::local_billing(&tx, &query, Tz::UTC).unwrap();
+                let ordinary =
+                    surface::report(&tx, &daily, now, grain == "range", &billing).unwrap();
+                let (served, sql, _) = super::super::perf_tests::captured(&tx, || {
+                    crate::report::spend_report_in_zone(&tx, &query, now, Tz::UTC).unwrap()
+                });
+                assert_eq!(
+                    json!(served),
+                    json!(ordinary),
+                    "{grain} {grouping} {filters}"
+                );
+                let used_spans = sql
+                    .iter()
+                    .any(|q| q.contains("FROM attribution_span_cell WHERE"));
+                assert_eq!(
+                    used_spans,
+                    ready && grouping != json!(["account"]),
+                    "{grain} {grouping} {filters}"
+                );
+                if !used_spans {
+                    assert!(sql.iter().any(|q| q.contains("FROM valuation_cell WHERE")));
+                }
+                let old_share = surface::read(&tx, &daily, now, (&billing).into())
+                    .unwrap()
+                    .into_part(&tx, &daily)
+                    .unwrap();
+                let share =
+                    crate::report::fleet::read_billed_part(&tx, &query, now, &billing).unwrap();
+                assert_eq!(
+                    json!(share),
+                    json!(old_share),
+                    "share: {grain} {grouping} {filters}"
+                );
+            }
+        }
+    };
+    check(true);
+    conn.execute(
+        "INSERT INTO media_caller(event_key,agent_id) VALUES(?1,'late-owner')",
+        [owned],
+    )
+    .unwrap();
+    check(false);
+}

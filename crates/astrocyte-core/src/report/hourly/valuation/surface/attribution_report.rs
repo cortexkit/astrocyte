@@ -555,9 +555,12 @@ pub(in crate::report) fn answers_ordinary(
         return Ok(false);
     }
     let request = Request::new(request)?;
-    let Some((from, to)) = request.parsed.range else {
-        return Ok(false);
-    };
+    let (first, last) = request
+        .parsed
+        .range
+        .map_or((i64::MIN, i64::MAX), |(from, to)| {
+            (from.div_euclid(HOUR_MS), (to - 1).div_euclid(HOUR_MS))
+        });
     // Historical migration fixtures also read from schemas without spans.
     #[cfg(test)]
     if !conn.query_row(
@@ -576,7 +579,7 @@ pub(in crate::report) fn answers_ordinary(
                   AND (a.valuation_revision IS NOT v.revision OR a.valuation_attribution_revision IS NOT a.revision))",
         )?
         .query_row(
-            params![from.div_euclid(HOUR_MS), (to - 1).div_euclid(HOUR_MS)],
+            params![first, last],
             |row| row.get(0),
         )?)
 }

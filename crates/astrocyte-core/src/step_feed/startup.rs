@@ -1,7 +1,9 @@
 //! Start at the current chats and a matching live position, not at the first
 //! step the computer still remembers. The caller owns the read snapshot.
 
-use super::{bars, encode_cursor, refused, through, BarVersion, FeedError, FEED_WINDOW_MS};
+use super::{
+    bars, encode_cursor, has_live_rows, refused, through, BarVersion, FeedError, FEED_WINDOW_MS,
+};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -97,12 +99,23 @@ const NEWEST: &str = "SELECT json_extract(f.row_json,'$.occurred_at_ms'),f.commi
 /// Read the clock in the same snapshot as the first page of changes or the
 /// selected summaries. A continuation uses the clock from that first page.
 pub fn clock(conn: &Connection, now_ms: i64) -> rusqlite::Result<Clock> {
-    let newest: Option<(i64, i64)> = conn
-        .prepare_cached(NEWEST)?
-        .query_row([now_ms.saturating_sub(FEED_WINDOW_MS)], |row| {
-            Ok((row.get(0)?, row.get(1)?))
-        })
-        .optional()?;
+    let floor = now_ms.saturating_sub(FEED_WINDOW_MS);
+    clock_with_live(conn, now_ms, floor, has_live_rows(conn, floor)?)
+}
+
+pub(super) fn clock_with_live(
+    conn: &Connection,
+    now_ms: i64,
+    floor: i64,
+    live: bool,
+) -> rusqlite::Result<Clock> {
+    let newest: Option<(i64, i64)> = if live {
+        conn.prepare_cached(NEWEST)?
+            .query_row([floor], |row| Ok((row.get(0)?, row.get(1)?)))
+            .optional()?
+    } else {
+        None
+    };
     Ok(Clock {
         as_of_ms: now_ms,
         newest_ms: newest.map(|(at, _)| at),

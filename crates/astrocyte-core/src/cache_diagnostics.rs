@@ -1066,6 +1066,26 @@ macro_rules! active_sessions_sql {
 const ACTIVE_SESSIONS_SQL: &str = active_sessions_sql!(all);
 const CORTEXKIT_ACTIVE_SESSIONS_SQL: &str = active_sessions_sql!(cortexkit);
 const UNMANAGED_ACTIVE_SESSIONS_SQL: &str = active_sessions_sql!(unmanaged);
+
+// Migration 115 backfills these producers' dated session events and its
+// insert trigger covers later events, including side calls. A span bounds a
+// seek, but only a real step can set a chat's activity or put it on the list.
+// An unfiltered chat can have spans of both origins; take their latest step.
+const ACTIVE_FILE_SPANS_SQL: &str = concat!(
+    "SELECT s.producer,s.session,MAX((SELECT e.occurred_at_ms
+       FROM usage_event e INDEXED BY usage_event_session_time
+       WHERE e.session=s.session AND +e.producer=s.producer
+         AND e.occurred_at_ms BETWEEN max(?1,s.first_ms) AND s.last_ms
+         AND (e.runner IS NULL)=s.standalone AND NOT ",
+    side_call_sql!("e"),
+    " ORDER BY e.occurred_at_ms DESC LIMIT 1)) AS at
+     FROM step_span s WHERE s.last_ms>=?1 AND s.producer IN ",
+    harnesses_sql!(),
+    " AND (?2 IS NULL OR s.producer=?2) AND (?4 IS NULL OR s.standalone=?4)
+     GROUP BY s.session,s.producer HAVING at IS NOT NULL
+     ORDER BY at DESC,s.producer,s.session LIMIT ?3"
+);
+
 /// The same for Antigravity: `?1` since, `?2` limit. Its declared sessions
 /// drive the read, each with one backwards seek to its newest step. Testing
 /// every event of the time range for an Antigravity step instead would make
@@ -1486,19 +1506,36 @@ fn active_sessions_for(
     origin: Option<Origin>,
 ) -> rusqlite::Result<Vec<(String, String, i64)>> {
     let limit = i64::try_from(limit).unwrap_or(i64::MAX);
-    let mut sessions = Vec::new();
+    let mut sessions: Vec<(String, String, i64)> = Vec::new();
     if producer != Some(ANTIGRAVITY) {
-        let sql = match origin {
-            None => ACTIVE_SESSIONS_SQL,
-            Some(Origin::CortexKit) => CORTEXKIT_ACTIVE_SESSIONS_SQL,
-            Some(Origin::Unmanaged) => UNMANAGED_ACTIVE_SESSIONS_SQL,
+        let decode = |row: &Row<'_>| Ok((row.get(0)?, row.get(1)?, row.get(2)?));
+        let has_spans: bool = conn.prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='step_span')",
+        )?.query_row([], |row| row.get(0))?;
+        sessions = if has_spans {
+            conn.prepare_cached(ACTIVE_FILE_SPANS_SQL)?
+                .query_map(
+                    params![
+                        since_ms,
+                        producer,
+                        limit,
+                        origin.map(|origin| origin == Origin::Unmanaged)
+                    ],
+                    decode,
+                )?
+                .collect::<rusqlite::Result<_>>()?
+        } else {
+            // A historical schema without the span backfill still has the
+            // original time-index selector.
+            let sql = match origin {
+                None => ACTIVE_SESSIONS_SQL,
+                Some(Origin::CortexKit) => CORTEXKIT_ACTIVE_SESSIONS_SQL,
+                Some(Origin::Unmanaged) => UNMANAGED_ACTIVE_SESSIONS_SQL,
+            };
+            conn.prepare_cached(sql)?
+                .query_map(params![since_ms, producer, limit], decode)?
+                .collect::<rusqlite::Result<_>>()?
         };
-        sessions = conn
-            .prepare_cached(sql)?
-            .query_map(params![since_ms, producer, limit], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-            })?
-            .collect::<rusqlite::Result<Vec<(String, String, i64)>>>()?;
     }
     if origin != Some(Origin::Unmanaged) && producer.is_none_or(|harness| harness == ANTIGRAVITY) {
         let mut statement = conn.prepare_cached(ACTIVE_PAYER_SESSIONS_SQL)?;
@@ -2443,6 +2480,7 @@ mod tests {
 
     mod history;
     mod origin;
+    mod session_discovery;
 
     /// Run `work` with this thread's projection reads switched to the ledger
     /// walks.
