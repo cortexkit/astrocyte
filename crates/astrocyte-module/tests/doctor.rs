@@ -17,23 +17,30 @@ use cortexkit_store::{open_sqlite, HarmlessStep, MarkedChain, Migration};
 use rusqlite::{config::DbConfig, ffi, Connection};
 
 struct Homes {
-    _root: tempfile::TempDir,
+    root: tempfile::TempDir,
+    /// The person's home, or their local application data on Windows.
+    home: PathBuf,
     data: PathBuf,
     config: PathBuf,
 }
 
+const HOME: &str = if cfg!(windows) {
+    "LOCALAPPDATA"
+} else {
+    "HOME"
+};
+
 impl Homes {
     fn new() -> Self {
-        // The contract refuses a command that seems to hold a secret, and the
-        // system's temporary folder on macOS has such a name.
-        let root = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        let root = tempfile::tempdir().unwrap();
         // URI query and fragment characters must stay part of the filename.
         let data = root.path().join("data # %");
         let config = root.path().join("config");
         fs::create_dir(&data).unwrap();
         fs::create_dir(&config).unwrap();
         Self {
-            _root: root,
+            home: root.path().to_owned(),
+            root,
             data,
             config,
         }
@@ -50,6 +57,7 @@ impl Homes {
             .env_clear()
             .env("XDG_DATA_HOME", &self.data)
             .env("XDG_CONFIG_HOME", &self.config)
+            .env(HOME, &self.home)
             // Read a finding's detail and commands, too.
             .env("CORTEXKIT_DOCTOR_READS", "finding-extras/v1");
         if full {
@@ -272,24 +280,31 @@ fn doctor_unreadable_store_with_missing_or_damaged_schema_records() {
 
 #[test]
 fn doctor_damaged_store_in_a_folder_that_commands_cannot_name() {
-    let mut homes = Homes::new();
-    homes.data = homes.data.join("0123456789abcdef".repeat(2));
-    fs::create_dir_all(homes.store().parent().unwrap()).unwrap();
-    fs::write(homes.store(), [0; 512]).unwrap();
-    make_owner_only(&homes.store());
-    let findings = homes.check(false);
-    let finding = expect_one(&findings, "store.unreadable", Severity::Error);
-    // Stopping and starting without the rename would change nothing.
-    assert!(finding.commands().is_empty());
-    assert!(finding.summary().contains("move its data folder aside"));
-    assert!(finding.detail().is_some());
+    let refused = |homes: &mut Homes| {
+        // The contract refuses text that could hold a secret.
+        homes.data = homes.data.join("0123456789abcdef".repeat(2));
+    };
+    let outside = |homes: &mut Homes| homes.home = homes.root.path().join("home");
+    for place in [refused as fn(&mut Homes), outside] {
+        let mut homes = Homes::new();
+        place(&mut homes);
+        fs::create_dir_all(homes.store().parent().unwrap()).unwrap();
+        fs::write(homes.store(), [0; 512]).unwrap();
+        make_owner_only(&homes.store());
+        let findings = homes.check(false);
+        let finding = expect_one(&findings, "store.unreadable", Severity::Error);
+        // Stopping and starting without the rename would change nothing.
+        assert!(finding.commands().is_empty());
+        assert!(finding.summary().contains("move its data folder aside"));
+        assert!(finding.detail().is_some());
+    }
 }
 
 /// The commands of a damaged store lead to a new start with the old folder kept.
 #[test]
 fn doctor_damaged_store_names_the_way_to_start_over() {
     let mut homes = Homes::new();
-    homes.data = homes.data.join("Uli's data");
+    homes.data = homes.data.join("Uli's $data");
     let folder = homes.store().parent().unwrap().to_owned();
     let taken = folder.with_file_name("astrocyte-damaged");
     fs::create_dir_all(&folder).unwrap();
@@ -317,7 +332,11 @@ fn doctor_damaged_store_names_the_way_to_start_over() {
         shell.arg("-c");
         shell
     };
-    let output = output_within_guard(shell.arg(rename), "the suggested rename");
+    // The commands can end in a public report, which must not name the account.
+    let home = homes.home.to_str().unwrap();
+    assert!(!rename.contains(home), "{rename}");
+    let shell = shell.arg(rename).env(HOME, home);
+    let output = output_within_guard(shell, "the suggested rename");
     assert!(output.status.success(), "{rename}: {output:?}");
     assert!(!folder.exists());
     let aside = folder.with_file_name("astrocyte-damaged-2");

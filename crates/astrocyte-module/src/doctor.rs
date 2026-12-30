@@ -189,9 +189,18 @@ fn unreadable(path: &Path, code: Option<i32>) -> Result<Finding, CheckError> {
 }
 
 /// Name the three steps, with the rename as this system writes it.
+///
+/// `ck doctor --issue` copies commands into a public report unchanged, so they
+/// name the folder from the person's home and never with the account's name.
 fn start_over(finding: Finding, store: &Path) -> Result<Finding, CheckError> {
     let finding = finding.with_detail(STARTING_OVER).map_err(|_| CheckError)?;
     let commands = store.parent().and_then(|folder| {
+        let home = std::env::var_os(if cfg!(windows) {
+            "LOCALAPPDATA"
+        } else {
+            "HOME"
+        })?;
+        let below_home = folder.strip_prefix(home).ok()?;
         // `mv` onto an existing folder would move this one inside it.
         let aside = (1..100)
             .map(|n| match n {
@@ -200,16 +209,14 @@ fn start_over(finding: Finding, store: &Path) -> Result<Finding, CheckError> {
             })
             .find(|name| !folder.with_file_name(name).exists())?;
         let moved = if cfg!(windows) {
-            format!(
-                "Rename-Item -LiteralPath '{}' -NewName '{aside}'",
-                folder.to_str()?.replace('\'', "''")
-            )
+            let path = below_home.to_str()?.replace('`', "``").replace('$', "`$");
+            format!(r#"Rename-Item -LiteralPath "$env:LOCALAPPDATA\{path}" -NewName '{aside}'"#)
         } else {
             let quoted = |path: &Path| Some(path.to_str()?.replace('\'', r"'\''"));
             format!(
-                "mv '{}' '{}'",
-                quoted(folder)?,
-                quoted(&folder.with_file_name(aside))?
+                "mv ~/'{}' ~/'{}'",
+                quoted(below_home)?,
+                quoted(&below_home.with_file_name(aside))?
             )
         };
         Some(vec![
@@ -218,8 +225,8 @@ fn start_over(finding: Finding, store: &Path) -> Result<Finding, CheckError> {
             "ck module start astrocyte".into(),
         ])
     });
-    // A folder name that the contract refuses, such as one with a line break,
-    // leaves only the text.
+    // Only the text remains for a folder outside the home, or with a name that
+    // the contract refuses, such as one with a line break.
     Ok(commands
         .and_then(|commands| finding.clone().with_commands(commands).ok())
         .unwrap_or(finding))
