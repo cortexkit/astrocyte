@@ -7,6 +7,8 @@ use crate::broca::{record_scope_in_tx, CallKind, ScopeStamp};
 mod batch_tests;
 #[path = "fast_report_tests.rs"]
 mod fast_report_tests;
+#[path = "live_session_tests.rs"]
+mod live_session_tests;
 
 fn record_call(
     conn: &mut Connection,

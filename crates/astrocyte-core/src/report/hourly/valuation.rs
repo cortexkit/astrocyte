@@ -307,6 +307,9 @@ fn reduce_both(
     } else {
         attribution::ScopeStamps::default()
     };
+    if let Some(resolver) = maps.as_deref_mut() {
+        attribution::prefetch_sessions(resolver, conn, &ledger);
+    }
     let mut payers = BTreeMap::new();
     let mut stmt = conn.prepare(&format!(
         "SELECT e.event_key,COALESCE(e.resolved_credential,e.auth_selection),
