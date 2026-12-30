@@ -272,6 +272,11 @@ impl Hold {
             .is_some_and(|terms| terms.spender_module == ROUTING_MODULE)
     }
 
+    /// Whether a step was ever added to what the placement reserved.
+    pub fn was_extended(&self) -> bool {
+        self.increments.len() > 1
+    }
+
     pub fn placement_id(&self) -> PlacementId {
         PlacementId {
             request_id: self.request_id.clone(),

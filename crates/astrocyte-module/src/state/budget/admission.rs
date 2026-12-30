@@ -346,7 +346,10 @@ impl SharedState {
             .validate()
             .map_err(|error| (error.code.to_owned(), error.field))?;
         let hold_id = &request.hold_id;
-        self.with_open_budget_ledger(|ledger| {
+        self.with_budget_ledger_and_links(|ledger, matched| {
+            if ledger.is_closed() {
+                return None;
+            }
             if let Some(run) = request
                 .ended_run_id
                 .and_then(|id| run::identity(spender_module, id))
@@ -355,15 +358,21 @@ impl SharedState {
             }
             let Some(hold) = ledger.holds.by_hold_id(hold_id) else {
                 ledger.abandon_unplaced_run_cards(hold_id, spender_module, now);
-                return false;
+                return Some(false);
             };
             let request_id = hold.request_id().to_owned();
+            // An expired hold counts here, too: giving it back says that nothing used
+            // it. Expiry alone doesn't, because its first call can still be running.
+            let used = hold.was_extended() || matched.known_link(&request_id);
             if hold.is_open(now) && !hold.is_released() {
                 ledger.holds.release(hold_id, now);
                 ledger.stage_hold(&request_id, now);
             }
             ledger.abandon_open_cards(&request_id, hold_id, now);
-            true
+            if !used {
+                ledger.abandon_placement_approval(&request_id, now);
+            }
+            Some(true)
         })
         .ok_or_else(|| internal("the budget ledger is closed".into()))
     }

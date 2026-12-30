@@ -240,7 +240,7 @@ fn price(state: &SharedState, id: &str) {
     price_amount(state, id, PRICE);
 }
 
-fn price_amount(state: &SharedState, id: &str, nanos: i64) {
+pub(super) fn price_amount(state: &SharedState, id: &str, nanos: i64) {
     state
         .ordered_write(|tx| {
             let seed = || -> rusqlite::Result<()> {
