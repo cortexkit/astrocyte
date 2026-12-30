@@ -346,11 +346,6 @@ fn check_config(config_path: &Path, output: &mut dyn Write) -> Result<(), Module
 }
 
 #[cfg(test)]
-fn open_state() -> Result<Arc<SharedState>, ModuleError> {
-    open_state_at_store(&module_store_path(DEFAULT_MODULE_ID))
-}
-
-#[cfg(test)]
 fn open_state_at_store(store_path: &str) -> Result<Arc<SharedState>, ModuleError> {
     open_state_at_store_before_ack(store_path, || {})
 }
@@ -5752,7 +5747,8 @@ mod tests {
             println!("{LOG_PATH_PREFIX}{}", handle.path().display());
             let runtime = tokio::runtime::Runtime::new().unwrap();
             let result = runtime.block_on(async {
-                let state = open_state().unwrap();
+                let store = module_store_path(DEFAULT_MODULE_ID);
+                let state = open_state_at_store(&store).unwrap();
                 let config = ModuleConfig {
                     connection_file_path: PathBuf::from(connection_file_path),
                     module_id: DEFAULT_MODULE_ID.to_string(),
