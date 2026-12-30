@@ -138,7 +138,15 @@ fn step_span_upgrade_and_late_events_match_the_same_origin_bounds() {
         }
     };
     seed("old");
+    let active =
+        |c: &Connection| crate::cache_diagnostics::active_sessions(c, 0, None, 100).unwrap();
+    let before = active(&c);
+    assert_eq!(
+        before.len(),
+        crate::cache_diagnostics::CACHE_HARNESSES.len() - 1
+    );
     c.execute_batch(MIGRATIONS[migration].statements).unwrap();
+    assert_eq!(active(&c), before);
     seed("new");
     let spans = |session: &str| {
         c.prepare("SELECT producer,standalone,first_ms,last_ms FROM step_span WHERE session=?1 ORDER BY 1,2")
