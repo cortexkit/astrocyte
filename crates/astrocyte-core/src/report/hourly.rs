@@ -1086,6 +1086,8 @@ fn requeue_summary(tx: &Transaction<'_>, hour: Hour) -> Result<bool, ReportError
     Ok(updated != 0)
 }
 
+pub(crate) type ReadChunk<'a> = dyn FnMut() -> Result<bool, ReportError> + 'a;
+
 impl SummaryMaintenance {
     pub fn read_span(
         &mut self,
@@ -1109,10 +1111,22 @@ impl SummaryMaintenance {
         now_ms: i64,
         zone: Tz,
     ) -> Result<bool, ReportError> {
+        self.read_paid_with(conn, now_ms, zone, |work| work())
+    }
+
+    /// Apply `run` only to a selected paid hour, in the same read snapshot.
+    /// `run` calls the supplied work exactly once.
+    pub fn read_paid_with(
+        &mut self,
+        conn: &Connection,
+        now_ms: i64,
+        zone: Tz,
+        run: impl FnOnce(&mut ReadChunk<'_>) -> Result<bool, ReportError>,
+    ) -> Result<bool, ReportError> {
         if now_ms < self.retry_after_ms {
             return Ok(false);
         }
-        self.paid.read(conn, now_ms, zone)
+        self.paid.read(conn, now_ms, zone, run)
     }
 
     pub fn publish_paid(&mut self, tx: &Transaction<'_>) -> Result<bool, ReportError> {
@@ -1137,6 +1151,17 @@ impl SummaryMaintenance {
     }
     /// The caller holds a read snapshot for this chunk, never across ticks.
     pub fn read_chunk(&mut self, conn: &Connection, now_ms: i64) -> Result<bool, ReportError> {
+        self.read_chunk_with(conn, now_ms, |work| work())
+    }
+
+    /// Apply `run` to a selected summary or audit chunk, not to the queue probes.
+    /// `run` calls the supplied work exactly once in the same read snapshot.
+    pub fn read_chunk_with(
+        &mut self,
+        conn: &Connection,
+        now_ms: i64,
+        run: impl FnOnce(&mut ReadChunk<'_>) -> Result<bool, ReportError>,
+    ) -> Result<bool, ReportError> {
         if now_ms < self.retry_after_ms {
             self.rebuild_backlog = false;
             return Ok(false);
@@ -1204,6 +1229,14 @@ impl SummaryMaintenance {
                 started_at_ms: now_ms,
             });
         }
+        run(&mut || self.reduce_chunk(conn, started))
+    }
+
+    fn reduce_chunk(
+        &mut self,
+        conn: &Connection,
+        started: std::time::Instant,
+    ) -> Result<bool, ReportError> {
         let mut build = self
             .pending
             .take()

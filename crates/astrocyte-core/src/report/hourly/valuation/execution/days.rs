@@ -122,11 +122,10 @@ struct Built {
 
 pub(in crate::report::hourly::valuation) struct Pending(Vec<(Key, Built)>);
 
-impl Pending {
-    pub(in crate::report::hourly::valuation) fn read(
-        conn: &Connection,
-        open_day: i64,
-    ) -> Result<Option<Self>, ReportError> {
+pub(super) struct Due(Vec<Key>);
+
+impl Due {
+    pub(super) fn select(conn: &Connection, open_day: i64) -> Result<Option<Self>, ReportError> {
         #[cfg(test)]
         if !schema_present(conn)? {
             return Ok(None);
@@ -149,15 +148,21 @@ impl Pending {
                 revision: row.get(5)?,
             })
         })?;
-        let mut results = Vec::new();
-        for key in keys {
-            let key = key?;
+        let keys = keys.collect::<Result<Vec<_>, _>>()?;
+        Ok((!keys.is_empty()).then_some(Self(keys)))
+    }
+
+    pub(super) fn read(&mut self, conn: &Connection) -> Result<Pending, ReportError> {
+        let mut results = Vec::with_capacity(self.0.len());
+        for key in self.0.drain(..) {
             let result = read_key(conn, &key)?;
             results.push((key, result));
         }
-        Ok((!results.is_empty()).then_some(Self(results)))
+        Ok(Pending(results))
     }
+}
 
+impl Pending {
     pub(in crate::report::hourly::valuation) fn publish(
         self,
         tx: &Transaction<'_>,

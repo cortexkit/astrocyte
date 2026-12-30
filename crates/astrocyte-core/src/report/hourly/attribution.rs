@@ -490,7 +490,10 @@ pub(super) fn next_summary(
         )
         .optional()
     };
-    Ok(read(after)?.or(read(None)?))
+    Ok(match read(after)? {
+        None if after.is_some() => read(None)?,
+        hour => hour,
+    })
 }
 
 pub(super) fn observe(

@@ -2,6 +2,15 @@
 
 use super::*;
 use astrocyte_core::budget_periods::BudgetTimezone;
+use astrocyte_core::report::ReportError;
+
+fn interrupt_read_chunk(
+    conn: &rusqlite::Connection,
+    stop: &AtomicBool,
+    work: impl FnOnce() -> Result<bool, ReportError>,
+) -> Result<bool, ReportError> {
+    interrupt_on_stop(conn, stop, || Ok(work()))?
+}
 
 /// Valuation owns a separate budget, so a stale list value never delays the
 /// summary maintenance that serves existing recorded-spend reports.
@@ -47,8 +56,8 @@ pub(super) fn valuation_tick(
     while !stop.load(Ordering::Relaxed) && started.elapsed() < budget {
         let now = current_time_ms();
         let result = state.with_read_op(|conn| {
-            interrupt_on_stop(conn, stop, || Ok(valuations.read_chunk(conn, now)))
-                .map_err(|error| ("internal".into(), error.to_string()))?
+            valuations
+                .read_chunk_with(conn, now, |work| interrupt_read_chunk(conn, stop, work))
                 .map_err(|error| ("internal".into(), format!("valuation read: {error:?}")))
         });
         let ready = match result {
@@ -146,8 +155,8 @@ fn summary_tick_at(
         let chunk = std::time::Instant::now();
         let now = clock();
         let ready = state.with_read_op(|conn| {
-            interrupt_on_stop(conn, stop, || Ok(summaries.read_chunk(conn, now)))
-                .map_err(|error| ("internal".into(), error.to_string()))?
+            summaries
+                .read_chunk_with(conn, now, |work| interrupt_read_chunk(conn, stop, work))
                 .map_err(|error| ("internal".into(), format!("summary read: {error:?}")))
         });
         let ready = match ready {
@@ -258,11 +267,11 @@ fn paid_tick(
     while !stop.load(Ordering::Relaxed) && started.elapsed().saturating_add(slowest) < budget {
         let chunk = std::time::Instant::now();
         let ready = state.with_read_op(|conn| {
-            interrupt_on_stop(conn, stop, || {
-                Ok(summaries.read_paid(conn, clock(), zone.zone()))
-            })
-            .map_err(|error| ("internal".into(), error.to_string()))?
-            .map_err(|error| ("internal".into(), format!("paid call read: {error:?}")))
+            summaries
+                .read_paid_with(conn, clock(), zone.zone(), |work| {
+                    interrupt_read_chunk(conn, stop, work)
+                })
+                .map_err(|error| ("internal".into(), format!("paid call read: {error:?}")))
         });
         match ready {
             Ok(true) if !stop.load(Ordering::Relaxed) => {
@@ -287,4 +296,109 @@ fn paid_tick(
         slowest = slowest.max(chunk.elapsed());
     }
     !stop.load(Ordering::Relaxed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::HANG_GUARD;
+
+    #[test]
+    fn idle_valuation_summary_and_paid_checks_start_no_watchers() {
+        use astrocyte_core::report::{valuation::ValuationMaintenance, SummaryMaintenance};
+
+        let state = crate::state::test_state();
+        state
+            .ordered_write(|tx| {
+                tx.execute("UPDATE summary_audit_state SET next_due_ms=?1", [i64::MAX])
+                    .map_err(|error| error.to_string())?;
+                Ok(((), false))
+            })
+            .unwrap();
+        let stop = AtomicBool::new(false);
+        let mut summaries = SummaryMaintenance::default();
+        let started = || super::super::queue::WATCHERS_STARTED.with(std::cell::Cell::get);
+        let before = started();
+        valuation_tick(
+            &state,
+            &mut ValuationMaintenance::default(),
+            &stop,
+            HANG_GUARD,
+        );
+        let valuation = started() - before;
+        assert!(!summary_tick_at(
+            &state,
+            &mut summaries,
+            &stop,
+            HANG_GUARD,
+            current_time_ms
+        ));
+        let summary = started() - before - valuation;
+        assert!(!paid_tick(
+            &state,
+            &mut summaries,
+            &stop,
+            HANG_GUARD,
+            current_time_ms,
+            state.allowance_time_zone(),
+        ));
+        assert_eq!(
+            (valuation, summary, started() - before - valuation - summary),
+            (0, 0, 0)
+        );
+    }
+
+    #[test]
+    fn stop_interrupts_a_running_read_chunk_without_leaking_to_the_next_query() {
+        use std::{sync::Arc, time::Instant};
+
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        let stop = AtomicBool::new(false);
+        let (entered, running) = std::sync::mpsc::sync_channel(1);
+        let deadline = Instant::now() + HANG_GUARD;
+        let timed_out = Arc::new(AtomicBool::new(false));
+        let timed_out_in_sql = Arc::clone(&timed_out);
+        conn.progress_handler(
+            1_000,
+            Some(move || {
+                let _ = entered.try_send(());
+                let expired = Instant::now() >= deadline;
+                if expired {
+                    timed_out_in_sql.store(true, Ordering::Relaxed);
+                }
+                expired
+            }),
+        )
+        .unwrap();
+        let result = std::thread::scope(|scope| {
+            let stop = &stop;
+            scope.spawn(move || {
+                running.recv_timeout(HANG_GUARD).unwrap();
+                stop.store(true, Ordering::Relaxed);
+            });
+            interrupt_read_chunk(&conn, stop, || {
+                Ok(conn.query_row(
+                    "WITH RECURSIVE n(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM n WHERE i<1000000000)
+                     SELECT count(*)>0 FROM n",
+                    [],
+                    |row| row.get(0),
+                )?)
+            })
+        });
+        assert!(
+            matches!(result, Err(ReportError::Store(rusqlite::Error::SqliteFailure(error, _)))
+            if error.code == rusqlite::ErrorCode::OperationInterrupted),
+            "{result:?}"
+        );
+        assert!(
+            !timed_out.load(Ordering::Relaxed),
+            "the stop flag did not interrupt SQL"
+        );
+        conn.progress_handler(0, None::<fn() -> bool>).unwrap();
+        assert_eq!(
+            conn.query_row("SELECT 1", [], |row| row.get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+    }
 }

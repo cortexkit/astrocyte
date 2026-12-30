@@ -206,7 +206,13 @@ fn valuation_tick_has_its_own_budget_after_summary_maintenance() {
     valuation_tick(&state, &mut valuations, &stop, Duration::ZERO);
     assert_eq!(query("SELECT COUNT(*) FROM valuation_cell"), 0);
     assert_eq!(query("SELECT COUNT(*) FROM summary_dirty_hour"), 0);
+    let watchers = || queue::WATCHERS_STARTED.with(std::cell::Cell::get);
+    let before_read = watchers();
     valuation_tick(&state, &mut valuations, &stop, Duration::from_secs(1));
+    assert!(
+        watchers() > before_read,
+        "a selected chunk must be interruptible"
+    );
     assert_eq!(
         query("SELECT COUNT(*) FROM valuation_hour WHERE state='built'"),
         1

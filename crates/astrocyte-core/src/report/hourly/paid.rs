@@ -204,6 +204,7 @@ impl Maintenance {
         conn: &Connection,
         now: i64,
         zone: Tz,
+        run: impl FnOnce(&mut ReadChunk<'_>) -> Result<bool, ReportError>,
     ) -> Result<bool, ReportError> {
         let ceiling = now.div_euclid(HOUR_MS);
         // Start with the partial index. Starting with summary_hour probes the
@@ -226,6 +227,17 @@ impl Maintenance {
             return Ok(false);
         };
         self.after = Some(number);
+        run(&mut || self.reduce(conn, zone, number, revision, attribution_revision))
+    }
+
+    fn reduce(
+        &mut self,
+        conn: &Connection,
+        zone: Tz,
+        number: i64,
+        revision: i64,
+        attribution_revision: i64,
+    ) -> Result<bool, ReportError> {
         let (start, last) = interval(Hour { kind: 0, number })?;
         let end = last.checked_add(1).ok_or(ReportError::Calendar)?;
         let ranges = analytics::day_parts(start, end, zone)?;
@@ -353,7 +365,7 @@ mod tests {
         let build = |conn: &mut Connection| {
             let mut work = Maintenance::default();
             let reader = conn.transaction().unwrap();
-            assert!(work.read(&reader, HOUR_MS, Tz::UTC).unwrap());
+            assert!(work.read(&reader, HOUR_MS, Tz::UTC, |work| work()).unwrap());
             reader.commit().unwrap();
             let tx = conn.transaction().unwrap();
             assert!(work.publish(&tx).unwrap());
