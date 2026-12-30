@@ -1,0 +1,18 @@
+{
+  "code": "store_damaged",
+  "message": "The spending records can't be opened, because their database is damaged. New spending isn't recorded, and spending limits can't be checked.",
+  "detail": {
+    "causes": [
+      {
+        "code": "database_damaged",
+        "group": "disk",
+        "module": "cortexkit-store",
+        "values": {
+          "module": {
+            "id": "astrocyte"
+          }
+        }
+      }
+    ]
+  }
+}

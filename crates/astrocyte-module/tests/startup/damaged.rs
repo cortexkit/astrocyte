@@ -199,7 +199,7 @@ async fn damaged_startup_not_a_database_registers_as_usual() {
         ack(&mut stream, corr, true).await;
         refuse_settings_delivery(&mut stream).await;
         let health = assert_health(&mut stream, "open store", "file is not a database").await;
-        let sample = include_str!("../../test-vectors/store-damaged-v1/health.json");
+        let sample = include_str!("../../test-vectors/store-damaged-v1.1/health.json");
         assert_eq!(health, serde_json::from_str::<Value>(sample).unwrap());
         assert_request_refusal(&mut stream, setup.store.parent().unwrap()).await;
         assert_settings_review_refusal(&mut stream).await;
@@ -326,10 +326,10 @@ async fn assert_request_refusal(stream: &mut (impl AsyncRead + AsyncWrite + Unpi
     .await;
     let refused = call(stream, "budget.verdict", FrameType::Error).await;
     assert_eq!(refused["message"], MESSAGE);
-    let sample = include_str!("../../test-vectors/store-damaged-v1/request-refused.json");
+    let sample = include_str!("../../test-vectors/store-damaged-v1.1/request-refused.json");
     assert_eq!(refused, serde_json::from_str::<Value>(sample).unwrap());
     let here = call(stream, "restore.here", FrameType::Response).await;
-    let sample = include_str!("../../test-vectors/store-damaged-v1/restore-here.json");
+    let sample = include_str!("../../test-vectors/store-damaged-v1.1/restore-here.json");
     let mut expected = serde_json::from_str::<Value>(sample).unwrap();
     // The store's path is joined with `/`; on Windows a person reads `\\` only.
     expected["result"]["causes"][0]["values"]["folder"] =

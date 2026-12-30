@@ -18,11 +18,13 @@ use subc_client_rs::{
     ModuleStopHandle, RequestCtx, RouteBindRequest, ServeOptions,
 };
 
-use astrocyte_module::{ops, restore_check::unreadable_here};
+use astrocyte_module::{config::DEFAULT_MODULE_ID, ops, restore_check::unreadable_here};
+use cortexkit_store::StoreError;
+use serde_json::json;
 
 use crate::{
     decode_route_request, finish_connection_end, how_serving_ended, manifest, note_connection_end,
-    refusal, route_reply, serve_error, sigterm_received, LoopEnd, ModuleConfig, ModuleError,
+    route_reply, serve_error, sigterm_received, LoopEnd, ModuleConfig, ModuleError,
     SERVE_DRAIN_BUDGET,
 };
 
@@ -98,7 +100,15 @@ impl ModuleHandler for DamagedHandler {
             Ok(request) if request.method == ops::OP_RESTORE_HERE => {
                 route_reply::from_dispatch(ops::OP_RESTORE_HERE, Ok(unreadable_here(&self.store)))
             }
-            _ => refusal(CODE, MESSAGE.into()),
+            // Routing passes the cause on, so an app can name the damage in the
+            // person's language.
+            _ => HandlerOutcome::ErrorWithDetail {
+                code: CODE.into(),
+                message: MESSAGE.into(),
+                detail: json!({"causes": [
+                    StoreError::Damaged(self.detail.clone()).cause(DEFAULT_MODULE_ID)
+                ]}),
+            },
         }
     }
 

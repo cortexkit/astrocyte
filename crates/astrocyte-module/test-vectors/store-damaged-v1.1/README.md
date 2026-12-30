@@ -7,6 +7,7 @@ compares all three files with the replies of the real program.
 - `request-refused.json`: the body of the error frame for every request except
   the one below. It's final for this start: only a repaired ledger and a new
   start of the Tracker end it, so asking again doesn't help.
+  `detail.causes` holds the shared cause of the store library.
 - `restore-here.json`: the reply to `restore.here`. A damaged ledger may hold
   spending that nobody has seen, so the restore must refuse to proceed. `folder` is an
   example absolute path to the folder containing `store.db`. The startup test
