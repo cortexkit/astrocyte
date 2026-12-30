@@ -1,8 +1,11 @@
 //! Keep the Tracker reachable for health after SQLite refuses its ledger.
 
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc, Mutex,
+use std::{
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
 };
 
 use subc_client_rs::{
@@ -39,6 +42,7 @@ pub(super) async fn serve(
     let signalled = Arc::new(AtomicBool::new(false));
     let handler = DamagedHandler {
         detail,
+        store: PathBuf::from(store_path),
         connection_end: Arc::clone(&connection_end),
         signalled: Arc::clone(&signalled),
     };
@@ -67,6 +71,7 @@ pub(super) async fn serve(
 
 struct DamagedHandler {
     detail: String,
+    store: PathBuf,
     connection_end: Arc<Mutex<Option<ConnectionEnd>>>,
     signalled: Arc<AtomicBool>,
 }
@@ -91,7 +96,7 @@ impl ModuleHandler for DamagedHandler {
             // After a refusal `ck restore` stops and says only that it couldn't
             // look. This reply lets it name the unreadable ledger.
             Ok(request) if request.method == ops::OP_RESTORE_HERE => {
-                route_reply::from_dispatch(ops::OP_RESTORE_HERE, Ok(unreadable_here()))
+                route_reply::from_dispatch(ops::OP_RESTORE_HERE, Ok(unreadable_here(&self.store)))
             }
             _ => refusal(CODE, MESSAGE.into()),
         }

@@ -250,12 +250,20 @@ pub(crate) fn open_ledger(data: &Path) -> io::Result<Option<rusqlite::Connection
 
 /// Doctor's advisory read refuses when it finds a lease. For the deciding
 /// read we hold the writer's lease ourselves.
-pub(super) fn check_here(data: &Path) -> Result<(), Refusal> {
-    let Some(db) = open_ledger(data).map_err(|_| Refusal::HereUnreadable)? else {
+pub(super) fn check_here(data: &Path, named_data: Option<&Path>) -> Result<(), Refusal> {
+    let Some(db) = open_ledger(data).map_err(|error| {
+        error
+            .get_ref()
+            .and_then(|source| source.downcast_ref::<rusqlite::Error>())
+            .map_or(Refusal::HereUnreadable, |error| {
+                Refusal::from_sqlite(error, named_data)
+            })
+    })?
+    else {
         return Ok(());
     };
     let snapshot = db
         .unchecked_transaction()
-        .map_err(|_| Refusal::HereUnreadable)?;
-    check_destination(&snapshot)
+        .map_err(|error| Refusal::from_sqlite(&error, named_data))?;
+    check_destination(&snapshot, named_data)
 }

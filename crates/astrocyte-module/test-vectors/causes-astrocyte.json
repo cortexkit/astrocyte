@@ -160,6 +160,17 @@
       "about": "This position is no longer in the live history. Reload the steps."
     },
     {
+      "code": "store_damaged",
+      "group": "disk",
+      "about": "The spending records on this computer are damaged. Stop Spending Tracker, move the folder {folder} aside, then start the restore again.",
+      "values": [
+        {
+          "name": "folder",
+          "type": "name"
+        }
+      ]
+    },
+    {
       "code": "unknown_time_zone",
       "group": "input",
       "about": "This time zone name is not recognized. Choose another time zone."

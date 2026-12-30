@@ -556,7 +556,7 @@ fn restore_command_refuses_stopped_records_even_with_replace() {
 }
 
 #[test]
-fn restore_command_refuses_unreadable_store_and_held_lease_without_changes() {
+fn restore_command_refuses_a_damaged_store_and_held_lease_without_changes() {
     let fixture = Fixture::new();
     let descriptor = storage_descriptor_at_store(fixture.store.to_str().unwrap());
     let lease = acquire_store_lease(&descriptor).unwrap();
@@ -568,7 +568,18 @@ fn restore_command_refuses_unreadable_store_and_held_lease_without_changes() {
     drop(lease);
     fs::write(&fixture.store, b"unreadable store").unwrap();
     let before = fixture.snapshot();
-    assert_eq!(fixture.run(Phase::Place, None).code, "here_unreadable");
+    for phase in [Phase::Check, Phase::Place] {
+        let reply = fixture.run(phase, None);
+        assert_eq!(reply.code, "here_unreadable");
+        let wire = serde_json::to_value(reply).unwrap();
+        assert_eq!(
+            wire["causes"],
+            json!([
+                {"code": "store_damaged", "group": "disk", "module": "astrocyte",
+                 "values": {"folder": fixture.data}}
+            ])
+        );
+    }
     assert_eq!(fixture.snapshot(), before);
 }
 
@@ -748,8 +759,11 @@ fn restore_command_refuses_links_in_either_direction() {
     let log = fixture.data.join("store.db-wal");
     std::os::unix::fs::symlink(&linked, &log).unwrap();
     let before = fixture.snapshot();
-    assert_eq!(fixture.run(Phase::Check, None).code, "here_unreadable");
-    assert_eq!(fixture.run(Phase::Place, None).code, "here_unreadable");
+    for phase in [Phase::Check, Phase::Place] {
+        let reply = fixture.run(phase, None);
+        assert_eq!(reply.code, "here_unreadable");
+        assert!(serde_json::to_value(reply).unwrap().get("causes").is_none());
+    }
     assert_eq!(fixture.snapshot(), before);
     assert_eq!(fs::read_link(&log).unwrap(), linked);
     fs::remove_file(&log).unwrap();

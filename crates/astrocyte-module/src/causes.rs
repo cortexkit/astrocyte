@@ -2,7 +2,7 @@
 //! message and health summary are still used by older readers.
 
 use astrocyte_core::app_rules::{display_name, Source};
-use cortexkit_causes::{Cause, CauseDefinition, CauseList, Group, Value, ValueSpec};
+use cortexkit_causes::{Cause, CauseDefinition, CauseList, Group, Value, ValueSpec, ValueType};
 
 mod phrases;
 
@@ -57,6 +57,7 @@ definitions! {
     Fleet: "combined_read_unavailable", CONNECTION, "Spending Tracker could not start a report across computers. Read one computer instead.";
     Position: "step_position_expired", WAIT, "This position is no longer in the live history. Reload the steps.";
     SpendingHistoryHere: "spending_history_here", INPUT, "This computer already has spending records. A restore cannot replace or combine them.";
+    StoreDamaged: "store_damaged", DISK, "The spending records on this computer are damaged. Stop Spending Tracker, move the folder {folder} aside, then start the restore again.", folder_field;
 }
 
 fn source_fields() -> [ValueSpec; 2] {
@@ -64,6 +65,10 @@ fn source_fields() -> [ValueSpec; 2] {
         ValueSpec::thing("module", "module").optional(),
         ValueSpec::thing("program", "program").optional(),
     ]
+}
+
+fn folder_field() -> [ValueSpec; 1] {
+    [ValueSpec::new("folder", ValueType::Name)]
 }
 
 impl Problem {
