@@ -69,6 +69,63 @@ fn json_report(report: &SpendReport) -> String {
 }
 
 #[test]
+fn fast_reports_migration_126_preserves_json_without_using_cut_hours_whole() {
+    let mut conn = Connection::open_in_memory().unwrap();
+    crate::store::initialize_connection(&conn).unwrap();
+    let (before, migration) = crate::store::migration_parts(126);
+    for step in before {
+        conn.execute_batch(step.statements).unwrap();
+    }
+    split_fixture(&mut conn);
+    // Both calls share one attribution cell and one paying credential. The
+    // old UTC span can use the single hour's cells without merging anything.
+    conn.execute_batch(
+        "INSERT INTO attribution_span VALUES(1,0,23,1);
+         INSERT INTO attribution_span_cell
+         SELECT 1,currency,attribution,provider,model,plan_key,plan,plan_account,plan_record,recorded,list_numerator,unvalued
+         FROM attribution_valuation_cell WHERE kind=0 AND hour_number=18;
+         INSERT INTO paid_call_cell
+         SELECT hour_number,(SELECT value_id FROM summary_value WHERE value='payer'),attribution,provider,model,'12'
+         FROM attribution_valuation_cell WHERE kind=0 AND hour_number=18;
+         INSERT INTO paid_key_usage SELECT 18,value_id,'request','2000000000' FROM summary_value WHERE value='payer';
+         UPDATE attribution_hour SET paid_revision=(SELECT revision FROM summary_hour WHERE kind=0 AND hour_number=18),
+             paid_attribution_revision=revision WHERE kind=0 AND hour_number=18;",
+    )
+    .unwrap();
+    let reports = [(Tz::UTC, "day"), (KOLKATA, "day"), (KOLKATA, "range")].map(|(zone, grain)| {
+        let query = query(zone, 0, DAY_MS, grain);
+        let before = json_report(&read(&conn, &query, DAY_MS, zone));
+        (zone, query, before)
+    });
+    conn.execute_batch(migration.statements).unwrap();
+    for (zone, query, before) in reports {
+        let (after, sql, _) = captured(&conn, || read(&conn, &query, DAY_MS, zone));
+        assert_eq!(json_report(&after), before, "{zone}");
+        assert_eq!(span_reads(&sql), usize::from(zone == Tz::UTC), "{zone}");
+    }
+    let marked = |conn: &Connection| {
+        conn.query_row(
+            "SELECT paid_revision IS NOT NULL AND paid_parts IS NULL
+             FROM attribution_hour WHERE kind=0 AND hour_number=18",
+            [],
+            |r| r.get::<_, bool>(0),
+        )
+        .unwrap()
+    };
+    assert!(marked(&conn));
+    assert!(span_step(
+        &mut conn,
+        &mut SummaryMaintenance::default(),
+        DAY_MS,
+        KOLKATA
+    ));
+    assert!(
+        !marked(&conn),
+        "the day walk must invalidate the UTC paid layout"
+    );
+}
+
+#[test]
 fn fast_reports_cut_parts_match_json_and_reject_a_wrong_end() {
     let jan_2026 = Utc
         .with_ymd_and_hms(2026, 1, 2, 0, 0, 0)

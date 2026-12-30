@@ -161,13 +161,13 @@ END;
 pub(in crate::store) const V126: &str = r#"
 DROP TRIGGER attribution_span_hour_changed;
 DROP TRIGGER attribution_span_hour_inserted;
-DROP TABLE attribution_span_cell;
-DROP TABLE attribution_span;
-DROP TABLE paid_call_cell;
-DROP TABLE paid_key_usage;
+DROP INDEX attribution_span_stale;
+ALTER TABLE attribution_span RENAME TO attribution_span_v125;
+ALTER TABLE attribution_span_cell RENAME TO attribution_span_cell_v125;
+ALTER TABLE paid_call_cell RENAME TO paid_call_cell_v125;
+ALTER TABLE paid_key_usage RENAME TO paid_key_usage_v125;
+-- Null denotes the whole-hour layout of every existing paid completion mark.
 ALTER TABLE attribution_hour ADD COLUMN paid_parts TEXT CHECK(paid_parts IS NULL OR json_valid(paid_parts));
-UPDATE attribution_hour SET paid_revision=NULL,paid_attribution_revision=NULL
-    WHERE paid_revision IS NOT NULL OR paid_attribution_revision IS NOT NULL;
 CREATE INDEX attribution_paid_split ON attribution_hour(hour_number) WHERE kind=0 AND paid_parts IS NOT NULL;
 
 CREATE TABLE paid_call_cell (
@@ -215,6 +215,27 @@ CREATE TABLE attribution_span_cell (
     unvalued TEXT NOT NULL CHECK(json_valid(unvalued)),
     PRIMARY KEY(span_id,currency,attribution,provider,model,plan_key)
 );
+
+INSERT INTO paid_call_cell(from_ms,to_ms,payer,attribution,provider,model,nanos)
+    SELECT hour_number*3600000,(hour_number+1)*3600000,payer,attribution,provider,model,nanos
+    FROM paid_call_cell_v125;
+INSERT INTO paid_key_usage(from_ms,to_ms,payer,unit,quantity)
+    SELECT hour_number*3600000,(hour_number+1)*3600000,payer,unit,quantity
+    FROM paid_key_usage_v125;
+INSERT INTO attribution_span(span_id,first_hour,last_hour,from_ms,to_ms,built)
+    SELECT span_id,first_hour,last_hour,first_hour*3600000,(last_hour+1)*3600000,built
+    FROM attribution_span_v125;
+INSERT INTO attribution_span_cell(
+    span_id,currency,attribution,provider,model,plan_key,plan,plan_account,plan_record,recorded,list_numerator,unvalued
+)
+    SELECT span_id,currency,attribution,provider,model,plan_key,plan,plan_account,plan_record,recorded,list_numerator,unvalued
+    FROM attribution_span_cell_v125;
+
+DROP TABLE attribution_span_cell_v125;
+DROP TABLE attribution_span_v125;
+DROP TABLE paid_call_cell_v125;
+DROP TABLE paid_key_usage_v125;
+
 CREATE TRIGGER attribution_span_hour_changed AFTER UPDATE OF revision,valuation_revision ON attribution_hour
 WHEN NEW.kind=0 BEGIN
     UPDATE attribution_span SET built=0 WHERE built=1
