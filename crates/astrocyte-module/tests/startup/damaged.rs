@@ -23,7 +23,7 @@ use super::supervised_peers::{spawn_registered, ChildGuard};
 
 const BUDGET: Duration = Duration::from_secs(20);
 const NON_DATABASE: &[u8] = b"This is not a SQLite database. Keep this file as it was.";
-const MESSAGE: &str = "The spending records can't be opened, because their database is damaged. New spending isn't recorded, and paid work under a spending limit may have to wait.";
+const MESSAGE: &str = "The spending records can't be opened, because their database is damaged. New spending isn't recorded, and spending limits can't be checked.";
 
 struct Setup {
     home: tempfile::TempDir,
@@ -173,19 +173,18 @@ impl Setup {
 }
 
 #[tokio::test]
-async fn damaged_startup_not_a_database_registers_not_ready() {
+async fn damaged_startup_not_a_database_registers_as_usual() {
     let healthy = Setup::new().await;
     let (mut child, mut stream) = spawn_registered(&mut healthy.command()).await;
     let (corr, hello) = tokio::time::timeout(BUDGET, healthy.hello(&mut stream))
         .await
         .unwrap();
     assert_eq!(hello.manifest.ready, None);
-    let mut expected = serde_json::to_value(hello.manifest).unwrap();
+    let expected = serde_json::to_value(hello.manifest).unwrap();
     assert!(expected["capabilities"]["provides"]
         .as_array()
         .unwrap()
         .contains(&json!("budget-limits-known/v1")));
-    expected["ready"] = json!(false);
     ack(&mut stream, corr, false).await;
     send(&mut stream, FrameType::Goodbye, 0, vec![]).await;
     assert_eq!(healthy.wait(&mut child).await.code(), Some(0));

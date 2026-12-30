@@ -21,7 +21,7 @@ use crate::{
 };
 
 const CODE: &str = "store_damaged";
-const MESSAGE: &str = "The spending records can't be opened, because their database is damaged. New spending isn't recorded, and paid work under a spending limit may have to wait.";
+const MESSAGE: &str = "The spending records can't be opened, because their database is damaged. New spending isn't recorded, and spending limits can't be checked.";
 
 pub(super) async fn serve(
     config: &ModuleConfig,
@@ -39,8 +39,10 @@ pub(super) async fn serve(
         connection_end: Arc::clone(&connection_end),
         signalled: Arc::clone(&signalled),
     };
-    let mut manifest = manifest(&config.module_id);
-    manifest.ready = Some(false);
+    // The usual manifest, so ready. "Not ready" would tell the service that this
+    // passes soon, and every caller would ask again for ever. Only a repaired
+    // file and a new start help.
+    let manifest = manifest(&config.module_id);
     let serving = ServeOptions::default()
         .with_writer_drain_timeout(SERVE_DRAIN_BUDGET)
         .with_stop_handle(stop_handle.clone())
