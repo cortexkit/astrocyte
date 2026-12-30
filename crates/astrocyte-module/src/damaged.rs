@@ -15,9 +15,12 @@ use subc_client_rs::{
     ModuleStopHandle, RequestCtx, RouteBindRequest, ServeOptions,
 };
 
+use astrocyte_module::{ops, restore_check::unreadable_here};
+
 use crate::{
-    finish_connection_end, how_serving_ended, manifest, note_connection_end, refusal, serve_error,
-    sigterm_received, LoopEnd, ModuleConfig, ModuleError, SERVE_DRAIN_BUDGET,
+    decode_route_request, finish_connection_end, how_serving_ended, manifest, note_connection_end,
+    refusal, route_reply, serve_error, sigterm_received, LoopEnd, ModuleConfig, ModuleError,
+    SERVE_DRAIN_BUDGET,
 };
 
 const CODE: &str = "store_damaged";
@@ -80,11 +83,18 @@ impl ModuleHandler for DamagedHandler {
     }
 
     async fn on_bind(&self, _request: &RouteBindRequest) -> BindDecision {
-        BindDecision::reject(CODE, MESSAGE)
+        BindDecision::accept()
     }
 
-    async fn handle(&self, _ctx: RequestCtx, _body: Vec<u8>) -> HandlerOutcome {
-        refusal(CODE, MESSAGE.into())
+    async fn handle(&self, _ctx: RequestCtx, body: Vec<u8>) -> HandlerOutcome {
+        match decode_route_request(&body) {
+            // After a refusal `ck restore` stops and says only that it couldn't
+            // look. This reply lets it name the unreadable ledger.
+            Ok(request) if request.method == ops::OP_RESTORE_HERE => {
+                route_reply::from_dispatch(ops::OP_RESTORE_HERE, Ok(unreadable_here()))
+            }
+            _ => refusal(CODE, MESSAGE.into()),
+        }
     }
 
     fn config_declaration(&self) -> Option<ConfigDeclareRequest> {

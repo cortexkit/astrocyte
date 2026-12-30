@@ -198,8 +198,10 @@ async fn damaged_startup_not_a_database_registers_as_usual() {
         assert_eq!(serde_json::to_value(hello.manifest).unwrap(), expected);
         ack(&mut stream, corr, true).await;
         refuse_settings_delivery(&mut stream).await;
-        assert_health(&mut stream, "open store", "file is not a database").await;
-        assert_bind_refusal(&mut stream).await;
+        let health = assert_health(&mut stream, "open store", "file is not a database").await;
+        let sample = include_str!("../../test-vectors/store-damaged-v1/health.json");
+        assert_eq!(health, serde_json::from_str::<Value>(sample).unwrap());
+        assert_request_refusal(&mut stream).await;
         assert_settings_review_refusal(&mut stream).await;
         assert_health(&mut stream, "open store", "file is not a database").await;
         assert!(child.0.try_wait().unwrap().is_none());
@@ -287,7 +289,7 @@ async fn assert_health(
     stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
     step: &str,
     sqlite: &str,
-) {
+) -> Value {
     let health = exchange(stream, json!({"op":"health.check"}), FrameType::Response).await;
     assert_eq!(health["status"], "failing", "{health}");
     assert_eq!(
@@ -298,9 +300,10 @@ async fn assert_health(
     let detail = health["detail"].as_str().unwrap();
     assert!(detail.contains(step) && detail.contains(sqlite), "{detail}");
     assert!(health.get("causes").is_none(), "{health}");
+    health
 }
 
-async fn assert_bind_refusal(stream: &mut (impl AsyncRead + AsyncWrite + Unpin)) {
+async fn assert_request_refusal(stream: &mut (impl AsyncRead + AsyncWrite + Unpin)) {
     let bind = subc_protocol::session::ModuleControlRequest::RouteBind {
         route_channel: 8,
         epoch: 1,
@@ -315,14 +318,41 @@ async fn assert_bind_refusal(stream: &mut (impl AsyncRead + AsyncWrite + Unpin))
         scope: None,
         call_mode: None,
     };
-    let refused = exchange(
+    exchange(
         stream,
         serde_json::to_value(bind).unwrap(),
-        FrameType::Error,
+        FrameType::Response,
     )
     .await;
-    assert_eq!(refused["code"], "store_damaged", "{refused}");
+    let refused = call(stream, "budget.verdict", FrameType::Error).await;
     assert_eq!(refused["message"], MESSAGE);
+    let sample = include_str!("../../test-vectors/store-damaged-v1/request-refused.json");
+    assert_eq!(refused, serde_json::from_str::<Value>(sample).unwrap());
+    let here = call(stream, "restore.here", FrameType::Response).await;
+    let sample = include_str!("../../test-vectors/store-damaged-v1/restore-here.json");
+    assert_eq!(here, serde_json::from_str::<Value>(sample).unwrap());
+}
+
+/// Ask on the route that `assert_request_refusal` opened.
+async fn call(
+    stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    method: &str,
+    ty: FrameType,
+) -> Value {
+    let request = Frame::build(
+        FrameType::Request,
+        Flags::new(false, Priority::Passive, false),
+        8,
+        1,
+        101,
+        serde_json::to_vec(&json!({"method":method,"params":{}})).unwrap(),
+    );
+    write_frame(stream, &request.unwrap()).await.unwrap();
+    stream.flush().await.unwrap();
+    let reply = read_frame(stream).await.unwrap().expect("route reply");
+    let body = String::from_utf8_lossy(&reply.body);
+    assert_eq!((reply.header.ty, reply.header.channel), (ty, 8), "{body}");
+    serde_json::from_slice(&reply.body).unwrap()
 }
 
 async fn assert_settings_review_refusal(stream: &mut (impl AsyncRead + AsyncWrite + Unpin)) {
@@ -475,7 +505,7 @@ async fn damaged_page_serves(setup: &Setup, transport: Transport, end: End, step
         let files = setup.ledger_files();
         ack(&mut stream, corr, false).await;
         assert_health(&mut stream, step, "database disk image is malformed").await;
-        assert_bind_refusal(&mut stream).await;
+        assert_request_refusal(&mut stream).await;
         assert!(child.0.try_wait().unwrap().is_none());
         assert_unleased(setup);
         #[cfg(target_os = "linux")]

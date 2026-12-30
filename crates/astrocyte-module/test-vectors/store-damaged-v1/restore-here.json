@@ -1,0 +1,9 @@
+{
+  "result": {
+    "here_now": [],
+    "refused": {
+      "code": "here_unreadable",
+      "values": {}
+    }
+  }
+}

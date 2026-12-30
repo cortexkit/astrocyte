@@ -652,10 +652,12 @@ fn fast_reports_by_model_read_finished_days_and_stay_the_same() {
         let (reply, sql, _) = super::super::perf_tests::captured(conn, || {
             crate::report::spend_report_in_zone(conn, query, 2 * DAY_MS, Tz::UTC).unwrap()
         });
-        let spans = sql
-            .iter()
-            .any(|q| q.contains("FROM attribution_span_cell WHERE"));
-        (serde_json::to_string(&reply).unwrap(), spans)
+        let reads = |table: &str| sql.iter().any(|q| q.contains(table));
+        (
+            serde_json::to_string(&reply).unwrap(),
+            reads("FROM attribution_span_cell WHERE"),
+            reads("FROM valuation_cell WHERE"),
+        )
     };
     let queries = [
         json!({"grouping":["model"],"grain":"range"}),
@@ -667,7 +669,7 @@ fn fast_reports_by_model_read_finished_days_and_stay_the_same() {
     ]
     .map(request);
     let fast: Vec<_> = queries.iter().map(|query| read(&conn, query)).collect();
-    assert!(fast.iter().all(|(_, spans)| *spans));
+    assert!(fast.iter().all(|(_, spans, hours)| *spans && !hours));
     assert!(!fast[0].0.contains("attribution_coverage"));
 
     // An owner that becomes known later leaves the ordinary hours valid, and
@@ -679,9 +681,9 @@ fn fast_reports_by_model_read_finished_days_and_stay_the_same() {
     .unwrap();
     conn.execute("UPDATE attribution_span SET built=1", [])
         .unwrap();
-    for (query, (expected, _)) in queries.iter().zip(&fast) {
-        let (reply, spans) = read(&conn, query);
-        assert!(!spans);
+    for (query, (expected, ..)) in queries.iter().zip(&fast) {
+        let (reply, spans, hours) = read(&conn, query);
+        assert!(!spans && hours);
         assert_eq!(&reply, expected);
     }
 }

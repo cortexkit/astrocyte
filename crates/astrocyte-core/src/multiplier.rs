@@ -2905,6 +2905,29 @@ mod tests {
     }
 
     #[test]
+    fn a_threshold_belongs_to_its_whole_role_name() {
+        let rate = RateState::Unpriced {
+            reason: "fixture".into(),
+        };
+        let rates = ModelRates {
+            conditional: BTreeMap::from([
+                (
+                    "rate.input_audio.mode.fast.above_context.200".into(),
+                    rate.clone(),
+                ),
+                ("rate.input.mode.fast.above_context.100".into(), rate),
+            ]),
+            ..ModelRates::default()
+        };
+        let prompt =
+            crate::pricing::prompt_size([("input", "token", Some(1_000), Some(0))]).unwrap();
+        let threshold = |role| rates.context_tier_for_role(role, prompt, Some("fast"));
+        assert_eq!(threshold("input"), Some(100));
+        assert_eq!(threshold("input_audio"), Some(200));
+        assert_eq!(threshold("output"), None);
+    }
+
+    #[test]
     fn cache_write_ttl_multiplier_matches_complete_tier_and_mode_sets() {
         let rate = |units: i64| json!({"state":"priced","units":units,"exponent":9,"currency":"USD","unit_provenance":{"kind":"stated"}});
         let mut snapshot = CatalogSnapshot {

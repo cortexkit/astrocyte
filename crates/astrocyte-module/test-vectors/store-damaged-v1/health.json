@@ -1,0 +1,6 @@
+{
+  "op": "health.check",
+  "status": "failing",
+  "detail": "open store: Damaged(\"file is not a database\")",
+  "summary": "The spending records can't be opened, because their database is damaged. New spending isn't recorded, and spending limits can't be checked. Run `ck doctor`."
+}

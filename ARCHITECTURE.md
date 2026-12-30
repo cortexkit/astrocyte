@@ -221,4 +221,4 @@ colliculus attached). Quota freshness, multiplier retries and catalog trust
 never degrade health.
 
 If SQLite reports damage during startup outside a restore, the Tracker keeps
-its manifest, reports failing health and refuses every bind with `store_damaged`.
+its manifest, reports failing health and refuses requests with `store_damaged`.

@@ -117,8 +117,17 @@ pub(crate) fn here(state: &SharedState) -> Value {
     });
     match result {
         Ok(()) => json!({"here_now": []}),
-        Err(reason) => json!({"here_now": [], "refused": {"code":reason.code(), "values":{}}}),
+        Err(reason) => refused(reason),
     }
+}
+
+/// The `restore.here` reply of a Tracker whose ledger doesn't open.
+pub fn unreadable_here() -> Value {
+    refused(Refusal::HereUnreadable)
+}
+
+fn refused(reason: Refusal) -> Value {
+    json!({"here_now": [], "refused": {"code":reason.code(), "values":{}}})
 }
 
 #[cfg(test)]
