@@ -12,7 +12,9 @@ use crate::catalog_client::{
     parse_rate_key, serves_mode, split_mode_name, CatalogClient, CatalogLookup, CatalogModel,
     CatalogSnapshot,
 };
-use crate::multiplier::{self, ModelResolution, MultiplierError, RateState, ResolvedRates};
+use crate::multiplier::{
+    self, ContextTiers, ModelResolution, MultiplierError, RateState, ResolvedRates,
+};
 mod impact;
 mod refused_calls;
 pub(crate) use refused_calls::has_dated_price;
@@ -566,7 +568,13 @@ pub fn resolve(
 
 /// A model's resolved timeline frozen for one read snapshot. Calls select their
 /// own era in memory after the reader loads each distinct model once.
-pub(crate) struct ModelTimeline(Vec<(ResolvedEra, CatalogSnapshot)>);
+pub(crate) struct ModelTimeline(Vec<TimelineEntry>);
+
+struct TimelineEntry {
+    era: ResolvedEra,
+    catalog: CatalogSnapshot,
+    context_tiers: ContextTiers,
+}
 
 impl ModelTimeline {
     pub(crate) fn load(
@@ -582,14 +590,19 @@ impl ModelTimeline {
                     .map(|(from_ms, until_ms, snapshot)| {
                         let mut resolved = resolution(&snapshot);
                         set_source(&mut resolved, &model);
-                        (
-                            ResolvedEra {
+                        let context_tiers = match &resolved {
+                            ModelResolution::Rates(rates) => ContextTiers::new(rates),
+                            ModelResolution::Unpriceable { .. } => ContextTiers::default(),
+                        };
+                        TimelineEntry {
+                            era: ResolvedEra {
                                 from_ms,
                                 until_ms,
                                 resolution: resolved,
                             },
-                            snapshot,
-                        )
+                            catalog: snapshot,
+                            context_tiers,
+                        }
                     })
                     .collect(),
             )
@@ -597,16 +610,20 @@ impl ModelTimeline {
     }
 
     pub(crate) fn at(&self, at_ms: i64) -> &ModelResolution {
-        &self.entry_at(at_ms).0.resolution
+        &self.entry_at(at_ms).era.resolution
     }
 
-    pub(crate) fn catalog_at(&self, at_ms: i64) -> &CatalogSnapshot {
-        &self.entry_at(at_ms).1
+    pub(crate) fn valuation_at(
+        &self,
+        at_ms: i64,
+    ) -> (&ModelResolution, &CatalogSnapshot, &ContextTiers) {
+        let entry = self.entry_at(at_ms);
+        (&entry.era.resolution, &entry.catalog, &entry.context_tiers)
     }
 
-    fn entry_at(&self, at_ms: i64) -> &(ResolvedEra, CatalogSnapshot) {
+    fn entry_at(&self, at_ms: i64) -> &TimelineEntry {
         // Every loaded timeline starts at i64::MIN, even without rate segments.
-        &self.0[self.0.partition_point(|(era, _)| era.from_ms <= at_ms) - 1]
+        &self.0[self.0.partition_point(|entry| entry.era.from_ms <= at_ms) - 1]
     }
 }
 

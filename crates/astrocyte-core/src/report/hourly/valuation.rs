@@ -1,7 +1,9 @@
 //! Independent list-value partitions. Recorded spend uses the summary reducer unchanged.
 use super::{row_diff::Table, *};
 use crate::pricing::EVENT_PRICING_MODE_SQL;
-use crate::valuation::{list_value_event, EventTokens, ListValue, Unvalued, EVENT_ONE_REQUEST_SQL};
+use crate::valuation::{
+    list_value_event_with_tiers, EventTokens, ListValue, Unvalued, EVENT_ONE_REQUEST_SQL,
+};
 
 // Never serve cached values under a superseded pricing rule, even before the
 // refresher has started the rebuild. The rule that prices unreported flex and
@@ -155,6 +157,7 @@ fn legacy_measurement_sql(filter: &str) -> String {
 #[cfg(test)]
 thread_local! {
     static LEGACY_MEASUREMENTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static LEGACY_CONTEXT_TIERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 fn load_valuation_ledger(
@@ -433,13 +436,14 @@ fn reduce_both(
         let identity = catalog_identity(Some(&tokens.provider), tokens.model.as_deref())
             .map(|(provider, model)| (provider.to_owned(), model.to_owned()));
         let timeline = identity.as_ref().and_then(|key| timelines.get(key));
-        let (resolution, catalog) = match (timeline, event.occurred_at_ms) {
-            _ if identity.is_none() => (Some(&no_identity), None),
+        let (resolution, catalog, context_tiers) = match (timeline, event.occurred_at_ms) {
+            _ if identity.is_none() => (Some(&no_identity), None, None),
             (Some(Ok(Some(timeline))), Some(at)) => {
-                (Some(timeline.at(at)), Some(timeline.catalog_at(at)))
+                let (resolution, catalog, context_tiers) = timeline.valuation_at(at);
+                (Some(resolution), Some(catalog), Some(context_tiers))
             }
-            (Some(Err(_)), Some(_)) => (Some(&valuation_error), None),
-            _ => (None, None),
+            (Some(Err(_)), Some(_)) => (Some(&valuation_error), None, None),
+            _ => (None, None, None),
         };
         let call = LoadedCall {
             ledger: &ledger,
@@ -461,8 +465,10 @@ fn reduce_both(
             Some(ModelResolution::Rates(rates)) => rates.windows.as_deref(),
             _ => None,
         };
-        let mut value =
-            list_value_event(resolution, &tokens).map_err(|_| ReportError::Arithmetic)?;
+        #[cfg(test)]
+        let context_tiers = context_tiers.filter(|_| !LEGACY_CONTEXT_TIERS.get());
+        let mut value = list_value_event_with_tiers(resolution, &tokens, context_tiers)
+            .map_err(|_| ReportError::Arithmetic)?;
         for ((role, unit, _, raw_units, raw_exponent), _, _) in measured {
             let Some((units, exponent)) =
                 raw_units.zip(raw_exponent).filter(|(units, _)| *units > 0)

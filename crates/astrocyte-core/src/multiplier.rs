@@ -306,33 +306,102 @@ impl ModelRates {
         prompt: PromptSize,
         mode: Option<&str>,
     ) -> Option<u64> {
-        self.tiers
-            .iter()
-            .filter_map(|(threshold, rates)| rates.contains_key(role).then_some((true, *threshold)))
-            .chain(self.conditional.keys().filter_map(|key| {
-                // Every call of a report asks this. Parse only the few keys
-                // that can name a threshold of this role.
-                let conditions = key.strip_prefix(RATE_FACT_PREFIX)?.strip_prefix(role)?;
-                if !conditions.contains(".above_context.") {
-                    return None;
-                }
-                let parsed = parse_rate_key(key).ok()?;
-                if parsed.role != role {
-                    return None;
-                }
-                let matching_mode = parsed
-                    .selectors
-                    .get("mode")
-                    .is_none_or(|required| Some(required.as_str()) == mode);
-                let threshold = parsed.selectors.get("above_context")?.parse::<u64>().ok()?;
-                Some((matching_mode, threshold))
-            }))
-            .filter(|(_, threshold)| prompt.exceeds(*threshold))
-            // Prefer a threshold for the requested mode. When only another
-            // mode has a crossed tier, keep its threshold so a missing exact
-            // mode or lifetime rate cannot fall back to a less specific one.
-            .max()
-            .map(|(_, threshold)| threshold)
+        crossed_context_tier(
+            self.tiers
+                .iter()
+                .filter_map(|(&threshold, rates)| {
+                    rates.contains_key(role).then_some(ContextTier {
+                        mode: None,
+                        threshold,
+                    })
+                })
+                .chain(self.conditional.keys().filter_map(|key| {
+                    key.strip_prefix(RATE_FACT_PREFIX)?.strip_prefix(role)?;
+                    let (parsed_role, tier) = parse_context_tier(key)?;
+                    (parsed_role == role).then_some(tier)
+                })),
+            prompt,
+            mode,
+        )
+    }
+}
+
+struct ContextTier {
+    mode: Option<String>,
+    threshold: u64,
+}
+
+fn parse_context_tier(key: &str) -> Option<(&'static str, ContextTier)> {
+    if !key.contains(".above_context.") {
+        return None;
+    }
+    let mut parsed = parse_rate_key(key).ok()?;
+    let threshold = parsed.selectors.get("above_context")?.parse().ok()?;
+    Some((
+        parsed.role,
+        ContextTier {
+            mode: parsed.selectors.remove("mode"),
+            threshold,
+        },
+    ))
+}
+
+fn crossed_context_tier(
+    tiers: impl Iterator<Item = impl std::borrow::Borrow<ContextTier>>,
+    prompt: PromptSize,
+    mode: Option<&str>,
+) -> Option<u64> {
+    tiers
+        .filter_map(|tier| {
+            let tier = tier.borrow();
+            prompt.exceeds(tier.threshold).then(|| {
+                (
+                    tier.mode
+                        .as_deref()
+                        .is_none_or(|needed| Some(needed) == mode),
+                    tier.threshold,
+                )
+            })
+        })
+        // Prefer a threshold for the requested mode. When only another mode has
+        // a crossed tier, keep it so a missing exact rate cannot fall back.
+        .max()
+        .map(|(_, threshold)| threshold)
+}
+
+/// Parsed once for each loaded rate era, instead of parsing each conditional
+/// key again for every call and role in the hour.
+#[derive(Default)]
+pub(crate) struct ContextTiers(BTreeMap<String, Vec<ContextTier>>);
+
+impl ContextTiers {
+    pub(crate) fn new(rates: &ModelRates) -> Self {
+        let mut roles = BTreeMap::<_, Vec<_>>::new();
+        for (&threshold, rates) in &rates.tiers {
+            for role in rates.keys() {
+                roles.entry(role.clone()).or_default().push(ContextTier {
+                    mode: None,
+                    threshold,
+                });
+            }
+        }
+        for (role, tier) in rates
+            .conditional
+            .keys()
+            .filter_map(|key| parse_context_tier(key))
+        {
+            roles.entry(role.to_owned()).or_default().push(tier);
+        }
+        Self(roles)
+    }
+
+    pub(crate) fn for_role(
+        &self,
+        role: &str,
+        prompt: PromptSize,
+        mode: Option<&str>,
+    ) -> Option<u64> {
+        crossed_context_tier(self.0.get(role)?.iter(), prompt, mode)
     }
 }
 

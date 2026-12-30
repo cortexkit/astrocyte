@@ -9,7 +9,9 @@ use crate::catalog_client::{
     RATE_ROLES,
 };
 use crate::money::MoneyError;
-use crate::multiplier::{ModelRates, ModelResolution, MultiplierError, RateState, RoleTokens};
+use crate::multiplier::{
+    ContextTiers, ModelRates, ModelResolution, MultiplierError, RateState, RoleTokens,
+};
 use crate::pricing::{
     effective_output, is_exact_ratio, prompt_size, ActiveWindow, EffectiveOutput, PromptSize,
     WindowAt, WindowRates,
@@ -167,7 +169,15 @@ pub fn list_value_event(
     resolution: Option<&ModelResolution>,
     event: &EventTokens,
 ) -> Result<ListValue, MoneyError> {
-    let valuation = value_event(resolution, event);
+    list_value_event_with_tiers(resolution, event, None)
+}
+
+pub(crate) fn list_value_event_with_tiers(
+    resolution: Option<&ModelResolution>,
+    event: &EventTokens,
+    context_tiers: Option<&ContextTiers>,
+) -> Result<ListValue, MoneyError> {
+    let valuation = value_event_with_tiers(resolution, event, context_tiers);
     let mut reasons = vec![None; event.roles.len()];
     let mut result = ListValue::default();
     match valuation {
@@ -325,6 +335,7 @@ pub(crate) struct SelectedRate<'a> {
 /// call above a context threshold by the same rates.
 pub(crate) struct RateSelection<'a> {
     rates: &'a ModelRates,
+    context_tiers: Option<&'a ContextTiers>,
     /// `None` when the event sums up several requests, whose sizes are unknown.
     prompt: Option<PromptSize>,
     stated_mode: Option<&'a str>,
@@ -340,6 +351,7 @@ impl<'a> RateSelection<'a> {
     ) -> Self {
         Self {
             rates,
+            context_tiers: None,
             prompt,
             stated_mode,
             reasoning_rule: matches!(
@@ -444,9 +456,10 @@ impl<'a> RateSelection<'a> {
     /// The rate of `role` itself. It uses its own largest exceeded threshold.
     fn of_role(&self, role: &'a str, ttl: Option<&str>) -> SelectedRate<'a> {
         let rates = self.rates;
-        let tier = self
-            .prompt
-            .and_then(|prompt| rates.context_tier_for_role(role, prompt, self.stated_mode));
+        let tier = self.prompt.and_then(|prompt| match self.context_tiers {
+            Some(tiers) => tiers.for_role(role, prompt, self.stated_mode),
+            None => rates.context_tier_for_role(role, prompt, self.stated_mode),
+        });
         let mut selectors = BTreeMap::new();
         if let Some(ttl) = ttl {
             selectors.insert("ttl".into(), ttl.into());
@@ -489,6 +502,14 @@ impl<'a> RateSelection<'a> {
 pub fn value_event(
     resolution: Option<&ModelResolution>,
     event: &EventTokens,
+) -> Result<EventValuation, MultiplierError> {
+    value_event_with_tiers(resolution, event, None)
+}
+
+fn value_event_with_tiers(
+    resolution: Option<&ModelResolution>,
+    event: &EventTokens,
+    context_tiers: Option<&ContextTiers>,
 ) -> Result<EventValuation, MultiplierError> {
     let mut value = EventValuation::default();
     let mut count_unpriced = |reason: &str, role: &str, quantity: i64, measurements: &[usize]| {
@@ -618,7 +639,9 @@ pub fn value_event(
             .checked_add(event_total)
             .ok_or(MoneyError::OutOfRange)?;
     }
-    let selection = RateSelection::new(model_rates, prompt.filter(|_| per_request), stated_mode);
+    let mut selection =
+        RateSelection::new(model_rates, prompt.filter(|_| per_request), stated_mode);
+    selection.context_tiers = context_tiers;
     for ((role, ttl), quantity) in quantities {
         if quantity == 0 {
             continue;
