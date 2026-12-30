@@ -17,11 +17,15 @@ use crate::DEFAULT_MODULE_ID;
 const MANIFEST: &str = include_str!("../doctor-manifest.json");
 const NOT_INITIALIZED: &str =
     "The Spending Tracker hasn't started on this computer yet, so there's nothing to check.";
-const UNREADABLE: &str = "The Spending Tracker can't open its store, so it won't start. In Alfonso Desktop, open Backup & Restore, choose a restore point, then select Restore… beside Spending Tracker.";
+const UNREADABLE: &str = "The Spending Tracker can't read its data, so it won't start. Check that its data folder belongs to your account, then run `ck module restart astrocyte`.";
+// The summary names the way out as well: `ck doctor` before 0.25.68 shows
+// neither the detail nor the commands.
+const DAMAGED: &str = "The Spending Tracker's data is damaged, so it can't count spending or check limits. Stop it, move its data folder aside, then start it again.";
 const NEWER_THAN_PROGRAM: &str = "The Spending Tracker's store was upgraded by a newer build, so this build won't start on it. Run `ck upgrade` to install the newest release.";
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 const NOT_OWNER_ONLY: &str = "The Spending Tracker's data folder or store can be read by other accounts on this computer. Run `ck module restart astrocyte` to make them readable only by you.";
-const CORRUPT: &str = "The Spending Tracker's store failed its integrity check. In Alfonso Desktop, open Backup & Restore, choose a restore point, then select Restore… beside Spending Tracker.";
+const CORRUPT: &str = "Part of the Spending Tracker's data is damaged, so figures can be wrong. To start over, stop it, move its data folder aside, then start it again.";
+const STARTING_OVER: &str = "It then starts with an empty ledger. Your spending limits and settings stay. Calls that still stand in the files of your chat apps are counted again; the rest of the history is missing in Analytics.\nDon't delete the folder that you moved aside: it can hold the only copy of your records.";
 
 pub(super) fn run(args: &[OsString]) -> ExitCode {
     // None of the findings offers a fix, so the helper refuses before either callback.
@@ -109,7 +113,7 @@ fn inspect(uri: &str, path: &Path, mode: Mode) -> Result<Vec<Finding>, CheckErro
         // A failed query also means the integrity check could not pass.
         let problems = integrity_problems(&conn);
         if !matches!(problems, Ok(0)) {
-            findings.push(finding(
+            let found = finding(
                 "store.corrupt",
                 Severity::Error,
                 CORRUPT,
@@ -117,7 +121,8 @@ fn inspect(uri: &str, path: &Path, mode: Mode) -> Result<Vec<Finding>, CheckErro
                     ("path", data_path(path)),
                     ("problem_count", EvidenceValue::Count(problems.unwrap_or(0))),
                 ],
-            )?);
+            )?;
+            findings.push(start_over(found, path)?);
         }
     }
     Ok(findings)
@@ -170,7 +175,54 @@ fn unreadable(path: &Path, code: Option<i32>) -> Result<Finding, CheckError> {
     if let Some(code) = code {
         evidence.push(("sqlite_code", EvidenceValue::Code(code.to_string())));
     }
-    finding("store.unreadable", Severity::Error, UNREADABLE, evidence)
+    // An extended result code keeps its primary code in the lowest byte.
+    let damaged =
+        code.is_some_and(|code| matches!(code & 0xff, ffi::SQLITE_CORRUPT | ffi::SQLITE_NOTADB));
+    if !damaged {
+        // Moving the folder aside could hide a sound ledger.
+        return finding("store.unreadable", Severity::Error, UNREADABLE, evidence);
+    }
+    start_over(
+        finding("store.unreadable", Severity::Error, DAMAGED, evidence)?,
+        path,
+    )
+}
+
+/// Name the three steps, with the rename as this system writes it.
+fn start_over(finding: Finding, store: &Path) -> Result<Finding, CheckError> {
+    let finding = finding.with_detail(STARTING_OVER).map_err(|_| CheckError)?;
+    let commands = store.parent().and_then(|folder| {
+        // `mv` onto an existing folder would move this one inside it.
+        let aside = (1..100)
+            .map(|n| match n {
+                1 => "astrocyte-damaged".to_owned(),
+                n => format!("astrocyte-damaged-{n}"),
+            })
+            .find(|name| !folder.with_file_name(name).exists())?;
+        let moved = if cfg!(windows) {
+            format!(
+                "Rename-Item -LiteralPath '{}' -NewName '{aside}'",
+                folder.to_str()?.replace('\'', "''")
+            )
+        } else {
+            let quoted = |path: &Path| Some(path.to_str()?.replace('\'', r"'\''"));
+            format!(
+                "mv '{}' '{}'",
+                quoted(folder)?,
+                quoted(&folder.with_file_name(aside))?
+            )
+        };
+        Some(vec![
+            "ck module stop astrocyte".into(),
+            moved,
+            "ck module start astrocyte".into(),
+        ])
+    });
+    // A folder name that the contract refuses, such as one with a line break,
+    // leaves only the text.
+    Ok(commands
+        .and_then(|commands| finding.clone().with_commands(commands).ok())
+        .unwrap_or(finding))
 }
 
 fn sqlite_code(error: &rusqlite::Error) -> i32 {

@@ -47,7 +47,9 @@ impl Homes {
             .args(["doctor", "check"])
             .env_clear()
             .env("XDG_DATA_HOME", &self.data)
-            .env("XDG_CONFIG_HOME", &self.config);
+            .env("XDG_CONFIG_HOME", &self.config)
+            // Read a finding's detail and commands, too.
+            .env("CORTEXKIT_DOCTOR_READS", "finding-extras/v1");
         if full {
             command.arg("--full");
         }
@@ -88,13 +90,20 @@ fn idle_store(path: &Path, version: u32) -> Connection {
         [version],
     )
     .unwrap();
+    make_owner_only(path);
+    conn
+}
+
+/// Give the store and its folder the rights that the Tracker gives them.
+fn make_owner_only(store: &Path) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(parent, fs::Permissions::from_mode(0o700)).unwrap();
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::set_permissions(store.parent().unwrap(), fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(store, fs::Permissions::from_mode(0o600)).unwrap();
     }
-    conn
+    #[cfg(not(unix))]
+    let _ = store;
 }
 
 fn expect_one<'a>(findings: &'a [Finding], id: &str, severity: Severity) -> &'a Finding {
@@ -253,7 +262,51 @@ fn doctor_unreadable_store_with_missing_or_damaged_schema_records() {
             &EvidenceValue::Code(code.to_string())
         );
         assert_eq!(snapshot(&homes.data), before);
+        // The folder can hold a sound ledger, so nothing suggests moving it.
+        assert!(finding.summary().contains("won't start"));
+        assert!(finding.commands().is_empty() && finding.detail().is_none());
     }
+}
+
+/// The commands of a damaged store lead to a new start with the old folder kept.
+#[test]
+fn doctor_damaged_store_names_the_way_to_start_over() {
+    let mut homes = Homes::new();
+    homes.data = homes.data.join("Uli's data");
+    let folder = homes.store().parent().unwrap().to_owned();
+    let taken = folder.with_file_name("astrocyte-damaged");
+    fs::create_dir_all(&folder).unwrap();
+    fs::create_dir(&taken).unwrap();
+    fs::write(homes.store(), [0; 512]).unwrap();
+    make_owner_only(&homes.store());
+    let findings = homes.check(false);
+    let finding = expect_one(&findings, "store.unreadable", Severity::Error);
+    for word in ["damaged", "Stop it", "aside", "start it again"] {
+        assert!(finding.summary().contains(word), "{}", finding.summary());
+    }
+    assert!(finding.detail().unwrap().contains("only copy"));
+    let [stop, rename, start] = finding.commands() else {
+        panic!("{:?}", finding.commands());
+    };
+    assert_eq!(stop, "ck module stop astrocyte");
+    assert_eq!(start, "ck module start astrocyte");
+
+    let mut shell = if cfg!(windows) {
+        let mut shell = Command::new("powershell");
+        shell.args(["-NoProfile", "-NonInteractive", "-Command"]);
+        shell
+    } else {
+        let mut shell = Command::new("sh");
+        shell.arg("-c");
+        shell
+    };
+    let output = output_within_guard(shell.arg(rename), "the suggested rename");
+    assert!(output.status.success(), "{rename}: {output:?}");
+    assert!(!folder.exists());
+    let aside = folder.with_file_name("astrocyte-damaged-2");
+    assert_eq!(fs::read(aside.join("store.db")).unwrap(), [0; 512]);
+    assert_eq!(fs::read_dir(taken).unwrap().count(), 0);
+    expect_one(&homes.check(false), "state.not_initialized", Severity::Info);
 }
 
 #[cfg(unix)]
@@ -427,6 +480,8 @@ fn doctor_integrity_is_full_only() {
     let finding = expect_one(&findings, "store.corrupt", Severity::Error);
     assert_path(finding, "path", &path);
     assert_eq!(evidence(finding, "problem_count"), &EvidenceValue::Count(1));
+    assert!(finding.summary().contains("start it again"));
+    assert_eq!(finding.commands().len(), 3);
 }
 
 fn snapshot(root: &Path) -> BTreeMap<String, Option<Vec<u8>>> {

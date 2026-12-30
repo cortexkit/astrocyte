@@ -336,7 +336,8 @@ approval for a whole run that was given after the update is forgotten.
 ## When startup reports a damaged ledger
 
 The Spending Tracker still answers health checks, but it does not record spending
-or check limits. Run `ck doctor` for diagnostics. To start over, stop the Tracker,
+or check limits. `ck doctor` names the folder and, from CortexKit 0.25.68 on, the
+commands for the next steps. To start over, stop the Tracker,
 move its whole data folder (the folder containing `store.db`) aside to keep the
 original files, then start the Tracker again. It creates a new ledger when none
 is present.
