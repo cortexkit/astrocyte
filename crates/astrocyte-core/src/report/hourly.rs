@@ -1103,11 +1103,16 @@ impl SummaryMaintenance {
         self.spans.publish(tx)
     }
 
-    pub fn read_paid(&mut self, conn: &Connection, now_ms: i64) -> Result<bool, ReportError> {
+    pub fn read_paid(
+        &mut self,
+        conn: &Connection,
+        now_ms: i64,
+        zone: Tz,
+    ) -> Result<bool, ReportError> {
         if now_ms < self.retry_after_ms {
             return Ok(false);
         }
-        self.paid.read(conn, now_ms)
+        self.paid.read(conn, now_ms, zone)
     }
 
     pub fn publish_paid(&mut self, tx: &Transaction<'_>) -> Result<bool, ReportError> {

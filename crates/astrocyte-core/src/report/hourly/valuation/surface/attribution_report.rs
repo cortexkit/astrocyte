@@ -323,7 +323,7 @@ struct Output<'a> {
 
 struct AllowanceRead<'a> {
     billing: ReportBilling<'a>,
-    paid: BTreeMap<i64, Vec<paid::StoredCall>>,
+    paid: BTreeMap<i64, paid::StoredPart>,
 }
 
 impl AllowanceRead<'_> {
@@ -356,10 +356,21 @@ impl AllowanceRead<'_> {
             Ok(())
         };
         let (at, until) = range;
-        if let Some(calls) = self.paid.get(&at.div_euclid(HOUR_MS)) {
-            if until - at == HOUR_MS && self.billing.projection.one_local_day(at, until)? {
-                if let Some(day) = self.billing.projection.day(at)? {
-                    for call in calls {
+        let parts = self.paid.range(at..until);
+        let mut covered = at;
+        for (&start, part) in parts.clone() {
+            if start != covered
+                || part.end > until
+                || !self.billing.projection.one_local_day(start, part.end)?
+            {
+                break;
+            }
+            covered = part.end;
+        }
+        if covered == until {
+            for (&start, part) in parts {
+                if let Some(day) = self.billing.projection.day(start)? {
+                    for call in &part.calls {
                         if let Some(adjustment) = day.lookup(&call.payer) {
                             observe(
                                 &dictionary.paid_key(call)?,
@@ -371,8 +382,8 @@ impl AllowanceRead<'_> {
                         }
                     }
                 }
-                return Ok(());
             }
+            return Ok(());
         }
         // Attribute only the allowance calls in uncached hours and partial hours at day boundaries.
         let mut stamps = None;
@@ -767,7 +778,11 @@ fn project(
     let paid_calls = if request.parsed.origin == Origin::Unmanaged {
         BTreeMap::new()
     } else {
-        paid::read_calls(conn, (from, to), billing.projection)?
+        paid::read_calls(
+            conn,
+            (from, request.parsed.scan_end(to)?),
+            billing.projection,
+        )?
     };
     let credit_read = AllowanceRead {
         billing,
@@ -785,12 +800,12 @@ fn project(
         expected,
     }) = hours.get(index)
     {
-        for ready in ready_spans.remove(&index).into_iter().flatten() {
+        for ready in ready_spans.whole.remove(&index).into_iter().flatten() {
             let cells = spans::read_cells(conn, &mut dictionary, ready.built)?;
             if !current_cells(&cells, ready.expected, true)? {
                 continue;
             }
-            let (start, _) = ready.built.span.interval()?;
+            let (start, _) = ready.built.span.range;
             if request.parsed.origin != Origin::Unmanaged {
                 for ((key, member), cell) in &cells {
                     if key.origin != Origin::Unmanaged {
@@ -875,8 +890,7 @@ fn project(
             }
             inferred.entry(key.clone()).or_default().extend(members);
         }
-        let mut at = start;
-        while at < end {
+        let next_slice = |at| {
             let bounds = analytics::bounds(at, request.parsed.timezone, request.parsed.grain)?;
             let until = analytics::slice_end(
                 at,
@@ -885,6 +899,34 @@ fn project(
                 request.parsed.timezone,
                 request.parsed.grain,
             )?;
+            Ok::<_, ReportError>((bounds, until))
+        };
+        let mut stored_parts = Vec::new();
+        if main_current && split_current && fetched {
+            if let Some(candidates) = ready_spans.parts.remove(&hour.number) {
+                let mut slices = Vec::new();
+                let mut at = start;
+                while at < end {
+                    let (_, until) = next_slice(at)?;
+                    slices.push((at, until));
+                    at = until;
+                }
+                if slices.len() > 1 {
+                    stored_parts = spans::matching_parts(
+                        conn,
+                        &mut dictionary,
+                        &candidates,
+                        &slices,
+                        expected,
+                    )?;
+                }
+            }
+        }
+        let mut stored_parts = stored_parts.iter();
+        let mut at = start;
+        while at < end {
+            let (bounds, until) = next_slice(at)?;
+            let stored = stored_parts.next();
             if request.parsed.includes_bucket(bounds.0) {
                 credit_read.observe(
                     &mut live,
@@ -897,6 +939,8 @@ fn project(
                 let split;
                 let (selected, fetched) = if at == start && until == end {
                     (&cells, fetched)
+                } else if let Some(cells) = stored {
+                    (cells, true)
                 } else {
                     // Calendar seams need only the portion of this one hour;
                     // fee denominators above still use the complete UTC day's

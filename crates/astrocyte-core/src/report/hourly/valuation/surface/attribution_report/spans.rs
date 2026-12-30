@@ -31,16 +31,17 @@ const CELLS: Table = Table {
 pub(super) struct Span {
     pub(super) first: i64,
     pub(super) last: i64,
+    pub(super) range: (i64, i64),
 }
 
 impl Span {
-    pub(super) fn interval(self) -> Result<(i64, i64), ReportError> {
-        let start = hour_start(self.first)?;
-        let last = hour_start(self.last)?;
-        Ok((
-            start,
-            last.checked_add(HOUR_MS).ok_or(ReportError::Calendar)?,
-        ))
+    fn whole(self) -> bool {
+        self.first.checked_mul(HOUR_MS) == Some(self.range.0)
+            && self
+                .last
+                .checked_add(1)
+                .and_then(|hour| hour.checked_mul(HOUR_MS))
+                == Some(self.range.1)
     }
 }
 
@@ -54,19 +55,24 @@ fn day_spans(first: i64, zone: Tz) -> Result<Vec<Span>, ReportError> {
         let start = hour_start(hour)?;
         let end = start.checked_add(HOUR_MS).ok_or(ReportError::Calendar)?;
         let date = crate::calendar::local_date(start, zone).ok_or(ReportError::Calendar)?;
-        let bounds = analytics::bounds(start, zone, Grain::Day)?;
-        let seam = analytics::slice_end(start, end, bounds.1, zone, Grain::Day)?;
-        if seam != end
-            && (seam == bounds.1 || crate::calendar::local_date(seam, zone) != Some(date))
-        {
-            continue;
-        }
-        if crate::calendar::local_date(end - 1, zone) != Some(date) {
+        let parts = analytics::day_parts(start, end, zone)?;
+        if !parts.is_empty() {
+            for range in parts {
+                spans.push((
+                    Span {
+                        first: hour,
+                        last: hour,
+                        range,
+                    },
+                    date,
+                ));
+            }
             continue;
         }
         if let Some((span, previous)) = spans.last_mut() {
-            if span.last + 1 == hour && *previous == date {
+            if span.whole() && span.last + 1 == hour && *previous == date {
                 span.last = hour;
+                span.range.1 = end;
                 continue;
             }
         }
@@ -74,6 +80,7 @@ fn day_spans(first: i64, zone: Tz) -> Result<Vec<Span>, ReportError> {
             Span {
                 first: hour,
                 last: hour,
+                range: (start, end),
             },
             date,
         ));
@@ -95,13 +102,13 @@ pub(super) fn built_in(
     // Historical migration fixtures also read from schemas without spans.
     #[cfg(test)]
     if !conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='attribution_span')",
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('attribution_span') WHERE name='from_ms')",
         [],
         |r| r.get::<_, bool>(0),
     )? {
         return Ok(Vec::new());
     }
-    let mut stmt = conn.prepare_cached("SELECT span_id,first_hour,last_hour FROM attribution_span
+    let mut stmt = conn.prepare_cached("SELECT span_id,first_hour,last_hour,from_ms,to_ms FROM attribution_span
         WHERE first_hour>=?1 AND first_hour<=?2 AND last_hour<=?2 AND built=1 ORDER BY first_hour,last_hour DESC")?;
     let rows = stmt.query_map(params![first, last], |row| {
         Ok(Built {
@@ -109,6 +116,7 @@ pub(super) fn built_in(
             span: Span {
                 first: row.get(1)?,
                 last: row.get(2)?,
+                range: (row.get(3)?, row.get(4)?),
             },
         })
     })?;
@@ -132,26 +140,42 @@ pub(super) struct Ready {
     pub(super) bounds: (i64, i64),
 }
 
+#[derive(Default)]
+pub(super) struct Eligible {
+    pub(super) whole: BTreeMap<usize, Vec<Ready>>,
+    pub(super) parts: BTreeMap<i64, Vec<Built>>,
+}
+
 pub(super) fn eligible_spans(
     conn: &Connection,
     parsed: &ParsedReport,
     (from, to): (i64, i64),
     hours: &[HourStatus],
-) -> Result<BTreeMap<usize, Vec<Ready>>, ReportError> {
-    let mut result = BTreeMap::<_, Vec<_>>::new();
+) -> Result<Eligible, ReportError> {
+    let mut result = Eligible::default();
     if hours.is_empty() {
         return Ok(result);
     }
     let first = from.div_euclid(HOUR_MS) + i64::from(from.rem_euclid(HOUR_MS) != 0);
     let last = to.div_euclid(HOUR_MS) - 1;
-    'candidate: for built in built_in(conn, first, last)? {
+    let scan_end = hours.last().expect("hours is not empty").hour.number;
+    'candidate: for built in built_in(conn, from.div_euclid(HOUR_MS), last.max(scan_end))? {
         let span = built.span;
-        let (start, end) = span.interval()?;
+        if !span.whole() {
+            if span.first == span.last {
+                result.parts.entry(span.first).or_default().push(built);
+            }
+            continue;
+        }
+        if span.first < first || span.last > last {
+            continue;
+        }
+        let (start, end) = span.range;
         let day = span.first.div_euclid(HOURS_PER_DAY) * HOURS_PER_DAY;
         if span.last >= day + HOURS_PER_DAY
             || !day_spans(day, parsed.timezone)?
                 .iter()
-                .any(|local| local.first <= span.first && span.last <= local.last)
+                .any(|local| local.whole() && local.first <= span.first && span.last <= local.last)
         {
             continue;
         }
@@ -180,7 +204,7 @@ pub(super) fn eligible_spans(
             }
             add_count(&mut expected, hour.expected)?;
         }
-        result.entry(first).or_default().push(Ready {
+        result.whole.entry(first).or_default().push(Ready {
             built,
             after,
             expected,
@@ -188,6 +212,30 @@ pub(super) fn eligible_spans(
         });
     }
     Ok(result)
+}
+
+pub(super) fn matching_parts(
+    conn: &Connection,
+    dictionary: &mut Dictionary<'_>,
+    candidates: &[Built],
+    slices: &[(i64, i64)],
+    expected: u64,
+) -> Result<Vec<ReportCells>, ReportError> {
+    let matches: Option<Vec<_>> = slices
+        .iter()
+        .map(|range| candidates.iter().find(|built| built.span.range == *range))
+        .collect();
+    let Some(matches) = matches else {
+        return Ok(Vec::new());
+    };
+    let mut parts = Vec::with_capacity(matches.len());
+    let mut count = 0;
+    for built in matches {
+        let cells = read_cells(conn, dictionary, *built)?;
+        add_count(&mut count, population(&cells)?)?;
+        parts.push(cells);
+    }
+    Ok(if count == expected { parts } else { Vec::new() })
 }
 
 #[derive(Default)]
@@ -205,6 +253,7 @@ struct Work {
     span: Option<Span>,
     day: i64,
     desired: Vec<Span>,
+    paid_stale: Vec<(i64, Option<String>)>,
 }
 
 impl Maintenance {
@@ -250,6 +299,7 @@ impl Maintenance {
                 span: Some(span),
                 day,
                 desired: day_spans(day, zone)?,
+                paid_stale: Vec::new(),
             })
         } else if let Some(&(first, next)) = self.walks.last() {
             if first < next {
@@ -271,16 +321,29 @@ impl Maintenance {
         zone: Tz,
     ) -> Result<Option<Work>, ReportError> {
         let desired = day_spans(day, zone)?;
-        let stored = day_rows(conn, day)?;
+        let mut cuts: BTreeMap<i64, Vec<(i64, i64)>> = BTreeMap::new();
+        for span in desired.iter().filter(|span| !span.whole()) {
+            cuts.entry(span.first).or_default().push(span.range);
+        }
+        let (stored, paid_stale) = discover_rows(conn, day, &cuts)?;
         self.remaining = desired
             .iter()
             .copied()
             .filter(|wanted| !stored.iter().any(|(_, span, _)| span == wanted))
             .collect();
+        self.remaining
+            .dedup_by(|a, b| !a.whole() && !b.whole() && a.first == b.first);
         let span = self.remaining.pop();
         let cleanup = stored.iter().any(|(_, span, _)| !desired.contains(span))
             && all_built(&desired, &stored);
-        Ok((span.is_some() || cleanup).then_some(Work { span, day, desired }))
+        Ok(
+            (span.is_some() || cleanup || !paid_stale.is_empty()).then_some(Work {
+                span,
+                day,
+                desired,
+                paid_stale,
+            }),
+        )
     }
 
     fn stale(
@@ -292,13 +355,13 @@ impl Maintenance {
         let ceiling = (yesterday + 1) * HOURS_PER_DAY;
         // Different time-zone layouts can have stale spans with the same
         // first hour. Walk the full key so neither can hide the other.
-        let before = self.stale_before.unwrap_or((ceiling, i64::MIN));
-        let span = conn.prepare_cached("SELECT first_hour,last_hour FROM attribution_span INDEXED BY attribution_span_stale
-            WHERE built=0 AND (first_hour,last_hour)<(?1,?2) ORDER BY first_hour DESC,last_hour DESC LIMIT 1")?
-            .query_row(params![before.0, before.1], |r| {
-                Ok(Span { first: r.get(0)?, last: r.get(1)? })
-            }).optional()?;
-        self.stale_before = span.map(|span| (span.first, span.last));
+        let before = self
+            .stale_before
+            .unwrap_or((hour_start(ceiling)?, i64::MIN));
+        let span = conn.prepare_cached("SELECT first_hour,last_hour,from_ms,to_ms FROM attribution_span INDEXED BY attribution_span_stale
+            WHERE built=0 AND (from_ms,to_ms)<(?1,?2) ORDER BY from_ms DESC,to_ms DESC LIMIT 1")?
+            .query_row(params![before.0, before.1], |r| read_span(r, 0)).optional()?;
+        self.stale_before = span.map(|span| span.range);
         let Some(span) = span else { return Ok(None) };
         let day = span.first.div_euclid(HOURS_PER_DAY) * HOURS_PER_DAY;
         let desired = day_spans(day, zone)?;
@@ -306,6 +369,7 @@ impl Maintenance {
             span: Some(span),
             day,
             desired,
+            paid_stale: Vec::new(),
         }))
     }
 
@@ -313,32 +377,41 @@ impl Maintenance {
         &mut self,
         tx: &Transaction<'_>,
     ) -> Result<bool, ReportError> {
-        let Some(Work { span, day, desired }) = self.work.take() else {
+        let Some(Work {
+            span,
+            day,
+            desired,
+            paid_stale,
+        }) = self.work.take()
+        else {
             return Ok(false);
         };
         let mut wrote = false;
+        for (hour, previous) in paid_stale {
+            wrote |= tx.execute(
+                "UPDATE attribution_hour SET paid_revision=NULL,paid_attribution_revision=NULL
+                 WHERE kind=0 AND hour_number=?1 AND paid_parts IS ?2 AND paid_revision IS NOT NULL",
+                params![hour, previous],
+            )? != 0;
+        }
         if let Some(span) = span {
-            let id = tx
-                .query_row(
-                    "SELECT span_id FROM attribution_span WHERE first_hour=?1 AND last_hour=?2",
-                    params![span.first, span.last],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            let id = if let Some(id) = id {
-                id
+            if span.whole() {
+                wrote |= publish_span(tx, span, merged(tx, span)?)?;
             } else {
-                wrote = true;
-                tx.query_row("INSERT INTO attribution_span(first_hour,last_hour,built) VALUES(?1,?2,0) RETURNING span_id",
-                    params![span.first,span.last], |r| r.get(0))?
-            };
-            if let Some(cells) = merged(tx, span)? {
-                publish_cells(tx, id, cells)?;
-                tx.execute(
-                    "UPDATE attribution_span SET built=1 WHERE span_id=?1 AND built=0",
-                    [id],
-                )?;
-                wrote = true;
+                let parts: Vec<_> = desired
+                    .iter()
+                    .copied()
+                    .filter(|part| !part.whole() && part.first == span.first)
+                    .collect();
+                if let Some(cells) = reduced_parts(tx, span.first, &parts)? {
+                    for (part, cells) in parts.into_iter().zip(cells) {
+                        wrote |= publish_span(tx, part, Some(cells))?;
+                    }
+                } else {
+                    for part in parts {
+                        wrote |= publish_span(tx, part, None)?;
+                    }
+                }
             }
         }
         let stored = day_rows(tx, day)?;
@@ -354,22 +427,134 @@ impl Maintenance {
     }
 }
 
-fn day_rows(conn: &Connection, day: i64) -> Result<Vec<(i64, Span, bool)>, ReportError> {
-    let mut stmt = conn.prepare_cached(
-        "SELECT span_id,first_hour,last_hour,built FROM attribution_span
-        WHERE first_hour>=?1 AND first_hour<?2",
-    )?;
+fn read_span(row: &rusqlite::Row<'_>, offset: usize) -> rusqlite::Result<Span> {
+    Ok(Span {
+        first: row.get(offset)?,
+        last: row.get(offset + 1)?,
+        range: (row.get(offset + 2)?, row.get(offset + 3)?),
+    })
+}
+
+type Stored = Vec<(i64, Span, bool)>;
+type PaidLayouts = Vec<(i64, Option<String>)>;
+type Parts = BTreeMap<i64, Vec<(i64, i64)>>;
+
+const DAY_ROWS: &str =
+    "SELECT span_id,first_hour,last_hour,from_ms,to_ms,built FROM attribution_span
+    WHERE first_hour>=?1 AND first_hour<?2";
+
+fn discover_rows(
+    conn: &Connection,
+    day: i64,
+    cuts: &Parts,
+) -> Result<(Stored, PaidLayouts), ReportError> {
+    let hours = cuts.keys().copied().collect::<Vec<_>>();
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT *,NULL FROM ({DAY_ROWS})
+         UNION ALL SELECT NULL,hour_number,NULL,NULL,NULL,NULL,paid_parts FROM attribution_hour
+         WHERE kind=0 AND paid_revision IS NOT NULL AND hour_number IN (
+            SELECT hour_number FROM attribution_hour INDEXED BY attribution_paid_split
+            WHERE kind=0 AND paid_parts IS NOT NULL AND hour_number>=?1 AND hour_number<?2
+            UNION ALL SELECT value FROM json_each(?3)
+         )"
+    ))?;
+    let mut rows = stmt.query(params![day, day + HOURS_PER_DAY, encode(&hours)?])?;
+    let mut stored = Vec::new();
+    let mut stale = Vec::new();
+    while let Some(row) = rows.next()? {
+        if let Some(id) = row.get::<_, Option<i64>>(0)? {
+            stored.push((id, read_span(row, 1)?, row.get(5)?));
+        } else {
+            let hour = row.get(1)?;
+            let previous: Option<String> = row.get(6)?;
+            if previous != cuts.get(&hour).map(encode).transpose()? {
+                stale.push((hour, previous));
+            }
+        }
+    }
+    Ok((stored, stale))
+}
+
+fn day_rows(conn: &Connection, day: i64) -> Result<Stored, ReportError> {
+    let mut stmt = conn.prepare_cached(DAY_ROWS)?;
     let rows = stmt.query_map(params![day, day + HOURS_PER_DAY], |r| {
-        Ok((
-            r.get(0)?,
-            Span {
-                first: r.get(1)?,
-                last: r.get(2)?,
-            },
-            r.get(3)?,
-        ))
+        Ok((r.get(0)?, read_span(r, 1)?, r.get(5)?))
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+fn publish_span(
+    tx: &Transaction<'_>,
+    span: Span,
+    cells: Option<ReportCells>,
+) -> Result<bool, ReportError> {
+    let id = tx
+        .query_row(
+            "SELECT span_id FROM attribution_span WHERE from_ms=?1 AND to_ms=?2",
+            params![span.range.0, span.range.1],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let (id, inserted) = if let Some(id) = id {
+        (id, false)
+    } else {
+        (
+            tx.query_row(
+                "INSERT INTO attribution_span(first_hour,last_hour,from_ms,to_ms,built)
+            VALUES(?1,?2,?3,?4,0) RETURNING span_id",
+                params![span.first, span.last, span.range.0, span.range.1],
+                |r| r.get(0),
+            )?,
+            true,
+        )
+    };
+    if let Some(cells) = cells {
+        publish_cells(tx, id, cells)?;
+        tx.execute(
+            "UPDATE attribution_span SET built=1 WHERE span_id=?1 AND built=0",
+            [id],
+        )?;
+        Ok(true)
+    } else {
+        Ok(inserted)
+    }
+}
+
+fn reduced_parts(
+    tx: &Transaction<'_>,
+    hour: i64,
+    parts: &[Span],
+) -> Result<Option<Vec<ReportCells>>, ReportError> {
+    let cache = valuation_cache_state(tx)?;
+    let hours = read_hours(tx, &cache, hour, hour)?;
+    if hours
+        .iter()
+        .any(|hour| !hour.main_current || !hour.split_current)
+    {
+        return Ok(None);
+    }
+    if hours.is_empty() {
+        return Ok(Some((0..parts.len()).map(|_| Vec::new()).collect()));
+    }
+    let plans = PlanBook::load(tx)?;
+    let mut live = Live {
+        conn: tx,
+        plans: &plans,
+        resolver: crate::attribution::Resolver::default(),
+    };
+    let mut result = Vec::with_capacity(parts.len());
+    let mut count = 0;
+    for part in parts {
+        let (at, until) = part.range;
+        let (cells, fetched) =
+            live.cells(&format!("occurred_at_ms>={at} AND occurred_at_ms<{until}"))?;
+        if !fetched {
+            return Ok(None);
+        }
+        add_count(&mut count, population(&cells)?)?;
+        result.push(cells);
+    }
+    Ok((count == hours[0].expected).then_some(result))
 }
 
 fn all_built(desired: &[Span], stored: &[(i64, Span, bool)]) -> bool {

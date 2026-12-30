@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "half_hour_report_tests.rs"]
+mod half_hour_report_tests;
+
 fn paid_call(conn: &mut Connection, id: &str, at: Option<i64>, payer: &str, tokens: i64) -> i64 {
     let mut event: ingest::EventRecordRequest = serde_json::from_value(json!({
         "producer":"opencode", "producer_ref":id, "provider":"provider", "model":"a",
@@ -24,16 +27,23 @@ fn paid_call(conn: &mut Connection, id: &str, at: Option<i64>, payer: &str, toke
 }
 
 fn paid_drain(conn: &mut Connection, now: i64, hours: usize) {
+    paid_drain_in(conn, now, hours, Tz::UTC);
+}
+
+fn paid_drain_in(conn: &mut Connection, now: i64, hours: usize, zone: Tz) {
     let mut build = SummaryMaintenance::default();
     for _ in 0..hours {
         let reader = conn.transaction().unwrap();
-        assert!(build.read_paid(&reader, now).unwrap());
+        assert!(build.read_paid(&reader, now, zone).unwrap());
         reader.commit().unwrap();
         let writer = conn.transaction().unwrap();
         assert!(build.publish_paid(&writer).unwrap());
         writer.commit().unwrap();
     }
-    assert!(!build.read_paid(conn, now).unwrap(), "paid hours remain");
+    assert!(
+        !build.read_paid(conn, now, zone).unwrap(),
+        "paid hours remain"
+    );
 }
 
 fn allowance(conn: &Connection, payer: &str, amount: &str, unit: &str) {
@@ -516,7 +526,7 @@ fn fast_reports_month_uses_spans_and_one_paid_call_query() {
 fn fast_reports_idle_steps_probe_only_indexed_work_metadata() {
     let (conn, mut maintenance) = month_fixture();
     let ((), sql, steps) = super::super::perf_tests::captured(&conn, || {
-        assert!(!maintenance.read_paid(&conn, 30 * DAY_MS).unwrap());
+        assert!(!maintenance.read_paid(&conn, 30 * DAY_MS, Tz::UTC).unwrap());
         assert!(!maintenance.read_span(&conn, 30 * DAY_MS, Tz::UTC).unwrap());
     });
     assert_eq!(sql.len(), 2, "{sql:?}");
