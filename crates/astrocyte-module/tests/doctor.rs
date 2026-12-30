@@ -24,7 +24,9 @@ struct Homes {
 
 impl Homes {
     fn new() -> Self {
-        let root = tempfile::tempdir().unwrap();
+        // The contract refuses a command that seems to hold a secret, and the
+        // system's temporary folder on macOS has such a name.
+        let root = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
         // URI query and fragment characters must stay part of the filename.
         let data = root.path().join("data # %");
         let config = root.path().join("config");
@@ -266,6 +268,21 @@ fn doctor_unreadable_store_with_missing_or_damaged_schema_records() {
         assert!(finding.summary().contains("won't start"));
         assert!(finding.commands().is_empty() && finding.detail().is_none());
     }
+}
+
+#[test]
+fn doctor_damaged_store_in_a_folder_that_commands_cannot_name() {
+    let mut homes = Homes::new();
+    homes.data = homes.data.join("0123456789abcdef".repeat(2));
+    fs::create_dir_all(homes.store().parent().unwrap()).unwrap();
+    fs::write(homes.store(), [0; 512]).unwrap();
+    make_owner_only(&homes.store());
+    let findings = homes.check(false);
+    let finding = expect_one(&findings, "store.unreadable", Severity::Error);
+    // Stopping and starting without the rename would change nothing.
+    assert!(finding.commands().is_empty());
+    assert!(finding.summary().contains("move its data folder aside"));
+    assert!(finding.detail().is_some());
 }
 
 /// The commands of a damaged store lead to a new start with the old folder kept.
