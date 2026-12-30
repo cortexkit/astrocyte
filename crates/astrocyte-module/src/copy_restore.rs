@@ -60,6 +60,7 @@ impl Restore {
                     handoff.module
                 )),
                 code: codes::OTHER_MODULE,
+                damaged: false,
             });
         }
         let [entry] = handoff.entries.as_slice() else {
@@ -150,6 +151,7 @@ impl Restore {
 pub(super) struct Failure {
     error: ModuleError,
     code: &'static str,
+    damaged: bool,
 }
 
 impl From<ModuleError> for Failure {
@@ -157,6 +159,7 @@ impl From<ModuleError> for Failure {
         Self {
             error,
             code: codes::FOLDER_UNREADABLE,
+            damaged: false,
         }
     }
 }
@@ -174,13 +177,26 @@ impl Failure {
         Self {
             error: ModuleError::Message(format!("open store: {error:?}")),
             code,
+            damaged: error.is_damaged(),
         }
+    }
+
+    pub(super) fn classified(message: String, damaged: bool) -> Self {
+        Self {
+            damaged,
+            ..ModuleError::Message(message).into()
+        }
+    }
+
+    pub(super) fn is_damaged(&self) -> bool {
+        self.damaged
     }
 
     pub(super) fn newer_store(error: ModuleError) -> Self {
         Self {
             error,
             code: codes::UPDATE_REQUIRED,
+            damaged: false,
         }
     }
 

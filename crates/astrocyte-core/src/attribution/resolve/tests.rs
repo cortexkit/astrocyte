@@ -327,7 +327,7 @@ impl AliasNames for WholeGraph {
         name: &str,
     ) -> Result<Arc<[String]>, String> {
         if self.0.is_none() {
-            self.0 = Some(Aliases::load(conn)?);
+            self.0 = Some(Aliases::load(conn).map_err(|error| error.to_string())?);
         }
         self.0.as_mut().unwrap().names(conn, runner, name)
     }

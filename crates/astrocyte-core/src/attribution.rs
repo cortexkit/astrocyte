@@ -588,16 +588,16 @@ fn insert_session_ref(
 /// Fills `attribution_session_ref` for every session fact stored before the
 /// table existed. The store runs this once, in the same transaction as the
 /// migration that creates the table.
-pub(crate) fn backfill_session_refs(conn: &Connection) -> Result<usize, String> {
-    backfill_refs(conn,
+pub(crate) fn backfill_session_refs(conn: &Connection) -> Result<usize, SessionRefError> {
+    Ok(backfill_refs(conn,
         "SELECT fact_id,subject_runner,subject_harness,subject_session FROM attribution_fact WHERE subject_kind='session'",
         INSERT_SESSION_REF,
-    )
+    )?)
 }
 
 /// Stream existing session parents through a single prepared insert. Only one
 /// fact's reference is kept in memory at a time during backfill.
-pub(crate) fn backfill_parent_session_refs(conn: &Connection) -> Result<usize, String> {
+pub(crate) fn backfill_parent_session_refs(conn: &Connection) -> Result<usize, SessionRefError> {
     let filed = backfill_refs(conn,
         "SELECT fact_id,parent_runner,parent_harness,parent_session FROM attribution_fact WHERE parent_kind='session'",
         INSERT_PARENT_SESSION_REF,
@@ -608,23 +608,50 @@ pub(crate) fn backfill_parent_session_refs(conn: &Connection) -> Result<usize, S
     Ok(filed)
 }
 
-fn backfill_refs(conn: &Connection, select: &str, insert: &str) -> Result<usize, String> {
-    let mut statement = sql(conn.prepare(select))?;
-    let mut insert = sql(conn.prepare(insert))?;
-    let mut rows = sql(statement.query([]))?;
+fn backfill_refs(conn: &Connection, select: &str, insert: &str) -> rusqlite::Result<usize> {
+    let mut statement = conn.prepare(select)?;
+    let mut insert = conn.prepare(insert)?;
+    let mut rows = statement.query([])?;
     let mut filed = 0;
-    while let Some(row) = sql(rows.next())? {
-        let fact_id: String = sql(row.get(0))?;
-        let runner: Option<String> = sql(row.get(1))?;
-        let harness: Option<String> = sql(row.get(2))?;
-        let session: Option<String> = sql(row.get(3))?;
+    while let Some(row) = rows.next()? {
+        let fact_id: String = row.get(0)?;
+        let runner: Option<String> = row.get(1)?;
+        let harness: Option<String> = row.get(2)?;
+        let session: Option<String> = row.get(3)?;
         if let (Some(runner), Some(harness), Some(session)) = (runner, harness, session) {
             let reference = resolve::subject_ref(&runner, &harness, &session);
-            sql(insert.execute(params![runner, reference, fact_id]))?;
+            insert.execute(params![runner, reference, fact_id])?;
             filed += 1;
         }
     }
     Ok(filed)
+}
+
+#[derive(Debug)]
+pub(crate) enum SessionRefError {
+    Sqlite(rusqlite::Error),
+    Fact(serde_json::Error),
+}
+
+impl From<rusqlite::Error> for SessionRefError {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::Sqlite(error)
+    }
+}
+
+impl From<serde_json::Error> for SessionRefError {
+    fn from(error: serde_json::Error) -> Self {
+        Self::Fact(error)
+    }
+}
+
+impl std::fmt::Display for SessionRefError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Sqlite(error) => error.fmt(formatter),
+            Self::Fact(error) => error.fmt(formatter),
+        }
+    }
 }
 
 fn normalized_runner(runner: &str) -> &str {
@@ -686,19 +713,19 @@ impl AliasNames for Aliases {
     }
 }
 impl Aliases {
-    fn load(conn: &Connection) -> Result<Self, String> {
+    fn load(conn: &Connection) -> rusqlite::Result<Self> {
         let mut edges: HashMap<String, HashMap<String, BTreeSet<String>>> = HashMap::new();
         let mut statement =
-            sql(conn.prepare("SELECT runner,host_session,bound_session FROM session_alias"))?;
-        let rows = sql(statement.query_map([], |r| {
+            conn.prepare("SELECT runner,host_session,bound_session FROM session_alias")?;
+        let rows = statement.query_map([], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
                 r.get::<_, String>(2)?,
             ))
-        }))?;
+        })?;
         for row in rows {
-            let (runner, a, b) = sql(row)?;
+            let (runner, a, b) = row?;
             let graph = edges.entry(normalized_runner(&runner).into()).or_default();
             graph.entry(a.clone()).or_default().insert(b.clone());
             graph.entry(b).or_default().insert(a);
@@ -770,6 +797,13 @@ impl Context {
         aliases: &mut dyn AliasNames,
         subject: &Subject,
     ) -> Result<Option<Self>, String> {
+        Self::subject_with_names(subject, |runner, name| aliases.names(conn, runner, name))
+    }
+
+    fn subject_with_names<E>(
+        subject: &Subject,
+        mut aliases: impl FnMut(&str, &str) -> Result<Arc<[String]>, E>,
+    ) -> Result<Option<Self>, E> {
         Ok(Some(match subject {
             Subject::Session {
                 runner: Some(runner),
@@ -777,7 +811,7 @@ impl Context {
             } => {
                 let mut names = BTreeSet::new();
                 for name in subject.names() {
-                    names.extend(aliases.names(conn, runner, &name)?.iter().cloned());
+                    names.extend(aliases(runner, &name)?.iter().cloned());
                 }
                 Self::Session {
                     runner: normalized_runner(runner).into(),
@@ -802,7 +836,7 @@ fn dirty_subject(
     Ok(())
 }
 fn dirty_context(conn: &Connection, context: &Context, from: Option<i64>) -> Result<(), String> {
-    dirty_ledger_context(conn, context, from)?;
+    sql(dirty_ledger_context(conn, context, from))?;
     // A stamped run or flow can affect attribution even when the ledger's
     // run_ref or flow_ref points somewhere else. Skip the calls already found
     // through those ledger refs.
@@ -824,7 +858,7 @@ fn dirty_ledger_context(
     conn: &Connection,
     context: &Context,
     from: Option<i64>,
-) -> Result<(), String> {
+) -> rusqlite::Result<()> {
     let (column, index, runner, names) = match context {
         Context::Session { runner, names } => (
             "session",
@@ -855,7 +889,7 @@ fn dirty_ledger_context(
         if let Some(from) = from {
             parameters.push(rusqlite::types::Value::Integer(from));
         }
-        sql(conn.execute(&query, rusqlite::params_from_iter(parameters)))?;
+        conn.execute(&query, rusqlite::params_from_iter(parameters))?;
     }
     Ok(())
 }
@@ -878,20 +912,19 @@ fn find_session_children(
     runner: &str,
     name: &str,
     children: &mut BTreeSet<Subject>,
-) -> Result<(), String> {
+) -> Result<(), SessionRefError> {
     let (normalized, other) = runner_spellings(runner);
-    let rows =
-        sql(statement.query_map(params![normalized, other, name], |r| r.get::<_, String>(0)))?;
+    let rows = statement.query_map(params![normalized, other, name], |r| r.get::<_, String>(0))?;
     for row in rows {
-        let fact: Fact = serde_json::from_str(&sql(row)?).map_err(|e| e.to_string())?;
+        let fact: Fact = serde_json::from_str(&row?)?;
         children.insert(fact.subject);
     }
     Ok(())
 }
 
-fn dirty_children_of_existing_computed_aliases(conn: &Connection) -> Result<(), String> {
-    let mut aliases = Aliases::load(conn)?;
-    let mut statement = sql(conn.prepare(COMPUTED_PARENT_CHILDREN))?;
+fn dirty_children_of_existing_computed_aliases(conn: &Connection) -> Result<(), SessionRefError> {
+    let aliases = Aliases::load(conn)?;
+    let mut statement = conn.prepare(COMPUTED_PARENT_CHILDREN)?;
     let mut children = BTreeSet::new();
     // Visit each stored alias spelling once per runner. Unlike new alias
     // commits, only the newly indexed computed references need to be checked.
@@ -903,7 +936,9 @@ fn dirty_children_of_existing_computed_aliases(conn: &Connection) -> Result<(), 
     for child in children {
         // The migration that fills computed parent references predates the
         // stamp table, so it can invalidate only ledger contexts.
-        if let Some(context) = Context::subject(conn, &mut aliases, &child)? {
+        if let Some(context) = Context::subject_with_names(&child, |runner, name| {
+            Ok::<_, SessionRefError>(aliases.component(runner, name))
+        })? {
             dirty_ledger_context(conn, &context, None)?;
         }
     }
@@ -940,7 +975,8 @@ fn dirty_context_with_children(
                 UNION ALL {COMPUTED_PARENT_CHILDREN}");
             let mut statement = sql(conn.prepare_cached(&query))?;
             for name in names {
-                find_session_children(&mut statement, runner, name, &mut children)?;
+                find_session_children(&mut statement, runner, name, &mut children)
+                    .map_err(|error| error.to_string())?;
             }
             for child in children {
                 dirty_subject(conn, aliases, &child, from)?;

@@ -333,6 +333,18 @@ longer knows about it. If the same request comes in again, the Tracker may
 ask again. Check whether the job already ran before approving a repeat. An
 approval for a whole run that was given after the update is forgotten.
 
+## When startup reports a damaged ledger
+
+The Spending Tracker still answers health checks, but it does not record spending
+or check limits. Run `ck doctor` for diagnostics. To start over, stop the Tracker,
+move its whole data folder (the folder containing `store.db`) aside to keep the
+original files, then start the Tracker again. It creates a new ledger when none
+is present.
+
+`ck restore` refuses to put a backup over an unreadable ledger. If you plan to
+restore a backup, set the damaged folder aside while the Tracker is stopped and
+leave the ledger absent for the restore rather than starting over first.
+
 ## 9. Restoring from a backup, and taking it back
 
 `ck` restores the ledger through this program (`"how": "command"` in the release

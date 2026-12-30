@@ -27,7 +27,7 @@ const NONCE: &str = "supervised-peer-fixture-nonce";
 
 type Claims = Arc<Mutex<HashSet<String>>>;
 
-struct ChildGuard(Child);
+pub(super) struct ChildGuard(pub(super) Child);
 
 impl Drop for ChildGuard {
     fn drop(&mut self) {
@@ -39,7 +39,9 @@ impl Drop for ChildGuard {
 /// Starts the module with one end of its registration channel, as the daemon does, and
 /// returns the daemon's end.
 #[cfg(unix)]
-async fn spawn_registered(command: &mut Command) -> (ChildGuard, tokio::net::UnixStream) {
+pub(super) async fn spawn_registered(
+    command: &mut Command,
+) -> (ChildGuard, tokio::net::UnixStream) {
     use std::os::{fd::OwnedFd, unix::fs::MetadataExt};
 
     let (server, client) = std::os::unix::net::UnixStream::pair().unwrap();
@@ -57,7 +59,7 @@ async fn spawn_registered(command: &mut Command) -> (ChildGuard, tokio::net::Uni
 }
 
 #[cfg(windows)]
-async fn spawn_registered(
+pub(super) async fn spawn_registered(
     command: &mut Command,
 ) -> (ChildGuard, tokio::net::windows::named_pipe::NamedPipeServer) {
     use subc_os::registration_channel::{RegistrationPipe, REGISTRATION_PIPE_ENV};

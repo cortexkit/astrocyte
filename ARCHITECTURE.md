@@ -214,8 +214,11 @@ The [module surface](docs/module-surface.md) lists the peer calls.
 
 ## Health
 
-Health reads memory. Degraded configuration, a failed projection refresh or source
-drain, mostly unreadable new records, or a source not drained within four poll
-intervals degrades it (colliculus: 20 minutes while the bus reader is attached).
-For ten minutes after a start, only configuration, projection and limit failures
-do. Quota freshness, multiplier retries and catalog trust never do.
+Health uses in-memory state. Settings, projection and limit failures degrade
+it; after ten minutes, failed drains, mostly unreadable new records and stale
+sources also count. Sources go stale after four poll intervals (20 minutes with
+colliculus attached). Quota freshness, multiplier retries and catalog trust
+never degrade health.
+
+If SQLite reports damage during startup outside a restore, the Tracker keeps
+its manifest but registers not ready. It reports failing health without a store.

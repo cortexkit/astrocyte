@@ -15,7 +15,7 @@ use astrocyte_core::ingest::{EventRecordOutcome, RecordDisposition};
 use astrocyte_core::run_event::budget_ends;
 use rusqlite::{Connection, Transaction};
 
-use super::{now_ms, SharedState, StateStore, StoreFailure};
+use super::{now_ms, SharedState, StateOpenError, StateStore, StoreFailure};
 
 mod admission;
 mod allowance;
@@ -582,6 +582,14 @@ impl SharedState {
         &self,
         read: impl FnOnce(&Connection) -> Result<T, String>,
     ) -> Result<T, String> {
+        self.with_budget_reader_typed(|conn| read(conn).map_err(StateOpenError::from))
+            .map_err(|error| error.message)
+    }
+
+    fn with_budget_reader_typed<T>(
+        &self,
+        read: impl FnOnce(&Connection) -> Result<T, StateOpenError>,
+    ) -> Result<T, StateOpenError> {
         let reader = match &self.0.store {
             StateStore::Leased { budget_reader, .. } => budget_reader,
             #[cfg(any(test, feature = "test-support"))]
@@ -596,24 +604,24 @@ impl SharedState {
             })
     }
 
-    pub(super) fn reload_budget(&self) -> Result<(), String> {
+    pub(super) fn reload_budget(&self) -> Result<(), StateOpenError> {
         self.reload_budget_with_clock(now_ms)
     }
 
-    fn reload_budget_with_clock(&self, clock: impl FnOnce() -> i64) -> Result<(), String> {
+    fn reload_budget_with_clock(&self, clock: impl FnOnce() -> i64) -> Result<(), StateOpenError> {
         let (ledger, counts, ended) = self
-            .with_budget_reader(|conn| {
-                let ledger = BudgetLedger::load(conn).map_err(|error| error.to_string())?;
-                let counts = match_index::read_counts(conn).map_err(|error| error.to_string())?;
+            .with_budget_reader_typed(|conn| {
+                let ledger = BudgetLedger::load(conn)?;
+                let counts = match_index::read_counts(conn)?;
                 let mut ended = Vec::new();
                 for run in ledger.live_runs() {
-                    if budget_ends::has_ended(conn, run).map_err(|error| error.to_string())? {
+                    if budget_ends::has_ended(conn, run)? {
                         ended.push(run.clone());
                     }
                 }
                 Ok((ledger, counts, ended))
             })
-            .map_err(|error| format!("reload budget ledger: {error}"))?;
+            .map_err(|error| error.at("reload budget ledger"))?;
         let desired = self
             .0
             .desired
