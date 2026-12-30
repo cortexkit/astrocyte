@@ -2,6 +2,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
+    path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock, RwLock},
     time::{Duration, Instant},
 };
@@ -37,6 +38,7 @@ enum StateStore {
     /// variant; the state is built once per process, so the indirection is free.
     Leased {
         store: Box<SqliteStore>,
+        data_folder: Option<PathBuf>,
         readers: ReadPool,
         budget_reader: Mutex<Connection>,
         refresher_reader: Mutex<Connection>,
@@ -542,7 +544,12 @@ impl SharedState {
         let (config, generation) = hydrated
             .unwrap_or_else(|| Err("the store did not run the hydration".into()))
             .map_err(|error| error.at("hydrate state"))?;
-        let readers = ReadPool::new([open_reader(&store)?, open_reader(&store)?]);
+        let reader = open_reader(&store)?;
+        let data_folder = reader
+            .path()
+            .and_then(|path| Path::new(path).parent())
+            .map(Path::to_path_buf);
+        let readers = ReadPool::new([reader, open_reader(&store)?]);
         // Reports can hold both pooled readers. Keep the budget cadence and
         // the refresher independent of how long those reports run.
         let budget_reader = Mutex::new(open_reader(&store)?);
@@ -550,6 +557,7 @@ impl SharedState {
         let state = Self::from_parts(
             StateStore::Leased {
                 store: Box::new(store),
+                data_folder,
                 readers,
                 budget_reader,
                 refresher_reader,
@@ -697,7 +705,33 @@ impl SharedState {
             })
     }
 
-    /// The body of `with_read_op`.
+    /// Keep the query's refusal and the transaction's SQLite classification
+    /// intact. Committing after a damaged-page error can report the same error
+    /// again and replace the query's more specific refusal.
+    pub(crate) fn with_restore_read(
+        &self,
+        inspect: impl FnOnce(&Connection) -> Result<(), crate::restore_check::Refusal>,
+    ) -> Result<(), crate::restore_check::Refusal> {
+        use crate::restore_check::Refusal;
+
+        let caller_gone = crate::abandoned_read::caller_gone();
+        self.with_read_conn_split(caller_gone.as_ref(), inspect)
+            .map_err(|failure| match failure {
+                _ if caller_gone.as_ref().is_some_and(|gone| gone()) => Refusal::HereUnreadable,
+                StoreFailure::Operation(reason) => reason,
+                StoreFailure::Store(error) if error.is_damaged() => {
+                    let data = match &self.0.store {
+                        StateStore::Leased { data_folder, .. } => data_folder.as_deref(),
+                        #[cfg(any(test, feature = "test-support"))]
+                        StateStore::Direct(_) => None,
+                    };
+                    Refusal::damaged(data)
+                }
+                StoreFailure::Store(_) => Refusal::HereUnreadable,
+            })
+    }
+
+    /// Run one read snapshot, keeping operation errors separate from store errors.
     fn with_read_conn_split<T, E>(
         &self,
         caller_gone: Option<&crate::abandoned_read::CallerGone>,

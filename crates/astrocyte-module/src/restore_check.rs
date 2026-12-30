@@ -1,10 +1,13 @@
 //! A replacement computer must have no spending history of its own. The running
 //! check is advisory: the stopped program must check again before replacement.
 
+use std::path::Path;
+
+use cortexkit_causes::{Cause, Value as CauseValue};
 use rusqlite::Connection;
 use serde_json::{json, Value};
 
-use crate::state::SharedState;
+use crate::{causes::Problem, config::DEFAULT_MODULE_ID, state::SharedState};
 
 mod exchange;
 mod stopped;
@@ -19,25 +22,54 @@ pub(crate) fn latest_schema() -> u64 {
     u64::from(astrocyte_core::store::MIGRATIONS.last().unwrap().version)
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Debug, Eq, PartialEq)]
 pub enum Refusal {
     SpendingHistoryHere,
     UndoSpendingPending,
     HereUnreadable,
+    StoreDamaged(String),
 }
 
 impl Refusal {
-    pub fn code(self) -> &'static str {
+    pub fn code(&self) -> &'static str {
         match self {
             Self::SpendingHistoryHere | Self::UndoSpendingPending => {
-                crate::causes::Problem::SpendingHistoryHere.code()
+                Problem::SpendingHistoryHere.code()
             }
-            Self::HereUnreadable => "here_unreadable",
+            Self::HereUnreadable | Self::StoreDamaged(_) => "here_unreadable",
         }
+    }
+
+    fn from_sqlite(error: &rusqlite::Error, data: Option<&Path>) -> Self {
+        if cortexkit_store::sqlite_error_is_damaged(error) {
+            Self::damaged(data)
+        } else {
+            Self::HereUnreadable
+        }
+    }
+
+    pub(crate) fn damaged(data: Option<&Path>) -> Self {
+        let folder = data
+            .filter(|path| !path.as_os_str().is_empty())
+            .and_then(|path| std::path::absolute(path).ok())
+            .and_then(|path| path.into_os_string().into_string().ok());
+        folder.map_or(Self::HereUnreadable, Self::StoreDamaged)
+    }
+
+    fn damage_cause(&self) -> Option<Cause> {
+        let Self::StoreDamaged(folder) = self else {
+            return None;
+        };
+        Some(
+            Problem::StoreDamaged
+                .cause()
+                .with_module(DEFAULT_MODULE_ID)
+                .with_value("folder", CauseValue::name(folder)),
+        )
     }
 }
 
-fn check_pending(data: &std::path::Path) -> Result<(), Refusal> {
+fn check_pending(data: &Path) -> Result<(), Refusal> {
     match pending_undo(data) {
         Ok(false) => Ok(()),
         Ok(true) => Err(Refusal::UndoSpendingPending),
@@ -48,7 +80,7 @@ fn check_pending(data: &std::path::Path) -> Result<(), Refusal> {
 /// Check the destination inside a single read snapshot. Even a free, undated or
 /// unpriced call is a record. A new installation may already have local settings,
 /// catalog facts, quota readings and other computers' totals; none is a local bill.
-pub fn check_destination(conn: &Connection) -> Result<(), Refusal> {
+fn check_destination(conn: &Connection, data: Option<&Path>) -> Result<(), Refusal> {
     let inspect = || -> rusqlite::Result<bool> {
         let version: u32 = conn.query_row(
             "SELECT max(version) FROM cortexkit_schema_version WHERE namespace='astrocyte'",
@@ -89,21 +121,16 @@ pub fn check_destination(conn: &Connection) -> Result<(), Refusal> {
     match inspect() {
         Ok(false) => Ok(()),
         Ok(true) => Err(Refusal::SpendingHistoryHere),
-        Err(_) => Err(Refusal::HereUnreadable),
+        Err(error) => Err(Refusal::from_sqlite(&error, data)),
     }
 }
 
 pub(crate) fn here(state: &SharedState) -> Value {
-    let result = state
-        .with_read_op(|db| {
-            let pending = db
-                .path()
-                .and_then(|path| std::path::Path::new(path).parent());
-            Ok(pending
-                .map_or(Ok(()), check_pending)
-                .and_then(|()| check_destination(db)))
-        })
-        .unwrap_or(Err(Refusal::HereUnreadable));
+    let result = state.with_restore_read(|db| {
+        let data = db.path().and_then(|path| Path::new(path).parent());
+        data.map_or(Ok(()), check_pending)
+            .and_then(|()| check_destination(db, data))
+    });
     let result = result.and_then(|()| {
         // The verdict takes effect before its mirror reaches SQLite. Don't call
         // into the store under the budget lock or trigger a write to check it.
@@ -122,12 +149,16 @@ pub(crate) fn here(state: &SharedState) -> Value {
 }
 
 /// The `restore.here` reply of a Tracker whose ledger doesn't open.
-pub fn unreadable_here() -> Value {
-    refused(Refusal::HereUnreadable)
+pub fn unreadable_here(store: &Path) -> Value {
+    refused(Refusal::damaged(store.parent()))
 }
 
 fn refused(reason: Refusal) -> Value {
-    json!({"here_now": [], "refused": {"code":reason.code(), "values":{}}})
+    let mut reply = json!({"here_now": [], "refused": {"code":reason.code(), "values":{}}});
+    if let Some(cause) = reason.damage_cause() {
+        reply["causes"] = json!([cause]);
+    }
+    reply
 }
 
 #[cfg(test)]
@@ -138,6 +169,89 @@ mod tests {
 
     fn check(state: &SharedState) -> Value {
         ops::dispatch(state, ops::OP_RESTORE_HERE, json!({})).unwrap()
+    }
+
+    #[test]
+    fn restore_here_reports_a_damaged_page_in_the_running_store() {
+        use std::{
+            fs::OpenOptions,
+            io::{Seek, SeekFrom, Write},
+        };
+
+        let directory = tempfile::tempdir().unwrap();
+        drop(leased_test_state(&directory));
+        let path = directory.path().join("ledger.db");
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+        let root: i64 = db
+            .query_row(
+                "SELECT rootpage FROM sqlite_schema WHERE name='media_entry_held'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let page_size: i64 = db
+            .pragma_query_value(None, "page_size", |row| row.get(0))
+            .unwrap();
+        assert!(root > 1);
+        drop(db);
+        // Leave the header and schema readable. The restore query must read
+        // the page of this table before it finds the invalid b-tree page type.
+        let mut file = OpenOptions::new().write(true).open(&path).unwrap();
+        file.seek(SeekFrom::Start(
+            u64::try_from((root - 1) * page_size).unwrap(),
+        ))
+        .unwrap();
+        file.write_all(&[0]).unwrap();
+        drop(file);
+        let state = leased_test_state(&directory);
+        let before = std::fs::read(&path).unwrap();
+
+        let reply = check(&state);
+        let folder = Path::new(
+            reply["causes"][0]["values"]["folder"]
+                .as_str()
+                .unwrap_or_else(|| panic!("damaged page must name its folder: {reply}")),
+        );
+        assert!(folder.is_absolute());
+        assert_eq!(
+            folder.canonicalize().unwrap(),
+            directory.path().canonicalize().unwrap()
+        );
+        assert_eq!(
+            reply,
+            json!({
+                "here_now": [], "refused": {"code": "here_unreadable", "values": {}},
+                "causes": [{"code": "store_damaged", "group": "disk", "module": "astrocyte",
+                            "values": {"folder": folder}}]
+            })
+        );
+        assert!(std::fs::read(&path).unwrap() == before);
+    }
+
+    #[test]
+    fn restore_here_refuses_unknown_layouts_without_a_damage_cause() {
+        let latest = i64::try_from(latest_schema()).unwrap();
+        let first = i64::try_from(FIRST_PUBLIC_SCHEMA).unwrap();
+        for version in [first - 1, latest + 1] {
+            let directory = tempfile::tempdir().unwrap();
+            let state = leased_test_state(&directory);
+            state.with_conn(|db| {
+                if version > latest {
+                    db.execute("UPDATE cortexkit_schema_version SET version=?1 WHERE namespace='astrocyte' AND version=?2", [version, latest]).unwrap();
+                } else {
+                    db.execute("DELETE FROM cortexkit_schema_version WHERE namespace='astrocyte' AND version > ?1", [version]).unwrap();
+                }
+                Ok(())
+            }).unwrap();
+            assert_eq!(
+                check(&state),
+                json!({
+                    "here_now": [], "refused": {"code": "here_unreadable", "values": {}}
+                }),
+                "layout {version}"
+            );
+        }
     }
 
     #[test]
@@ -209,7 +323,7 @@ mod tests {
         assert_eq!(check(&state)["refused"]["code"], "spending_history_here");
         state
             .with_conn(|db| {
-                assert_eq!(check_destination(db), Ok(()));
+                assert_eq!(check_destination(db, None), Ok(()));
                 Ok(())
             })
             .unwrap();
@@ -232,7 +346,7 @@ mod tests {
                     } else {
                         Ok(())
                     };
-                    assert_eq!(check_destination(&tx), expected, "{key}");
+                    assert_eq!(check_destination(&tx, None), expected, "{key}");
                 }
                 Ok(())
             })
@@ -264,10 +378,10 @@ mod tests {
             state
                 .with_conn(|db| {
                     let tx = db.unchecked_transaction().unwrap();
-                    assert_eq!(check_destination(&tx), Ok(()));
+                    assert_eq!(check_destination(&tx, None), Ok(()));
                     tx.execute_batch(sql).unwrap();
                     let before = tx.total_changes();
-                    assert_eq!(check_destination(&tx), Err(expected), "{sql}");
+                    assert_eq!(check_destination(&tx, None), Err(expected), "{sql}");
                     assert_eq!(tx.total_changes(), before);
                     Ok(())
                 })

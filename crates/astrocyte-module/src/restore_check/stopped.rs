@@ -26,13 +26,12 @@ pub fn open_read_only(uri: &str) -> rusqlite::Result<Connection> {
     Ok(conn)
 }
 
-fn inspect(path: &Path) -> Result<(), Refusal> {
+fn inspect(path: &Path, data: Option<&Path>) -> Result<(), Refusal> {
+    let classify = |error| Refusal::from_sqlite(&error, data);
     let result = Store::new(path).read(|uri| {
-        let db = open_read_only(uri).map_err(|_| Refusal::HereUnreadable)?;
-        let snapshot = db
-            .unchecked_transaction()
-            .map_err(|_| Refusal::HereUnreadable)?;
-        check_destination(&snapshot)
+        let db = open_read_only(uri).map_err(classify)?;
+        let snapshot = db.unchecked_transaction().map_err(classify)?;
+        check_destination(&snapshot, data)
     });
     match result {
         Ok(Some(checked)) => checked,
@@ -143,7 +142,9 @@ fn answer(id: Option<&str>, lookup: impl FnOnce(&str) -> Option<RestoreRunReply>
     if !path.is_absolute() {
         return no_destination();
     }
-    match super::exchange::stopped_store(path).and_then(|path| inspect(&path)) {
+    match super::exchange::stopped_store(path)
+        .and_then(|resolved| inspect(&resolved, path.parent()))
+    {
         Ok(()) => Answer::new(
             AnswerResult::Nothing,
             "There are no spending records on this computer.",
@@ -175,10 +176,16 @@ pub(super) fn destination_refusal(reason: Refusal) -> Answer {
                 .with_module(DEFAULT_MODULE_ID)
                 .into(),
         ),
-        Refusal::HereUnreadable => Answer::refused(
-            reason.code(),
-            "The spending records on this computer could not be checked.",
-        ),
+        Refusal::HereUnreadable | Refusal::StoreDamaged(_) => {
+            let answer = Answer::refused(
+                reason.code(),
+                "The spending records on this computer could not be checked.",
+            );
+            match reason.damage_cause() {
+                Some(cause) => answer.with_causes(&cause.into()),
+                None => answer,
+            }
+        }
     }
 }
 

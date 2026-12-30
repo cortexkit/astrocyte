@@ -4,6 +4,14 @@
     "refused": {
       "code": "here_unreadable",
       "values": {}
-    }
+    },
+    "causes": [
+      {
+        "code": "store_damaged",
+        "group": "disk",
+        "module": "astrocyte",
+        "values": { "folder": "/home/example/.local/share/cortexkit/astrocyte" }
+      }
+    ]
   }
 }

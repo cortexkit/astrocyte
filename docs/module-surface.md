@@ -169,11 +169,17 @@ Test: `every_operation_name_reaches_its_own_handler`.
 `restore.here {}` is a read for an unscoped, direct caller on this computer.
 It returns `{"here_now":[]}` if the destination has no spending history.
 Otherwise it adds `"refused":{"code":"spending_history_here","values":{}}`.
-If the store cannot be checked, the code is `here_unreadable`. Both stop the
-restore. An empty answer is not permission to replace a store: the restore
-command must check again with the modules stopped, before anything changes.
+If the store cannot be checked, the code is `here_unreadable`. When SQLite
+reports damage, the reply also includes a `store_damaged` cause from `astrocyte`
+in the `disk` group. Its `folder` value is the absolute path to the data folder
+containing `store.db`. Other unreadable stores do not get this cause. Both
+refusal codes stop the restore. An empty answer is not permission to replace a
+store: the restore command must check again with the modules stopped, before
+anything changes.
 
 With the Tracker stopped, `restore --here` checks the local store read-only.
+It and the restore exchange steps report the same cause if the destination
+ledger is damaged.
 When `ck` supplies `--run <id>`, the program asks the local service for the
 confirmed destination. It refuses an unconfirmed step (`run_unknown`) or a
 missing destination (`no_destination`) rather than checking a different store.

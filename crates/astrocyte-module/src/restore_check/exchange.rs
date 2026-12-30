@@ -277,7 +277,7 @@ fn perform(
     super::check_pending(&data.path)?;
     require_empty(&undo)?;
     check_store_files(&data.path)?;
-    ledger::check_here(&data.path)?;
+    ledger::check_here(&data.path, store.parent())?;
     let stages = StageNames::for_undo(&undo)?;
     stages.require_absent(&data)?;
 

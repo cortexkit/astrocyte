@@ -95,7 +95,7 @@ fn stopped_here_requires_the_confirmed_step_and_store() {
 }
 
 #[test]
-fn stopped_here_run_uses_the_service_path_and_never_treats_no_reply_as_an_empty_store() {
+fn stopped_here_run_uses_the_service_path_and_names_a_damaged_store() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("store.db");
     let run = |mut body: Option<serde_json::Value>, code: &str| {
@@ -125,6 +125,7 @@ fn stopped_here_run_uses_the_service_path_and_never_treats_no_reply_as_an_empty_
                 ExitCode::FAILURE
             }
         );
+        serde_json::from_slice::<serde_json::Value>(&stdout).unwrap()
     };
     let mut body = serde_json::to_value(service(&path)).unwrap();
     body["finished"] = json!([]);
@@ -137,7 +138,14 @@ fn stopped_here_run_uses_the_service_path_and_never_treats_no_reply_as_an_empty_
     run(Some(body.clone()), "nothing");
     assert!(!path.exists());
     fs::write(&path, b"unreadable").unwrap();
-    run(Some(body.clone()), "here_unreadable");
+    let damaged = run(Some(body.clone()), "here_unreadable");
+    assert_eq!(
+        damaged["causes"],
+        json!([
+            {"code": "store_damaged", "group": "disk", "module": "astrocyte",
+             "values": {"folder": root.path()}}
+        ])
+    );
     assert_eq!(fs::read(path).unwrap(), b"unreadable");
     body["step"].as_object_mut().unwrap().remove("storage");
     run(Some(body.clone()), "no_destination");
@@ -198,15 +206,10 @@ fn stopped_here_reads_uncheckpointed_spending_without_writing() {
 }
 
 #[test]
-fn stopped_here_never_calls_damaged_or_incomplete_data_empty() {
+fn stopped_here_never_calls_incomplete_data_empty() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("store.db");
-    for name in [
-        "store.db-wal",
-        "store.db-shm",
-        "store.db-journal",
-        "store.db",
-    ] {
+    for name in ["store.db-wal", "store.db-shm", "store.db-journal"] {
         let file = root.path().join(name);
         fs::write(&file, b"invalid").unwrap();
         assert_eq!(check(&path), "here_unreadable", "{name}");

@@ -1,6 +1,6 @@
 use std::fs;
 use std::io::{Seek, SeekFrom, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::time::Duration;
 
@@ -201,7 +201,7 @@ async fn damaged_startup_not_a_database_registers_as_usual() {
         let health = assert_health(&mut stream, "open store", "file is not a database").await;
         let sample = include_str!("../../test-vectors/store-damaged-v1/health.json");
         assert_eq!(health, serde_json::from_str::<Value>(sample).unwrap());
-        assert_request_refusal(&mut stream).await;
+        assert_request_refusal(&mut stream, setup.store.parent().unwrap()).await;
         assert_settings_review_refusal(&mut stream).await;
         assert_health(&mut stream, "open store", "file is not a database").await;
         assert!(child.0.try_wait().unwrap().is_none());
@@ -303,7 +303,7 @@ async fn assert_health(
     health
 }
 
-async fn assert_request_refusal(stream: &mut (impl AsyncRead + AsyncWrite + Unpin)) {
+async fn assert_request_refusal(stream: &mut (impl AsyncRead + AsyncWrite + Unpin), folder: &Path) {
     let bind = subc_protocol::session::ModuleControlRequest::RouteBind {
         route_channel: 8,
         epoch: 1,
@@ -330,7 +330,9 @@ async fn assert_request_refusal(stream: &mut (impl AsyncRead + AsyncWrite + Unpi
     assert_eq!(refused, serde_json::from_str::<Value>(sample).unwrap());
     let here = call(stream, "restore.here", FrameType::Response).await;
     let sample = include_str!("../../test-vectors/store-damaged-v1/restore-here.json");
-    assert_eq!(here, serde_json::from_str::<Value>(sample).unwrap());
+    let mut expected = serde_json::from_str::<Value>(sample).unwrap();
+    expected["result"]["causes"][0]["values"]["folder"] = json!(folder);
+    assert_eq!(here, expected);
 }
 
 /// Ask on the route that `assert_request_refusal` opened.
@@ -505,7 +507,7 @@ async fn damaged_page_serves(setup: &Setup, transport: Transport, end: End, step
         let files = setup.ledger_files();
         ack(&mut stream, corr, false).await;
         assert_health(&mut stream, step, "database disk image is malformed").await;
-        assert_request_refusal(&mut stream).await;
+        assert_request_refusal(&mut stream, setup.store.parent().unwrap()).await;
         assert!(child.0.try_wait().unwrap().is_none());
         assert_unleased(setup);
         #[cfg(target_os = "linux")]

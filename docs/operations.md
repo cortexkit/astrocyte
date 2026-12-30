@@ -341,9 +341,12 @@ move its whole data folder (the folder containing `store.db`) aside to keep the
 original files, then start the Tracker again. It creates a new ledger when none
 is present.
 
-`ck restore` refuses to put a backup over an unreadable ledger. If you plan to
-restore a backup, set the damaged folder aside while the Tracker is stopped and
-leave the ledger absent for the restore rather than starting over first.
+`ck restore` refuses to put a backup over an unreadable ledger. When it detects
+damage, it names the data folder. Stop the Tracker, move that whole folder
+aside to keep the original files, then run `ck restore` again. Leave the ledger
+absent for the restore rather than starting the Tracker first. If the restore
+cannot read the ledger for another reason, it still refuses but does not tell
+you to move the folder aside.
 
 ## 9. Restoring from a backup, and taking it back
 
