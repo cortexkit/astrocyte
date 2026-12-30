@@ -22,11 +22,13 @@ use super::{
 use crate::config::AtLimit;
 use crate::peer_exchange::{self, PeerAccess};
 
+mod money;
 mod settlement;
 mod text;
 mod withdrawal;
 mod words;
 
+use money::{CardMoney, Direction};
 pub(super) use settlement::expired_run_question;
 use settlement::{same_pending_question, PeerUpdate};
 
@@ -188,6 +190,7 @@ pub(super) fn filing_request(request: &Ask, spender: &str) -> CardFilingRequest 
     CardFilingRequest {
         spender_module: spender.into(),
         format: CardFormat::English,
+        round_money: true,
         // Only searches wait on their card and resume today. A connector
         // spender doesn't, so its card must not promise that it runs later.
         wording: match request.kind {
@@ -224,13 +227,6 @@ pub(super) fn names_limits(
 
 pub(super) fn refused(state: &str) -> bool {
     matches!(state, "denied" | "dismissed" | "timed_out")
-}
-
-fn usd(nanos: i64) -> String {
-    let (dollars, remainder) = (nanos / 1_000_000_000, nanos % 1_000_000_000);
-    let fraction = format!("{remainder:09}");
-    let digits = fraction.trim_end_matches('0').len().max(2);
-    format!("${dollars}.{}", &fraction[..digits])
 }
 
 fn period_adjective(period: &str) -> &'static str {
@@ -400,21 +396,22 @@ fn describe_media(
 ) -> Result<(), &'static str> {
     // The request decoder bounds both costs at 2^53 - 1 nanos. Stored terms
     // must still convert safely if the card was edited after admission.
-    let display = |amount| {
+    let money = CardMoney::for_card(card);
+    let display = |amount, direction| {
         i64::try_from(amount)
-            .map(usd)
+            .map(|nanos| money.usd(nanos, direction))
             .map_err(|_| "Saved media card has an invalid request cost.")
     };
     let estimated_nanos = context
         .terms
         .est_cost_nanos
         .ok_or("Saved media card has no request cost.")?;
-    let estimate = display(estimated_nanos)?;
+    let estimate = display(estimated_nanos, Direction::Up)?;
     let maximum = context
         .terms
         .max_cost_nanos
         .filter(|&nanos| nanos > estimated_nanos)
-        .map(display)
+        .map(|nanos| display(nanos, Direction::Up))
         .transpose()?;
     let (reason, _) = media_reason_text(context);
     params["title"] = json!(if original(card) {
@@ -450,7 +447,8 @@ fn describe_media(
         _ => "Overall",
     };
     let mut crossing_fact = |label: String, cap, left| -> Result<(), &'static str> {
-        let (cap, left) = (display(cap)?, display(left)?);
+        let cap = display(cap, Direction::Exact)?;
+        let left = display(left, Direction::Down)?;
         facts.push(json!({"label":label, "value":format!("{cap} limit, {left} left")}));
         Ok(())
     };

@@ -177,6 +177,10 @@ pub struct CardFilingRequest {
     pub spender_module: String,
     #[serde(default, skip_serializing_if = "CardFormat::original")]
     pub format: CardFormat,
+    /// Old questions keep exact display amounts so a refile has the same body.
+    /// A separate field lets older readers still load the question and its terms.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub round_money: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wording: Option<CardWaitWording>,
     /// Absent on Fonso media cards and on cards saved before this field existed.

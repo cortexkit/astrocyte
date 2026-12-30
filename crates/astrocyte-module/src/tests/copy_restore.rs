@@ -771,6 +771,7 @@ fn copy_restore_on_this_computer_retires_even_an_already_used_run_approval() {
             card.filing_request = Some(CardFilingRequest {
                 spender_module: "broca".into(),
                 format: Default::default(),
+                round_money: false,
                 wording: None,
                 balance: Some(CardBalance {
                     paid_nanos: 0,

@@ -9,6 +9,10 @@ const VECTORS: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/test-vectors/spending-media-words-v1"
 );
+const ROUNDING_VECTORS: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/test-vectors/spending-media-words-v2"
+);
 const SIGN_IN: &str = "fixture-sign-in";
 
 fn ready(state: &SharedState) {
@@ -214,6 +218,26 @@ async fn media_words_published_filings_match() {
         let mut bytes = serde_json::to_vec_pretty(&card).unwrap();
         bytes.push(b'\n');
         let file = format!("{name}.card.json");
+        if name == "transcription" {
+            let rounded = Path::new(ROUNDING_VECTORS);
+            let readme = std::fs::read(rounded.join("README.md")).unwrap();
+            let sums = format!(
+                "{:x}  README.md\n{:x}  {file}\n",
+                Sha256::digest(readme),
+                Sha256::digest(&bytes),
+            );
+            for (name, bytes) in [(&*file, bytes.as_slice()), ("SHA256SUMS", sums.as_bytes())] {
+                if let Some(dir) = export {
+                    let version = dir.join("spending-media-words-v2");
+                    std::fs::create_dir_all(&version).unwrap();
+                    std::fs::write(version.join(name), bytes).unwrap();
+                } else {
+                    assert_eq!(std::fs::read(rounded.join(name)).unwrap(), bytes, "{name}");
+                }
+            }
+            // The first edition still includes the exact card in its checksum list.
+            bytes = std::fs::read(vectors.join(&file)).unwrap();
+        }
         writeln!(hashes, "{:x}  {file}", Sha256::digest(&bytes)).unwrap();
         check(&file, &bytes);
     }
@@ -235,6 +259,54 @@ async fn media_words_published_filings_match() {
         assert!(used.contains(code), "no card used {code}");
     }
     check("SHA256SUMS", hashes.as_bytes());
+}
+
+#[tokio::test]
+async fn media_words_round_prices_and_room_without_changing_producer_text_or_scope() {
+    let state = test_state();
+    ready(&state);
+    settings(
+        &state,
+        json!({
+            "overall":{"day_usd":1}, "at_limit":"card",
+            "media":[allowance("low", json!({"overall":true}), "video", 1)],
+        }),
+    );
+    let left = 9_950_001;
+    let mut earlier = video(DOLLAR - left);
+    earlier["request_id"] = json!("earlier");
+    assert_eq!(verdict(&state, earlier, NOW)["decision"], "allow");
+
+    let mut body = video(9_960_000);
+    body["max_cost_nanos"] = json!(10_000_001);
+    // The producer's description is opaque, even when it contains a price.
+    body["media"]["output"] = json!("1 video with a $0.004976 prop");
+    let card = file(&state, body).await;
+    assert_eq!(card["facts"][0]["value"], "1 video with a $0.004976 prop");
+    assert_eq!(
+        card["facts"][3]["value"],
+        "Estimated $0.01, $0.02 to reserve"
+    );
+    assert!(card["prompt"].as_str().unwrap().starts_with(
+        "Make 1 video with a $0.004976 prop? Estimated cost $0.01, $0.02 to reserve."
+    ));
+    let media = &card["scope"]["media"];
+    assert_eq!(media["est_cost_nanos"], 9_960_000);
+    assert_eq!(media["max_cost_nanos"], 10_000_001);
+    assert_eq!(media["output"], "1 video with a $0.004976 prop");
+    assert_eq!(media["allowances"][0]["remaining_nanos"], left);
+    assert_eq!(media["limits"][0]["remaining_nanos"], left);
+    let words = &card["words"];
+    let cost = &words["facts"][3]["value"]["values"];
+    assert_eq!(cost["estimate"]["nanos"], 10_000_000);
+    assert_eq!(cost["reserve"]["nanos"], 20_000_000);
+    for index in [5, 6] {
+        assert_eq!(card["facts"][index]["value"], "$1.00 limit, $0.0099 left");
+        assert_eq!(
+            words["facts"][index]["value"]["values"]["left"]["nanos"],
+            9_900_000
+        );
+    }
 }
 
 #[tokio::test]

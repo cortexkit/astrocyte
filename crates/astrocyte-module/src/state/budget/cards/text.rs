@@ -83,16 +83,20 @@ pub(super) fn describe_run(
     if !valid_run(card, q) {
         return Err("Invalid saved run approval.");
     }
-    let extra = usd(i64::try_from(q.extra_nanos).map_err(|_| "Invalid approval amount.")?);
+    let money = CardMoney::for_card(card);
+    let extra = money.usd(
+        i64::try_from(q.extra_nanos).map_err(|_| "Invalid approval amount.")?,
+        Direction::Exact,
+    );
     let limit = &card.limit;
     let mut prompt = limit_sentence(
         &limit.scope,
         &limit.period_kind,
         limit.limit_nanos,
         card.counted_nanos,
-        original(card),
+        card,
     );
-    let step = usd(card.estimated_nanos);
+    let step = money.usd(card.estimated_nanos, Direction::Up);
     prompt.push_str(&format!(" The next step could cost {step}."));
     if let Some(increase) = card
         .filing_request
@@ -114,7 +118,7 @@ pub(super) fn describe_run(
     *cost = fact("Estimated step cost", step);
     if !original(card) {
         let above = if card.counted_nanos > limit.limit_nanos {
-            format!("above {}", usd(card.counted_nanos))
+            format!("above {}", money.usd(card.counted_nanos, Direction::Exact))
         } else {
             "over the limit".to_owned()
         };
@@ -126,7 +130,10 @@ pub(super) fn describe_run(
         facts.push(fact(label, &extra));
         facts.push(fact(
             format!("Approval ceiling {period}"),
-            usd(ceiling(card, q).ok_or("Invalid approval ceiling.")?),
+            money.usd(
+                ceiling(card, q).ok_or("Invalid approval ceiling.")?,
+                Direction::Exact,
+            ),
         ));
         if q.reusable {
             params["options"][0] = json!({"id":ALLOW_RUN,"label":format!("Allow up to {extra} {above}"),"effect":"grant"});
@@ -137,7 +144,10 @@ pub(super) fn describe_run(
         return Ok(());
     }
     let above = if card.counted_nanos > limit.limit_nanos {
-        format!("above the current total of {}", usd(card.counted_nanos))
+        format!(
+            "above the current total of {}",
+            money.usd(card.counted_nanos, Direction::Exact)
+        )
     } else {
         "over the limit".to_owned()
     };
@@ -195,7 +205,7 @@ fn owner_words(scope: &str) -> (&'static str, &'static str) {
 }
 
 fn reservation(card: &BudgetCard, increase: i64) -> String {
-    let increase = usd(increase);
+    let increase = CardMoney::for_card(card).usd(increase, Direction::Up);
     if original(card) {
         format!(" Including the earlier reservation, this would add {increase} to the total.")
     } else {
@@ -205,12 +215,20 @@ fn reservation(card: &BudgetCard, increase: i64) -> String {
     }
 }
 
-fn limit_sentence(scope: &str, period: &str, limit: i64, counted: i64, original: bool) -> String {
+fn limit_sentence(
+    scope: &str,
+    period: &str,
+    limit: i64,
+    counted: i64,
+    card: &BudgetCard,
+) -> String {
+    let money = CardMoney::for_card(card);
+    let original = original(card);
     let whose = owner_words(scope).0;
-    let (cap, adjective) = (usd(limit), period_adjective(period));
+    let (cap, adjective) = (money.usd(limit, Direction::Exact), period_adjective(period));
     let left = room_left(limit, counted);
     if left > 0 {
-        let left = usd(left);
+        let left = money.usd(left, Direction::Down);
         if original {
             format!("{whose} {cap} {adjective} limit has {left} left after reservations.")
         } else {
@@ -222,7 +240,8 @@ fn limit_sentence(scope: &str, period: &str, limit: i64, counted: i64, original:
         } else {
             "This month's"
         };
-        format!("{whose} {adjective} limit is {cap}. {when} total is already {}, including reservations.", usd(counted))
+        let counted = money.usd(counted, Direction::Up);
+        format!("{whose} {adjective} limit is {cap}. {when} total is already {counted}, including reservations.")
     } else {
         format!("{whose} {cap} {adjective} limit is used up.")
     }
@@ -236,6 +255,7 @@ pub(super) fn room_left(limit: i64, counted: i64) -> i64 {
 /// reserved and never spent. So the card says how much is left, and keeps what was paid
 /// apart from the rest.
 fn balance_text(card: &BudgetCard, balance: CardBalance) -> Result<CardText, &'static str> {
+    let money = CardMoney::for_card(card);
     let key = &card.limit;
     let (limit_label, paid_label) = match key.period_kind.as_str() {
         "day" => ("Daily limit", "Paid today"),
@@ -255,9 +275,10 @@ fn balance_text(card: &BudgetCard, balance: CardBalance) -> Result<CardText, &'s
         &key.period_kind,
         key.limit_nanos,
         card.counted_nanos,
-        original(card),
+        card,
     );
-    let price_fact = if let Some(estimate) = card.estimate().map(usd) {
+    let price_fact = if let Some(estimate) = card.estimate() {
+        let estimate = money.usd(estimate, Direction::Up);
         sentences.push_str(&format!(" This request could cost {estimate}."));
         fact("Estimated request cost", estimate)
     } else {
@@ -268,10 +289,13 @@ fn balance_text(card: &BudgetCard, balance: CardBalance) -> Result<CardText, &'s
         sentences.push_str(&reservation(card, increase));
     }
     let mut facts = vec![
-        fact(limit_label, usd(key.limit_nanos)),
-        fact(paid_label, usd(balance.paid_nanos)),
-        fact("Reserved", usd(balance.held_nanos)),
-        fact("Estimated, price pending", usd(balance.estimated_nanos)),
+        fact(limit_label, money.usd(key.limit_nanos, Direction::Exact)),
+        fact(paid_label, money.usd(balance.paid_nanos, Direction::Up)),
+        fact("Reserved", money.usd(balance.held_nanos, Direction::Up)),
+        fact(
+            "Estimated, price pending",
+            money.usd(balance.estimated_nanos, Direction::Up),
+        ),
         price_fact,
     ];
     for limit in &card.further_limits {
@@ -279,7 +303,7 @@ fn balance_text(card: &BudgetCard, balance: CardBalance) -> Result<CardText, &'s
         let scope = limit["scope"].as_str().unwrap_or_default();
         let period = limit["period"].as_str().unwrap_or_default();
         sentences.push(' ');
-        sentences.push_str(&limit_sentence(scope, period, cap, counted, original(card)));
+        sentences.push_str(&limit_sentence(scope, period, cap, counted, card));
         facts.push(fact(
             format!(
                 "{} {} limit",
@@ -288,9 +312,9 @@ fn balance_text(card: &BudgetCard, balance: CardBalance) -> Result<CardText, &'s
             ),
             format!(
                 "{} limit, {} counted, {} left",
-                usd(cap),
-                usd(counted),
-                usd(room_left(cap, counted))
+                money.usd(cap, Direction::Exact),
+                money.usd(counted, Direction::Up),
+                money.usd(room_left(cap, counted), Direction::Down)
             ),
         ));
     }
@@ -313,10 +337,10 @@ pub(super) fn further_amounts(limit: &Value) -> Result<(i64, i64), &'static str>
     Ok((amount("limit_nanos")?, amount("spent_nanos")?))
 }
 
-/// The text of cards saved without a balance. Approvals may already have such a card,
-/// and one ID must never be sent with a different body, so this text can't change.
+/// Keep the wording of cards without a saved balance, independently of money formatting.
 fn reached_text(card: &BudgetCard) -> Result<CardText, &'static str> {
-    let limit = usd(card.limit.limit_nanos);
+    let money = CardMoney::for_card(card);
+    let limit = money.usd(card.limit.limit_nanos, Direction::Exact);
     let adjective = period_adjective(&card.limit.period_kind);
     let (limit_label, spent_label) = match adjective {
         "daily" => ("Daily limit", "Spent today"),
@@ -328,7 +352,7 @@ fn reached_text(card: &BudgetCard) -> Result<CardText, &'static str> {
         "project" => format!("This project reached its {limit} {adjective} limit."),
         _ => format!("This Fonso reached its {limit} {adjective} limit."),
     };
-    let (need, need_fact) = match card.estimate().map(usd) {
+    let (need, need_fact) = match card.estimate().map(|nanos| money.usd(nanos, Direction::Up)) {
         Some(more) => (
             format!("This needs about {more} more."),
             fact("This needs about", more),
@@ -340,13 +364,14 @@ fn reached_text(card: &BudgetCard) -> Result<CardText, &'static str> {
     };
     let mut facts = vec![
         fact(limit_label, limit),
-        fact(spent_label, usd(card.counted_nanos)),
+        fact(spent_label, money.usd(card.counted_nanos, Direction::Up)),
         need_fact,
     ];
     let mut sentences = format!("{reached} {need}");
     for limit in &card.further_limits {
         let (cap, spent) = further_amounts(limit)?;
-        let (cap, spent) = (usd(cap), usd(spent));
+        let cap = money.usd(cap, Direction::Exact);
+        let spent = money.usd(spent, Direction::Up);
         let adjective = period_adjective(limit["period"].as_str().unwrap_or_default());
         let (whose, scope) = match limit["scope"].as_str() {
             Some("overall") => ("your", "Overall"),

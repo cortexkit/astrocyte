@@ -93,8 +93,8 @@ async fn budget_card_that_replaces_another_shows_its_own_check() {
         assert!(state.flush_budget_mirror().unwrap());
         assert_eq!(
             saved_details(&state, &again)["filing_request"],
-            json!({"spender_module": "unknown", "format":"english", "balance":
-                {"paid_nanos": 0, "held_nanos": 2 * ONE_DOLLAR, "estimated_nanos": 0}})
+            json!({"spender_module": "unknown", "format":"english", "round_money":true,
+                "balance":{"paid_nanos": 0, "held_nanos": 2 * ONE_DOLLAR, "estimated_nanos": 0}})
         );
         assert_eq!(
             filed(&state, NOW).await[0]["prompt"],
@@ -136,6 +136,6 @@ async fn budget_media_card_saves_no_balance() {
     assert_eq!(details["crossed_ordinary"].as_array().unwrap().len(), 1);
     assert_eq!(
         details["filing_request"],
-        json!({"spender_module": "unknown", "format":"english"})
+        json!({"spender_module": "unknown", "format":"english", "round_money":true})
     );
 }

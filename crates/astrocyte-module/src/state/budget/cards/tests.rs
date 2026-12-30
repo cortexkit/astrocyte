@@ -171,7 +171,8 @@ fn remove_saved_balance(state: &SharedState, card: &str) {
     change_saved(
         state,
         card,
-        "json_remove(media_context,'$.filing_request.balance','$.filing_request.format')",
+        "json_remove(media_context,'$.filing_request.balance','$.filing_request.format',
+            '$.filing_request.round_money')",
     );
 }
 
