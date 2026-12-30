@@ -41,6 +41,9 @@
             {
               "cache_read": 0,
               "cause": "view_changed",
+              "estimated": [
+                "cache_read"
+              ],
               "harness": "pi",
               "occurred_at_ms": 4000000000002,
               "order": 1,

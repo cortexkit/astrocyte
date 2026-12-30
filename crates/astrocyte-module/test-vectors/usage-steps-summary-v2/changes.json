@@ -58,6 +58,9 @@
           "cache_read": 0,
           "cause": "view_changed",
           "committed_at_ms": 4000000000050,
+          "estimated": [
+            "cache_read"
+          ],
           "harness": "pi",
           "model": "model",
           "occurred_at_ms": 4000000000002,

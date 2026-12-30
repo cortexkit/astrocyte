@@ -1016,6 +1016,8 @@ fn append_session(
             .prepare_cached(MESSAGE_ID_SQL)?
             .query_row([step.cursor], |row| row.get(0))?;
         step.set_recorded(step_turn::for_cursor(conn, step.cursor)?);
+        // The history marks these counts as estimated, so the feed must, too.
+        cache::hydrate_step_estimates(conn, std::slice::from_mut(&mut step))?;
         let mut row = row_body(
             harness,
             session,

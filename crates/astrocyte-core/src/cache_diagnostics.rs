@@ -2107,7 +2107,10 @@ fn estimated_row_names(measurements: &[(String, String)]) -> Vec<String> {
     cortexkit_usage_steps::live_row_estimated(&estimated)
 }
 
-fn hydrate_step_estimates(conn: &Connection, steps: &mut [CacheStep]) -> rusqlite::Result<()> {
+pub(crate) fn hydrate_step_estimates(
+    conn: &Connection,
+    steps: &mut [CacheStep],
+) -> rusqlite::Result<()> {
     if steps.is_empty() {
         return Ok(());
     }
@@ -4888,6 +4891,10 @@ mod tests {
             );
             assert!(plan.contains("SEARCH m USING INDEX"), "{plan}");
             assert_eq!(plan.matches("SCAN ").count(), 1, "{plan}");
+            // Filling the feed ran the same cached statement once per step.
+            conn.prepare_cached(STEP_ESTIMATES_SQL)
+                .unwrap()
+                .reset_status(rusqlite::StatementStatus::VmStep);
             let reply = steps_from_store(&conn, &query("claude-code", "s", 10, None)).unwrap();
             assert_eq!(reply.steps.len(), 10);
             let steps = conn

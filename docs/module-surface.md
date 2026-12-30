@@ -1801,8 +1801,9 @@ step with no durable record stays a live-only row with `source: "runner"`.
   `crates/astrocyte-module/test-vectors/usage-steps-service-tier-v1/`.
 - On a stopped step, `estimated` lists the counters the runner estimated; it is
   omitted when none are estimated, and unknown counters (including hidden
-  reasoning the provider did not report) remain absent. A file row in the feed keeps
-  an estimate if its counter is missing or matches the estimate, but never
+  reasoning the provider did not report) remain absent. A file row in the feed has
+  the ledger's own marks, as in `usage.cache.steps`. It also keeps
+  a runner's estimate if its counter is missing or matches the estimate, but never
   replaces a different recorded value or adds estimates to `usage.cache.steps`.
 - `started_at_ms` and `finished_at_ms` are the event's request start and
   completion timestamps, not a reinterpretation of `occurred_at_ms`.

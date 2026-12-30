@@ -300,7 +300,9 @@ fn history_pages(state: &SharedState, summary: &Value) -> [Value; 2] {
     {
         assert_projection(bar, full);
         let feed_bar = row(summary, bar["step_ref"].as_str().unwrap());
-        assert_eq!(bar["turn"], feed_bar["turn"]);
+        for name in ["cache_read", "prompt", "estimated"].iter().chain(&FIELDS) {
+            assert_eq!(bar.get(name), feed_bar.get(name), "{name}: {bar}");
+        }
         assert_eq!(bar["harness"], "pi");
         assert_eq!(bar["cursor"], full["cursor"]);
         assert!(bar.get("source").is_none());
@@ -417,6 +419,9 @@ fn save_vectors(frames: [(&str, Value, &str); 5]) {
     let mut readme = String::from(
         "# Small step bars v2\n\n\
          Requests and replies from the Spending Tracker. All identifiers, times and counts are invented.\n\n\
+         The Tracker lists the capability `usage-steps-summary/v2` when it serves all three:\n\
+         `usage.steps.summary` and `usage.steps.read` (`view: \"changes\"`) with `version: 2`,\n\
+         and `usage.cache.steps` with `view: \"bars\"`.\n\n\
          Regenerate this unpublished set with `ASTROCYTE_REGENERATE_STEP_BARS_V2=1 cargo test\n\
          --workspace --locked step_bars_v2_match_full_rows_and_served_vectors`.\n\n\
          | File | What it shows | SHA-256 |\n| --- | --- | --- |\n",
