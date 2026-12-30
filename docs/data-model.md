@@ -1,11 +1,11 @@
 # Data model
 
 astrocyte keeps one SQLite ledger at `<data home>/cortexkit/astrocyte/store.db`.
-The schema is the `MIGRATIONS` chain in `crates/astrocyte-core/src/store.rs`, now at version 124.
+The schema is the `MIGRATIONS` chain in `crates/astrocyte-core/src/store.rs`, now at version 125.
 A schema change appends a migration; an applied migration is never edited.
 Startup and Doctor use `STORE_CHAIN` to check a newer store. It is refused
 unless the store records a required version this build knows. No step through
-124 is marked harmless. See the [rollback guidance](operations.md#8-going-back-to-an-earlier-version).
+125 is marked harmless. See the [rollback guidance](operations.md#8-going-back-to-an-earlier-version).
 
 Connection initialization checks JSON, triggers and partial indexes, verifies
 foreign-key enforcement, and sets a 5000 ms busy timeout. The report connection
@@ -155,9 +155,13 @@ of one.
 | `valuation_state` | The singleton records synchronized rate, valuation-config and plan-record generations. | Valuation maintenance and plan-record triggers update it. |
 | `valuation_hour` | Each row records an hour's revision, three built generations and independent valuation state. | Ledger and plan triggers invalidate hours; valuation publication completes them. |
 | `valuation_cell` | Each row splits a summary key by plan member and subscription ledger record, retaining recorded counters, quantities and currency sums alongside the cell's list value and unvalued reasons. The list value is stored unrounded, in the valuer's numerator units (`ListValue` in `valuation.rs`), and is rounded to whole nanodollars only when a report serves it. | Valuation rebuilds replace these rows without changing spend summaries. |
-| `attribution_hour` | Each row tracks an independent attribution revision and completion marks for that revision and the existing summary/valuation hour revisions. | Builders publish completion marks; attribution changes can invalidate only these projections. |
+| `attribution_hour` | Each row tracks an independent attribution revision and completion marks for that revision and the existing summary/valuation hour revisions. The paid-call projection records both the summary and attribution revisions. | Builders publish completion marks; attribution changes can invalidate only these projections. |
 | `attribution_cell` | Each row aggregates an hour, currency, attribution tuple, provider and model, retaining counters, exact quantities with presence counts, recorded currency sums and the exact metered subtotal before charge bases are combined. | The summary pass replaces these rows from its existing ledger read. |
 | `attribution_valuation_cell` | Each row adds the plan member and immutable plan record to an attribution key and retains the recorded payload, exact list numerator and unvalued reasons. | The valuation pass replaces these rows from its existing ledger read. |
+| `paid_call_cell` | Each row totals the nonzero recorded USD charges of CortexKit metered calls by whole UTC hour, payer and attribution cell key. Amounts are exact integer text. | The summary pass fills these rows for all paying keys. A changed summary or attribution revision makes them stale. |
+| `paid_key_usage` | Each row totals the allowance quantity by whole UTC hour, payer and unit. This includes USD and measured units, even for keys with no allowance. | The summary pass fills these rows alongside `paid_call_cell`, under the same completion marks. |
+| `attribution_span` | Each row identifies a finished run of whole hours within one UTC day and one local day in the computer's allowance time zone. The calendar run may include hours with no calls. | Inserting an attribution hour or updating its attribution or valuation revision clears the span's built mark. |
+| `attribution_span_cell` | Each row merges the recorded and list-value inputs of current `attribution_valuation_cell` rows for a span, by the same key without the hour. | The summary pass publishes the cells and the built mark together. Rebuilding in a new allowance time zone replaces the old spans once the new ones for that day are ready. |
 | `valuation_run_cell` | Each row holds typed Runs counters, token sums and exact valuation inputs by hour and integer keys for the atom or ungrouped category, provider, model and attribution. Totals scan the counters in this table rather than a copy in a covering index. | The valuation pass replaces these rows. |
 | `valuation_run_hour` | Each row records which atom, valuation and attribution revisions the Runs cells reflect. | Runs valuation publishes these marks independently of report valuation. |
 | `valuation_run_dirty_hour` | Each row queues a Runs valuation hour without changing ordinary report cells. | Changes to the inputs queue hours; successful Runs valuation removes these keys. |
@@ -2011,6 +2015,21 @@ ranges when an Antigravity event or an attempt detail arrives; existing app
 ranges are unchanged. `usage.steps.hosts` still checks for a main Antigravity
 payer record or a whole Model Runner attempt before listing either host.
 Test: `step_hosts_upgrade_118_to_119_matches_a_new_store`.
+
+## Schema 125: stored inputs for the Analytics report
+
+Migration 125 creates the projections without reading any calls or filling any
+cells. The summary pass fills finished hours and spans in the background, newest
+first. Reports compare the paid-call completion marks with the current summary
+and attribution revisions in the report snapshot. They read the ledger for
+uncached hours, partial hours and, for allowance usage, calls without an occurrence
+time. Credits still round once for each payer and local day in each report group.
+
+A span can replace hourly cells only if it fits both the report interval and
+the requested bucket without crossing that report's local midnight, every
+existing hour is current, and the span accounts for the same number of calls.
+If any check fails, the report reads the hours as usual. The span's cells carry
+unrounded values, so the UTC fee-day weights and recorded costs do not change.
 
 ## Schema 124: plans of calls recorded under a sign-in's name
 

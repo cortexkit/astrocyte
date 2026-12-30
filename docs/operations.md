@@ -310,7 +310,7 @@ read. Tests: `a_time_in_the_future_is_due`,
 ## 8. Going back to an earlier version
 
 Since 0.1.1 a store records which schema step a build must know; every step
-through 124 is required. Startup and `ck doctor` use that record to check newer
+through 125 is required. Startup and `ck doctor` use that record to check newer
 stores. So 0.1.2 refuses a store of 0.1.3, 0.1.1 one of 0.1.2, and 0.1.0, which does not read the
 record, refuses any store newer than 109. `ck upgrade --undo` and automatic
 rollback still restore the copy made before the update. The Tracker reads each source again from its saved
