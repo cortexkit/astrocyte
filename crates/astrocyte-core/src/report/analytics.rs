@@ -247,15 +247,19 @@ impl ParsedReport {
     /// falls on the next UTC day. The fee period keeps its original bounds.
     pub fn last_scan_hour(&self, end: i64) -> Result<i64, ReportError> {
         let last = (end - 1).div_euclid(DAY) * 24 + 23;
+        Ok(last.max((self.scan_end(end)? - 1).div_euclid(HOUR)))
+    }
+
+    pub(super) fn scan_end(&self, end: i64) -> Result<i64, ReportError> {
         if self.grain == Grain::Hour || self.timezone == chrono_tz::UTC {
-            return Ok(last);
+            return Ok(end);
         }
         let midnight = local_date(end, self.timezone)?.and_time(chrono::NaiveTime::MIN);
         let chrono::LocalResult::Ambiguous(_, later) = self.timezone.from_local_datetime(&midnight)
         else {
-            return Ok(last);
+            return Ok(end);
         };
-        Ok(last.max((later.timestamp_millis() - 1).div_euclid(HOUR)))
+        Ok(end.max(later.timestamp_millis()))
     }
 
     pub fn matches_origin(&self, producer: Option<&str>, runner: Option<&str>) -> bool {
@@ -364,6 +368,27 @@ pub(super) fn slice_end(
         }
     }
     Ok(until)
+}
+
+/// Parts of a UTC hour that visits more than one local date. An empty result
+/// leaves the hour whole, including clock changes entirely within one date.
+pub(super) fn day_parts(start: i64, end: i64, zone: Tz) -> Result<Vec<(i64, i64)>, ReportError> {
+    if zone == chrono_tz::UTC || super::allowances::one_local_day(zone, start, end)? {
+        return Ok(Vec::new());
+    }
+    let first = local_date(start, zone)?;
+    let mut changes_date = false;
+    let mut parts = Vec::new();
+    let mut at = start;
+    while at < end {
+        let date = local_date(at, zone)?;
+        changes_date |= date != first;
+        let (_, bucket_end) = bucket_bounds_for_date(date, zone, Grain::Day)?;
+        let until = slice_end(at, end, bucket_end, zone, Grain::Day)?;
+        parts.push((at, until));
+        at = until;
+    }
+    Ok(if changes_date { parts } else { Vec::new() })
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]

@@ -9,21 +9,33 @@ const CURRENT: &str = "FROM attribution_hour a JOIN summary_hour s USING(kind,ho
     WHERE a.kind=0 AND a.hour_number>=?1 AND a.hour_number<?2
       AND a.paid_revision=s.revision AND a.paid_attribution_revision=a.revision";
 
+// Read the completion mark even for a part with no paying calls or usage rows.
+fn parts_sql() -> String {
+    format!("current AS MATERIALIZED (
+            SELECT a.hour_number*{HOUR_MS} AS start,(a.hour_number+1)*{HOUR_MS} AS end,a.paid_parts {CURRENT}
+         ), parts(from_ms,to_ms) AS (
+            SELECT start,end FROM current WHERE paid_parts IS NULL
+            UNION ALL
+            SELECT json_extract(p.value,'$[0]'),json_extract(p.value,'$[1]')
+            FROM current CROSS JOIN json_each(current.paid_parts) p WHERE paid_parts IS NOT NULL
+         )")
+}
+
 // Some migration fixtures run the same report before and after the historical
 // step they exercise. Served reports always open a migrated store.
 #[cfg(test)]
 fn available(conn: &Connection) -> Result<bool, ReportError> {
     Ok(conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='paid_call_cell')",
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('paid_call_cell') WHERE name='from_ms')",
         [],
         |r| r.get(0),
     )?)
 }
 
-fn whole_hours((from, to): (i64, i64)) -> (i64, i64) {
+fn covering_hours((from, to): (i64, i64)) -> (i64, i64) {
     (
-        from.div_euclid(HOUR_MS) + i64::from(from.rem_euclid(HOUR_MS) != 0),
-        to.div_euclid(HOUR_MS),
+        from.div_euclid(HOUR_MS),
+        to.div_euclid(HOUR_MS) + i64::from(to.rem_euclid(HOUR_MS) != 0),
     )
 }
 
@@ -34,7 +46,7 @@ pub(in crate::report) fn read_usage(
     units: &BTreeMap<&str, &str>,
 ) -> Result<DatedUsage, ReportError> {
     let (from, to) = range;
-    let (first, after) = whole_hours(range);
+    let (first, after) = covering_hours(range);
     #[cfg(test)]
     if !available(conn)? {
         return allowance::read_dates(conn, from, to, zone, units).map_err(ReportError::Allowance);
@@ -47,22 +59,23 @@ pub(in crate::report) fn read_usage(
         "WITH keys AS MATERIALIZED (
             SELECT d.value_id,d.value,k.value AS unit FROM json_each(?3) k
             CROSS JOIN summary_value d ON d.value=k.key
-         ), current AS (SELECT a.hour_number {CURRENT})
-         SELECT h.hour_number,d.value,p.quantity FROM current h
-         LEFT JOIN paid_key_usage p ON p.hour_number=h.hour_number
+         ), {}
+         SELECT h.from_ms,h.to_ms,d.value,p.quantity FROM parts h
+         LEFT JOIN paid_key_usage p ON p.from_ms=h.from_ms AND p.to_ms=h.to_ms
             AND (p.payer,p.unit) IN (SELECT value_id,unit FROM keys)
-         LEFT JOIN summary_value d ON d.value_id=p.payer ORDER BY h.hour_number"
+         LEFT JOIN summary_value d ON d.value_id=p.payer
+         WHERE h.from_ms>=?4 AND h.to_ms<=?5 ORDER BY h.from_ms",
+        parts_sql()
     ))?;
-    let mut rows = stmt.query(params![first, after, keys])?;
+    let mut rows = stmt.query(params![first, after, keys, from, to])?;
     let mut output = BTreeMap::new();
     let mut cursor = from;
     let mut cached = None;
     let mut missing = Vec::new();
     while let Some(row) = rows.next()? {
-        let hour: i64 = row.get(0)?;
-        if cached.is_none_or(|(last, _)| hour != last) {
-            let start = hour * HOUR_MS;
-            let end = start + HOUR_MS;
+        let start = row.get(0)?;
+        if cached.is_none_or(|(last, _)| start != last) {
+            let end = row.get(1)?;
             let date = if one_local_day(zone, start, end)? {
                 if cursor < start {
                     missing.push((cursor, start));
@@ -72,10 +85,10 @@ pub(in crate::report) fn read_usage(
             } else {
                 None
             };
-            cached = Some((hour, date));
+            cached = Some((start, date));
         }
-        if let (Some((_, Some(date))), Some(payer)) = (cached, row.get::<_, Option<String>>(1)?) {
-            let quantity = parse_exact(row.get(2)?)?;
+        if let (Some((_, Some(date))), Some(payer)) = (cached, row.get::<_, Option<String>>(2)?) {
+            let quantity = parse_exact(row.get(3)?)?;
             allowance::add(
                 output
                     .entry(payer)
@@ -110,13 +123,18 @@ pub(super) struct StoredCall {
     pub(super) nanos: i128,
 }
 
+pub(super) struct StoredPart {
+    pub(super) end: i64,
+    pub(super) calls: Vec<StoredCall>,
+}
+
 pub(super) fn read_calls(
     conn: &Connection,
     range: (i64, i64),
     projection: Projection<'_>,
-) -> Result<BTreeMap<i64, Vec<StoredCall>>, ReportError> {
-    let (first, after) = whole_hours(range);
-    let mut result = BTreeMap::<_, Vec<_>>::new();
+) -> Result<BTreeMap<i64, StoredPart>, ReportError> {
+    let (first, after) = covering_hours(range);
+    let mut result = BTreeMap::new();
     if first >= after {
         return Ok(result);
     }
@@ -131,21 +149,26 @@ pub(super) fn read_calls(
     let mut stmt = conn.prepare_cached(&format!(
         "WITH keys AS MATERIALIZED (
             SELECT d.value_id,d.value FROM json_each(?3) k CROSS JOIN summary_value d ON d.value=k.value
-         ), current AS (SELECT a.hour_number {CURRENT})
-         SELECT h.hour_number,d.value,p.attribution,p.provider,p.model,p.nanos FROM current h
-         LEFT JOIN paid_call_cell p ON p.hour_number=h.hour_number AND p.payer IN (SELECT value_id FROM keys)
-         LEFT JOIN summary_value d ON d.value_id=p.payer"
+         ), {}
+         SELECT h.from_ms,h.to_ms,d.value,p.attribution,p.provider,p.model,p.nanos FROM parts h
+         LEFT JOIN paid_call_cell p ON p.from_ms=h.from_ms AND p.to_ms=h.to_ms AND p.payer IN (SELECT value_id FROM keys)
+         LEFT JOIN summary_value d ON d.value_id=p.payer
+         WHERE h.from_ms>=?4 AND h.to_ms<=?5", parts_sql()
     ))?;
-    let mut rows = stmt.query(params![first, after, encode(&keys)?])?;
+    let mut rows = stmt.query(params![first, after, encode(&keys)?, range.0, range.1])?;
     while let Some(row) = rows.next()? {
-        let calls = result.entry(row.get(0)?).or_default();
-        if let Some(payer) = row.get(1)? {
-            calls.push(StoredCall {
+        let end = row.get(1)?;
+        let part = result.entry(row.get(0)?).or_insert_with(|| StoredPart {
+            end,
+            calls: Vec::new(),
+        });
+        if let Some(payer) = row.get(2)? {
+            part.calls.push(StoredCall {
                 payer,
-                attribution: row.get(2)?,
-                provider: row.get(3)?,
-                model: row.get(4)?,
-                nanos: parse_exact(row.get(5)?)?,
+                attribution: row.get(3)?,
+                provider: row.get(4)?,
+                model: row.get(5)?,
+                nanos: parse_exact(row.get(6)?)?,
             });
         }
     }
@@ -164,12 +187,24 @@ struct Build {
     hour: i64,
     revision: i64,
     attribution_revision: i64,
+    first: Part,
+    following: Vec<Part>,
+    layout: Option<String>,
+}
+
+struct Part {
+    range: (i64, i64),
     calls: Calls,
     usage: BTreeMap<(String, String), i128>,
 }
 
 impl Maintenance {
-    pub(super) fn read(&mut self, conn: &Connection, now: i64) -> Result<bool, ReportError> {
+    pub(super) fn read(
+        &mut self,
+        conn: &Connection,
+        now: i64,
+        zone: Tz,
+    ) -> Result<bool, ReportError> {
         let ceiling = now.div_euclid(HOUR_MS);
         // Start with the partial index. Starting with summary_hour probes the
         // empty index once for every finished hour when there is no work.
@@ -192,26 +227,21 @@ impl Maintenance {
         };
         self.after = Some(number);
         let (start, last) = interval(Hour { kind: 0, number })?;
-        let range = (start, last.checked_add(1).ok_or(ReportError::Calendar)?);
-        let ledger = load_base_calls(conn, range, None)?;
-        let stamps = attribution::credit_stamps(conn, &ledger)?;
-        let mut resolver = crate::attribution::Resolver::default();
-        let mut calls = BTreeMap::new();
-        for (event, payer) in paying_calls(&ledger) {
-            let (tuple, _) = attribution::resolve(&mut resolver, conn, &ledger, event, &stamps)?;
-            let key = AttributionKey::new(&valuation_key(&ledger, event), &tuple);
-            sum(
-                calls.entry((payer.to_owned(), key)).or_default(),
-                event.priced_nanos,
-            )?;
-        }
-        let usage = allowance::hour_units(conn, range).map_err(ReportError::Allowance)?;
+        let end = last.checked_add(1).ok_or(ReportError::Calendar)?;
+        let ranges = analytics::day_parts(start, end, zone)?;
+        let layout = (!ranges.is_empty()).then(|| encode(&ranges)).transpose()?;
+        let mut ranges = ranges.into_iter();
+        let first = Part::read(conn, ranges.next().unwrap_or((start, end)))?;
+        let following = ranges
+            .map(|range| Part::read(conn, range))
+            .collect::<Result<_, _>>()?;
         self.build = Some(Build {
             hour: number,
             revision,
             attribution_revision,
-            calls,
-            usage,
+            first,
+            following,
+            layout,
         });
         Ok(true)
     }
@@ -234,39 +264,75 @@ impl Maintenance {
     }
 }
 
+impl Part {
+    fn read(conn: &Connection, range: (i64, i64)) -> Result<Self, ReportError> {
+        let ledger = load_base_calls(conn, range, None)?;
+        let stamps = attribution::credit_stamps(conn, &ledger)?;
+        let mut resolver = crate::attribution::Resolver::default();
+        let mut calls = BTreeMap::new();
+        for (event, payer) in paying_calls(&ledger) {
+            let (tuple, _) = attribution::resolve(&mut resolver, conn, &ledger, event, &stamps)?;
+            let key = AttributionKey::new(&valuation_key(&ledger, event), &tuple);
+            sum(
+                calls.entry((payer.to_owned(), key)).or_default(),
+                event.priced_nanos,
+            )?;
+        }
+        let usage = allowance::hour_units(conn, range).map_err(ReportError::Allowance)?;
+        Ok(Self {
+            range,
+            calls,
+            usage,
+        })
+    }
+}
+
 impl Build {
     fn publish(self, tx: &Transaction<'_>) -> Result<(), ReportError> {
         let mut ids = HashMap::new();
+        let (start, _) = interval(Hour {
+            kind: 0,
+            number: self.hour,
+        })?;
+        let end = start.checked_add(HOUR_MS).ok_or(ReportError::Calendar)?;
         tx.execute(
-            "DELETE FROM paid_call_cell WHERE hour_number=?1",
-            [self.hour],
+            "DELETE FROM paid_call_cell WHERE from_ms>=?1 AND from_ms<?2",
+            params![start, end],
         )?;
         tx.execute(
-            "DELETE FROM paid_key_usage WHERE hour_number=?1",
-            [self.hour],
+            "DELETE FROM paid_key_usage WHERE from_ms>=?1 AND from_ms<?2",
+            params![start, end],
         )?;
         let mut call =
-            tx.prepare_cached("INSERT INTO paid_call_cell VALUES (?1,?2,?3,?4,?5,?6)")?;
-        let mut unit = tx.prepare_cached("INSERT INTO paid_key_usage VALUES (?1,?2,?3,?4)")?;
-        for ((payer, key), nanos) in self.calls {
-            let payer = value_id(tx, &mut ids, &Some(payer))?;
-            let [_, attribution, provider, model] = key.ids(tx, &mut ids)?;
-            call.execute(params![
-                self.hour,
-                payer,
-                attribution,
-                provider,
-                model,
-                nanos.to_string()
-            ])?;
-        }
-        for ((payer, name), quantity) in self.usage {
-            let payer = value_id(tx, &mut ids, &Some(payer))?;
-            unit.execute(params![self.hour, payer, name, quantity.to_string()])?;
+            tx.prepare_cached("INSERT INTO paid_call_cell VALUES (?1,?2,?3,?4,?5,?6,?7)")?;
+        let mut unit = tx.prepare_cached("INSERT INTO paid_key_usage VALUES (?1,?2,?3,?4,?5)")?;
+        for Part {
+            range: (start, end),
+            calls,
+            usage,
+        } in std::iter::once(self.first).chain(self.following)
+        {
+            for ((payer, key), nanos) in calls {
+                let payer = value_id(tx, &mut ids, &Some(payer))?;
+                let [_, attribution, provider, model] = key.ids(tx, &mut ids)?;
+                call.execute(params![
+                    start,
+                    end,
+                    payer,
+                    attribution,
+                    provider,
+                    model,
+                    nanos.to_string()
+                ])?;
+            }
+            for ((payer, name), quantity) in usage {
+                let payer = value_id(tx, &mut ids, &Some(payer))?;
+                unit.execute(params![start, end, payer, name, quantity.to_string()])?;
+            }
         }
         tx.execute(
-            "UPDATE attribution_hour SET paid_revision=?2,paid_attribution_revision=?3 WHERE kind=0 AND hour_number=?1",
-            params![self.hour, self.revision, self.attribution_revision],
+            "UPDATE attribution_hour SET paid_revision=?2,paid_attribution_revision=?3,paid_parts=?4 WHERE kind=0 AND hour_number=?1",
+            params![self.hour, self.revision, self.attribution_revision, self.layout],
         )?;
         Ok(())
     }
@@ -287,7 +353,7 @@ mod tests {
         let build = |conn: &mut Connection| {
             let mut work = Maintenance::default();
             let reader = conn.transaction().unwrap();
-            assert!(work.read(&reader, HOUR_MS).unwrap());
+            assert!(work.read(&reader, HOUR_MS, Tz::UTC).unwrap());
             reader.commit().unwrap();
             let tx = conn.transaction().unwrap();
             assert!(work.publish(&tx).unwrap());

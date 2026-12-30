@@ -1,6 +1,7 @@
 //! Summary and valuation maintenance have independent budgets, separate from tick scheduling.
 
 use super::*;
+use astrocyte_core::budget_periods::BudgetTimezone;
 
 /// Valuation owns a separate budget, so a stale list value never delays the
 /// summary maintenance that serves existing recorded-spend reports.
@@ -115,13 +116,17 @@ pub(super) fn summary_tick_within(
     if stop.load(Ordering::Relaxed) || started.elapsed() >= budget {
         return false;
     }
-    let span = span_step(state, summaries, stop);
+    // Both projections use one zone snapshot so paid work cannot publish a
+    // layout that the span walk never saw if the zone changes and changes back.
+    let zone = state.allowance_time_zone();
+    let span = span_step(state, summaries, stop, zone);
     paid_tick(
         state,
         summaries,
         stop,
         budget.saturating_sub(started.elapsed()),
         current_time_ms,
+        zone,
     ) || span
 }
 
@@ -206,16 +211,18 @@ fn span_step(
     state: &SharedState,
     summaries: &mut astrocyte_core::report::SummaryMaintenance,
     stop: &AtomicBool,
+    zone: BudgetTimezone,
 ) -> bool {
     let now = current_time_ms();
-    let zone = state.allowance_time_zone().zone();
     let ready = state.with_read_op(|conn| {
-        summaries.read_span(conn, now, zone).map_err(|error| {
-            (
-                "internal".into(),
-                format!("attribution span check: {error:?}"),
-            )
-        })
+        summaries
+            .read_span(conn, now, zone.zone())
+            .map_err(|error| {
+                (
+                    "internal".into(),
+                    format!("attribution span check: {error:?}"),
+                )
+            })
     });
     match ready {
         Ok(true) if !stop.load(Ordering::Relaxed) => match state.ordered_write(|tx| {
@@ -244,15 +251,18 @@ fn paid_tick(
     stop: &AtomicBool,
     budget: Duration,
     clock: impl Fn() -> i64,
+    zone: BudgetTimezone,
 ) -> bool {
     let started = std::time::Instant::now();
     let mut slowest = Duration::ZERO;
     while !stop.load(Ordering::Relaxed) && started.elapsed().saturating_add(slowest) < budget {
         let chunk = std::time::Instant::now();
         let ready = state.with_read_op(|conn| {
-            interrupt_on_stop(conn, stop, || Ok(summaries.read_paid(conn, clock())))
-                .map_err(|error| ("internal".into(), error.to_string()))?
-                .map_err(|error| ("internal".into(), format!("paid call read: {error:?}")))
+            interrupt_on_stop(conn, stop, || {
+                Ok(summaries.read_paid(conn, clock(), zone.zone()))
+            })
+            .map_err(|error| ("internal".into(), error.to_string()))?
+            .map_err(|error| ("internal".into(), format!("paid call read: {error:?}")))
         });
         match ready {
             Ok(true) if !stop.load(Ordering::Relaxed) => {
