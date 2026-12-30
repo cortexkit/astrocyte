@@ -64,6 +64,22 @@ fn disjoint_price_corrections_queue_changed_hours_but_not_the_gap() {
 }
 
 #[test]
+fn price_corrections_that_meet_in_one_hour_queue_the_hours_of_both() {
+    let conn = conn();
+    for hour in 0..=6 {
+        summary_cell(&conn, "p", "m", hour);
+    }
+    let before = json!({"rate.input": [priced_era(0, None, 100)]});
+    let after = json!({"rate.input": [
+        priced_era(0, Some(HOUR), 100),
+        priced_era(HOUR, Some(2 * HOUR + 1), 110),
+        priced_era(2 * HOUR + 1, Some(5 * HOUR), 120),
+        priced_era(5 * HOUR, None, 100),
+    ]});
+    assert_eq!(refresh(&conn, before, after), [1, 2, 3, 4]);
+}
+
+#[test]
 fn the_same_dated_answer_split_into_two_intervals_queues_nothing() {
     let conn = conn();
     summary_cell(&conn, "p", "m", 0);

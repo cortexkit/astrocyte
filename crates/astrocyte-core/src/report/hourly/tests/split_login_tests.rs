@@ -476,6 +476,38 @@ fn a_boundary_hour_reads_only_the_calls_of_the_login_it_splits() {
     assert_eq!(covered("other-account"), 50);
 }
 
+/// A quantity that no covered call stated is missing in the report, not zero.
+#[test]
+fn plans_report_leaves_out_a_role_whose_quantity_is_unknown() {
+    let mut conn = conn();
+    conn.execute(
+        "INSERT INTO account_subscription(account_ref,provider,plan_name,recurring_cost_minor,
+             currency,amount_exponent,period,effective_from_ms)
+         VALUES('account',?1,'plan',1999,'USD',2,'month',0)",
+        [PROVIDER],
+    )
+    .unwrap();
+    let call = Call {
+        account: Some("account"),
+        at: Some(HOUR_MS),
+        quantity: None,
+        ..Call::default()
+    };
+    let id = add_call(&mut conn, "unknown-input", &call);
+    reprice(&mut conn, &id);
+    catch_up(&mut conn);
+    let tx = conn.unchecked_transaction().unwrap();
+    let served = subscription(&tx, &SubscriptionReportRequest {})
+        .unwrap()
+        .unwrap();
+    assert_eq!(served.rows[0].covered_events, 1);
+    let served = serde_json::to_value(served).unwrap();
+    let ledger = subscription_report_base(&tx, &SubscriptionReportRequest {}, None).unwrap();
+    assert_eq!(served, serde_json::to_value(ledger).unwrap());
+    let row = served["rows"][0].to_string();
+    assert!(row.contains("output") && !row.contains("input"), "{row}");
+}
+
 #[test]
 fn plans_report_statement_count_does_not_grow_with_attributed_cells() {
     let read = |hours| {
