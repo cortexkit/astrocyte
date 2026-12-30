@@ -1122,8 +1122,12 @@ impl Published {
             };
             // An unpriced step adds no estimate, but it can reopen an expired
             // hold. Its restored reservation must still fit in the limit.
-            let crosses =
-                after > limit.nanos || (request.estimate.is_none() && spent >= limit.nanos);
+            // A run's free step that adds nothing here has nothing to ask about,
+            // as a free placement hasn't. On another sign-in, or on an expired
+            // hold, it brings the hold's reservation along and is checked.
+            let adds_nothing = request.estimate == Some(0) && after <= spent;
+            let crosses = (after > limit.nanos && !adds_nothing)
+                || (request.estimate.is_none() && spent >= limit.nanos);
             if crosses {
                 let held = add(before.held_nanos, remote.held_nanos);
                 if crossed.limits.is_empty() {
