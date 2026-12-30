@@ -66,13 +66,12 @@ impl Maintenance {
         &mut self,
         conn: &Connection,
         now_ms: i64,
+        run: impl FnOnce(&mut ReadChunk<'_>) -> Result<bool, ReportError>,
     ) -> Result<bool, ReportError> {
         if self.days.is_some() {
             return Ok(true);
         }
-        let mut build = if let Some(build) = self.pending.take() {
-            build
-        } else {
+        if self.pending.is_none() {
             #[cfg(test)]
             if !conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='valuation_run_dirty_hour')",
@@ -107,9 +106,11 @@ impl Maintenance {
                 None => {
                     // A faulty hour stays queued. Give eligible days a turn before
                     // wrapping to that hour again; its own day remains ineligible.
-                    self.days = days::Pending::read(conn, now_ms.div_euclid(DAY_MS))?;
-                    if self.days.is_some() {
-                        return Ok(true);
+                    if let Some(mut days) = days::Due::select(conn, now_ms.div_euclid(DAY_MS))? {
+                        return run(&mut || {
+                            self.days = Some(days.read(conn)?);
+                            Ok(true)
+                        });
                     }
                     if self.after.is_some() {
                         next(None)?
@@ -125,7 +126,7 @@ impl Maintenance {
             let Some(revisions) = revisions(conn, hour)? else {
                 return Ok(false);
             };
-            Build {
+            self.pending = Some(Build {
                 hour,
                 revisions,
                 generations: generations(conn)?,
@@ -133,8 +134,16 @@ impl Maintenance {
                 cells: Builder::new(),
                 fetched: true,
                 ready: false,
-            }
-        };
+            });
+        }
+        run(&mut || self.reduce_chunk(conn))
+    }
+
+    fn reduce_chunk(&mut self, conn: &Connection) -> Result<bool, ReportError> {
+        let mut build = self
+            .pending
+            .take()
+            .ok_or(ReportError::Integrity("Runs build absent"))?;
         if !build.current(conn)? {
             return Ok(false);
         }

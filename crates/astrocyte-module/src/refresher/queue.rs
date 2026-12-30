@@ -354,6 +354,8 @@ pub(super) fn interrupt_on_stop<T>(
     std::thread::scope(|scope| {
         // The watcher ends when `work_done` is dropped, which disconnects the
         // channel as soon as the work returns.
+        #[cfg(test)]
+        WATCHERS_STARTED.with(|count| count.set(count.get() + 1));
         scope.spawn(move || {
             while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
                 watcher_exit.recv_timeout(RECONCILE_INTERRUPT_POLL)
@@ -367,6 +369,11 @@ pub(super) fn interrupt_on_stop<T>(
         drop(work_done);
         result
     })
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static WATCHERS_STARTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// A non-zero count means some path recorded an event without enqueuing it in

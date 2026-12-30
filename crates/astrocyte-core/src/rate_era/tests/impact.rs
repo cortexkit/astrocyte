@@ -43,6 +43,27 @@ fn corrections_mark_intersecting_hours_including_aliases_but_not_the_exclusive_e
 }
 
 #[test]
+fn disjoint_price_corrections_queue_changed_hours_but_not_the_gap() {
+    for key in ["rate.input", "rate.cache_write.ttl.5m"] {
+        let conn = conn();
+        for hour in 0..=7 {
+            summary_cell(&conn, "p", "m", hour);
+        }
+        let mut before = json!({"rate.input": [priced_era(0, None, 100)]});
+        before[key] = json!([priced_era(0, None, 100)]);
+        let mut after = before.clone();
+        after[key] = json!([
+            priced_era(0, Some(HOUR - 1), 100),
+            priced_era(HOUR - 1, Some(HOUR + 1), 110),
+            priced_era(HOUR + 1, Some(5 * HOUR), 100),
+            priced_era(5 * HOUR, Some(7 * HOUR), 120),
+            priced_era(7 * HOUR, None, 100),
+        ]);
+        assert_eq!(refresh(&conn, before, after), [0, 1, 5, 6], "{key}");
+    }
+}
+
+#[test]
 fn the_same_dated_answer_split_into_two_intervals_queues_nothing() {
     let conn = conn();
     summary_cell(&conn, "p", "m", 0);

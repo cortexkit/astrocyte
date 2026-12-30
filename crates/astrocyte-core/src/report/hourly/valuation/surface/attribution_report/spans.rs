@@ -2,6 +2,7 @@
 use super::*;
 
 const HOURS_PER_DAY: i64 = 24;
+const DAYS_PER_READ: usize = 32;
 const SPAN_CELLS_SQL: &str =
     "SELECT currency,attribution,provider,model,plan_key,recorded,list_numerator,unvalued
     FROM attribution_span_cell WHERE span_id=?1";
@@ -246,6 +247,7 @@ pub(in crate::report::hourly) struct Maintenance {
     walks: Vec<(i64, i64)>,
     remaining: Vec<Span>,
     stale_before: Option<(i64, i64)>,
+    prefer_walk: bool,
     work: Option<Work>,
 }
 
@@ -293,25 +295,52 @@ impl Maintenance {
             self.yesterday = yesterday;
             self.stale_before = None;
         }
-        self.work = if let Some(span) = self.remaining.pop() {
+        // Give the other source a turn after selecting work, even if the
+        // selected span later proves unbuildable at publication.
+        self.work = if self.prefer_walk {
+            match self.walk(conn, zone)? {
+                Some(work) => {
+                    self.prefer_walk = false;
+                    Some(work)
+                }
+                None => self.stale(conn, yesterday, zone)?,
+            }
+        } else {
+            match self.stale(conn, yesterday, zone)? {
+                Some(work) => {
+                    self.prefer_walk = true;
+                    Some(work)
+                }
+                None => self.walk(conn, zone)?,
+            }
+        };
+        Ok(self.work.is_some())
+    }
+
+    fn walk(&mut self, conn: &Connection, zone: Tz) -> Result<Option<Work>, ReportError> {
+        if let Some(span) = self.remaining.pop() {
             let day = span.first.div_euclid(HOURS_PER_DAY) * HOURS_PER_DAY;
-            Some(Work {
+            return Ok(Some(Work {
                 span: Some(span),
                 day,
                 desired: day_spans(day, zone)?,
                 paid_stale: Vec::new(),
-            })
-        } else if let Some(&(first, next)) = self.walks.last() {
+            }));
+        }
+        for _ in 0..DAYS_PER_READ {
+            let Some(&(first, next)) = self.walks.last() else {
+                break;
+            };
             if first < next {
                 *self.walks.last_mut().expect("day walk present") = (first, next - 1);
             } else {
                 self.walks.pop();
             }
-            self.discover(conn, next * HOURS_PER_DAY, zone)?
-        } else {
-            self.stale(conn, yesterday, zone)?
-        };
-        Ok(self.work.is_some())
+            if let Some(work) = self.discover(conn, next * HOURS_PER_DAY, zone)? {
+                return Ok(Some(work));
+            }
+        }
+        Ok(None)
     }
 
     fn discover(

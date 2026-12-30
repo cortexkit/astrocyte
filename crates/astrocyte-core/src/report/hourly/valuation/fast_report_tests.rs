@@ -153,6 +153,52 @@ fn cached_spans(conn: &Connection) -> Vec<(i64, i64, bool)> {
 }
 
 #[test]
+fn fast_reports_span_stale_and_calendar_work_take_turns() {
+    let mut conn = conn();
+    // Both old spans are queued but still waiting for their hourly inputs.
+    // The restart walk has a different, empty day it can build right away.
+    conn.execute_batch(
+        "INSERT INTO summary_hour(kind,hour_number,revision) VALUES(0,0,1),(0,24,1);
+         INSERT INTO attribution_span(first_hour,last_hour,from_ms,to_ms,built)
+         VALUES(0,23,0,86400000,0),(24,47,86400000,172800000,0);",
+    )
+    .unwrap();
+    let mut maintenance = SummaryMaintenance::default();
+    let now = 3 * DAY_MS;
+    assert!(maintenance.read_span(&conn, now, Tz::UTC).unwrap());
+    let tx = conn.transaction().unwrap();
+    assert!(
+        !maintenance.publish_span(&tx).unwrap(),
+        "select stale work first"
+    );
+    tx.commit().unwrap();
+    assert_eq!(cached_spans(&conn), [(0, 23, false), (24, 47, false)]);
+    assert!(span_step(&mut conn, &mut maintenance, now, Tz::UTC));
+    assert_eq!(
+        cached_spans(&conn),
+        [(0, 23, false), (24, 47, false), (48, 71, true)]
+    );
+}
+
+#[test]
+fn fast_reports_span_walk_skips_at_most_32_complete_days() {
+    let mut conn = conn();
+    conn.execute_batch(
+        "INSERT INTO summary_hour(kind,hour_number,revision) VALUES(0,0,1);
+         WITH RECURSIVE days(d) AS (VALUES(1) UNION ALL SELECT d+1 FROM days WHERE d<32)
+         INSERT INTO attribution_span(first_hour,last_hour,from_ms,to_ms,built)
+         SELECT d*24,d*24+23,d*86400000,(d+1)*86400000,1 FROM days;",
+    )
+    .unwrap();
+    let mut maintenance = SummaryMaintenance::default();
+    let now = 33 * DAY_MS;
+    assert!(!maintenance.read_span(&conn, now, Tz::UTC).unwrap());
+    assert_eq!(cached_spans(&conn).len(), 32);
+    assert!(span_step(&mut conn, &mut maintenance, now, Tz::UTC));
+    assert_eq!(cached_spans(&conn)[0], (0, 23, false));
+}
+
+#[test]
 fn fast_reports_span_is_rejected_if_any_hour_changes_or_a_new_hour_appears() {
     let mut conn = conn();
     paid_call(&mut conn, "early", Some(HOUR_MS + 1), "payer", 1);

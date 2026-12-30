@@ -712,8 +712,19 @@ impl ValuationMaintenance {
     }
 
     pub fn read_chunk(&mut self, conn: &Connection, now_ms: i64) -> Result<bool, ReportError> {
+        self.read_chunk_with(conn, now_ms, |work| work())
+    }
+
+    /// Apply `run` to a selected valuation or Runs chunk, not to the queue probes.
+    /// `run` calls the supplied work exactly once in the same read snapshot.
+    pub fn read_chunk_with(
+        &mut self,
+        conn: &Connection,
+        now_ms: i64,
+        run: impl FnOnce(&mut ReadChunk<'_>) -> Result<bool, ReportError>,
+    ) -> Result<bool, ReportError> {
         if self.runs.has_pending() {
-            return self.runs.read_chunk(conn, now_ms);
+            return self.runs.read_chunk(conn, now_ms, run);
         }
         if self.pending.is_none() {
             let read = |after: Option<Hour>| -> rusqlite::Result<Option<Hour>> {
@@ -751,9 +762,12 @@ impl ValuationMaintenance {
                     read_hour,
                 ).optional()
             };
-            let hour = read(self.after)?.or(read(None)?);
+            let hour = match read(self.after)? {
+                None if self.after.is_some() => read(None)?,
+                hour => hour,
+            };
             let Some(hour) = hour else {
-                return self.runs.read_chunk(conn, now_ms);
+                return self.runs.read_chunk(conn, now_ms, run);
             };
             self.after = Some(hour);
             self.pending = Some(Pending {
@@ -775,6 +789,10 @@ impl ValuationMaintenance {
                 state: BuildState::Reading,
             });
         }
+        run(&mut || self.reduce_chunk(conn))
+    }
+
+    fn reduce_chunk(&mut self, conn: &Connection) -> Result<bool, ReportError> {
         let mut pending = self
             .pending
             .take()

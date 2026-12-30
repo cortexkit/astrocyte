@@ -6,10 +6,8 @@ const HOUR_MS: i64 = 3_600_000;
 
 #[derive(Default)]
 pub(super) struct Hours {
-    // Keep a single span per case. Rechecking an unchanged gap between two
-    // corrections costs less than walking the summary once per correction.
-    any: Option<(i64, i64)>,
-    lifetime: Option<(i64, i64)>,
+    any: Vec<(i64, i64)>,
+    lifetime: Vec<(i64, i64)>,
 }
 
 #[derive(Default)]
@@ -22,8 +20,8 @@ pub(super) struct Changes {
 impl Hours {
     pub(super) fn all() -> Self {
         Self {
-            any: Some((i64::MIN, i64::MAX)),
-            lifetime: None,
+            any: vec![(i64::MIN, i64::MAX)],
+            lifetime: Vec::new(),
         }
     }
 }
@@ -87,7 +85,12 @@ impl Changes {
                 };
                 let first = start.div_euclid(HOUR_MS);
                 let last = end.div_euclid(HOUR_MS);
-                *span = Some((span.map_or(first, |(start, _)| start), last));
+                // Disjoint eras can still touch or overlap after rounding to hours.
+                if let Some((_, end)) = span.last_mut().filter(|(_, end)| first <= *end + 1) {
+                    *end = last;
+                } else {
+                    span.push((first, last));
+                }
             }
             if until.is_none() {
                 // A window definition carries its own calendar. It can change
@@ -115,8 +118,12 @@ impl Hours {
         // A fresh summary records each measurement's unit, including unknown
         // quantities. Never use an old or unfinished summary to prove absence.
         let mut queued = 0;
-        for (span, lifetime) in [(self.any, false), (self.lifetime, true)] {
-            let Some((start, end)) = span else { continue };
+        for (&(start, end), lifetime) in self
+            .any
+            .iter()
+            .map(|span| (span, false))
+            .chain(self.lifetime.iter().map(|span| (span, true)))
+        {
             queued += conn.prepare_cached(
             "WITH RECURSIVE referring(provider,model) AS (
                  SELECT ?1,?2 UNION
