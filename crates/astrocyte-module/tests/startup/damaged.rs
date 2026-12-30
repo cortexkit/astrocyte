@@ -331,7 +331,9 @@ async fn assert_request_refusal(stream: &mut (impl AsyncRead + AsyncWrite + Unpi
     let here = call(stream, "restore.here", FrameType::Response).await;
     let sample = include_str!("../../test-vectors/store-damaged-v1/restore-here.json");
     let mut expected = serde_json::from_str::<Value>(sample).unwrap();
-    expected["result"]["causes"][0]["values"]["folder"] = json!(folder);
+    // The store's path is joined with `/`; on Windows a person reads `\\` only.
+    expected["result"]["causes"][0]["values"]["folder"] =
+        json!(std::path::absolute(folder).unwrap());
     assert_eq!(here, expected);
 }
 
