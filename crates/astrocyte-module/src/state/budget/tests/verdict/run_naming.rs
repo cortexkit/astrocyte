@@ -690,3 +690,59 @@ fn budget_run_naming_uses_the_pinned_verdict_decoder() {
     );
     assert_no_acknowledgement(&state, "step");
 }
+
+/// A router that only knows a tiny estimate places a run for zero once a key's
+/// limit is used up. The person is then asked once, with the step's own price.
+#[test]
+fn budget_run_naming_placement_for_zero_leaves_the_only_card_to_the_step() {
+    for (limit, spent) in [(5, 5 * DOLLAR), (4, 5 * DOLLAR)] {
+        for strict in [false, true] {
+            for card_named in [false, true] {
+                let state = test_state();
+                let day = |usd| json!({"sign_in":{"key":{"day_usd":usd}},"at_limit":"card"});
+                prepare(&state, Some(HOME), day(5), true);
+                let place = |id: &str, nanos: u64| {
+                    let mut params = json!({"request_id":id, "kind":"model",
+                        "est_cost_nanos":nanos, "agent_id":"owner", "credential_id":"key"});
+                    if strict {
+                        params["strict_placement"] = json!(true);
+                    }
+                    params
+                };
+                hold(&ask(&state, "striatum", &place("earlier", spent), NOW));
+                limits(&state, day(limit));
+
+                let mut search = place("message", 548_000);
+                search["card"] = json!("never");
+                assert_eq!(ask(&state, "striatum", &search, NOW)["decision"], "refuse");
+                let mut zero = place("message", 0);
+                if card_named {
+                    zero["card"] = json!("never");
+                }
+                let placed = ask(&state, "striatum", &zero, NOW);
+                let target = hold(&placed).to_owned();
+                state.with_budget_ledger(|ledger, _, _| assert!(ledger.cards().is_empty()));
+
+                let first = step(
+                    "message:step-1",
+                    "message",
+                    "key",
+                    37_644_000,
+                    Some(&target),
+                );
+                let question = card(&state, &ask(&state, BROCA, &first, NOW));
+                assert_eq!(question.estimated_nanos, 37_644_000);
+                assert!(question.names_run());
+                approve(&state, question, false);
+                let allowed = ask(&state, BROCA, &first, NOW + 2);
+                assert_eq!(hold(&allowed), target);
+                state.with_budget_ledger(|ledger, _, _| {
+                    assert_eq!(ledger.cards().len(), 1);
+                    // Usage names the message, so it finds the step's reservation.
+                    let hold = ledger.holds.by_request("message").unwrap();
+                    assert_eq!(hold.hold_id(), target);
+                });
+            }
+        }
+    }
+}
