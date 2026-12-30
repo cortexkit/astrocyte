@@ -10,26 +10,56 @@ use crate::usage_origin::{event_sql, Origin};
 // and current USD heads. An unpriced measurement still consumes units.
 // The hold link is one primary-key lookup per call.
 pub(super) fn usage_sql() -> String {
+    usage_rows_sql(Dates::All, true)
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Dates {
+    All,
+    Dated,
+    Undated,
+}
+
+fn usage_rows_sql(dates: Dates, specific_keys: bool) -> String {
     let managed = event_sql(Origin::CortexKit);
-    format!("WITH keys AS MATERIALIZED (SELECT key,value FROM json_each(?3)),
-metered(event_key,budget_date) AS (
-    SELECT event_key,occurred_at_ms FROM usage_event INDEXED BY usage_event_budget_occurred
-    WHERE charge_basis='metered_api' AND occurred_at_ms>=?1 AND occurred_at_ms<?2 AND {managed}
-    UNION ALL
-    SELECT event_key,recorded_at_ms FROM usage_event INDEXED BY usage_event_budget_undated_recorded
-    WHERE charge_basis='metered_api' AND occurred_at_ms IS NULL AND recorded_at_ms>=?1 AND recorded_at_ms<?2 AND {managed}
-), calls AS (
-    SELECT m.event_key,m.budget_date,keys.value AS unit,keys.key AS credential
+    let dated = format!("SELECT event_key,occurred_at_ms FROM usage_event INDEXED BY usage_event_budget_occurred
+        WHERE charge_basis='metered_api' AND occurred_at_ms>=?1 AND occurred_at_ms<?2 AND {managed}");
+    let undated = format!("SELECT event_key,recorded_at_ms FROM usage_event INDEXED BY usage_event_budget_undated_recorded
+        WHERE charge_basis='metered_api' AND occurred_at_ms IS NULL AND recorded_at_ms>=?1 AND recorded_at_ms<?2 AND {managed}");
+    let metered = match dates {
+        Dates::All => format!("{dated} UNION ALL {undated}"),
+        Dates::Dated => dated,
+        Dates::Undated => undated,
+    };
+    let payer = "COALESCE(e.resolved_credential,e.auth_selection)";
+    let (keys, calls, unit) = if specific_keys {
+        (
+            "keys AS MATERIALIZED (SELECT key,value FROM json_each(?3)),",
+            format!("keys.value AS unit,keys.key AS credential FROM metered m
+                CROSS JOIN usage_event e ON e.event_key=m.event_key CROSS JOIN keys ON keys.key={payer}"),
+            " AND (calls.unit='usd' OR m.unit=calls.unit)",
+        )
+    } else {
+        (
+            "",
+            format!(
+                "{payer} AS credential
     FROM metered m CROSS JOIN usage_event e ON e.event_key=m.event_key
-    CROSS JOIN keys ON keys.key=COALESCE(e.resolved_credential,e.auth_selection)
+    WHERE {payer} IS NOT NULL"
+            ),
+            "",
+        )
+    };
+    format!("WITH {keys} metered(event_key,budget_date) AS ({metered}), calls AS (
+    SELECT m.event_key,m.budget_date,{calls}
 )
-SELECT calls.credential,calls.budget_date,m.quantity_units,m.quantity_exponent,c.charge_nanos,l.request_id
+SELECT calls.credential,calls.budget_date,m.quantity_units,m.quantity_exponent,c.charge_nanos,l.request_id,m.unit
 FROM calls CROSS JOIN measurement m ON m.event_key=calls.event_key
 LEFT JOIN priced_charge c ON c.event_key=m.event_key AND c.role=m.role AND c.unit=m.unit
     AND c.charge_basis='metered_api' AND c.currency='USD' AND c.outcome='priced'
     AND NOT EXISTS (SELECT 1 FROM priced_charge next WHERE next.supersedes=c.charge_key)
 LEFT JOIN budget_event_link l ON l.event_id=calls.event_key
-WHERE m.kind<>'observed' AND (calls.unit='usd' OR m.unit=calls.unit)")
+WHERE m.kind<>'observed'{unit}")
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -141,11 +171,25 @@ pub(crate) fn read_dates(
     to: i64,
     zone: chrono_tz::Tz,
     units: &BTreeMap<&str, &str>,
-) -> Result<BTreeMap<String, BTreeMap<chrono::NaiveDate, i128>>, String> {
+) -> Result<DatedUsage, String> {
+    let mut keys = BTreeMap::new();
+    read_dates_into(conn, (from, to), zone, units, Dates::All, &mut keys)?;
+    Ok(keys)
+}
+
+pub(crate) type DatedUsage = BTreeMap<String, BTreeMap<chrono::NaiveDate, i128>>;
+
+pub(crate) fn read_dates_into(
+    conn: &Connection,
+    (from, to): (i64, i64),
+    zone: chrono_tz::Tz,
+    units: &BTreeMap<&str, &str>,
+    dates: Dates,
+    keys: &mut DatedUsage,
+) -> Result<(), String> {
     let json = serde_json::to_string(units).map_err(|error| error.to_string())?;
-    let mut statement = sql(conn.prepare_cached(&usage_sql()))?;
+    let mut statement = sql(conn.prepare_cached(&usage_rows_sql(dates, true)))?;
     let mut rows = sql(statement.query(params![from, to, json]))?;
-    let mut keys = BTreeMap::<_, BTreeMap<_, _>>::new();
     while let Some(row) = sql(rows.next())? {
         let id: String = sql(row.get(0))?;
         let nanos = sql(row.get::<_, Option<i64>>(4))?.map(i128::from);
@@ -159,7 +203,32 @@ pub(crate) fn read_dates(
             )?;
         }
     }
-    Ok(keys)
+    Ok(())
+}
+
+pub(crate) fn hour_units(
+    conn: &Connection,
+    (from, to): (i64, i64),
+) -> Result<BTreeMap<(String, String), i128>, String> {
+    let mut statement = sql(conn.prepare_cached(&usage_rows_sql(Dates::Dated, false)))?;
+    let mut rows = sql(statement.query(params![from, to]))?;
+    let mut usage = BTreeMap::new();
+    while let Some(row) = sql(rows.next())? {
+        let payer: String = sql(row.get(0))?;
+        let nanos = sql(row.get::<_, Option<i64>>(4))?.map(i128::from);
+        let unit: String = sql(row.get(6))?;
+        let usd = quantity(row, "usd", nanos)?;
+        if usd != 0 {
+            add(usage.entry((payer.clone(), "usd".into())).or_default(), usd)?;
+        }
+        if unit != "usd" {
+            let measured = quantity(row, &unit, nanos)?;
+            if measured != 0 {
+                add(usage.entry((payer, unit)).or_default(), measured)?;
+            }
+        }
+    }
+    Ok(usage)
 }
 
 fn quantity(row: &rusqlite::Row<'_>, unit: &str, nanos: Option<i128>) -> Result<i128, String> {

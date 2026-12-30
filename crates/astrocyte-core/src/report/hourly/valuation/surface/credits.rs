@@ -176,32 +176,12 @@ pub(super) fn base_calls(
     }
     let ids = serde_json::to_string(&keys)
         .map_err(|_| ReportError::Integrity("invalid allowance key"))?;
-    let managed = crate::usage_origin::event_sql(Origin::CortexKit);
-    let filter = format!(
-        "charge_basis='metered_api' AND occurred_at_ms>=?1 AND occurred_at_ms<?2
-              AND COALESCE(resolved_credential,auth_selection) IN (SELECT value FROM json_each(?3))
-              AND {managed}"
-    );
-    let ledger = load_scoped_ledger_bound(
-        conn,
-        &DIMENSIONS,
-        Some(&filter),
-        &[from.into(), to.into(), ids.into()],
-        false,
-        None,
-    )?;
-    for event in &ledger.events {
-        if event.priced_nanos == 0 || event.currency.map(|id| ledger.values.name(id)) != Some("USD")
-        {
-            continue;
-        }
+    let ledger = load_base_calls(conn, (from, to), Some(ids))?;
+    for (event, payer) in paying_calls(&ledger) {
         let at = event
             .occurred_at_ms
             .ok_or(ReportError::Integrity("undated call in allowance scan"))?;
         let Some(day) = projection.day(at)? else {
-            continue;
-        };
-        let Some(payer) = event.paying_credential.map(|id| ledger.values.name(id)) else {
             continue;
         };
         let Some(adjustment) = day.lookup(payer) else {
@@ -217,4 +197,37 @@ pub(super) fn base_calls(
         })?;
     }
     Ok(())
+}
+
+pub(in crate::report::hourly) fn load_base_calls(
+    conn: &Connection,
+    (from, to): (i64, i64),
+    keys: Option<String>,
+) -> Result<Ledger, ReportError> {
+    let managed = crate::usage_origin::event_sql(Origin::CortexKit);
+    let mut args = vec![from.into(), to.into()];
+    let payer = if let Some(keys) = keys {
+        args.push(keys.into());
+        "COALESCE(resolved_credential,auth_selection) IN (SELECT value FROM json_each(?3))"
+    } else {
+        "COALESCE(resolved_credential,auth_selection) IS NOT NULL"
+    };
+    let filter = format!(
+        "charge_basis='metered_api' AND occurred_at_ms>=?1 AND occurred_at_ms<?2
+              AND {payer} AND {managed}"
+    );
+    load_scoped_ledger_bound(conn, &DIMENSIONS, Some(&filter), &args, false, None)
+}
+
+pub(in crate::report::hourly) fn paying_calls(
+    ledger: &Ledger,
+) -> impl Iterator<Item = (&LedgerEvent, &str)> {
+    ledger.events.iter().filter_map(|event| {
+        if event.priced_nanos == 0 || event.currency.map(|id| ledger.values.name(id)) != Some("USD")
+        {
+            return None;
+        }
+        let payer = ledger.values.name(event.paying_credential?);
+        Some((event, payer))
+    })
 }

@@ -94,3 +94,32 @@ WHERE (kind,hour_number) IN (
             'openai-codex','chatgpt_codex','kimi-coding','kimi-code','kimi-for-coding',
             'xai-oauth','google-antigravity','antigravity','google-gemini-cli')));
 "#;
+
+pub(in crate::store) const V125: &str = r#"
+ALTER TABLE attribution_hour ADD COLUMN paid_revision INTEGER;
+ALTER TABLE attribution_hour ADD COLUMN paid_attribution_revision INTEGER;
+CREATE INDEX attribution_paid_stale ON attribution_hour(hour_number)
+    WHERE kind=0 AND (paid_revision IS NULL OR paid_attribution_revision IS NOT revision);
+CREATE TRIGGER attribution_paid_revision AFTER UPDATE OF revision ON summary_hour
+WHEN NEW.kind=0 BEGIN
+    UPDATE attribution_hour SET paid_revision=NULL
+    WHERE kind=0 AND hour_number=NEW.hour_number AND paid_revision IS NOT NULL;
+END;
+
+CREATE TABLE paid_call_cell (
+    hour_number INTEGER NOT NULL,
+    payer INTEGER NOT NULL REFERENCES summary_value(value_id),
+    attribution INTEGER NOT NULL REFERENCES summary_value(value_id),
+    provider INTEGER NOT NULL REFERENCES summary_value(value_id),
+    model INTEGER NOT NULL REFERENCES summary_value(value_id),
+    nanos TEXT NOT NULL,
+    PRIMARY KEY(hour_number,payer,attribution,provider,model)
+) WITHOUT ROWID;
+CREATE TABLE paid_key_usage (
+    hour_number INTEGER NOT NULL,
+    payer INTEGER NOT NULL REFERENCES summary_value(value_id),
+    unit TEXT NOT NULL,
+    quantity TEXT NOT NULL,
+    PRIMARY KEY(hour_number,payer,unit)
+) WITHOUT ROWID;
+"#;

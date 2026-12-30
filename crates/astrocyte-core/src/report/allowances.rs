@@ -383,7 +383,7 @@ impl Billing {
     }
 }
 
-fn one_local_day(zone: Tz, from: i64, to: i64) -> Result<bool, ReportError> {
+pub(super) fn one_local_day(zone: Tz, from: i64, to: i64) -> Result<bool, ReportError> {
     let first = DateTime::from_timestamp_millis(from).ok_or(ReportError::Calendar)?;
     let last = DateTime::from_timestamp_millis(to - 1).ok_or(ReportError::Calendar)?;
     // Even when the endpoints are on the same date, a clock change near
@@ -643,7 +643,20 @@ impl Plan {
     pub fn local_usage(&self, conn: &Connection) -> Result<UsageTotals, ReportError> {
         let mut usage = Usage::new();
         for request in &self.requests {
-            add_usage(&mut usage, request.read(conn, self.zone)?)?;
+            let units = request
+                .keys
+                .iter()
+                .map(|key| (key.credential.as_str(), key.unit.as_str()))
+                .collect();
+            add_usage(
+                &mut usage,
+                super::hourly::paid::read_usage(
+                    conn,
+                    (request.from_ms, request.to_ms),
+                    self.zone,
+                    &units,
+                )?,
+            )?;
         }
         Ok(UsageTotals(usage))
     }

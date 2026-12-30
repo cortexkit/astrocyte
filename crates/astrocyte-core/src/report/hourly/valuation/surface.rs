@@ -6,7 +6,7 @@ use fees::{day_span, Allocation, DayMember, DayWeights, FeeDays, PoolDay, Weight
 use fleet::{ExactListValue, FeeSpan, PartFees, ReportPart, ShareRow, ShareTotal};
 
 pub(crate) mod attribution_report;
-mod credits;
+pub(in crate::report::hourly) mod credits;
 pub(in crate::report) mod range;
 
 fn decode<T: serde::de::DeserializeOwned>(value: &str) -> Result<T, ReportError> {

@@ -3,6 +3,7 @@ pub(crate) mod atoms;
 mod attribution;
 #[cfg(test)]
 mod copy_bench;
+pub(super) mod paid;
 pub(crate) mod row_diff;
 pub(crate) mod runs_storage;
 pub mod valuation;
@@ -850,6 +851,7 @@ struct Build {
 #[derive(Default)]
 pub struct SummaryMaintenance {
     pending: Option<Build>,
+    paid: paid::Maintenance,
     prefer_audit: bool,
     finish_audit: bool,
     retry_after_ms: i64,
@@ -1084,6 +1086,17 @@ fn requeue_summary(tx: &Transaction<'_>, hour: Hour) -> Result<bool, ReportError
 }
 
 impl SummaryMaintenance {
+    pub fn read_paid(&mut self, conn: &Connection, now_ms: i64) -> Result<bool, ReportError> {
+        if now_ms < self.retry_after_ms {
+            return Ok(false);
+        }
+        self.paid.read(conn, now_ms)
+    }
+
+    pub fn publish_paid(&mut self, tx: &Transaction<'_>) -> Result<bool, ReportError> {
+        self.paid.publish(tx)
+    }
+
     pub fn has_pending(&self) -> bool {
         self.pending.is_some()
     }

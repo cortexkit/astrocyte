@@ -238,7 +238,7 @@ impl AttributionKey {
             model: key.0[Grouping::Model as usize].clone(),
         }
     }
-    fn ids(
+    pub(super) fn ids(
         &self,
         tx: &Transaction<'_>,
         values: &mut HashMap<Option<String>, i64>,

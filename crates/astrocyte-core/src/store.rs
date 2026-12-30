@@ -820,6 +820,10 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 124,
         statements: migrations::v120_v139::V124,
     },
+    Migration {
+        version: 125,
+        statements: migrations::v120_v139::V125,
+    },
 ];
 
 pub const STORE_CHAIN: MarkedChain<'static> = MarkedChain::new(MIGRATIONS, &[]);

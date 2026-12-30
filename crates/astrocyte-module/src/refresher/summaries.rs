@@ -179,11 +179,58 @@ fn summary_tick_at(
                 }
             }
         } else if !summaries.has_pending() {
-            return false;
+            return paid_tick(
+                state,
+                summaries,
+                stop,
+                budget.saturating_sub(started.elapsed()),
+                clock,
+            );
         }
         slowest = slowest.max(chunk.elapsed());
         if started.elapsed().saturating_add(slowest) > budget {
             return summaries.rebuild_backlog();
         }
     }
+}
+
+fn paid_tick(
+    state: &SharedState,
+    summaries: &mut astrocyte_core::report::SummaryMaintenance,
+    stop: &AtomicBool,
+    budget: Duration,
+    clock: impl Fn() -> i64,
+) -> bool {
+    let started = std::time::Instant::now();
+    let mut slowest = Duration::ZERO;
+    while !stop.load(Ordering::Relaxed) && started.elapsed().saturating_add(slowest) < budget {
+        let chunk = std::time::Instant::now();
+        let ready = state.with_read_op(|conn| {
+            interrupt_on_stop(conn, stop, || Ok(summaries.read_paid(conn, clock())))
+                .map_err(|error| ("internal".into(), error.to_string()))?
+                .map_err(|error| ("internal".into(), format!("paid call read: {error:?}")))
+        });
+        match ready {
+            Ok(true) if !stop.load(Ordering::Relaxed) => {
+                if let Err(error) = state.ordered_write(|tx| {
+                    interrupt_on_stop(tx, stop, || Ok(summaries.publish_paid(tx)))
+                        .map_err(|error| error.to_string())?
+                        .map(|published| (published, false))
+                        .map_err(|error| format!("paid call publish: {error:?}"))
+                }) {
+                    tracing::warn!(target: "summary", %error, "paid call publication failed");
+                    return false;
+                }
+            }
+            Ok(_) => return false,
+            Err((_, error)) => {
+                if !stop.load(Ordering::Relaxed) {
+                    tracing::warn!(target: "summary", %error, "paid call build failed");
+                }
+                return false;
+            }
+        }
+        slowest = slowest.max(chunk.elapsed());
+    }
+    !stop.load(Ordering::Relaxed)
 }

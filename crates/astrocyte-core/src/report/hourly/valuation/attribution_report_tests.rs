@@ -5,6 +5,8 @@ use crate::broca::{record_scope_in_tx, CallKind, ScopeStamp};
 
 #[path = "attribution_batch_tests.rs"]
 mod batch_tests;
+#[path = "fast_report_tests.rs"]
+mod fast_report_tests;
 
 fn record_call(
     conn: &mut Connection,

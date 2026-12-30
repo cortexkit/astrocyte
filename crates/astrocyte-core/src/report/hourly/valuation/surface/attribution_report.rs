@@ -117,6 +117,25 @@ impl Dictionary<'_> {
         self.tuples.insert(id, tuple.clone());
         Ok(tuple)
     }
+
+    fn paid_key(&mut self, call: &paid::StoredCall) -> Result<AttributionKey, ReportError> {
+        let (attribution, origin) = self.tuple(call.attribution)?;
+        Ok(AttributionKey {
+            currency: Some("USD".into()),
+            attribution,
+            origin,
+            provider: if self.dimensions[0] {
+                self.values.get(call.provider)?
+            } else {
+                None
+            },
+            model: if self.dimensions[1] {
+                self.values.get(call.model)?
+            } else {
+                None
+            },
+        })
+    }
     fn cells(
         &mut self,
         conn: &Connection,
@@ -550,6 +569,11 @@ fn project(
     } else {
         request.parsed.last_scan_hour(to)?
     };
+    let paid_calls = if request.parsed.origin == Origin::Unmanaged {
+        BTreeMap::new()
+    } else {
+        paid::read_calls(conn, (from, to), billing.projection)?
+    };
     let mut stmt = conn.prepare_cached(&hours_sql(cache.refreshing))?;
     let mut hours = stmt.query(params![first, last])?;
     while let Some(row) = hours.next()? {
@@ -625,46 +649,80 @@ fn project(
                 request.parsed.grain,
             )?;
             if request.parsed.includes_bucket(bounds.0) {
-                // Attributed cells intentionally do not keep the paying key.
-                // Resolve only the allowance calls from this part of the hour.
-                let mut stamps = None;
-                credits::base_calls(
-                    conn,
-                    (at, until),
-                    billing.projection,
-                    request.parsed.origin,
-                    |call| {
-                        let stamps = match &stamps {
-                            Some(stamps) => stamps,
-                            None => stamps.insert(attribution::credit_stamps(conn, call.ledger)?),
-                        };
-                        let (tuple, _) = attribution::resolve(
-                            &mut live.resolver,
-                            conn,
-                            call.ledger,
-                            call.event,
-                            stamps,
-                        )?;
-                        let key = AttributionKey::new(&call.key, &tuple);
-                        if request.matches_population(&key) && request.attribution(&key) {
-                            match call.adjustment {
-                                Adjustment::Conflict(index) => billing.hit(index),
-                                Adjustment::Discount(fraction) => {
-                                    for output in &mut outputs {
-                                        output.credits.observe(
-                                            bucket(output.grouping, bounds, &key),
-                                            call.date,
-                                            call.payer,
-                                            fraction,
-                                            call.event.priced_nanos,
-                                        )?;
-                                    }
+                let mut observe = |key: &AttributionKey, date, payer: &str, adjustment, nanos| {
+                    if request.matches_population(key) && request.attribution(key) {
+                        match adjustment {
+                            Adjustment::Conflict(index) => billing.hit(index),
+                            Adjustment::Discount(fraction) => {
+                                for output in &mut outputs {
+                                    output.credits.observe(
+                                        bucket(output.grouping, bounds, key),
+                                        date,
+                                        payer,
+                                        fraction,
+                                        nanos,
+                                    )?;
                                 }
                             }
                         }
-                        Ok(())
-                    },
-                )?;
+                    }
+                    Ok(())
+                };
+                let mut stored = paid_calls.get(&hour.number);
+                if stored.is_some()
+                    && (at != start
+                        || until != end
+                        || !billing.projection.one_local_day(at, until)?)
+                {
+                    stored = None;
+                }
+                if let Some(calls) = stored {
+                    if let Some(day) = billing.projection.day(at)? {
+                        for call in calls {
+                            if let Some(adjustment) = day.lookup(&call.payer) {
+                                observe(
+                                    &dictionary.paid_key(call)?,
+                                    day.date,
+                                    &call.payer,
+                                    adjustment,
+                                    call.nanos,
+                                )?;
+                            }
+                        }
+                    }
+                } else {
+                    // Attribute only the allowance calls in uncached hours and partial hours at day boundaries.
+                    let mut stamps = None;
+                    credits::base_calls(
+                        conn,
+                        (at, until),
+                        billing.projection,
+                        request.parsed.origin,
+                        |call| {
+                            let stamps = match &stamps {
+                                Some(stamps) => stamps,
+                                None => {
+                                    stamps.insert(attribution::credit_stamps(conn, call.ledger)?)
+                                }
+                            };
+                            let (tuple, _) = attribution::resolve(
+                                &mut live.resolver,
+                                conn,
+                                call.ledger,
+                                call.event,
+                                stamps,
+                            )?;
+                            let key = AttributionKey::new(&call.key, &tuple);
+                            observe(
+                                &key,
+                                call.date,
+                                call.payer,
+                                call.adjustment,
+                                call.event.priced_nanos,
+                            )
+                        },
+                    )?;
+                }
                 let split;
                 let (selected, fetched) = if at == start && until == end {
                     (&cells, fetched)
