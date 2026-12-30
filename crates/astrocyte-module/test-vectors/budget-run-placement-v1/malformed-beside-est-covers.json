@@ -1,0 +1,28 @@
+{
+  "reply": {
+    "code": "malformed",
+    "detail": {
+      "field": "run"
+    },
+    "message": "Malformed budget request"
+  },
+  "request": {
+    "method": "budget.verdict",
+    "params": {
+      "agent_id": "example-agent",
+      "credential_id": "apikey:example",
+      "decision_id": "example-decision",
+      "est_cost_nanos": 80000000,
+      "est_covers": "run",
+      "kind": "model",
+      "project_id": "example-project",
+      "request_id": "example-admission",
+      "run": {
+        "run_id": "example-run",
+        "runner": "broca"
+      },
+      "strict_placement": true
+    }
+  },
+  "spender_principal": "striatum"
+}

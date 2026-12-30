@@ -4,6 +4,7 @@ use super::*;
 use crate::ops::budget_verdict_for_module_with_clock as serve;
 
 mod release;
+mod samples;
 mod saved_card;
 
 const AWAY: &str = "00000000000000000000000000000002";
