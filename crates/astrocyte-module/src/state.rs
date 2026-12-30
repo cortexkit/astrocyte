@@ -34,12 +34,13 @@ enum StateStore {
     /// The production store: one leased writer, two pooled read-only report
     /// connections, and two more read-only connections to the same WAL file, for
     /// the budget and for the refresher.
-    /// The store is boxed because it is much larger than the test-only
-    /// variant; the state is built once per process, so the indirection is free.
+    /// The store and its readers are boxed because they are much larger than the
+    /// test-only variant; the state is built once per process, so the
+    /// indirection is free.
     Leased {
         store: Box<SqliteStore>,
         data_folder: Option<PathBuf>,
-        readers: ReadPool,
+        readers: Box<ReadPool>,
         budget_reader: Mutex<Connection>,
         refresher_reader: Mutex<Connection>,
     },
@@ -549,7 +550,7 @@ impl SharedState {
             .path()
             .and_then(|path| Path::new(path).parent())
             .map(Path::to_path_buf);
-        let readers = ReadPool::new([reader, open_reader(&store)?]);
+        let readers = Box::new(ReadPool::new([reader, open_reader(&store)?]));
         // Reports can hold both pooled readers. Keep the budget cadence and
         // the refresher independent of how long those reports run.
         let budget_reader = Mutex::new(open_reader(&store)?);
