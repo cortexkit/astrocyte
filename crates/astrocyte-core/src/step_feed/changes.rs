@@ -7,8 +7,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::{
-    bars, check_cursor, encode_cursor, expired_through, read_body_error, read_limit, refused,
-    request_cursor, through, BarVersion, FeedError, FEED_WINDOW_MS,
+    bars, check_cursor, encode_cursor, expired_through_with_live, has_live_rows, read_body_error,
+    read_limit, refused, request_cursor, startup, through, BarVersion, FeedError, FEED_WINDOW_MS,
 };
 
 #[derive(Debug, Deserialize)]
@@ -84,12 +84,33 @@ const COMPETITOR: &str = "SELECT 1 FROM step_feed f WHERE f.feed_cursor=(
 /// Read one page in the caller's snapshot. `until` fixes which emissions are
 /// walked, not which versions are current in the snapshot.
 pub fn read(conn: &Connection, now_ms: i64, request: Request) -> Result<Page, FeedError> {
+    read_inner(conn, now_ms, request, false).map(|(page, _)| page)
+}
+
+/// Read a page and, on the first page, its clock. Both use the same test for
+/// retained rows in the caller's snapshot.
+pub fn read_with_clock(
+    conn: &Connection,
+    now_ms: i64,
+    request: Request,
+) -> Result<(Page, Option<startup::Clock>), FeedError> {
+    let first = request.until.is_none();
+    read_inner(conn, now_ms, request, first)
+}
+
+fn read_inner(
+    conn: &Connection,
+    now_ms: i64,
+    request: Request,
+    include_clock: bool,
+) -> Result<(Page, Option<startup::Clock>), FeedError> {
     let limit = read_limit(request.limit)?;
     let newest = through(conn)?;
     let window_start = now_ms.saturating_sub(FEED_WINDOW_MS);
     // Like the regular feed, cursor validation can walk an unpruned expired
-    // prefix. The page walk below is bounded independently of that check.
-    let expired = expired_through(conn, window_start)?;
+    // prefix if there is a live row after it.
+    let live = has_live_rows(conn, window_start)?;
+    let expired = expired_through_with_live(conn, window_start, live)?;
     let after = request_cursor("after", &request.after)?;
     check_cursor("after", after, expired, newest)?;
     let stop = match request.until.as_deref() {
@@ -156,13 +177,19 @@ pub fn read(conn: &Connection, now_ms: i64, request: Request) -> Result<Page, Fe
             orders.query_row(params![version.harness, version.step_ref], |row| row.get(0))?;
         rows.push(body.compact(order, version.committed_at_ms, projection.as_mut())?);
     }
-    Ok(Page {
-        through: request.until.unwrap_or_else(|| encode_cursor(stop)),
-        next,
-        as_of_ms: now_ms,
-        rows,
-        refresh: refresh.into_iter().collect(),
-    })
+    let clock = include_clock
+        .then(|| startup::clock_with_live(conn, now_ms, window_start, live))
+        .transpose()?;
+    Ok((
+        Page {
+            through: request.until.unwrap_or_else(|| encode_cursor(stop)),
+            next,
+            as_of_ms: now_ms,
+            rows,
+            refresh: refresh.into_iter().collect(),
+        },
+        clock,
+    ))
 }
 
 struct Version {

@@ -1115,11 +1115,37 @@ const EXPIRED_THROUGH_SQL: &str =
                  WHERE committed_at_ms>=?1 ORDER BY feed_cursor LIMIT 1),9223372036854775807)),0))
          FROM step_feed_state WHERE id=1";
 
+// With no live cursor, the walk uses i64::MAX as its exclusive end. Seek
+// directly to the last row below that end instead.
+const ALL_EXPIRED_THROUGH_SQL: &str =
+    "SELECT MAX(pruned_through,COALESCE((SELECT MAX(feed_cursor) FROM step_feed
+             WHERE feed_cursor<9223372036854775807),0)) FROM step_feed_state WHERE id=1";
+
+fn has_live_rows(conn: &Connection, window_start: i64) -> rusqlite::Result<bool> {
+    conn.prepare_cached(
+        "SELECT 1 FROM step_feed INDEXED BY step_feed_committed WHERE committed_at_ms>=?1 LIMIT 1",
+    )?
+    .exists([window_start])
+}
+
 /// The newest cursor the feed no longer serves: deleted, or in the expired prefix
 /// that the next prune deletes. Like [`prune`], this stops at the first live row.
 fn expired_through(conn: &Connection, window_start: i64) -> rusqlite::Result<i64> {
-    conn.prepare_cached(EXPIRED_THROUGH_SQL)?
-        .query_row([window_start], |row| row.get(0))
+    expired_through_with_live(conn, window_start, has_live_rows(conn, window_start)?)
+}
+
+fn expired_through_with_live(
+    conn: &Connection,
+    window_start: i64,
+    live: bool,
+) -> rusqlite::Result<i64> {
+    if live {
+        conn.prepare_cached(EXPIRED_THROUGH_SQL)?
+            .query_row([window_start], |row| row.get(0))
+    } else {
+        conn.prepare_cached(ALL_EXPIRED_THROUGH_SQL)?
+            .query_row([], |row| row.get(0))
+    }
 }
 
 fn read_limit(limit: Option<u32>) -> Result<u32, FeedError> {

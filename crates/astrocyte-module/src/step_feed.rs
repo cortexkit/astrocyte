@@ -701,11 +701,8 @@ pub(crate) fn read_view(state: &SharedState, params: Value) -> Result<Value, Rea
         ReadView::Full(req) => return full_page(state, req).map(|page| json!(page)),
         ReadView::Changes(req) => req,
     };
-    let first = request.until.is_none();
     let (page, clock) = read_snapshot(state, |conn, now| {
-        let page = feed::changes::read(conn, now, request)?;
-        let clock = first.then(|| feed::startup::clock(conn, now)).transpose()?;
-        Ok((page, clock))
+        feed::changes::read_with_clock(conn, now, request)
     })?;
     let mut answer = json!(page);
     if let Some(feed::startup::Clock {
