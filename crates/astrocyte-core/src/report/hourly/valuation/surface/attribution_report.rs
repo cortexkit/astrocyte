@@ -7,12 +7,53 @@ use crate::report::hourly::attribution::{
 };
 use crate::usage_origin::{self, Origin};
 
+pub(in crate::report::hourly) mod spans;
+
 pub(crate) const CELLS_SQL:&str="SELECT currency,attribution,provider,model,plan_key,recorded,list_numerator,unvalued FROM attribution_valuation_cell WHERE kind=?1 AND hour_number=?2";
 pub(crate) fn hours_sql(refreshing: bool) -> String {
     format!(
         "{} AND s.hour_number BETWEEN ?1 AND ?2 ORDER BY s.hour_number",
         hour_states(refreshing)
     )
+}
+
+struct HourStatus {
+    hour: Hour,
+    clean: bool,
+    main_current: bool,
+    waiting: bool,
+    split_current: bool,
+    expected: u64,
+}
+
+fn read_hours(
+    conn: &Connection,
+    cache: &CacheState,
+    first: i64,
+    last: i64,
+) -> Result<Vec<HourStatus>, ReportError> {
+    let mut stmt = conn.prepare_cached(&hours_sql(cache.refreshing))?;
+    let mut rows = stmt.query(params![first, last])?;
+    let mut hours = Vec::new();
+    while let Some(row) = rows.next()? {
+        let clean = eligible(row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?);
+        let main_current =
+            cache.current && clean && row.get::<_, Option<bool>>(5)?.unwrap_or(false);
+        let waiting = cache.current && clean && row.get::<_, Option<bool>>(8)?.unwrap_or(false);
+        hours.push(HourStatus {
+            hour: Hour {
+                kind: 0,
+                number: row.get(0)?,
+            },
+            clean,
+            main_current,
+            waiting,
+            split_current: (main_current || waiting)
+                && row.get::<_, Option<bool>>(7)?.unwrap_or(false),
+            expected: read_sql_integer(row, 6)?,
+        });
+    }
+    Ok(hours)
 }
 
 struct Request<'a> {
@@ -107,7 +148,16 @@ struct Dictionary<'c> {
     members: HashMap<String, PlanMember>,
     dimensions: [bool; 2],
 }
-impl Dictionary<'_> {
+impl<'c> Dictionary<'c> {
+    fn new(conn: &'c Connection, dimensions: [bool; 2]) -> Self {
+        Self {
+            values: Values::new(conn),
+            tuples: HashMap::new(),
+            members: HashMap::new(),
+            dimensions,
+        }
+    }
+
     fn tuple(&mut self, id: i64) -> Result<(Attribution, Origin), ReportError> {
         if let Some(tuple) = self.tuples.get(&id) {
             return Ok(tuple.clone());
@@ -143,7 +193,15 @@ impl Dictionary<'_> {
         waiting: bool,
     ) -> Result<ReportCells, ReportError> {
         let mut stmt = conn.prepare_cached(CELLS_SQL)?;
-        let mut rows = stmt.query(params![hour.kind, hour.number])?;
+        let rows = stmt.query(params![hour.kind, hour.number])?;
+        self.read_cells(rows, waiting)
+    }
+
+    fn read_cells(
+        &mut self,
+        mut rows: rusqlite::Rows<'_>,
+        waiting: bool,
+    ) -> Result<ReportCells, ReportError> {
         let mut cells = Vec::new();
         while let Some(row) = rows.next()? {
             let (attribution, origin) = self.tuple(row.get(1)?)?;
@@ -222,6 +280,13 @@ fn population(cells: &ReportCells) -> Result<u64, ReportError> {
             .ok_or(ReportError::Arithmetic)
     })
 }
+
+fn current_cells(cells: &ReportCells, expected: u64, valued: bool) -> Result<bool, ReportError> {
+    Ok(population(cells)? == expected
+        && cells
+            .iter()
+            .all(|(_, cell)| cell.original_keys.is_empty() == valued))
+}
 fn members(
     cell: &ProjectedValue,
     member: &PlanMember,
@@ -254,6 +319,91 @@ struct Output<'a> {
     grouping: &'a [String],
     buckets: BTreeMap<BucketKey, Accumulator>,
     credits: credits::Credits,
+}
+
+struct AllowanceRead<'a> {
+    billing: ReportBilling<'a>,
+    paid: BTreeMap<i64, Vec<paid::StoredCall>>,
+}
+
+impl AllowanceRead<'_> {
+    fn observe(
+        &self,
+        live: &mut Live<'_>,
+        dictionary: &mut Dictionary<'_>,
+        request: &Request<'_>,
+        outputs: &mut [Output<'_>],
+        range: (i64, i64),
+        bounds: (i64, i64),
+    ) -> Result<(), ReportError> {
+        let mut observe = |key: &AttributionKey, date, payer: &str, adjustment, nanos| {
+            if request.matches_population(key) && request.attribution(key) {
+                match adjustment {
+                    Adjustment::Conflict(index) => self.billing.hit(index),
+                    Adjustment::Discount(fraction) => {
+                        for output in &mut *outputs {
+                            output.credits.observe(
+                                bucket(output.grouping, bounds, key),
+                                date,
+                                payer,
+                                fraction,
+                                nanos,
+                            )?;
+                        }
+                    }
+                }
+            }
+            Ok(())
+        };
+        let (at, until) = range;
+        if let Some(calls) = self.paid.get(&at.div_euclid(HOUR_MS)) {
+            if until - at == HOUR_MS && self.billing.projection.one_local_day(at, until)? {
+                if let Some(day) = self.billing.projection.day(at)? {
+                    for call in calls {
+                        if let Some(adjustment) = day.lookup(&call.payer) {
+                            observe(
+                                &dictionary.paid_key(call)?,
+                                day.date,
+                                &call.payer,
+                                adjustment,
+                                call.nanos,
+                            )?;
+                        }
+                    }
+                }
+                return Ok(());
+            }
+        }
+        // Attribute only the allowance calls in uncached hours and partial hours at day boundaries.
+        let mut stamps = None;
+        credits::base_calls(
+            live.conn,
+            range,
+            self.billing.projection,
+            request.parsed.origin,
+            |call| {
+                let stamps = match &stamps {
+                    Some(stamps) => stamps,
+                    None => stamps.insert(attribution::credit_stamps(live.conn, call.ledger)?),
+                };
+                let (tuple, _) = attribution::resolve(
+                    &mut live.resolver,
+                    live.conn,
+                    call.ledger,
+                    call.event,
+                    stamps,
+                )?;
+                let key = AttributionKey::new(&call.key, &tuple);
+                observe(
+                    &key,
+                    call.date,
+                    call.payer,
+                    call.adjustment,
+                    call.event.priced_nanos,
+                )
+            },
+        )
+    }
 }
 
 struct Slice<'a> {
@@ -529,18 +679,16 @@ fn project(
                 .map(|record| record.effective_from_ms)
         })
         .collect();
-    let mut dictionary = Dictionary {
-        values: Values::new(conn),
-        tuples: HashMap::new(),
-        members: HashMap::new(),
-        dimensions: ["provider", "model"].map(|dimension| {
+    let mut dictionary = Dictionary::new(
+        conn,
+        ["provider", "model"].map(|dimension| {
             projections
                 .iter()
                 .flat_map(|projection| &projection.grouping)
                 .chain(request.raw.filters.keys())
                 .any(|name| name == dimension)
         }),
-    };
+    );
     let mut live = Live {
         conn,
         plans: &plans,
@@ -574,37 +722,79 @@ fn project(
     } else {
         paid::read_calls(conn, (from, to), billing.projection)?
     };
-    let mut stmt = conn.prepare_cached(&hours_sql(cache.refreshing))?;
-    let mut hours = stmt.query(params![first, last])?;
-    while let Some(row) = hours.next()? {
-        let hour = Hour {
-            kind: 0,
-            number: row.get(0)?,
-        };
+    let credit_read = AllowanceRead {
+        billing,
+        paid: paid_calls,
+    };
+    let hours = read_hours(conn, &cache, first, last)?;
+    let mut ready_spans = spans::eligible_spans(conn, &request.parsed, (from, to), &hours)?;
+    let mut index = 0;
+    'hours: while let Some(&HourStatus {
+        hour,
+        clean,
+        main_current,
+        waiting,
+        split_current,
+        expected,
+    }) = hours.get(index)
+    {
+        for ready in ready_spans.remove(&index).into_iter().flatten() {
+            let cells = spans::read_cells(conn, &mut dictionary, ready.built)?;
+            if !current_cells(&cells, ready.expected, true)? {
+                continue;
+            }
+            let (start, _) = ready.built.span.interval()?;
+            if request.parsed.origin != Origin::Unmanaged {
+                for ((key, member), cell) in &cells {
+                    if key.origin != Origin::Unmanaged {
+                        day.weights.checked_add(
+                            DayMember {
+                                day_start_ms: day_start(start),
+                                member: member.clone(),
+                            },
+                            cell.value.numerator,
+                        )?;
+                    }
+                }
+            }
+            for entry in &hours[index..ready.after] {
+                let (at, last) = interval(entry.hour)?;
+                let until = last.checked_add(1).ok_or(ReportError::Calendar)?;
+                credit_read.observe(
+                    &mut live,
+                    &mut dictionary,
+                    request,
+                    &mut outputs,
+                    (at, until),
+                    ready.bounds,
+                )?;
+            }
+            population_output.observe(
+                request,
+                &mut outputs,
+                Slice {
+                    bounds: ready.bounds,
+                    hour,
+                    pending: false,
+                    fetched: true,
+                    inferred: &BTreeMap::new(),
+                },
+                &cells,
+            )?;
+            index = ready.after;
+            continue 'hours;
+        }
+        index += 1;
         let (start, last) = interval(hour)?;
         let end = last.checked_add(1).ok_or(ReportError::Calendar)?;
-        let clean = eligible(row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?);
-        let main_current =
-            cache.current && clean && row.get::<_, Option<bool>>(5)?.unwrap_or(false);
-        let waiting = cache.current && clean && row.get::<_, Option<bool>>(8)?.unwrap_or(false);
-        let split_current =
-            (main_current || waiting) && row.get::<_, Option<bool>>(7)?.unwrap_or(false);
         let cached = if split_current {
             // Match the exact attribution keys of any partial hour read below.
             Some(dictionary.cells(conn, hour, waiting)?)
         } else {
             None
         };
-        let expected: u64 = read_sql_integer(row, 6)?;
         let (cells, fetched) = match cached {
-            Some(cells)
-                if population(&cells)? == expected
-                    && cells
-                        .iter()
-                        .all(|(_, cell)| cell.original_keys.is_empty() == main_current) =>
-            {
-                (cells, main_current)
-            }
+            Some(cells) if current_cells(&cells, expected, main_current)? => (cells, main_current),
             _ => live.cells(&hour.filter())?,
         };
         let pending = if clean && !main_current {
@@ -649,80 +839,14 @@ fn project(
                 request.parsed.grain,
             )?;
             if request.parsed.includes_bucket(bounds.0) {
-                let mut observe = |key: &AttributionKey, date, payer: &str, adjustment, nanos| {
-                    if request.matches_population(key) && request.attribution(key) {
-                        match adjustment {
-                            Adjustment::Conflict(index) => billing.hit(index),
-                            Adjustment::Discount(fraction) => {
-                                for output in &mut outputs {
-                                    output.credits.observe(
-                                        bucket(output.grouping, bounds, key),
-                                        date,
-                                        payer,
-                                        fraction,
-                                        nanos,
-                                    )?;
-                                }
-                            }
-                        }
-                    }
-                    Ok(())
-                };
-                let mut stored = paid_calls.get(&hour.number);
-                if stored.is_some()
-                    && (at != start
-                        || until != end
-                        || !billing.projection.one_local_day(at, until)?)
-                {
-                    stored = None;
-                }
-                if let Some(calls) = stored {
-                    if let Some(day) = billing.projection.day(at)? {
-                        for call in calls {
-                            if let Some(adjustment) = day.lookup(&call.payer) {
-                                observe(
-                                    &dictionary.paid_key(call)?,
-                                    day.date,
-                                    &call.payer,
-                                    adjustment,
-                                    call.nanos,
-                                )?;
-                            }
-                        }
-                    }
-                } else {
-                    // Attribute only the allowance calls in uncached hours and partial hours at day boundaries.
-                    let mut stamps = None;
-                    credits::base_calls(
-                        conn,
-                        (at, until),
-                        billing.projection,
-                        request.parsed.origin,
-                        |call| {
-                            let stamps = match &stamps {
-                                Some(stamps) => stamps,
-                                None => {
-                                    stamps.insert(attribution::credit_stamps(conn, call.ledger)?)
-                                }
-                            };
-                            let (tuple, _) = attribution::resolve(
-                                &mut live.resolver,
-                                conn,
-                                call.ledger,
-                                call.event,
-                                stamps,
-                            )?;
-                            let key = AttributionKey::new(&call.key, &tuple);
-                            observe(
-                                &key,
-                                call.date,
-                                call.payer,
-                                call.adjustment,
-                                call.event.priced_nanos,
-                            )
-                        },
-                    )?;
-                }
+                credit_read.observe(
+                    &mut live,
+                    &mut dictionary,
+                    request,
+                    &mut outputs,
+                    (at, until),
+                    bounds,
+                )?;
                 let split;
                 let (selected, fetched) = if at == start && until == end {
                     (&cells, fetched)

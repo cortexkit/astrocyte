@@ -108,7 +108,21 @@ pub(super) fn summary_tick_within(
     stop: &AtomicBool,
     budget: Duration,
 ) -> bool {
-    summary_tick_at(state, summaries, stop, budget, current_time_ms)
+    let started = std::time::Instant::now();
+    if summary_tick_at(state, summaries, stop, budget, current_time_ms) {
+        return true;
+    }
+    if stop.load(Ordering::Relaxed) || started.elapsed() >= budget {
+        return false;
+    }
+    let span = span_step(state, summaries, stop);
+    paid_tick(
+        state,
+        summaries,
+        stop,
+        budget.saturating_sub(started.elapsed()),
+        current_time_ms,
+    ) || span
 }
 
 fn summary_tick_at(
@@ -179,19 +193,49 @@ fn summary_tick_at(
                 }
             }
         } else if !summaries.has_pending() {
-            return paid_tick(
-                state,
-                summaries,
-                stop,
-                budget.saturating_sub(started.elapsed()),
-                clock,
-            );
+            return false;
         }
         slowest = slowest.max(chunk.elapsed());
         if started.elapsed().saturating_add(slowest) > budget {
             return summaries.rebuild_backlog();
         }
     }
+}
+
+fn span_step(
+    state: &SharedState,
+    summaries: &mut astrocyte_core::report::SummaryMaintenance,
+    stop: &AtomicBool,
+) -> bool {
+    let now = current_time_ms();
+    let zone = state.allowance_time_zone().zone();
+    let ready = state.with_read_op(|conn| {
+        summaries.read_span(conn, now, zone).map_err(|error| {
+            (
+                "internal".into(),
+                format!("attribution span check: {error:?}"),
+            )
+        })
+    });
+    match ready {
+        Ok(true) if !stop.load(Ordering::Relaxed) => match state.ordered_write(|tx| {
+            interrupt_on_stop(tx, stop, || Ok(summaries.publish_span(tx)))
+                .map_err(|error| error.to_string())?
+                .map(|published| (published, false))
+                .map_err(|error| format!("attribution span publish: {error:?}"))
+        }) {
+            Ok(published) => return published,
+            Err(error) if !stop.load(Ordering::Relaxed) => {
+                tracing::warn!(target: "summary", %error, "attribution span publication failed");
+            }
+            Err(_) => (),
+        },
+        Err((_, error)) => {
+            tracing::warn!(target: "summary", %error, "attribution span check failed")
+        }
+        _ => (),
+    }
+    false
 }
 
 fn paid_tick(

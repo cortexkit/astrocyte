@@ -9,6 +9,9 @@ const CURRENT: &str = "FROM attribution_hour a JOIN summary_hour s USING(kind,ho
     WHERE a.kind=0 AND a.hour_number>=?1 AND a.hour_number<?2
       AND a.paid_revision=s.revision AND a.paid_attribution_revision=a.revision";
 
+// Some migration fixtures run the same report before and after the historical
+// step they exercise. Served reports always open a migrated store.
+#[cfg(test)]
 fn available(conn: &Connection) -> Result<bool, ReportError> {
     Ok(conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='paid_call_cell')",
@@ -32,7 +35,11 @@ pub(in crate::report) fn read_usage(
 ) -> Result<DatedUsage, ReportError> {
     let (from, to) = range;
     let (first, after) = whole_hours(range);
-    if first >= after || !available(conn)? {
+    #[cfg(test)]
+    if !available(conn)? {
+        return allowance::read_dates(conn, from, to, zone, units).map_err(ReportError::Allowance);
+    }
+    if first >= after {
         return allowance::read_dates(conn, from, to, zone, units).map_err(ReportError::Allowance);
     }
     let keys = encode(units)?;
@@ -114,7 +121,11 @@ pub(super) fn read_calls(
         return Ok(result);
     }
     let keys = projection.interval_keys(range.0, range.1)?;
-    if keys.is_empty() || !available(conn)? {
+    if keys.is_empty() {
+        return Ok(result);
+    }
+    #[cfg(test)]
+    if !available(conn)? {
         return Ok(result);
     }
     let mut stmt = conn.prepare_cached(&format!(
@@ -160,11 +171,13 @@ struct Build {
 impl Maintenance {
     pub(super) fn read(&mut self, conn: &Connection, now: i64) -> Result<bool, ReportError> {
         let ceiling = now.div_euclid(HOUR_MS);
+        // Start with the partial index. Starting with summary_hour probes the
+        // empty index once for every finished hour when there is no work.
         let next = conn
             .prepare_cached(
                 "SELECT a.hour_number,s.revision,a.revision
                  FROM attribution_hour a INDEXED BY attribution_paid_stale
-                 JOIN summary_hour s USING(kind,hour_number)
+                 CROSS JOIN summary_hour s USING(kind,hour_number)
                  WHERE a.kind=0 AND a.hour_number<?1
                    AND (a.paid_revision IS NULL OR a.paid_attribution_revision IS NOT a.revision)
                  ORDER BY a.hour_number DESC LIMIT 1",
@@ -256,5 +269,71 @@ impl Build {
             params![self.hour, self.revision, self.attribution_revision],
         )?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn late_price_replaces_paid_money_without_losing_measured_usage() {
+        let mut conn = crate::test_support::conn();
+        conn.execute_batch("INSERT INTO usage_event(event_key,event_id,producer,producer_ref,provider,model,runner,
+                 occurred_at_ms,recorded_at_ms,charge_basis,resolved_credential)
+             VALUES(1,'call','opencode','call','provider','a','thalamus',1,1,'metered_api','payer');
+             INSERT INTO measurement(event_key,role,unit,kind,source,quantity_units,quantity_exponent)
+             VALUES(1,'request','request','billed','fixture',2,0);").unwrap();
+        let build = |conn: &mut Connection| {
+            let mut work = Maintenance::default();
+            let reader = conn.transaction().unwrap();
+            assert!(work.read(&reader, HOUR_MS).unwrap());
+            reader.commit().unwrap();
+            let tx = conn.transaction().unwrap();
+            assert!(work.publish(&tx).unwrap());
+            tx.commit().unwrap();
+        };
+        let usage = |conn: &Connection, unit: &str| {
+            read_usage(
+                conn,
+                (0, HOUR_MS),
+                Tz::UTC,
+                &BTreeMap::from([("payer", unit)]),
+            )
+            .unwrap()
+            .values()
+            .flat_map(|days| days.values())
+            .copied()
+            .sum::<i128>()
+        };
+        let assert_usage = |conn: &Connection, usd: i128| {
+            assert_eq!(usage(conn, "request"), 2_000_000_000);
+            assert_eq!(usage(conn, "usd"), usd);
+        };
+        assert_usage(&conn, 0);
+        build(&mut conn);
+        assert_usage(&conn, 0);
+        assert_eq!(
+            conn.query_row("SELECT count(*) FROM paid_call_cell", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+
+        let writer = conn.transaction().unwrap();
+        writer.execute_batch("UPDATE usage_event SET currency='USD',pricing_generation=1 WHERE event_key=1;
+             INSERT INTO priced_charge(event_key,role,unit,pricing_generation,outcome,charge_basis,basis_covered,currency,
+                 charge_nanos,rate_units,rate_exponent,floor_state,catalog_source,resolved_at_ms,catalog_entry,origin,recorded_at_ms)
+             VALUES(1,'request','request',1,'priced','metered_api',0,'USD',30000000,1,9,'unknown','fusiform',1,'{}','pricing_pass',1);").unwrap();
+        writer.commit().unwrap();
+        assert_usage(&conn, 30_000_000);
+        build(&mut conn);
+        assert_usage(&conn, 30_000_000);
+        assert_eq!(
+            conn.query_row("SELECT nanos FROM paid_call_cell", [], |r| r
+                .get::<_, String>(0))
+                .unwrap(),
+            "30000000"
+        );
     }
 }

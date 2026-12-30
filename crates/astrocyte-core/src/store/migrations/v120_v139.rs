@@ -122,4 +122,38 @@ CREATE TABLE paid_key_usage (
     quantity TEXT NOT NULL,
     PRIMARY KEY(hour_number,payer,unit)
 ) WITHOUT ROWID;
+
+CREATE TABLE attribution_span (
+    span_id INTEGER PRIMARY KEY,
+    first_hour INTEGER NOT NULL,
+    last_hour INTEGER NOT NULL CHECK(last_hour>=first_hour AND last_hour-first_hour<24),
+    built INTEGER NOT NULL CHECK(built IN (0,1)),
+    UNIQUE(first_hour,last_hour)
+);
+CREATE INDEX attribution_span_stale ON attribution_span(first_hour,last_hour) WHERE built=0;
+CREATE TABLE attribution_span_cell (
+    span_id INTEGER NOT NULL REFERENCES attribution_span(span_id) ON DELETE CASCADE,
+    currency INTEGER NOT NULL REFERENCES summary_value(value_id),
+    attribution INTEGER NOT NULL REFERENCES summary_value(value_id),
+    provider INTEGER NOT NULL REFERENCES summary_value(value_id),
+    model INTEGER NOT NULL REFERENCES summary_value(value_id),
+    plan_key TEXT NOT NULL CHECK(json_valid(plan_key)),
+    plan TEXT NOT NULL,
+    plan_account TEXT,
+    plan_record TEXT CHECK(plan_record IS NULL OR json_valid(plan_record)),
+    recorded TEXT NOT NULL CHECK(json_valid(recorded)),
+    list_numerator TEXT NOT NULL,
+    unvalued TEXT NOT NULL CHECK(json_valid(unvalued)),
+    PRIMARY KEY(span_id,currency,attribution,provider,model,plan_key)
+);
+CREATE TRIGGER attribution_span_hour_changed AFTER UPDATE OF revision,valuation_revision ON attribution_hour
+WHEN NEW.kind=0 BEGIN
+    UPDATE attribution_span SET built=0 WHERE built=1
+      AND first_hour BETWEEN NEW.hour_number-23 AND NEW.hour_number AND last_hour>=NEW.hour_number;
+END;
+CREATE TRIGGER attribution_span_hour_inserted AFTER INSERT ON attribution_hour
+WHEN NEW.kind=0 BEGIN
+    UPDATE attribution_span SET built=0 WHERE built=1
+      AND first_hour BETWEEN NEW.hour_number-23 AND NEW.hour_number AND last_hour>=NEW.hour_number;
+END;
 "#;

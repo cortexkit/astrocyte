@@ -852,6 +852,7 @@ struct Build {
 pub struct SummaryMaintenance {
     pending: Option<Build>,
     paid: paid::Maintenance,
+    spans: valuation::surface::attribution_report::spans::Maintenance,
     prefer_audit: bool,
     finish_audit: bool,
     retry_after_ms: i64,
@@ -1086,6 +1087,22 @@ fn requeue_summary(tx: &Transaction<'_>, hour: Hour) -> Result<bool, ReportError
 }
 
 impl SummaryMaintenance {
+    pub fn read_span(
+        &mut self,
+        conn: &Connection,
+        now_ms: i64,
+        zone: Tz,
+    ) -> Result<bool, ReportError> {
+        if now_ms < self.retry_after_ms {
+            return Ok(false);
+        }
+        self.spans.read(conn, now_ms, zone)
+    }
+
+    pub fn publish_span(&mut self, tx: &Transaction<'_>) -> Result<bool, ReportError> {
+        self.spans.publish(tx)
+    }
+
     pub fn read_paid(&mut self, conn: &Connection, now_ms: i64) -> Result<bool, ReportError> {
         if now_ms < self.retry_after_ms {
             return Ok(false);

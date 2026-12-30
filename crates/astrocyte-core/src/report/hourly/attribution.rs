@@ -406,42 +406,53 @@ pub(super) fn replace_valuation(
 ) -> Result<(), ReportError> {
     let mut values = HashMap::new();
     let mut rows = Vec::new();
-    for ((key, member), mut cell) in cells {
-        if !fetched {
-            cell.value.numerator = 0;
-            cell.value.unvalued = Default::default();
-            cell.value.recorded.base_rate_tier_untested_tokens = 0;
-        }
+    for ((key, member), cell) in cells {
         let [currency, tuple, provider, model] = key.ids(tx, &mut values)?;
-        let recorded = Payload {
-            recorded: cell.value.recorded,
-            pending_keys: if fetched {
-                BTreeSet::new()
-            } else {
-                cell.original_keys
-            },
-            metered: cell.metered,
-            stamp_disagreement_calls: cell.stamp_disagreement_calls,
-        };
-        rows.push(vec![
+        let mut row = vec![
             hour.kind.into(),
             hour.number.into(),
             currency.into(),
             tuple.into(),
             provider.into(),
             model.into(),
-            encode(&member)?.into(),
-            member.plan.into(),
-            member.plan_account.into(),
-            member.record.as_ref().map(encode).transpose()?.into(),
-            encode(&recorded)?.into(),
-            cell.value.numerator.to_string().into(),
-            encode(&cell.value.unvalued)?.into(),
-        ]);
+        ];
+        row.extend(valued_columns(member, cell, fetched)?);
+        rows.push(row);
     }
     VALUATION_CELLS.publish(tx, params![hour.kind, hour.number], rows)?;
     tx.execute("UPDATE attribution_hour SET valuation_revision=?3,valuation_attribution_revision=?4 WHERE kind=?1 AND hour_number=?2",params![hour.kind,hour.number,main_revision,own_revision])?;
     Ok(())
+}
+
+pub(super) fn valued_columns(
+    member: PlanMember,
+    mut cell: ProjectedValue,
+    fetched: bool,
+) -> Result<[rusqlite::types::Value; 7], ReportError> {
+    if !fetched {
+        cell.value.numerator = 0;
+        cell.value.unvalued = Default::default();
+        cell.value.recorded.base_rate_tier_untested_tokens = 0;
+    }
+    let recorded = Payload {
+        recorded: cell.value.recorded,
+        pending_keys: if fetched {
+            BTreeSet::new()
+        } else {
+            cell.original_keys
+        },
+        metered: cell.metered,
+        stamp_disagreement_calls: cell.stamp_disagreement_calls,
+    };
+    Ok([
+        encode(&member)?.into(),
+        member.plan.into(),
+        member.plan_account.into(),
+        member.record.as_ref().map(encode).transpose()?.into(),
+        encode(&recorded)?.into(),
+        cell.value.numerator.to_string().into(),
+        encode(&cell.value.unvalued)?.into(),
+    ])
 }
 
 pub(super) fn own_revision(conn: &Connection, hour: Hour) -> Result<i64, ReportError> {
