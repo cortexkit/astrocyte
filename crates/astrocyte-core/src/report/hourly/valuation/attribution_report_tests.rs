@@ -7,6 +7,10 @@ use crate::broca::{record_scope_in_tx, CallKind, ScopeStamp};
 mod batch_tests;
 #[path = "fast_report_tests.rs"]
 mod fast_report_tests;
+#[path = "live_rate_tests.rs"]
+mod live_rate_tests;
+#[path = "live_session_tests.rs"]
+mod live_session_tests;
 
 fn record_call(
     conn: &mut Connection,
@@ -88,6 +92,123 @@ fn request(extra: serde_json::Value) -> ReportRequest {
         .unwrap()
         .extend(extra.as_object().unwrap().clone());
     serde_json::from_value(value).unwrap()
+}
+
+#[test]
+fn valuation_live_measurement_scan_matches_the_two_pass_report() {
+    let mut conn = conn();
+    rate(&conn, "A", 1_000_000_000);
+    plan(&conn, PlanLedger::Account, "provider", "account", 0, None);
+    let repriced = call(&mut conn, "repriced", 1, "chat", "A", "metered_api", 19);
+    conn.execute(
+        "UPDATE usage_event SET pricing_generation=2 WHERE event_key=?1",
+        [repriced],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO priced_charge(event_key,role,unit,pricing_generation,outcome,charge_basis,basis_covered,currency,charge_nanos,rate_units,rate_exponent,floor_state,catalog_source,resolved_at_ms,catalog_entry,origin,recorded_at_ms,supersedes)
+         SELECT event_key,role,unit,2,outcome,charge_basis,basis_covered,currency,31,rate_units,rate_exponent,floor_state,catalog_source,resolved_at_ms,catalog_entry,'operator_reprice',101,charge_key
+         FROM priced_charge WHERE event_key=?1", [repriced],
+    ).unwrap();
+    let event_id = conn
+        .query_row(
+            "SELECT event_id FROM usage_event WHERE event_key=?1",
+            [repriced],
+            |row| row.get::<_, String>(0),
+        )
+        .unwrap();
+    let tx = conn.transaction().unwrap();
+    for amount_nanos in [7, -7] {
+        ingest::record_adjustment_in_tx(
+            &tx,
+            &ingest::AdjustmentRecordRequest {
+                event_id: event_id.clone(),
+                currency: "USD".into(),
+                amount_nanos,
+                reason: ingest::AdjustmentReason::VendorRestatement,
+                occurred_at_ms: 2,
+                note: None,
+            },
+            &ingest::AdjustmentWriteContext::correction_ingest(format!(
+                "restatement-{amount_nanos}"
+            )),
+            3,
+        )
+        .unwrap();
+    }
+    tx.commit().unwrap();
+    call(
+        &mut conn,
+        "covered",
+        2,
+        "chat",
+        "A",
+        "subscription_included",
+        7,
+    );
+    for (id, measurements) in [
+        (
+            "uncertain",
+            json!([
+                {"role":"input","unit":"token","kind":"billed","source":"fixture"},
+                {"role":"output","unit":"token","kind":"observed","source":"fixture","quantity_units":3,"quantity_exponent":0}
+            ]),
+        ),
+        ("empty", json!([])),
+    ] {
+        let mut event: ingest::EventRecordRequest = serde_json::from_value(json!({
+            "producer":"opencode", "producer_ref":id, "provider":"provider", "model":"A",
+            "harness":"opencode", "session":"chat", "occurred_at_ms":3,
+            "charge_basis":"unknown", "measurements":measurements,
+        }))
+        .unwrap();
+        event.runner = Some("thalamus".into());
+        ingest::record_event(&mut conn, &event, 4).unwrap();
+    }
+    prepare(&mut conn);
+    let query = request(json!({"grouping":["model","alfonso"]}));
+    let read = || spend_report(&conn, &query, 5);
+    LEGACY_MEASUREMENTS.set(true);
+    let (old, old_sql, _) = super::perf_tests::captured(&conn, read);
+    LEGACY_MEASUREMENTS.set(false);
+    let (new, new_sql, _) = super::perf_tests::captured(&conn, read);
+    let (old, new) = (old.unwrap(), new.unwrap());
+    let scans = |statements: &[String]| {
+        statements
+            .iter()
+            .filter(|sql| {
+                sql.starts_with("SELECT event_key,role,unit,quantity_units,kind,quantity_exponent,")
+                    || sql.starts_with("SELECT m.event_key,m.role,m.unit,m.source,")
+            })
+            .count()
+    };
+    assert_eq!(scans(&old_sql), 2);
+    assert_eq!(scans(&new_sql), 1, "live valuation reread measurements");
+    assert_eq!(
+        new.totals
+            .iter()
+            .map(|total| total.events_total)
+            .sum::<u64>(),
+        4
+    );
+    assert_eq!(
+        new.totals
+            .iter()
+            .map(|total| total.zero_measurement_events)
+            .sum::<u64>(),
+        1
+    );
+    assert_eq!(
+        new.totals
+            .iter()
+            .map(|total| total.total_nanos)
+            .sum::<i64>(),
+        31
+    );
+    assert_eq!(
+        serde_json::to_string(&new).unwrap(),
+        serde_json::to_string(&old).unwrap()
+    );
 }
 
 #[test]

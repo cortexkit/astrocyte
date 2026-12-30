@@ -20,6 +20,8 @@ use rusqlite::{params, Connection, Row};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
+mod prefetch;
+
 const COLUMNS: &str = "f.fact_id,f.alfonso,f.parent_kind,f.parent_runner,f.parent_harness,f.parent_session,f.parent_run_id,f.parent_flow_id,f.workload,f.project_id,f.effective_from_ms,f.recorded_at_ms,f.supersedes,f.task";
 
 pub(super) fn group_sql() -> String {
@@ -125,6 +127,7 @@ struct Placement {
 }
 
 type Pair = (String, String);
+type SessionSubject = (String, String, String);
 
 /// A Model Runner run, or a session identified by its session ref or stored name.
 pub enum MemberSubject<'a> {
@@ -164,12 +167,12 @@ pub struct Resolver {
     winners: Vec<Candidate>,
     parents: HashMap<usize, Option<String>>,
     /// Session subject (runner as stored, harness, session) to its winner.
-    groups: HashMap<(String, String, String), Option<usize>>,
+    groups: HashMap<SessionSubject, Option<usize>>,
     /// (normalized runner, name) to the newest winner filed under that name.
     names: HashMap<Pair, Option<usize>>,
     components: Components,
     /// (normalized runner, session) to the newest winner across its aliases.
-    sessions: HashMap<Pair, Option<usize>>,
+    sessions: HashMap<String, HashMap<String, Option<usize>>>,
     runs: HashMap<String, Option<usize>>,
     flows: HashMap<String, Option<usize>>,
     placements: HashMap<String, Arc<[Placement]>>,
@@ -238,12 +241,16 @@ impl Components {
                 }
             }
         }
-        let names: Arc<[String]> = visited.into_iter().collect();
+        Ok(self.remember(runner, visited))
+    }
+
+    fn remember(&mut self, runner: &str, members: BTreeSet<String>) -> Arc<[String]> {
+        let names: Arc<[String]> = members.into_iter().collect();
         for member in names.iter() {
             self.0
                 .insert((runner.to_owned(), member.clone()), Arc::clone(&names));
         }
-        Ok(names)
+        names
     }
 }
 
@@ -561,8 +568,11 @@ impl Resolver {
         session: &str,
     ) -> Result<Option<usize>, String> {
         let runner = normalized_runner(runner);
-        let key = (runner.to_owned(), session.to_owned());
-        if let Some(known) = self.sessions.get(&key) {
+        if let Some(known) = self
+            .sessions
+            .get(runner)
+            .and_then(|names| names.get(session))
+        {
             return Ok(*known);
         }
         let mut best = None;
@@ -573,7 +583,10 @@ impl Resolver {
             let found = self.name(conn, runner, name)?;
             best = self.newer(best, found);
         }
-        self.sessions.insert(key, best);
+        self.sessions
+            .entry(runner.to_owned())
+            .or_default()
+            .insert(session.to_owned(), best);
         Ok(best)
     }
 
@@ -634,7 +647,7 @@ impl Resolver {
     fn group(
         &mut self,
         conn: &Connection,
-        subject: (String, String, String),
+        subject: SessionSubject,
     ) -> Result<Option<usize>, String> {
         if let Some(known) = self.groups.get(&subject) {
             return Ok(*known);

@@ -1,7 +1,9 @@
 //! Independent list-value partitions. Recorded spend uses the summary reducer unchanged.
 use super::{row_diff::Table, *};
 use crate::pricing::EVENT_PRICING_MODE_SQL;
-use crate::valuation::{list_value_event, EventTokens, ListValue, Unvalued, EVENT_ONE_REQUEST_SQL};
+use crate::valuation::{
+    list_value_event_with_tiers, EventTokens, ListValue, Unvalued, EVENT_ONE_REQUEST_SQL,
+};
 
 // Never serve cached values under a superseded pricing rule, even before the
 // refresher has started the rebuild. The rule that prices unreported flex and
@@ -138,7 +140,8 @@ pub(crate) fn reduce(
     reduce_with_book(conn, filter, &PlanBook::load(conn)?, cells, true)
 }
 
-fn measurement_sql(filter: &str) -> String {
+#[cfg(test)]
+fn legacy_measurement_sql(filter: &str) -> String {
     let quantity = reported_quantity_sql();
     format!(
         "SELECT m.event_key,m.role,m.unit,m.source,m.quantity_units,m.quantity_exponent,
@@ -149,6 +152,58 @@ fn measurement_sql(filter: &str) -> String {
          WHERE m.event_key IN (SELECT event_key FROM usage_event WHERE {filter})
          ORDER BY m.event_key,m.role,m.unit"
     )
+}
+
+#[cfg(test)]
+thread_local! {
+    static LEGACY_MEASUREMENTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static LEGACY_CONTEXT_TIERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn load_valuation_ledger(
+    conn: &Connection,
+    filter: &str,
+    quantities: bool,
+    credits: Option<&mut credit::LedgerCredits>,
+) -> Result<(Ledger, Vec<Vec<ReportedMeasurement>>), ReportError> {
+    #[cfg(test)]
+    if LEGACY_MEASUREMENTS.get() {
+        let ledger =
+            load_scoped_ledger_bound(conn, &DIMENSIONS, Some(filter), &[], quantities, credits)?;
+        let mut measurements: BTreeMap<i64, Vec<ReportedMeasurement>> = BTreeMap::new();
+        let mut statement = conn.prepare(&legacy_measurement_sql(filter))?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            measurements.entry(row.get(0)?).or_default().push((
+                (
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ),
+                row.get::<_, Option<String>>(6)?.as_deref() == Some("covered"),
+                row.get(7)?,
+            ));
+        }
+        let measured = ledger
+            .events
+            .iter()
+            .map(|event| measurements.remove(&event.key).unwrap_or_default())
+            .collect();
+        return Ok((ledger, measured));
+    }
+    let mut measurements = Vec::new();
+    let ledger = load_scoped_ledger_with_measurements(
+        conn,
+        &DIMENSIONS,
+        Some(filter),
+        &[],
+        quantities,
+        credits,
+        Some(&mut measurements),
+    )?;
+    Ok((ledger, measurements))
 }
 
 fn reduce_with_book(
@@ -237,13 +292,10 @@ fn reduce_both(
     });
     use crate::multiplier::ModelResolution;
     use crate::rate_era::{catalog_identity, ModelTimeline};
-    use crate::valuation::MeasuredRole;
     let mut credits = credit::LedgerCredits::default();
-    let ledger = load_scoped_ledger_bound(
+    let (ledger, measurements) = load_valuation_ledger(
         conn,
-        &DIMENSIONS,
-        Some(filter),
-        &[],
+        filter,
         !explore,
         (paid_extras != CreditRead::None).then_some(&mut credits),
     )?;
@@ -258,25 +310,8 @@ fn reduce_both(
     } else {
         attribution::ScopeStamps::default()
     };
-    // Bulk reads stay scoped by the chunk's time/key bounds. In particular, do
-    // not pass per-member event-key lists through the runs reducer: its forced
-    // time index would scan unrelated history and valuation needs no runs data.
-    type ReportedMeasurement = (MeasuredRole, bool, Option<i64>);
-    let mut measurements: BTreeMap<i64, Vec<ReportedMeasurement>> = BTreeMap::new();
-    let mut stmt = conn.prepare(&measurement_sql(filter))?;
-    let mut rows = stmt.query([])?;
-    while let Some(row) = rows.next()? {
-        measurements.entry(row.get(0)?).or_default().push((
-            (
-                row.get(1)?,
-                row.get(2)?,
-                row.get(3)?,
-                row.get(4)?,
-                row.get(5)?,
-            ),
-            row.get::<_, Option<String>>(6)?.as_deref() == Some("covered"),
-            row.get(7)?,
-        ));
+    if let Some(resolver) = maps.as_deref_mut() {
+        attribution::prefetch_sessions(resolver, conn, &ledger);
     }
     let mut payers = BTreeMap::new();
     let mut stmt = conn.prepare(&format!(
@@ -299,14 +334,16 @@ fn reduce_both(
         );
     }
     let mut timelines = BTreeMap::new();
+    let catalog_key = |event: &LedgerEvent| {
+        let name = |dimension: Grouping| {
+            event.dimensions[dimension as usize].map(|id| ledger.values.name(id))
+        };
+        catalog_identity(name(Grouping::Provider), name(Grouping::Model))
+    };
     for event in &ledger.events {
-        let key = valuation_key(&ledger, event);
-        if let Some((provider, model)) = catalog_identity(
-            key.0[Grouping::Provider as usize].as_deref(),
-            key.0[Grouping::Model as usize].as_deref(),
-        ) {
+        if let Some((provider, model)) = catalog_key(event) {
             timelines
-                .entry((provider.to_owned(), model.to_owned()))
+                .entry((provider, model))
                 .or_insert_with(|| ModelTimeline::load(conn, provider, model));
         }
     }
@@ -322,14 +359,13 @@ fn reduce_both(
             .as_str()
             .into(),
     };
-    for event in &ledger.events {
+    for (event, measured) in ledger.events.iter().zip(measurements) {
         let key = valuation_key(&ledger, event);
         let (tuple, disagrees) = if let Some(resolver) = maps.as_deref_mut() {
             attribution::resolve(resolver, conn, &ledger, event, &stamps)?
         } else {
             (attribution::Attribution::default(), false)
         };
-        let measured = measurements.remove(&event.key).unwrap_or_default();
         let (payer, one_request, mode, media) = payers.remove(&event.key).unwrap_or_default();
         // The generic token valuer knows prompt tiers, modes and cache lifetimes,
         // but not the exact selectors recorded by a media producer.
@@ -397,18 +433,22 @@ fn reduce_both(
                     *covered,
                 )?;
             }
-            event_members.insert(event.key, (key.clone(), member.clone(), tuple.clone()));
-        }
-        let identity = catalog_identity(Some(&tokens.provider), tokens.model.as_deref())
-            .map(|(provider, model)| (provider.to_owned(), model.to_owned()));
-        let timeline = identity.as_ref().and_then(|key| timelines.get(key));
-        let (resolution, catalog) = match (timeline, event.occurred_at_ms) {
-            _ if identity.is_none() => (Some(&no_identity), None),
-            (Some(Ok(Some(timeline))), Some(at)) => {
-                (Some(timeline.at(at)), Some(timeline.catalog_at(at)))
+            // Only the adjustment scan needs these keys. A zero net amount
+            // can still have offsetting adjustments, each with a contribution.
+            if event.has_adjustments {
+                event_members.insert(event.key, (key.clone(), member.clone(), tuple.clone()));
             }
-            (Some(Err(_)), Some(_)) => (Some(&valuation_error), None),
-            _ => (None, None),
+        }
+        let identity = catalog_key(event);
+        let timeline = identity.as_ref().and_then(|key| timelines.get(key));
+        let (resolution, catalog, context_tiers) = match (timeline, event.occurred_at_ms) {
+            _ if identity.is_none() => (Some(&no_identity), None, None),
+            (Some(Ok(Some(timeline))), Some(at)) => {
+                let (resolution, catalog, context_tiers) = timeline.valuation_at(at);
+                (Some(resolution), Some(catalog), Some(context_tiers))
+            }
+            (Some(Err(_)), Some(_)) => (Some(&valuation_error), None, None),
+            _ => (None, None, None),
         };
         let call = LoadedCall {
             ledger: &ledger,
@@ -430,8 +470,10 @@ fn reduce_both(
             Some(ModelResolution::Rates(rates)) => rates.windows.as_deref(),
             _ => None,
         };
-        let mut value =
-            list_value_event(resolution, &tokens).map_err(|_| ReportError::Arithmetic)?;
+        #[cfg(test)]
+        let context_tiers = context_tiers.filter(|_| !LEGACY_CONTEXT_TIERS.get());
+        let mut value = list_value_event_with_tiers(resolution, &tokens, context_tiers)
+            .map_err(|_| ReportError::Arithmetic)?;
         for ((role, unit, _, raw_units, raw_exponent), _, _) in measured {
             let Some((units, exponent)) =
                 raw_units.zip(raw_exponent).filter(|(units, _)| *units > 0)

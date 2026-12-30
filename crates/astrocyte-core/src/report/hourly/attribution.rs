@@ -185,6 +185,29 @@ fn read_stamps(
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static LEGACY_SESSION_READS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(super) fn prefetch_sessions(
+    resolver: &mut crate::attribution::Resolver,
+    conn: &Connection,
+    ledger: &Ledger,
+) {
+    #[cfg(test)]
+    if LEGACY_SESSION_READS.get() {
+        return;
+    }
+    resolver.prefetch_sessions(
+        conn,
+        ledger.events.iter().filter_map(|event| {
+            let (runner, session) = event.attribution_runner.zip(event.session)?;
+            Some((ledger.values.name(runner), ledger.values.name(session)))
+        }),
+    );
+}
+
 pub(super) fn resolve(
     resolver: &mut crate::attribution::Resolver,
     conn: &Connection,
@@ -514,6 +537,7 @@ pub(super) fn observe(
     )?;
     credit::check(&credits)?;
     let stamps = stamps(conn, filter)?;
+    prefetch_sessions(resolver, conn, &ledger);
     let mut groups: BTreeMap<(Attribution, bool), Data> = BTreeMap::new();
     let mut events = HashMap::new();
     for event in &ledger.events {

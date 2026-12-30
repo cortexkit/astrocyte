@@ -636,6 +636,7 @@ struct LedgerEvent {
     /// Sum of `charge_nanos` over current heads whose outcome is `priced`.
     priced_nanos: i128,
     adjustment_nanos: i128,
+    has_adjustments: bool,
     priced_measurements: u64,
     covered_measurements: u64,
     oldest_resolved_at_ms: Option<i64>,
@@ -937,6 +938,25 @@ fn load_scoped_ledger_bound(
     quantities: bool,
     credits: Option<&mut credit::LedgerCredits>,
 ) -> Result<Ledger, ReportError> {
+    load_scoped_ledger_with_measurements(
+        conn, dimensions, filter, parameters, quantities, credits, None,
+    )
+}
+
+type ReportedMeasurement = (crate::valuation::MeasuredRole, bool, Option<i64>);
+
+/// Valuation takes the raw and normalized quantities from the same scan that
+/// counts ledger measurements. The optional lists follow the ledger's event
+/// order (including events with no measurements).
+fn load_scoped_ledger_with_measurements(
+    conn: &Connection,
+    dimensions: &[Grouping],
+    filter: Option<&str>,
+    parameters: &[rusqlite::types::Value],
+    quantities: bool,
+    credits: Option<&mut credit::LedgerCredits>,
+    mut reported: Option<&mut Vec<Vec<ReportedMeasurement>>>,
+) -> Result<Ledger, ReportError> {
     let mut values = Interner::default();
     let mut reasons = Interner::default();
     let mut index: FastMap<i64, u32> = FastMap::default();
@@ -1019,6 +1039,7 @@ fn load_scoped_ledger_bound(
             declined: Vec::new(),
             priced_nanos: 0,
             adjustment_nanos: 0,
+            has_adjustments: false,
             priced_measurements: 0,
             covered_measurements: 0,
             oldest_resolved_at_ms: None,
@@ -1033,23 +1054,27 @@ fn load_scoped_ledger_bound(
     let mut units = Interner::default();
     let mut stated_zero: FastSet<(usize, u32, u32)> = FastSet::default();
     let mut measurements_total = 0_u64;
+    if let Some(reported) = &mut reported {
+        reported.resize_with(events.len(), Vec::new);
+    }
     {
         let mut lookup = EventLookup::new(&index);
-        let report_quantity = if quantities {
+        let report_quantity = if quantities || reported.is_some() {
             reported_quantity_sql()
         } else {
             "NULL".into()
         };
+        let source = if reported.is_some() { ",source" } else { "" };
         let mut statement = conn.prepare(&format!(
-            "SELECT event_key,role,unit,quantity_units,kind,quantity_exponent,{report_quantity} FROM measurement m{child_filter}"
+            "SELECT event_key,role,unit,quantity_units,kind,quantity_exponent,{report_quantity}{source} FROM measurement m{child_filter}"
         ))?;
         let mut rows = statement.query(rusqlite::params_from_iter(parameters))?;
         while let Some(row) = rows.next()? {
             let position = lookup.find(row.get(0)?)?;
             let event = &mut events[position];
-            let quantity = row
-                .get::<_, Option<i64>>(6)?
-                .zip(row.get::<_, Option<i32>>(5)?);
+            let reported_units: Option<i64> = row.get(6)?;
+            let exponent: Option<i32> = row.get(5)?;
+            let quantity = reported_units.zip(exponent);
             if quantities {
                 event.quantities.observe(
                     required_text_column(row, 1)?,
@@ -1062,6 +1087,13 @@ fn load_scoped_ledger_bound(
                 .checked_add(1)
                 .ok_or(ReportError::Arithmetic)?;
             let observed = required_text_column(row, 4)? == "observed";
+            if let Some(reported) = &mut reported {
+                reported[position].push((
+                    (row.get(1)?, row.get(2)?, row.get(7)?, row.get(3)?, exponent),
+                    false,
+                    reported_units,
+                ));
+            }
             if observed {
                 event.observed_measurements = event
                     .observed_measurements
@@ -1138,6 +1170,18 @@ fn load_scoped_ledger_bound(
             let unpriced_reason = text_column(row, 5)?;
             let resolved_at_ms: Option<i64> = row.get(6)?;
             let event = &mut events[position];
+            if outcome == "covered" {
+                if let Some(reported) = &mut reported {
+                    let role = required_text_column(row, 1)?;
+                    let unit = required_text_column(row, 2)?;
+                    if let Some(measurement) = reported[position]
+                        .iter_mut()
+                        .find(|((r, u, ..), _, _)| r == role && u == unit)
+                    {
+                        measurement.1 = true;
+                    }
+                }
+            }
             let is_stated_zero = event.has_stated_zero
                 && match (
                     roles.get(required_text_column(row, 1)?),
@@ -1201,6 +1245,13 @@ fn load_scoped_ledger_bound(
         }
     }
 
+    if let Some(reported) = &mut reported {
+        // Valuation consumes an event's measurements in role/unit order.
+        for measurements in reported.iter_mut() {
+            measurements.sort_unstable_by(|a, b| (&a.0 .0, &a.0 .1).cmp(&(&b.0 .0, &b.0 .1)));
+        }
+    }
+
     for event in &mut events {
         let (count, zero) = event.derived;
         if count != 0 {
@@ -1222,6 +1273,7 @@ fn load_scoped_ledger_bound(
         while let Some(row) = rows.next()? {
             let position = lookup.find(row.get(0)?)?;
             let event = &mut events[position];
+            event.has_adjustments = true;
             event.adjustment_nanos = event
                 .adjustment_nanos
                 .checked_add(i128::from(row.get::<_, i64>(1)?))

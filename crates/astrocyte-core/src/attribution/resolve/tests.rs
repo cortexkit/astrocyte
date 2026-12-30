@@ -278,7 +278,20 @@ fn compare(seed: u64, direct: bool) -> usize {
     let oracle = Maps::load(&conn).unwrap();
     // One resolver answers every query of the case, as one build does, so a
     // memoized answer that differs from a fresh one also shows up.
-    let mut resolver = Resolver::default();
+    let mut resolver = Resolver::for_execution();
+    let mut batched = Resolver::for_execution();
+    batched.prefetch_sessions(
+        &conn,
+        RUNNERS
+            .into_iter()
+            .flat_map(|runner| {
+                universe
+                    .names
+                    .iter()
+                    .map(move |name| (runner, name.as_str()))
+            })
+            .chain([("other", "unused-prefetch-seed")]),
+    );
     let mut attributed = 0;
     for query in 0..300 {
         let runner = rng
@@ -296,8 +309,19 @@ fn compare(seed: u64, direct: bool) -> usize {
             actual, expected,
             "seed {seed} direct {direct} query {query}: {runner:?} {session:?} {run:?} {flow:?} {at:?}"
         );
+        assert_eq!(
+            batched
+                .resolve(&conn, runner, session.as_deref(), run, flow, at)
+                .unwrap(),
+            actual,
+            "batched seed {seed} direct {direct} query {query}"
+        );
         attributed += usize::from(expected != Attribution::default());
     }
+    assert_eq!(
+        batched.into_execution_inputs(),
+        resolver.into_execution_inputs()
+    );
     attributed
 }
 
