@@ -470,7 +470,8 @@ async fn damaged_page_serves(setup: &Setup, transport: Transport, end: End, step
     };
     let files = tokio::time::timeout(BUDGET, async {
         let (corr, hello) = setup.hello(&mut stream).await;
-        assert_eq!(hello.manifest.ready, Some(false));
+        // Absent means ready, as in a usual start.
+        assert_eq!(hello.manifest.ready, None);
         let files = setup.ledger_files();
         ack(&mut stream, corr, false).await;
         assert_health(&mut stream, step, "database disk image is malformed").await;
