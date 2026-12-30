@@ -3088,6 +3088,11 @@ in `facts` and `scope.media`. A missing reply is not a rejection:
 the Tracker looks up a translated filing by its original key before retrying it.
 Only a definite rejection before filing or a draft never sent can switch to
 English alone. The Tracker omits `no_answer` for services that do not support it.
+New cards round costs, counted amounts and increases up and round the room left
+down, to two decimal places or two significant digits below one cent; older
+cards keep their original amounts when refiled. Limits and run or step approval
+terms stay exact, as does any amount that would round up beyond what the
+translation facts can represent.
 
 - An ordinary card has `scope.spend_kind: "limit"`, `limit` (the scope of
   the crossed limit), `agent_id` when known, and `project_id` or `credential_id`
@@ -3146,7 +3151,7 @@ as the English output description does. Unreadable facts are ignored. If the
 whole card cannot be translated, it stays in English. The first request's
 output facts stay with the card across retries and restarts. They do not change
 `scope.media`, the amount reserved, or what an approval allows. See the
-[filed examples](../crates/astrocyte-module/test-vectors/spending-media-words-v1/README.md).
+[filed examples](../crates/astrocyte-module/test-vectors/spending-media-words-v2/README.md).
 
 When the maximum is absent or equals the estimate, the prompt reads, for
 example, `Make one 10-second video for $1.12? No allowance set. Allow it once?`,

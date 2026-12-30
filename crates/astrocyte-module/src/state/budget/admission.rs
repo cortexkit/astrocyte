@@ -800,6 +800,7 @@ impl Published {
                 card.filing_request = Some(CardFilingRequest {
                     balance,
                     format: capabilities.format(),
+                    round_money: true,
                     run: Default::default(),
                     ..filing_request
                 });

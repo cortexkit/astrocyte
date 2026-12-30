@@ -121,6 +121,48 @@ fn run_card_shows_the_frozen_limit_and_distinguishes_one_step() {
 }
 
 #[test]
+fn run_card_rounds_the_step_but_not_what_it_asks_to_approve() {
+    let mut card = example(7 * ONE_DOLLAR + 1, CENT + 1, ONE_DOLLAR, true);
+    card.limit.limit_nanos = 50_000_001;
+    let filing_request = card.filing_request.as_mut().unwrap();
+    filing_request.format = CardFormat::Translatable;
+    let mut run = filing_request.run.as_ref().unwrap().clone();
+    run.extra_nanos = 50_000_001;
+    filing_request.run = SavedField::Valid(run);
+
+    let body = filing(&card).unwrap();
+    assert_eq!(
+        body["prompt"],
+        "Your daily limit is $0.050000001. Today's total is already $7.01, including reservations. The next step could cost $0.02. Allow this run up to $0.050000001 above $7.000000001?"
+    );
+    let words = &body["words"];
+    for (index, display, nanos) in [
+        (0, "$0.050000001", 50_000_001),
+        (4, "$0.02", 20_000_000),
+        (5, "$0.050000001", 50_000_001),
+        (6, "$7.050000002", 7_050_000_002_i64),
+    ] {
+        assert_eq!(body["facts"][index]["value"], display);
+        assert_eq!(
+            words["facts"][index]["value"]["values"]["amount"]["nanos"],
+            nanos
+        );
+    }
+    assert_eq!(
+        words["prompt"]["of"][1]["values"]["total"]["nanos"],
+        7_010_000_000_i64
+    );
+    assert_eq!(
+        words["title"]["values"]["total"]["nanos"],
+        7_000_000_001_i64
+    );
+    assert_eq!(
+        words["options"][ALLOW_RUN]["label"]["values"]["extra"]["nanos"],
+        50_000_001
+    );
+}
+
+#[test]
 fn run_card_ceiling_stops_at_the_largest_representable_check() {
     let max = cortexkit_role_budget::MAX_NANOS;
     let mut card = example(max - CENT, CENT, ONE_DOLLAR, true);

@@ -397,7 +397,60 @@ async fn budget_card_counts_the_existing_reservation_on_a_newly_named_sign_in() 
 }
 
 #[tokio::test]
-async fn budget_card_shows_exact_amounts_and_a_zero_limit() {
+async fn budget_card_rounds_costs_up_and_exact_room_down_in_both_presentations() {
+    let capabilities = cards::tests::words_capabilities();
+    for (left, cost, cost_view, cost_nanos, left_view, left_nanos) in [
+        (CENT + 1, 2 * CENT + 1, "$0.03", 3 * CENT, "$0.01", CENT),
+        (
+            CENT - 1,
+            2 * CENT - 1,
+            "$0.02",
+            2 * CENT,
+            "$0.0099",
+            9_900_000,
+        ),
+        (9_950_001, 9_960_000, "$0.01", CENT, "$0.0099", 9_900_000),
+        (1, 2, "$0.000000002", 2, "$0.000000001", 1),
+    ] {
+        let state = asking(json!({"overall": {"day_usd": 5}}));
+        state.publish_card_capabilities(Some(capabilities));
+        pay(&state, 5 * DOLLAR - left, NOW);
+        let reply = verdict(&state, asked("over", cost), NOW);
+        assert_eq!(reply["decision"], "pending");
+        assert_eq!(reply["limit"]["spent_nanos"], 5 * DOLLAR - left);
+        let filed = cards::tests::filed_with_capabilities(&state, capabilities, NOW).await;
+        let [card] = filed.as_slice() else {
+            panic!("expected one filing, got {filed:?}");
+        };
+        let prompt = card["prompt"].as_str().unwrap();
+        assert!(
+            prompt.contains(&format!("has {left_view} left")),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains(&format!("could cost {cost_view}.")),
+            "{prompt}"
+        );
+        assert_eq!(card["facts"][4]["value"], cost_view);
+        let words = &card["words"];
+        assert_eq!(words["prompt"]["of"][0]["code"], "limit_remaining");
+        assert_eq!(
+            words["prompt"]["of"][0]["values"]["left"]["nanos"],
+            left_nanos
+        );
+        assert_eq!(
+            words["prompt"]["of"][1]["values"]["amount"]["nanos"],
+            cost_nanos
+        );
+        assert_eq!(
+            words["facts"][4]["value"]["values"]["amount"]["nanos"],
+            cost_nanos
+        );
+    }
+}
+
+#[tokio::test]
+async fn budget_card_keeps_a_real_last_nano_and_shows_when_a_limit_is_used_up() {
     let state = asking(json!({"overall": {"day_usd": 5}}));
     pay(&state, 5 * DOLLAR - 1, NOW);
     let sample_of_last_nano = sample(&state, &asked("example-request", 2), NOW).await;
@@ -406,16 +459,32 @@ async fn budget_card_shows_exact_amounts_and_a_zero_limit() {
         "Your $5.00 daily limit has $0.000000001 left, counting reservations. \
          This request could cost $0.000000002. Allow it once?"
     );
-    assert_eq!(
-        facts(&sample_of_last_nano)[1],
-        ("Paid today", "$4.999999999")
-    );
+    assert_eq!(facts(&sample_of_last_nano)[1], ("Paid today", "$5.00"));
 
     let state = asking(json!({"overall": {"day_usd": 0}}));
     let zero = sample(&state, &asked("example-request", DOLLAR), NOW).await;
     assert_eq!(
         prompt(&zero),
         "Your $0.00 daily limit is used up. This request could cost $1.00. Allow it once?"
+    );
+}
+
+#[tokio::test]
+async fn budget_card_keeps_an_unroundable_cost_exact_at_the_translation_bound() {
+    let max = cortexkit_role_budget::MAX_NANOS;
+    let state = asking(json!({"overall": {"day_usd": 5}}));
+    let capabilities = cards::tests::words_capabilities();
+    state.publish_card_capabilities(Some(capabilities));
+    let reply = verdict(&state, asked("over", i64::try_from(max).unwrap()), NOW);
+    assert_eq!(reply["decision"], "pending");
+    let filed = cards::tests::filed_with_capabilities(&state, capabilities, NOW).await;
+    let [card] = filed.as_slice() else {
+        panic!("expected one filing, got {filed:?}");
+    };
+    assert_eq!(card["facts"][4]["value"], "$9007199.254740991");
+    assert_eq!(
+        card["words"]["facts"][4]["value"]["values"]["amount"]["nanos"],
+        max
     );
 }
 

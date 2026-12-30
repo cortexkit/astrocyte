@@ -42,6 +42,7 @@ fn saved_card() -> BudgetCard {
         filing_request: Some(CardFilingRequest {
             spender_module: "example-spender".into(),
             format: CardFormat::English,
+            round_money: false,
             wording: None,
             balance: Some(CardBalance {
                 paid_nanos: DOLLAR,
@@ -503,6 +504,107 @@ fn media_card(params: &Value) -> BudgetCard {
         crossed_ordinary: saved["limits"].as_array().unwrap().clone(),
     });
     card
+}
+
+#[test]
+fn budget_saved_fractional_cards_refile_byte_for_byte() {
+    let media = fixture("test-vectors/spending-media-words-v1/transcription.card.json");
+    let mut saved_media = media_card(&media);
+    saved_media.filing_request.as_mut().unwrap().format = CardFormat::Translatable;
+    saved_media
+        .media_context
+        .as_mut()
+        .unwrap()
+        .terms
+        .output_facts = Some(Box::new(json!({"duration_ms":1250})));
+
+    for (name, card, body) in [
+        legacy_limit_filing(false),
+        legacy_limit_filing(true),
+        ("media", saved_media, media),
+    ] {
+        let state = crate::state::test_state();
+        state
+            .ordered_write(|tx| {
+                astrocyte_core::budget_holds::store::save_card(tx, &card)
+                    .map_err(|error| error.to_string())?;
+                Ok(((), true))
+            })
+            .unwrap();
+        let saved = state
+            .with_conn(|db| {
+                let context: String = db
+                    .query_row("SELECT media_context FROM budget_card", [], |row| {
+                        row.get(0)
+                    })
+                    .map_err(|error| error.to_string())?;
+                let context: Value = serde_json::from_str(&context).unwrap();
+                assert!(context["filing_request"].get("round_money").is_none());
+                astrocyte_core::budget_holds::store::load_cards(db)
+                    .map_err(|error| error.to_string())
+            })
+            .unwrap();
+        assert_eq!(saved.len(), 1);
+        let refiled = filing(&saved[0]).unwrap();
+        assert_eq!(
+            serde_json::to_vec(&refiled).unwrap(),
+            serde_json::to_vec(&body).unwrap(),
+            "{name}: {refiled}",
+        );
+    }
+}
+
+fn legacy_limit_filing(run: bool) -> (&'static str, BudgetCard, Value) {
+    let mut card = saved_card();
+    let request = card.filing_request.as_mut().unwrap();
+    request.format = CardFormat::Translatable;
+    request.balance.as_mut().unwrap().paid_nanos += 1;
+    card.counted_nanos += 1;
+    card.estimated_nanos += 1;
+    let mut body =
+        fixture("test-vectors/spend-card-balance-v2/remaining.json")["filing"]["params"].take();
+    body["scope"]["agent_id"] = json!("example-agent");
+    body["facts"][1]["value"] = json!("$1.000000001");
+    body["facts"][4]["value"] = json!("$4.000000001");
+    let mut sentences = vec![remaining("overall", "day", 5 * DOLLAR, 2_199_999_999)];
+    let mut facts = balance_facts("overall", "day", 5 * DOLLAR, DOLLAR + 1, 180 * CENT, 0);
+    let (name, title, allow) = if run {
+        request.spender_module = "broca".into();
+        request.run = SavedField::Valid(RunQuestion {
+            run_id: "old-run".into(),
+            computer: "00000000000000000000000000000001".into(),
+            resets_at_ms: 86_400_000,
+            run_counted_nanos: 0,
+            projected_nanos: 6_800_000_002,
+            extra_nanos: 5_000_000_000,
+            reusable: true,
+        });
+        body["prompt"] = json!("Your $5.00 daily limit has $2.199999999 left, counting reservations. The next step could cost $4.000000001. Allow this run up to $5.00 over the limit?");
+        body["title"] = json!("Allow this run up to $5.00 over the limit?");
+        body["options"][0] =
+            json!({"id":"allow_run","label":"Allow up to $5.00 over the limit","effect":"grant"});
+        body["facts"][4]["label"] = json!("Estimated step cost");
+        body["facts"].as_array_mut().unwrap().extend([
+            json!({"label":"Extra for this run only","value":"$5.00"}),
+            json!({"label":"Approval ceiling today","value":"$10.00"}),
+        ]);
+        let extra = json!({"extra":usd(5 * DOLLAR)});
+        let title = p("run_over_limit", extra.clone());
+        sentences.extend([cash("step_cost", 4 * DOLLAR + 1), title.clone()]);
+        facts.extend([
+            row("estimated_step", cash("amount", 4 * DOLLAR + 1)),
+            row("extra_run", cash("amount", 5 * DOLLAR)),
+            json!({"label":p("approval_ceiling",json!({"period":"day"})),"value":cash("amount", 10 * DOLLAR)}),
+        ]);
+        ("run", title, ("allow_run", p("allow_over_limit", extra)))
+    } else {
+        body["prompt"] = json!("Your $5.00 daily limit has $2.199999999 left, counting reservations. This request could cost $4.000000001. Allow it once?");
+        sentences.extend([cash("request_cost", 4 * DOLLAR + 1), p0("ask_once")]);
+        facts.push(row("estimated_request", cash("amount", 4 * DOLLAR + 1)));
+        ("ordinary", p0("request_title"), once())
+    };
+    body["words"] = expected(title, sentences, facts, allow, Some("blocked_request"));
+    (name, card, body)
 }
 
 #[test]

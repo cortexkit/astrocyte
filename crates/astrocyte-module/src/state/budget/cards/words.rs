@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::super::media;
-use super::{text, ALLOW, ALLOW_RUN, DENY};
+use super::{text, CardMoney, Direction, ALLOW, ALLOW_RUN, DENY};
 
 const MAX_WORDS_BYTES: usize = 262_144;
 
@@ -113,9 +113,13 @@ fn bare(code: &str) -> Text {
     phrase(code, [])
 }
 
-fn money(nanos: impl TryInto<u64>) -> Option<WordValue> {
+fn money(display: CardMoney, nanos: impl TryInto<i64>, direction: Direction) -> Option<WordValue> {
     let nanos = nanos.try_into().ok()?;
-    (nanos <= MAX_NANOS).then(|| WordValue::money(nanos, "USD"))
+    if u64::try_from(nanos).ok()? > MAX_NANOS {
+        return None;
+    }
+    let nanos = u64::try_from(display.nanos(nanos, direction)).ok()?;
+    Some(WordValue::money(nanos, "USD"))
 }
 
 fn amount(code: &str, value: WordValue) -> Text {
@@ -155,13 +159,19 @@ struct OrdinaryLimit {
 }
 
 impl OrdinaryLimit {
-    fn new(scope_name: &str, period_name: &str, cap: i64, counted: i64) -> Option<Self> {
+    fn new(
+        display: CardMoney,
+        scope_name: &str,
+        period_name: &str,
+        cap: i64,
+        counted: i64,
+    ) -> Option<Self> {
         Some(Self {
             scope: scope(scope_name)?,
             period: period(period_name)?,
-            cap: money(cap)?,
-            counted: money(counted)?,
-            left: money(text::room_left(cap, counted))?,
+            cap: money(display, cap, Direction::Exact)?,
+            counted: money(display, counted, Direction::Up)?,
+            left: money(display, text::room_left(cap, counted), Direction::Down)?,
             comparison: counted.cmp(&cap),
         })
     }
@@ -221,13 +231,17 @@ fn media_words(
     context: &media::SavedMedia,
     media: &MediaDetails,
 ) -> Option<Words> {
+    let display = CardMoney::for_card(card);
     let output = OutputFacts::deserialize(context.terms.output_facts.as_deref()?).ok()?;
     let (make, output) = media_output(&media.kind, output)?;
     let estimate = context.terms.est_cost_nanos?;
-    let cost = money(estimate)?;
+    let cost = money(display, estimate, Direction::Up)?;
     let (cost_sentence, cost_fact) = match context.terms.max_cost_nanos {
         Some(max) if max > estimate => {
-            let values = [("estimate", cost), ("reserve", money(max)?)];
+            let values = [
+                ("estimate", cost),
+                ("reserve", money(display, max, Direction::Up)?),
+            ];
             (
                 phrase("media_reservation", values.clone()),
                 phrase("media_cost", values),
@@ -260,6 +274,7 @@ fn media_words(
             ],
         )?;
         facts.push(media_balance(
+            display,
             phrase("media_allowance", [("media_scope", scope), ("kind", kind)]),
             row.limit_nanos,
             row.remaining_nanos,
@@ -269,6 +284,7 @@ fn media_words(
         let scope = scope(row.terms.scope.as_str())?;
         let period = period(row.terms.period.as_str())?;
         facts.push(media_balance(
+            display,
             phrase("media_limit", [("scope", scope), ("period", period)]),
             row.terms.limit_nanos,
             row.remaining_nanos,
@@ -283,12 +299,15 @@ fn media_words(
     ))
 }
 
-fn media_balance(label: Text, limit: u64, remaining: u64) -> Option<Fact> {
+fn media_balance(display: CardMoney, label: Text, limit: u64, remaining: u64) -> Option<Fact> {
     Some(Fact {
         label,
         value: phrase(
             "media_balance",
-            [("limit", money(limit)?), ("left", money(remaining)?)],
+            [
+                ("limit", money(display, limit, Direction::Exact)?),
+                ("left", money(display, remaining, Direction::Down)?),
+            ],
         ),
     })
 }
@@ -342,8 +361,11 @@ fn ordinary_words(
     if run.is_some_and(|run| !text::valid_run(card, run)) {
         return None;
     }
+    let display = CardMoney::for_card(card);
+    let cost_money = |nanos| money(display, nanos, Direction::Up);
     let key = &card.limit;
     let limit = OrdinaryLimit::new(
+        display,
         &key.scope,
         &key.period_kind,
         key.limit_nanos,
@@ -361,11 +383,17 @@ fn ordinary_words(
             label: limit.label(),
             value: amount("amount", limit.cap),
         },
-        fact(paid_label, amount("amount", money(balance.paid_nanos)?)),
-        fact("reserved", amount("amount", money(balance.held_nanos)?)),
+        fact(
+            paid_label,
+            amount("amount", cost_money(balance.paid_nanos)?),
+        ),
+        fact(
+            "reserved",
+            amount("amount", cost_money(balance.held_nanos)?),
+        ),
         fact(
             "pending_price",
-            amount("amount", money(balance.estimated_nanos)?),
+            amount("amount", cost_money(balance.estimated_nanos)?),
         ),
     ];
     if let Some(estimate) = card.estimate() {
@@ -374,7 +402,7 @@ fn ordinary_words(
         } else {
             ("request_cost", "estimated_request")
         };
-        let estimate = money(estimate)?;
+        let estimate = cost_money(estimate)?;
         sentences.push(amount(cost, estimate.clone()));
         facts.push(fact(label, amount("amount", estimate)));
     } else {
@@ -385,11 +413,12 @@ fn ordinary_words(
         if increase <= card.estimate().unwrap_or_default() {
             return None;
         }
-        sentences.push(amount("restored_reservation", money(increase)?));
+        sentences.push(amount("restored_reservation", cost_money(increase)?));
     }
     for row in &card.further_limits {
         let (cap, counted) = text::further_amounts(row).ok()?;
         let further = OrdinaryLimit::new(
+            display,
             row["scope"].as_str()?,
             row["period"].as_str()?,
             cap,
@@ -399,13 +428,17 @@ fn ordinary_words(
         facts.push(further.further_fact());
     }
     let (title, allow) = if let Some(run) = run {
-        let extra = money(run.extra_nanos)?;
-        let above = card.counted_nanos > key.limit_nanos;
+        let extra = money(display, run.extra_nanos, Direction::Exact)?;
+        let total = if card.counted_nanos > key.limit_nanos {
+            Some(money(display, card.counted_nanos, Direction::Exact)?)
+        } else {
+            None
+        };
         let terms = |over_limit, above_total| {
-            if above {
+            if let Some(total) = &total {
                 phrase(
                     above_total,
-                    [("extra", extra.clone()), ("total", limit.counted.clone())],
+                    [("extra", extra.clone()), ("total", total.clone())],
                 )
             } else {
                 phrase(over_limit, [("extra", extra.clone())])
@@ -428,7 +461,10 @@ fn ordinary_words(
         facts.push(fact(label, amount("amount", extra)));
         facts.push(Fact {
             label: phrase("approval_ceiling", [("period", limit.period)]),
-            value: amount("amount", money(text::ceiling(card, run)?)?),
+            value: amount(
+                "amount",
+                money(display, text::ceiling(card, run)?, Direction::Exact)?,
+            ),
         });
         (title, allow)
     } else {
