@@ -155,6 +155,14 @@ fn fleet_report_separates_origins_without_asking_for_unmanaged_allowance_usage()
     assert_eq!(entry(&outside, OWNER)["totals"][0]["events_total"], 1);
     assert_eq!(entry(&outside, OWNER)["included"], true);
 
+    // Credit doesn't apply here, so the choice changes nothing but the empty warnings.
+    params["credit_history"] = json!("shared");
+    let mut shared = fleet_report(&local, params.clone());
+    let warnings = shared.as_object_mut().unwrap().remove("credit_warnings");
+    assert_eq!(warnings, Some(json!([])));
+    assert_eq!(shared, outside);
+    params.as_object_mut().unwrap().remove("credit_history");
+
     params["where"] = json!({"origin":["cortexkit"]});
     assert_eq!(fleet_report(&local, params), managed);
     let parts: Vec<_> = daemon
@@ -163,5 +171,8 @@ fn fleet_report_separates_origins_without_asking_for_unmanaged_allowance_usage()
         .filter(|(target, _)| target == "fed:owner:astrocyte")
         .map(|(_, request)| request["params"]["part"].clone())
         .collect();
-    assert_eq!(parts, ["allowance_usage", "report", "allowance_usage"]);
+    assert_eq!(
+        parts,
+        ["allowance_usage", "report", "report", "allowance_usage"]
+    );
 }

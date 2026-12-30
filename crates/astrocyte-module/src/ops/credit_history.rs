@@ -1,4 +1,3 @@
-use astrocyte_core::usage_origin::Origin;
 use serde_json::{json, Value};
 
 use super::{computers_member::Computers, decode::Refusal};
@@ -14,32 +13,22 @@ pub(super) fn take(params: &mut Value, code: &str) -> Result<bool, Refusal> {
     }
 }
 
-pub(super) fn validate(computers: Computers, origin: Origin, code: &str) -> Result<(), Refusal> {
-    if computers == Computers::Fleet && origin == Origin::CortexKit {
+pub(super) fn validate(computers: Computers, code: &str) -> Result<(), Refusal> {
+    if computers == Computers::Fleet {
         Ok(())
     } else {
         Err((
             code.into(),
-            "credit_history requires fleet computers and CortexKit origin".into(),
+            "credit_history requires fleet computers".into(),
         ))
     }
 }
 
-pub(super) fn fleet_schema(mut schema: Value) -> Value {
+pub(super) fn schema(mut schema: Value) -> Value {
     schema["properties"]["credit_history"] = json!({"enum":["shared"]});
     schema["allOf"] = json!([{"not": {"required":["credit_history"], "not": {
         "required":["computers"], "properties":{"computers":{"enum":["fleet"]}}
     }}}]);
-    schema
-}
-
-pub(super) fn schema(schema: Value) -> Value {
-    let mut schema = fleet_schema(schema);
-    schema["allOf"].as_array_mut().unwrap().push(json!(
-        {"not": {"required":["credit_history","where"], "properties":{"where": {
-            "required":["origin"], "properties":{"origin":{"enum":[["unmanaged"]]}}
-        }}}}
-    ));
     schema
 }
 
@@ -59,7 +48,7 @@ fn shared_credit_public_options_match_both_dispatchers_and_schemas() {
         let mut fleet = base.clone();
         fleet["computers"] = json!("fleet");
         fleet["credit_history"] = json!("shared");
-        for origin in [None, Some("cortexkit")] {
+        for origin in [None, Some("cortexkit"), Some("unmanaged")] {
             let mut selected = fleet.clone();
             if let Some(origin) = origin {
                 selected["where"]["origin"] = json!([origin]);
@@ -82,8 +71,6 @@ fn shared_credit_public_options_match_both_dispatchers_and_schemas() {
         invalid.push(input.clone());
         input["computers"] = json!("this");
         invalid.push(input);
-        fleet["where"]["origin"] = json!(["unmanaged"]);
-        invalid.push(fleet);
         for input in invalid {
             assert!(
                 ops::tests::schema_accepts(&schema, &input).is_err(),

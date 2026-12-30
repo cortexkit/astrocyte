@@ -1781,6 +1781,7 @@ fn manifest(module_id: &str) -> ModuleManifest {
                 "usage-steps-summary/v2".to_string(),
                 "usage-runs-summary/v1".to_string(),
                 "analytics-origin/v1".to_string(),
+                "shared-credit-history/v1".to_string(),
                 "budget-screen/v1".to_string(),
                 subc_protocol::scope::BIND_NO_PROJECT_CAPABILITY.to_string(),
                 subc_protocol::scope::FLOW_SCOPES_CAPABILITY.to_string(),
@@ -2997,8 +2998,7 @@ mod tests {
             .as_array()
             .unwrap()
             .iter()
-            .any(|capability| capability == "spend-overview/v1"
-                || capability == "shared-credit-history/v1"));
+            .any(|capability| capability == "spend-overview/v1"));
     }
 
     #[test]
@@ -4470,6 +4470,7 @@ mod tests {
                 "usage-steps-summary/v2",
                 "usage-runs-summary/v1",
                 "analytics-origin/v1",
+                "shared-credit-history/v1",
                 "budget-screen/v1",
                 "bind-no-project/v1",
                 "flow-scopes/v1",

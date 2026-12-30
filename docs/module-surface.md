@@ -506,12 +506,14 @@ dropping a successful computer.
 
  `spend.report`, `spend.overview`, `usage.runs.list` and `usage.runs.detail`
  (including `view: "summary"`) accept `credit_history: "shared"` only with
- `computers: "fleet"` and CortexKit origin (explicit or default). Omit the
- member for the existing calculation and reply shape. Explicit `null`, other
- values, this-computer reads and Unmanaged-only reads cannot opt in. Runs list
- can still include Unmanaged usage with `include_unmanaged: true`. That usage
- stays in the totals at its recorded cost, does not create run rows and does
- not affect credit or warnings.
+ `computers: "fleet"`. Send the member only when the Tracker lists
+ `shared-credit-history/v1` in `capabilities.provides`, and show the warnings
+ that come with the reply. Omit it for the existing calculation and reply shape.
+ Explicit `null`, other values and this-computer reads cannot opt in. A read of
+ Unmanaged usage alone can, but credit never applies to that usage: its figures
+ stay the same and its warnings are empty. Runs list can still include Unmanaged
+ usage with `include_unmanaged: true`. That usage stays in the totals at its
+ recorded cost, does not create run rows and does not affect credit or warnings.
 
  An opted-in reply always contains `credit_warnings`, an array sorted by the
  asking Tracker's spending-calendar month. Each entry is `{month: "YYYY-MM",

@@ -56,7 +56,8 @@ pub(crate) fn read_overview(
         overview::check_peer(selection, now, id, &reply.0)
             .map_err(|error| Failure::Invalid(format!("overview share: {error:?}")))
     };
-    let (computers, peers, local, warnings) = if shared {
+    // Credit never applies to usage outside CortexKit, so there is no history to share.
+    let (computers, peers, local, warnings) = if shared && selection.origin() == Origin::CortexKit {
         let (credit, rejected) =
             session.shared_credit(state, now, BillingRead::Overview(selection))?;
         let share = share_read::encode(SharePart::Overview, params)?;
@@ -91,7 +92,7 @@ pub(crate) fn read_overview(
         let local = state.with_read_op(|conn| {
             overview::read_billed_parts(conn, selection, now, &billing).map_err(map_report_error)
         })?;
-        (computers, peers, local, None)
+        (computers, peers, local, shared.then(Vec::new))
     };
     let mut parts: BTreeMap<_, _> = peers
         .into_iter()

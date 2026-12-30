@@ -19,7 +19,7 @@ pub(super) fn decode(
     let read = computers_member::decode::<SelectionRequest>(params, "malformed", "spend.overview")?;
     let selection = read.request.validate().map_err(map_report_error)?;
     if shared {
-        credit_history::validate(read.computers, selection.origin(), "malformed")?;
+        credit_history::validate(read.computers, "malformed")?;
     }
     Ok((read.computers, selection, shared))
 }

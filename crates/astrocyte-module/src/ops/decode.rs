@@ -112,8 +112,7 @@ pub(super) fn report(mut params: Value) -> Result<(ComputersRead<ReportRequest>,
     let shared = super::credit_history::take(&mut params, "malformed")?;
     let read = computers_member::decode::<ReportRequest>(params, "malformed", "report params")?;
     if shared {
-        let origin = read.request.origin().map_err(super::map_report_error)?;
-        super::credit_history::validate(read.computers, origin, "malformed")?;
+        super::credit_history::validate(read.computers, "malformed")?;
     }
     Ok((read, shared))
 }
@@ -302,7 +301,7 @@ fn fleet_runs<T: DeserializeOwned>(
     let shared = super::credit_history::take(&mut params, CODE)?;
     let read = computers_member::decode(params, CODE, label)?;
     if shared {
-        super::credit_history::validate(read.computers, Origin::CortexKit, CODE)?;
+        super::credit_history::validate(read.computers, CODE)?;
     }
     Ok((read, shared))
 }

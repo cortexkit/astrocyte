@@ -391,16 +391,27 @@ fn overview_fleet_skips_unmanaged_allowances_and_cancels_before_reporting() {
     let local_tx = ReadCount::watch(&local);
     let mut unmanaged = params();
     unmanaged["where"] = json!({"origin":["unmanaged"]});
-    let reply = read(&local, unmanaged).unwrap();
+    let reply = read(&local, unmanaged.clone()).unwrap();
     assert_eq!(local_tx.get(), 1);
     assert_eq!(remote_entry(&reply)["included"], true);
     let calls = daemon.requests();
     assert_eq!(calls.len(), 2);
     assert_eq!(calls[1].1["params"]["part"], "overview");
 
+    unmanaged["credit_history"] = json!("shared");
+    let mut shared = read(&local, unmanaged).unwrap();
+    let warnings = shared.as_object_mut().unwrap().remove("credit_warnings");
+    assert_eq!(warnings, Some(json!([])));
+    assert_eq!(shared, reply);
+    assert_eq!(local_tx.get(), 2);
+    let calls = daemon.requests();
+    assert!(calls[2..]
+        .iter()
+        .all(|(target, call)| target == "callosum" || call["params"]["part"] == "overview"));
+
     let cancelled = for_caller(&gone, || read(&local, params()));
     assert_eq!(cancelled.unwrap_err(), crate::abandoned_read::refusal());
-    assert_eq!(local_tx.get(), 2);
+    assert_eq!(local_tx.get(), 3);
     let after = daemon.requests();
     let peer_calls: Vec<_> = after[calls.len()..]
         .iter()

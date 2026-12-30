@@ -382,7 +382,9 @@ impl Session {
         now: i64,
         shared: bool,
     ) -> OpResult {
-        let (entries, parts, warnings) = if shared {
+        let origin = request.origin().map_err(map_report_error)?;
+        // Credit never applies to usage outside CortexKit, so there is no history to share.
+        let (entries, parts, warnings) = if shared && origin == Origin::CortexKit {
             let (credit, rejected) =
                 self.shared_credit(state, now, BillingRead::Report(request))?;
             let (entries, peers) =
@@ -406,7 +408,7 @@ impl Session {
             parts.insert(self.local.clone(), local);
             (entries, parts, Some(credit.warnings(hits)))
         } else {
-            let (billing, rejected) = match request.origin().map_err(map_report_error)? {
+            let (billing, rejected) = match origin {
                 Origin::CortexKit => self.billing(state, now, BillingRead::Report(request))?,
                 Origin::Unmanaged => (Billing::default(), BTreeMap::new()),
             };
@@ -419,7 +421,7 @@ impl Session {
                 report::read_billed_part(conn, request, now, &billing).map_err(map_report_error)
             })?;
             parts.insert(self.local.clone(), local);
-            (entries, parts, None)
+            (entries, parts, shared.then(Vec::new))
         };
         let mut merged =
             report::merge(request, now, &self.local, parts).map_err(map_report_error)?;
