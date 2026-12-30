@@ -2471,17 +2471,28 @@ pub(super) fn subscription(
         )?;
         attribution.insert(id, (credential, bucket));
     }
-    // Only the attributed cells' quantities are read, each by its primary key,
-    // rather than every covered quantity ever summarised.
-    let mut statement=conn.prepare("SELECT unit,role,exponent,covered_units FROM summary_quantity WHERE cell_id=?1 AND covered_observations>0 AND exponent<=0")?;
-    for (cell_id, (credential, bucket)) in &attribution {
-        let mut quantities = statement.query([cell_id])?;
+    // Seek only to attributed cells, in the same primary-key order as reading
+    // them individually. A single bound list avoids SQLite's parameter limit.
+    if !attribution.is_empty() {
+        let ids = serde_json::to_string(&attribution.keys().collect::<Vec<_>>())
+            .map_err(|_| ReportError::Integrity("cannot encode subscription cell ids"))?;
+        let mut statement = conn.prepare_cached(
+            "SELECT cell_id,unit,role,exponent,covered_units FROM summary_quantity
+             WHERE cell_id IN (SELECT value FROM json_each(?1))
+               AND covered_observations>0 AND exponent<=0
+             ORDER BY cell_id,unit,role,exponent",
+        )?;
+        let mut quantities = statement.query([ids])?;
         while let Some(quantity) = quantities.next()? {
-            let unit = value(&mut frame.values, quantity.get(0)?)?
+            let cell_id: i64 = quantity.get(0)?;
+            let (credential, bucket) = attribution
+                .get(&cell_id)
+                .ok_or(ReportError::Integrity("covered quantity cell absent"))?;
+            let unit = value(&mut frame.values, quantity.get(1)?)?
                 .ok_or(ReportError::Integrity("summary unit absent"))?;
-            let role = value(&mut frame.values, quantity.get(1)?)?
+            let role = value(&mut frame.values, quantity.get(2)?)?
                 .ok_or(ReportError::Integrity("summary role absent"))?;
-            let units = i64::try_from(parse_exact(quantity.get(3)?)?)
+            let units = i64::try_from(parse_exact(quantity.get(4)?)?)
                 .map_err(|_| ReportError::Arithmetic)?;
             let bucket_rows = if *credential {
                 &mut credential_rows
@@ -2494,7 +2505,7 @@ pub(super) fn subscription(
                 .quantities
                 .entry((unit, role))
                 .or_default()
-                .add(units, quantity.get(2)?)?;
+                .add(units, quantity.get(3)?)?;
         }
     }
     SubscriptionTotals {

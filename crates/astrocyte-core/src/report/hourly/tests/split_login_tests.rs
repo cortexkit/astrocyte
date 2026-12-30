@@ -476,6 +476,75 @@ fn a_boundary_hour_reads_only_the_calls_of_the_login_it_splits() {
     assert_eq!(covered("other-account"), 50);
 }
 
+#[test]
+fn plans_report_statement_count_does_not_grow_with_attributed_cells() {
+    let read = |hours| {
+        let mut conn = conn();
+        conn.execute(
+            "INSERT INTO account_subscription(account_ref,provider,plan_name,recurring_cost_minor,
+                 currency,amount_exponent,period,effective_from_ms)
+             VALUES('account',?1,'plan',1999,'USD',2,'month',0)",
+            [PROVIDER],
+        )
+        .unwrap();
+        link_login(&conn, "credential", "account", None);
+        for hour in 1..=hours {
+            for model in ["one", "two"] {
+                let id = add_call(
+                    &mut conn,
+                    &format!("{hour}-{model}"),
+                    &Call {
+                        model,
+                        account: Some("account"),
+                        resolved_credential: Some("credential"),
+                        at: Some(hour * HOUR_MS),
+                        quantity: Some((12 + hour, -1)),
+                        ..Call::default()
+                    },
+                );
+                reprice(&mut conn, &id);
+            }
+        }
+        catch_up(&mut conn);
+        let tx = conn.unchecked_transaction().unwrap();
+        let (served, statements, _) = valuation::capture_report_sql(&tx, || {
+            subscription(&tx, &SubscriptionReportRequest {})
+                .unwrap()
+                .unwrap()
+        });
+        assert_eq!(
+            served.rows[0].covered_events,
+            u64::try_from(hours * 2).unwrap()
+        );
+        let legacy = subscription_report_base(&tx, &SubscriptionReportRequest {}, None).unwrap();
+        assert_eq!(
+            serde_json::to_value(served).unwrap(),
+            serde_json::to_value(legacy).unwrap()
+        );
+        let mut kinds = BTreeMap::new();
+        for sql in &statements {
+            let kind = sql.split_once("FROM ").map_or(sql.as_str(), |(_, from)| {
+                from.split_whitespace().next().unwrap_or(from)
+            });
+            *kinds.entry(kind).or_insert(0_u32) += 1;
+        }
+        eprintln!("{hours} hours, {} statements: {kinds:?}", statements.len());
+        (
+            statements.len(),
+            statements
+                .iter()
+                .filter(|sql| sql.contains("FROM summary_quantity"))
+                .count(),
+        )
+    };
+    let small = read(2);
+    let large = read(96);
+    assert_eq!(
+        large, small,
+        "(total statements, covered quantity statements)"
+    );
+}
+
 /// The statement runs once for each boundary hour. Starting from anything wider
 /// than the hour would read a login's or the ledger's whole history each time.
 #[test]
