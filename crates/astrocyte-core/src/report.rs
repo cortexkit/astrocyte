@@ -636,6 +636,7 @@ struct LedgerEvent {
     /// Sum of `charge_nanos` over current heads whose outcome is `priced`.
     priced_nanos: i128,
     adjustment_nanos: i128,
+    has_adjustments: bool,
     priced_measurements: u64,
     covered_measurements: u64,
     oldest_resolved_at_ms: Option<i64>,
@@ -1038,6 +1039,7 @@ fn load_scoped_ledger_with_measurements(
             declined: Vec::new(),
             priced_nanos: 0,
             adjustment_nanos: 0,
+            has_adjustments: false,
             priced_measurements: 0,
             covered_measurements: 0,
             oldest_resolved_at_ms: None,
@@ -1271,6 +1273,7 @@ fn load_scoped_ledger_with_measurements(
         while let Some(row) = rows.next()? {
             let position = lookup.find(row.get(0)?)?;
             let event = &mut events[position];
+            event.has_adjustments = true;
             event.adjustment_nanos = event
                 .adjustment_nanos
                 .checked_add(i128::from(row.get::<_, i64>(1)?))

@@ -172,7 +172,7 @@ pub struct Resolver {
     names: HashMap<Pair, Option<usize>>,
     components: Components,
     /// (normalized runner, session) to the newest winner across its aliases.
-    sessions: HashMap<Pair, Option<usize>>,
+    sessions: HashMap<String, HashMap<String, Option<usize>>>,
     runs: HashMap<String, Option<usize>>,
     flows: HashMap<String, Option<usize>>,
     placements: HashMap<String, Arc<[Placement]>>,
@@ -568,8 +568,11 @@ impl Resolver {
         session: &str,
     ) -> Result<Option<usize>, String> {
         let runner = normalized_runner(runner);
-        let key = (runner.to_owned(), session.to_owned());
-        if let Some(known) = self.sessions.get(&key) {
+        if let Some(known) = self
+            .sessions
+            .get(runner)
+            .and_then(|names| names.get(session))
+        {
             return Ok(*known);
         }
         let mut best = None;
@@ -580,7 +583,10 @@ impl Resolver {
             let found = self.name(conn, runner, name)?;
             best = self.newer(best, found);
         }
-        self.sessions.insert(key, best);
+        self.sessions
+            .entry(runner.to_owned())
+            .or_default()
+            .insert(session.to_owned(), best);
         Ok(best)
     }
 

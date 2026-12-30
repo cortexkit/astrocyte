@@ -334,14 +334,16 @@ fn reduce_both(
         );
     }
     let mut timelines = BTreeMap::new();
+    let catalog_key = |event: &LedgerEvent| {
+        let name = |dimension: Grouping| {
+            event.dimensions[dimension as usize].map(|id| ledger.values.name(id))
+        };
+        catalog_identity(name(Grouping::Provider), name(Grouping::Model))
+    };
     for event in &ledger.events {
-        let key = valuation_key(&ledger, event);
-        if let Some((provider, model)) = catalog_identity(
-            key.0[Grouping::Provider as usize].as_deref(),
-            key.0[Grouping::Model as usize].as_deref(),
-        ) {
+        if let Some((provider, model)) = catalog_key(event) {
             timelines
-                .entry((provider.to_owned(), model.to_owned()))
+                .entry((provider, model))
                 .or_insert_with(|| ModelTimeline::load(conn, provider, model));
         }
     }
@@ -431,10 +433,13 @@ fn reduce_both(
                     *covered,
                 )?;
             }
-            event_members.insert(event.key, (key.clone(), member.clone(), tuple.clone()));
+            // Only the adjustment scan needs these keys. A zero net amount
+            // can still have offsetting adjustments, each with a contribution.
+            if event.has_adjustments {
+                event_members.insert(event.key, (key.clone(), member.clone(), tuple.clone()));
+            }
         }
-        let identity = catalog_identity(Some(&tokens.provider), tokens.model.as_deref())
-            .map(|(provider, model)| (provider.to_owned(), model.to_owned()));
+        let identity = catalog_key(event);
         let timeline = identity.as_ref().and_then(|key| timelines.get(key));
         let (resolution, catalog, context_tiers) = match (timeline, event.occurred_at_ms) {
             _ if identity.is_none() => (Some(&no_identity), None, None),

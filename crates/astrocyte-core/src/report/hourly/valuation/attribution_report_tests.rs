@@ -110,6 +110,33 @@ fn valuation_live_measurement_scan_matches_the_two_pass_report() {
          SELECT event_key,role,unit,2,outcome,charge_basis,basis_covered,currency,31,rate_units,rate_exponent,floor_state,catalog_source,resolved_at_ms,catalog_entry,'operator_reprice',101,charge_key
          FROM priced_charge WHERE event_key=?1", [repriced],
     ).unwrap();
+    let event_id = conn
+        .query_row(
+            "SELECT event_id FROM usage_event WHERE event_key=?1",
+            [repriced],
+            |row| row.get::<_, String>(0),
+        )
+        .unwrap();
+    let tx = conn.transaction().unwrap();
+    for amount_nanos in [7, -7] {
+        ingest::record_adjustment_in_tx(
+            &tx,
+            &ingest::AdjustmentRecordRequest {
+                event_id: event_id.clone(),
+                currency: "USD".into(),
+                amount_nanos,
+                reason: ingest::AdjustmentReason::VendorRestatement,
+                occurred_at_ms: 2,
+                note: None,
+            },
+            &ingest::AdjustmentWriteContext::correction_ingest(format!(
+                "restatement-{amount_nanos}"
+            )),
+            3,
+        )
+        .unwrap();
+    }
+    tx.commit().unwrap();
     call(
         &mut conn,
         "covered",
