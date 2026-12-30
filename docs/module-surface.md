@@ -3004,6 +3004,10 @@ ordinary or stack hold even over a limit or before the first reconciliation.
 If reopening a whole-run hold would restore a reservation, the limits are
 checked. If no limit applies, a zero estimate allows without a hold. Later paid
 extensions still have to pass the limit check.
+A run's step with a zero estimate is allowed over a limit without a card when it
+adds nothing there. On a sign-in that didn't count the hold yet, or on an
+expired hold, it brings the hold's reservation along, so that limit is checked.
+Test: `budget_run_naming_free_step_over_a_limit_asks_nobody`.
 
 `budget.release` takes `hold_id` and returns `{"released":true}` for a known
 hold or `{"released":false}` otherwise. It abandons its open cards. A runner

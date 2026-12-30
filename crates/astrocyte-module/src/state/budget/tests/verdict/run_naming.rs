@@ -746,3 +746,36 @@ fn budget_run_naming_placement_for_zero_leaves_the_only_card_to_the_step() {
         }
     }
 }
+
+/// Steps on a subscription cost nothing extra. They name their run like any
+/// other step, and must not ask a person to approve $0.00 at a passed limit.
+#[test]
+fn budget_run_naming_free_step_over_a_limit_asks_nobody() {
+    for at_limit in ["card", "refuse"] {
+        for (day_usd, spent) in [(5, 5 * DOLLAR), (5, 5 * DOLLAR + 1), (5, 9 * DOLLAR)] {
+            for reserved in [0, 1] {
+                let state = test_state();
+                let day = |usd| json!({"overall":{"day_usd":usd},"at_limit":at_limit});
+                prepare(&state, Some(HOME), day(100), true);
+                let placed = step("run", "run", "plan", reserved, None);
+                let target = hold(&ask(&state, BROCA, &placed, NOW)).to_owned();
+                let other = step("other", "other", "paid", spent - reserved, None);
+                hold(&ask(&state, BROCA, &other, NOW));
+                limits(&state, day(day_usd));
+
+                let free = step("run:step-2", "run", "plan", 0, Some(&target));
+                assert_eq!(hold(&ask(&state, BROCA, &free, NOW + 1)), target);
+                assert_eq!(hold(&ask(&state, BROCA, &free, NOW + 2)), target);
+                state.with_budget_ledger(|ledger, _, _| assert!(ledger.cards().is_empty()));
+
+                let paid = step("run:step-3", "run", "plan", 1, Some(&target));
+                let expected = if at_limit == "card" {
+                    "pending"
+                } else {
+                    "refuse"
+                };
+                assert_eq!(ask(&state, BROCA, &paid, NOW + 3)["decision"], expected);
+            }
+        }
+    }
+}
