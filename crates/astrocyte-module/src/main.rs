@@ -51,6 +51,7 @@ use subc_protocol::{
 use config::DEFAULT_MODULE_ID;
 
 mod copy_restore;
+mod damaged;
 mod doctor;
 mod fleet_admission;
 mod health;
@@ -321,8 +322,11 @@ async fn run_main(process_started_at_ms: i64) -> Result<LoopEnd, ModuleError> {
             warn_of_ledger_left_behind(Path::new(&store), &earlier_store);
         }
     }
-    let state = open_state()?;
-    run(module_config, state, process_started_at_ms).await
+    let store_path = module_store_path(DEFAULT_MODULE_ID);
+    match open_startup_at_store(&store_path, || {})? {
+        Startup::Healthy(state) => run(module_config, state, process_started_at_ms).await,
+        Startup::Damaged(error) => damaged::serve(&module_config, &store_path, error).await,
+    }
 }
 
 fn check_config(config_path: &Path, output: &mut dyn Write) -> Result<(), ModuleError> {
@@ -341,27 +345,45 @@ fn check_config(config_path: &Path, output: &mut dyn Write) -> Result<(), Module
     }
 }
 
-fn open_state() -> Result<Arc<SharedState>, ModuleError> {
-    open_state_at_store(&module_store_path(DEFAULT_MODULE_ID))
-}
-
+#[cfg(test)]
 fn open_state_at_store(store_path: &str) -> Result<Arc<SharedState>, ModuleError> {
     open_state_at_store_before_ack(store_path, || {})
 }
 
+#[cfg(test)]
 fn open_state_at_store_before_ack(
     store_path: &str,
     before_ack: impl FnOnce(),
 ) -> Result<Arc<SharedState>, ModuleError> {
+    match open_startup_at_store(store_path, before_ack)? {
+        Startup::Healthy(state) => Ok(state),
+        Startup::Damaged(error) => Err(error),
+    }
+}
+
+enum Startup {
+    Healthy(Arc<SharedState>),
+    Damaged(ModuleError),
+}
+
+fn open_startup_at_store(
+    store_path: &str,
+    before_ack: impl FnOnce(),
+) -> Result<Startup, ModuleError> {
     let restore = copy_restore::Restore::take(Path::new(store_path))?;
-    let state = prepare_state_at_store(store_path, restore.as_ref())
-        .map_err(|failure| failure.report(restore.as_ref()))?;
+    let state = match prepare_state_at_store(store_path, restore.as_ref()) {
+        Ok(state) => state,
+        Err(failure) if restore.is_none() && failure.is_damaged() => {
+            return Ok(Startup::Damaged(failure.report(None)));
+        }
+        Err(failure) => return Err(failure.report(restore.as_ref())),
+    };
     astrocyte_module::backup_list::write_beside(Path::new(store_path));
     if let Some(restore) = restore {
         before_ack();
         restore.done()?;
     }
-    Ok(Arc::new(state))
+    Ok(Startup::Healthy(Arc::new(state)))
 }
 
 fn prepare_state_at_store(
@@ -382,8 +404,9 @@ fn prepare_state_at_store(
     // apart from a hang.
     tracing::info!(target: "astrocyte", "migrating store if needed before serving");
     let started = std::time::Instant::now();
-    let outcome = astrocyte_core::store::migrate_store(&store)
-        .map_err(|error| ModuleError::Message(format!("migrate: {error:?}")))?;
+    let outcome = astrocyte_core::store::migrate_store(&store).map_err(|error| {
+        copy_restore::Failure::classified(format!("migrate: {error:?}"), error.is_damaged())
+    })?;
     refuse_incompatible_store(&outcome).map_err(copy_restore::Failure::newer_store)?;
     tracing::info!(
         target: "astrocyte",
@@ -397,8 +420,14 @@ fn prepare_state_at_store(
     }
     store
         .with_conn(|conn| astrocyte_core::issued_numbers::lift_to_clock(conn, now_ms()))
-        .map_err(|error| ModuleError::Message(format!("prepare cursors: {error}")))?;
-    SharedState::from_store(store).map_err(|error| ModuleError::Message(error).into())
+        .map_err(|error| {
+            copy_restore::Failure::classified(
+                format!("prepare cursors: {error}"),
+                error.is_damaged(),
+            )
+        })?;
+    SharedState::from_store(store)
+        .map_err(|error| copy_restore::Failure::classified(error.to_string(), error.is_damaged()))
 }
 
 /// Report a store/binary mismatch before opening a serving socket.
@@ -640,6 +669,15 @@ fn finish_connection_end(end: ConnectionEnd, outcome: &Result<LoopEnd, ModuleErr
         }
         Ok(LoopEnd::Eof | LoopEnd::Goodbye) => {}
     }
+}
+
+fn note_connection_end(connection_end: &Mutex<Option<ConnectionEnd>>, end: ConnectionEnd) {
+    if end == ConnectionEnd::Reset {
+        tracing::error!(target: "astrocyte", "the daemon connection was reset");
+    }
+    *connection_end
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner()) = Some(end);
 }
 
 /// How long the serve helper may take over a stop, per stage. When astrocyte
@@ -1172,13 +1210,7 @@ impl ModuleHandler for AstrocyteHandler {
 
     async fn on_connection_end(&self, end: ConnectionEnd) {
         self.subscriptions_stopping.send_replace(true);
-        if end == ConnectionEnd::Reset {
-            tracing::error!(target: "astrocyte", "the daemon connection was reset");
-        }
-        *self
-            .connection_end
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner()) = Some(end);
+        note_connection_end(&self.connection_end, end);
         self.routes.clear();
         if let Some(shutdown) = &self.shutdown {
             shutdown.begin(
@@ -5716,7 +5748,8 @@ mod tests {
             println!("{LOG_PATH_PREFIX}{}", handle.path().display());
             let runtime = tokio::runtime::Runtime::new().unwrap();
             let result = runtime.block_on(async {
-                let state = open_state().unwrap();
+                let store = module_store_path(DEFAULT_MODULE_ID);
+                let state = open_state_at_store(&store).unwrap();
                 let config = ModuleConfig {
                     connection_file_path: PathBuf::from(connection_file_path),
                     module_id: DEFAULT_MODULE_ID.to_string(),

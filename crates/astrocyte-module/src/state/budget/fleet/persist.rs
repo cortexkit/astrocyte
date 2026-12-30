@@ -1,4 +1,5 @@
 use super::{Arc, BTreeMap, MachineId, Received, Record, SharedState, SpendLimits};
+use crate::state::StateOpenError;
 use astrocyte_core::budget_fleet::{self, UnreadableRecord};
 use serde_json::value::RawValue;
 
@@ -60,16 +61,16 @@ fn same_payload(left: &str, right: &str) -> bool {
 }
 
 impl SharedState {
-    pub(in crate::state) fn load_fleet_totals(&self) -> Result<(), String> {
+    pub(in crate::state) fn load_fleet_totals(&self) -> Result<(), StateOpenError> {
         let (rows, unreadable, history) = self
-            .with_budget_reader(|conn| {
+            .with_budget_reader_typed(|conn| {
                 Ok((
-                    budget_fleet::load_records(conn).map_err(|error| error.to_string())?,
-                    budget_fleet::load_unreadable(conn).map_err(|error| error.to_string())?,
-                    budget_fleet::load_computers(conn).map_err(|error| error.to_string())?,
+                    budget_fleet::load_records(conn)?,
+                    budget_fleet::load_unreadable(conn)?,
+                    budget_fleet::load_computers(conn)?,
                 ))
             })
-            .map_err(|error| format!("load saved fleet totals: {error}"))?;
+            .map_err(|error| error.at("load saved fleet totals"))?;
         let mut records = BTreeMap::new();
         for row in rows {
             let decoded = Record::decode(row.record.as_bytes()).and_then(|record| {

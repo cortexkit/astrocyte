@@ -200,17 +200,18 @@ impl Drop for WriteCrashGuard<'_> {
 /// its rendered message. Projection maintenance cannot undo a committed write.
 /// Nothing is replaced by a stand-in error that names a condition which never
 /// happened, and nothing is recovered by re-parsing a rendered message.
-enum StoreFailure<E> {
+enum StoreFailure<E, S = String> {
     Operation(E),
-    Store(String),
+    Store(S),
 }
 
 fn sqlite_write_failure<E>(error: rusqlite::Error) -> StoreFailure<E> {
     StoreFailure::Store(format!("store write: {}", describe_sqlite_error(&error)))
 }
 
-fn sqlite_read_failure<E>(error: rusqlite::Error) -> StoreFailure<E> {
-    StoreFailure::Store(format!("store read: {}", describe_sqlite_error(&error)))
+fn sqlite_read_failure<E>(error: rusqlite::Error) -> StoreFailure<E, StateOpenError> {
+    let message = describe_sqlite_error(&error);
+    StoreFailure::Store(StateOpenError::sqlite(&error, message).at("store read"))
 }
 
 /// What one ordered write committed, and what is still to be done about it.
@@ -355,18 +356,79 @@ fn describe_sqlite_error(error: &rusqlite::Error) -> String {
 
 /// Prepare a freshly opened connection and read the committed desired
 /// configuration from it.
-fn initialize_and_hydrate(conn: &Connection) -> Result<(AstrocyteConfig, u64), String> {
+fn initialize_and_hydrate(conn: &Connection) -> Result<(AstrocyteConfig, u64), StateOpenError> {
     astrocyte_core::store::initialize_connection(conn).map_err(|error| match error {
-        StoreInitError::Sql(error) => describe_sqlite_error(&error),
-        StoreInitError::ForeignKeysDisabled => {
-            "foreign key enforcement did not turn on".to_string()
-        }
+        StoreInitError::Sql(error) => StateOpenError::sqlite(&error, describe_sqlite_error(&error)),
+        StoreInitError::ForeignKeysDisabled => "foreign key enforcement did not turn on".into(),
     })?;
-    budget::install_writer_marker(conn).map_err(|error| describe_sqlite_error(&error))?;
+    budget::install_writer_marker(conn)
+        .map_err(|error| StateOpenError::sqlite(&error, describe_sqlite_error(&error)))?;
     crate::run_status::install_writer_marker(conn)
-        .map_err(|error| describe_sqlite_error(&error))?;
+        .map_err(|error| StateOpenError::sqlite(&error, describe_sqlite_error(&error)))?;
     hydrate_config(conn)
 }
+
+/// Initial state could not be loaded. Keep SQLite's classification alongside
+/// the existing diagnostic text so startup need not parse a rendered error.
+#[derive(Debug)]
+pub struct StateOpenError {
+    message: String,
+    damaged: bool,
+}
+
+impl StateOpenError {
+    pub fn is_damaged(&self) -> bool {
+        self.damaged
+    }
+
+    fn sqlite(error: &rusqlite::Error, message: String) -> Self {
+        Self {
+            message,
+            damaged: cortexkit_store::sqlite_error_is_damaged(error),
+        }
+    }
+
+    fn store(error: &cortexkit_store::StoreError) -> Self {
+        Self {
+            message: error.to_string(),
+            damaged: error.is_damaged(),
+        }
+    }
+
+    fn at(mut self, step: &str) -> Self {
+        self.message = format!("{step}: {}", self.message);
+        self
+    }
+}
+
+impl From<rusqlite::Error> for StateOpenError {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::sqlite(&error, error.to_string())
+    }
+}
+
+impl From<String> for StateOpenError {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            damaged: false,
+        }
+    }
+}
+
+impl From<&str> for StateOpenError {
+    fn from(message: &str) -> Self {
+        message.to_owned().into()
+    }
+}
+
+impl std::fmt::Display for StateOpenError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for StateOpenError {}
 
 /// Open the read-only connection that served reports run on, beside the
 /// store's writer connection.
@@ -382,17 +444,17 @@ fn initialize_and_hydrate(conn: &Connection) -> Result<(AstrocyteConfig, u64), S
 /// `initialize_connection`, whose capability probe creates tables and would
 /// fail on a read-only connection; foreign-key enforcement is moot for a
 /// connection that cannot write.
-fn open_reader(store: &SqliteStore) -> Result<Connection, String> {
+fn open_reader(store: &SqliteStore) -> Result<Connection, StateOpenError> {
     let mut settings = None;
     store
         .with_conn(|conn| {
             settings = Some(read_writer_settings(conn));
             Ok(())
         })
-        .map_err(|error| format!("open store reader: {error}"))?;
+        .map_err(|error| StateOpenError::store(&error).at("open store reader"))?;
     let (path, busy_timeout_ms) = settings
-        .unwrap_or_else(|| Err("the store did not run the settings read".to_string()))
-        .map_err(|error| format!("open store reader: {error}"))?;
+        .unwrap_or_else(|| Err("the store did not run the settings read".into()))
+        .map_err(|error| error.at("open store reader"))?;
     // The writer is opened with rusqlite's default flags (read-write, create,
     // URI, no-mutex). The reader keeps URI and NO_MUTEX (its own Rust mutex
     // serializes it) and swaps read-write and create for READ_ONLY.
@@ -402,18 +464,21 @@ fn open_reader(store: &SqliteStore) -> Result<Connection, String> {
             | OpenFlags::SQLITE_OPEN_URI
             | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
-    .map_err(|error| format!("open store reader: {}", describe_sqlite_error(&error)))?;
+    .map_err(reader_error)?;
     reader
         .busy_timeout(Duration::from_millis(busy_timeout_ms))
-        .map_err(|error| format!("open store reader: {}", describe_sqlite_error(&error)))?;
-    astrocyte_core::report::configure_report_reader(&reader)
-        .map_err(|error| format!("open store reader: {}", describe_sqlite_error(&error)))?;
+        .map_err(reader_error)?;
+    astrocyte_core::report::configure_report_reader(&reader).map_err(reader_error)?;
     Ok(reader)
+}
+
+fn reader_error(error: rusqlite::Error) -> StateOpenError {
+    StateOpenError::sqlite(&error, describe_sqlite_error(&error)).at("open store reader")
 }
 
 /// The writer connection's file path and busy timeout, after checking it is
 /// in WAL mode.
-fn read_writer_settings(conn: &Connection) -> Result<(String, u64), String> {
+fn read_writer_settings(conn: &Connection) -> Result<(String, u64), StateOpenError> {
     let path = conn
         .path()
         .filter(|path| !path.is_empty())
@@ -421,16 +486,17 @@ fn read_writer_settings(conn: &Connection) -> Result<(String, u64), String> {
         .to_string();
     let journal_mode: String = conn
         .pragma_query_value(None, "journal_mode", |row| row.get(0))
-        .map_err(|error| describe_sqlite_error(&error))?;
+        .map_err(|error| StateOpenError::sqlite(&error, describe_sqlite_error(&error)))?;
     if !journal_mode.eq_ignore_ascii_case("wal") {
         return Err(format!(
             "the store is in journal mode '{journal_mode}', not WAL; a separate reader \
              would block the writer"
-        ));
+        )
+        .into());
     }
     let busy_timeout_ms: i64 = conn
         .pragma_query_value(None, "busy_timeout", |row| row.get(0))
-        .map_err(|error| describe_sqlite_error(&error))?;
+        .map_err(|error| StateOpenError::sqlite(&error, describe_sqlite_error(&error)))?;
     let busy_timeout_ms = u64::try_from(busy_timeout_ms.max(0))
         .map_err(|_| "busy timeout does not fit in u64".to_string())?;
     Ok((path, busy_timeout_ms))
@@ -458,7 +524,7 @@ impl SharedState {
             .clone()
     }
 
-    pub fn from_store(store: SqliteStore) -> Result<Self, String> {
+    pub fn from_store(store: SqliteStore) -> Result<Self, StateOpenError> {
         // The closure always returns Ok so that `SqliteStore::with_conn` only
         // fails for reasons of its own; the hydration result travels out
         // beside it with its message intact.
@@ -467,15 +533,15 @@ impl SharedState {
             .with_conn(|conn| {
                 hydrated = Some(initialize_and_hydrate(conn).and_then(|settings| {
                     budget::consume_close_proof(conn)
-                        .map_err(|error| format!("mark budget running: {error}"))?;
+                        .map_err(|error| StateOpenError::from(error).at("mark budget running"))?;
                     Ok(settings)
                 }));
                 Ok(())
             })
-            .map_err(|error| format!("hydrate state: {error}"))?;
+            .map_err(|error| StateOpenError::store(&error).at("hydrate state"))?;
         let (config, generation) = hydrated
-            .unwrap_or_else(|| Err("the store did not run the hydration".to_string()))
-            .map_err(|error| format!("hydrate state: {error}"))?;
+            .unwrap_or_else(|| Err("the store did not run the hydration".into()))
+            .map_err(|error| error.at("hydrate state"))?;
         let readers = ReadPool::new([open_reader(&store)?, open_reader(&store)?]);
         // Reports can hold both pooled readers. Keep the budget cadence and
         // the refresher independent of how long those reports run.
@@ -491,7 +557,7 @@ impl SharedState {
             config,
             generation,
         );
-        state.with_conn(|conn| {
+        state.with_conn_typed(|conn| {
             if let Some(data) = conn
                 .path()
                 .and_then(|path| std::path::Path::new(path).parent())
@@ -518,7 +584,13 @@ impl SharedState {
         }
         state.reload_budget()?;
         state.load_fleet_totals()?;
-        state.refresh_projection()?;
+        state.refresh_projection().map_err(|error| {
+            if error.is_damaged() {
+                error.at("load health projection")
+            } else {
+                error
+            }
+        })?;
         state.advance_recent_steps(&FeedWrites::default());
         Ok(state)
     }
@@ -621,7 +693,7 @@ impl SharedState {
                     crate::abandoned_read::refusal()
                 }
                 StoreFailure::Operation(refusal) => refusal,
-                StoreFailure::Store(error) => ("internal".into(), error),
+                StoreFailure::Store(error) => ("internal".into(), error.to_string()),
             })
     }
 
@@ -630,7 +702,7 @@ impl SharedState {
         &self,
         caller_gone: Option<&crate::abandoned_read::CallerGone>,
         operation: impl FnOnce(&Connection) -> Result<T, E>,
-    ) -> Result<T, StoreFailure<E>> {
+    ) -> Result<T, StoreFailure<E, StateOpenError>> {
         match &self.0.store {
             StateStore::Leased {
                 readers,
@@ -672,7 +744,7 @@ impl SharedState {
         &self,
         conn: &Connection,
         operation: impl FnOnce(&Connection) -> Result<T, E>,
-    ) -> Result<T, StoreFailure<E>> {
+    ) -> Result<T, StoreFailure<E, StateOpenError>> {
         let tx = conn.unchecked_transaction().map_err(sqlite_read_failure)?;
         #[cfg(any(test, feature = "test-support"))]
         self.run_read_pause(&tx);
@@ -700,6 +772,14 @@ impl SharedState {
         &self,
         operation: impl FnOnce(&Connection) -> Result<T, String>,
     ) -> Result<T, String> {
+        self.with_conn_typed(|conn| operation(conn).map_err(StateOpenError::from))
+            .map_err(|error| error.message)
+    }
+
+    fn with_conn_typed<T>(
+        &self,
+        operation: impl FnOnce(&Connection) -> Result<T, StateOpenError>,
+    ) -> Result<T, StateOpenError> {
         match &self.0.store {
             StateStore::Leased { store, .. } => {
                 // The closure always returns Ok so that `SqliteStore::with_conn`
@@ -713,13 +793,13 @@ impl SharedState {
                         outcome = Some(operation(conn));
                         Ok(())
                     })
-                    .map_err(|error| format!("store read: {error}"))?;
+                    .map_err(|error| StateOpenError::store(&error).at("store read"))?;
                 outcome.unwrap_or_else(|| Err("store read: the store did not run the read".into()))
             }
             #[cfg(any(test, feature = "test-support"))]
             StateStore::Direct(connection) => connection
                 .lock()
-                .map_err(|_| "store mutex poisoned".to_string())
+                .map_err(|_| "store mutex poisoned".into())
                 .and_then(|guard| {
                     self.run_read_pause(&guard);
                     operation(&guard)
@@ -1305,25 +1385,20 @@ impl SharedState {
         }
     }
 
-    fn refresh_projection(&self) -> Result<(), String> {
-        let (source_runtime, capacity_runtime) = self.with_conn(|conn| {
-            let mut statement = conn
-                .prepare(
-                    "SELECT source_key,last_success_ms FROM source_runtime ORDER BY source_key",
-                )
-                .map_err(|error| error.to_string())?;
+    fn refresh_projection(&self) -> Result<(), StateOpenError> {
+        let (source_runtime, capacity_runtime) = self.with_conn_typed(|conn| {
+            let mut statement = conn.prepare(
+                "SELECT source_key,last_success_ms FROM source_runtime ORDER BY source_key",
+            )?;
             let source_runtime = statement
                 .query_map([], |row| {
                     Ok(SourceRuntime {
                         source_key: row.get(0)?,
                         last_success_ms: row.get(1)?,
                     })
-                })
-                .map_err(|error| error.to_string())?
-                .collect::<rusqlite::Result<Vec<_>>>()
-                .map_err(|error| error.to_string())?;
-            let capacity_runtime =
-                astrocyte_core::capacity::freshness(conn).map_err(|error| error.to_string())?;
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let capacity_runtime = astrocyte_core::capacity::freshness(conn)?;
             Ok((source_runtime, Some(capacity_runtime)))
         })?;
         *self
@@ -1453,9 +1528,9 @@ impl SharedState {
             let stop = Arc::clone(stop);
             Arc::new(move || stop.load(std::sync::atomic::Ordering::Relaxed))
         };
-        let read_failure = |failure| match failure {
+        let read_failure = |failure: StoreFailure<_, StateOpenError>| match failure {
             StoreFailure::Operation(error) => describe_sqlite_error(&error),
-            StoreFailure::Store(error) => error,
+            StoreFailure::Store(error) => error.message,
         };
         let memory = || {
             self.0
@@ -1813,15 +1888,14 @@ pub fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-fn hydrate_config(conn: &Connection) -> Result<(AstrocyteConfig, u64), String> {
+fn hydrate_config(conn: &Connection) -> Result<(AstrocyteConfig, u64), StateOpenError> {
     let (generation, poll_interval_secs, ingest_column, canonical_bytes):
         (i64, i64, Option<String>, Vec<u8>) = conn
         .query_row(
             "SELECT generation,poll_interval_secs,harness_ingest,canonical_bytes FROM desired_config WHERE id=1",
             [],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-        )
-        .map_err(|error| error.to_string())?;
+        )?;
     let poll_interval_secs = u64::try_from(poll_interval_secs)
         .map_err(|error| format!("invalid stored poll interval: {error}"))?;
     if generation == 0 {

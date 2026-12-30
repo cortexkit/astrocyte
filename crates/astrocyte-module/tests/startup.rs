@@ -1,6 +1,8 @@
 //! What the real binary does at startup before it ever reaches the daemon.
 
 mod common;
+#[path = "startup/damaged.rs"]
+mod damaged;
 #[path = "startup/supervised_peers.rs"]
 mod supervised_peers;
 

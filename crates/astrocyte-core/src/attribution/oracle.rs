@@ -32,7 +32,7 @@ impl Maps {
             groups.entry(fact.subject.clone()).or_default().push(fact);
         }
         let mut result = Self {
-            aliases: Aliases::load(conn)?,
+            aliases: sql(Aliases::load(conn))?,
             ..Default::default()
         };
         for facts in groups.into_values() {

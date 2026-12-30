@@ -13,6 +13,8 @@ use cortexkit_store::{
 };
 use rusqlite::{Connection, Row};
 
+use crate::attribution::SessionRefError;
+
 pub const MODULE_ID: &str = "astrocyte";
 
 pub fn storage_descriptor_at_store(store_path: &str) -> StorageDescriptor {
@@ -208,9 +210,12 @@ pub fn migrate_store(store: &SqliteStore) -> Result<MarkedOutcome, StoreError> {
             store
                 .with_conn(|conn| Ok(migrate_session_refs(conn, &MIGRATIONS[before], *backfill)))?
                 .map_err(|error| {
-                    StoreError::Migration(format!(
-                        "namespace 'astrocyte' migration {version}: {error}"
-                    ))
+                    let message = format!("namespace 'astrocyte' migration {version}: {error}");
+                    if matches!(&error, SessionRefError::Sqlite(error) if cortexkit_store::sqlite_error_is_damaged(error)) {
+                        StoreError::Damaged(message)
+                    } else {
+                        StoreError::Migration(message)
+                    }
                 })?;
             applied += 1;
         }
@@ -232,7 +237,7 @@ pub fn migrate_store(store: &SqliteStore) -> Result<MarkedOutcome, StoreError> {
     Ok(outcome)
 }
 
-type SessionRefBackfill = fn(&Connection) -> Result<usize, String>;
+type SessionRefBackfill = fn(&Connection) -> Result<usize, SessionRefError>;
 // SQLite cannot compute the references. Create each table, backfill it in
 // Rust, and record the migration version in one transaction.
 const SESSION_REF_MIGRATIONS: &[(u32, SessionRefBackfill)] = &[
@@ -243,10 +248,9 @@ fn migrate_session_refs(
     conn: &Connection,
     migration: &Migration,
     backfill: SessionRefBackfill,
-) -> Result<(), String> {
-    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
-    tx.execute_batch(migration.statements)
-        .map_err(|e| e.to_string())?;
+) -> Result<(), SessionRefError> {
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch(migration.statements)?;
     backfill(&tx)?;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -258,9 +262,8 @@ fn migrate_session_refs(
             migration.version,
             i64::try_from(now).unwrap_or(i64::MAX)
         ],
-    )
-    .map_err(|e| e.to_string())?;
-    tx.commit().map_err(|e| e.to_string())
+    )?;
+    Ok(tx.commit()?)
 }
 
 fn set_foreign_keys(conn: &Connection, enabled: bool) -> rusqlite::Result<()> {
