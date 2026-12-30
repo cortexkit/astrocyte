@@ -1471,7 +1471,9 @@ fn read_billed_report(
     } else {
         request
     };
-    if analytics::attribution_request(request)? {
+    if analytics::attribution_request(request)?
+        || valuation::surface::attribution_report::answers_ordinary(conn, request)?
+    {
         return valuation::surface::attribution_report::report(
             conn, request, now_ms, fold_range, billing,
         );

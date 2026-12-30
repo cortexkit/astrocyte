@@ -523,6 +523,53 @@ pub(crate) fn report(
     read(conn, raw, now, billing.into())?.finish(raw, now, fold_range)
 }
 
+/// Whether a report by provider or model alone can read the finished days that
+/// owner reports keep. They hold both names, in fewer rows than the ordinary
+/// hours, whose keys also name folders and logins.
+///
+/// An owner that became known later leaves the ordinary hours valid. Until the
+/// owners' rows have caught up, such an hour would be counted from its calls
+/// here, so the ordinary hours answer.
+pub(in crate::report) fn answers_ordinary(
+    conn: &Connection,
+    request: &ReportRequest,
+) -> Result<bool, ReportError> {
+    let named = |name: &String| matches!(name.as_str(), "provider" | "model");
+    if !request.grouping.iter().all(named)
+        || !request
+            .filters
+            .keys()
+            .all(|name| named(name) || name == "origin")
+    {
+        return Ok(false);
+    }
+    let request = Request::new(request)?;
+    let Some((from, to)) = request.parsed.range else {
+        return Ok(false);
+    };
+    // Historical migration fixtures also read from schemas without spans.
+    #[cfg(test)]
+    if !conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='attribution_span')",
+        [],
+        |row| row.get::<_, bool>(0),
+    )? {
+        return Ok(false);
+    }
+    Ok(conn
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM attribution_span
+                WHERE first_hour BETWEEN ?1 AND ?2 AND built=1)
+             AND NOT EXISTS(SELECT 1 FROM attribution_hour a JOIN valuation_hour v USING(kind,hour_number)
+                WHERE a.kind=0 AND a.hour_number BETWEEN ?1 AND ?2 AND v.state='built'
+                  AND (a.valuation_revision IS NOT v.revision OR a.valuation_attribution_revision IS NOT a.revision))",
+        )?
+        .query_row(
+            params![from.div_euclid(HOUR_MS), (to - 1).div_euclid(HOUR_MS)],
+            |row| row.get(0),
+        )?)
+}
+
 pub(in crate::report) fn read(
     conn: &Connection,
     raw: &ReportRequest,
@@ -907,7 +954,17 @@ fn project(
         ingest_freshness: load_ingest_freshness(conn)?,
         rate_staleness: population_output.staleness.staleness(now),
         hierarchy_resolution: None,
-        attribution_coverage: Some(population_output.coverage),
+        // A report without an owner in it says nothing about missing owners.
+        attribution_coverage: projections
+            .iter()
+            .any(|projection| {
+                projection
+                    .grouping
+                    .iter()
+                    .chain(request.raw.filters.keys())
+                    .any(|name| analytics::is_attribution_dimension(name))
+            })
+            .then_some(population_output.coverage),
     };
     let reports = std::iter::repeat_n(report, outputs.len());
     let outputs = reports

@@ -2031,6 +2031,11 @@ existing hour is current, and the span accounts for the same number of calls.
 If any check fails, the report reads the hours as usual. The span's cells carry
 unrounded values, so the UTC fee-day weights and recorded costs do not change.
 
+Reports by provider or model alone read the same rows, because they are far
+fewer than the ordinary hourly cells, which also name folders and logins. If an
+owner became known after the ordinary hours were built, those hours answer
+until the owners' rows have caught up. The reply is the same either way.
+
 ## Schema 124: plans of calls recorded under a sign-in's name
 
 Pi, Oh My Pi, OpenCode and Goose record a subscription's sign-in as a provider of

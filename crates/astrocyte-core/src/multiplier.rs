@@ -310,6 +310,12 @@ impl ModelRates {
             .iter()
             .filter_map(|(threshold, rates)| rates.contains_key(role).then_some((true, *threshold)))
             .chain(self.conditional.keys().filter_map(|key| {
+                // Every call of a report asks this. Parse only the few keys
+                // that can name a threshold of this role.
+                let conditions = key.strip_prefix(RATE_FACT_PREFIX)?.strip_prefix(role)?;
+                if !conditions.contains(".above_context.") {
+                    return None;
+                }
                 let parsed = parse_rate_key(key).ok()?;
                 if parsed.role != role {
                     return None;

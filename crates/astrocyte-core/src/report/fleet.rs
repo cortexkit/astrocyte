@@ -692,7 +692,9 @@ pub(super) fn read_projected_part(
     } else {
         request
     };
-    let read = if analytics::attribution_request(request)? {
+    let read = if analytics::attribution_request(request)?
+        || surface::attribution_report::answers_ordinary(conn, request)?
+    {
         surface::attribution_report::read(conn, request, now_ms, billing)?
     } else {
         surface::read(conn, request, now_ms, billing)?

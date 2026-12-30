@@ -527,3 +527,161 @@ fn fast_reports_idle_steps_probe_only_indexed_work_metadata() {
         "idle projections should only seek their indexes: {steps}"
     );
 }
+
+fn forget_paid(conn: &Connection) {
+    conn.execute_batch(
+        "DELETE FROM paid_call_cell; DELETE FROM paid_key_usage;
+         UPDATE attribution_hour SET paid_revision=NULL;",
+    )
+    .unwrap();
+}
+
+#[test]
+fn fast_reports_paid_credit_follows_an_owner_that_becomes_known_later() {
+    let mut conn = conn();
+    allowance(&conn, "payer", "1", "request");
+    let event = paid_call(&mut conn, "call", Some(HOUR_MS), "payer", 1);
+    summaries(&mut conn);
+    drain(&mut conn);
+    paid_drain(&mut conn, DAY_MS, 1);
+    conn.execute(
+        "INSERT INTO media_caller(event_key,agent_id) VALUES(?1,'new-owner')",
+        [event],
+    )
+    .unwrap();
+    let query = request(json!({"grouping":["alfonso"],"grain":"range"}));
+    let reply = spend(&mut conn, &query, Tz::UTC);
+    assert_eq!(
+        reply.rows[0].grouping["alfonso"].as_deref(),
+        Some("new-owner")
+    );
+    assert_eq!(reply.rows[0].total_nanos, 0);
+    forget_paid(&conn);
+    assert_eq!(
+        serde_json::to_string(&reply).unwrap(),
+        serde_json::to_string(&spend(&mut conn, &query, Tz::UTC)).unwrap()
+    );
+}
+
+#[test]
+fn fast_reports_paid_usage_reads_an_hour_between_stored_hours() {
+    let mut conn = conn();
+    allowance(&conn, "payer", "2", "request");
+    for hour in 1..=3 {
+        let id = format!("hour-{hour}");
+        paid_call(&mut conn, &id, Some(hour * HOUR_MS), "payer", 1);
+    }
+    summaries(&mut conn);
+    drain(&mut conn);
+    paid_drain(&mut conn, DAY_MS, 3);
+    conn.execute(
+        "UPDATE attribution_hour SET paid_revision=NULL WHERE hour_number=2",
+        [],
+    )
+    .unwrap();
+    let query = request(json!({"grouping":["workload"],"grain":"range"}));
+    let reply = spend(&mut conn, &query, Tz::UTC);
+    // Three requests with two free ones: a third of the nine nanos is billed.
+    assert_eq!(reply.totals[0].total_nanos, 3);
+    forget_paid(&conn);
+    assert_eq!(
+        serde_json::to_string(&reply).unwrap(),
+        serde_json::to_string(&spend(&mut conn, &query, Tz::UTC)).unwrap()
+    );
+}
+
+#[test]
+fn fast_reports_span_keeps_the_count_of_disagreeing_owners() {
+    let mut conn = conn();
+    broca_call(&mut conn, "different", HOUR_MS, "native-run");
+    broca_stamp(
+        &mut conn,
+        "different",
+        CallKind::SystemOne,
+        ScopeStamp {
+            agent_id: Some("stamped-agent".into()),
+            agent_run_id: Some("native-run".into()),
+            flow_id: None,
+        },
+    );
+    publish_facts(
+        &mut conn,
+        Publisher::Prefrontal,
+        json!([{
+            "fact_id":"owner","subject":{"kind":"run","harness":"broca","run_id":"native-run"},
+            "alfonso":"publisher-agent","workload":"publisher-workload",
+            "effective_from_ms":0,"recorded_at_ms":0
+        }]),
+    );
+    summary_fixture(&mut conn);
+    let mut spans = SummaryMaintenance::default();
+    assert!(span_step(&mut conn, &mut spans, DAY_MS, Tz::UTC));
+    let query = request(json!({"grouping":["alfonso"],"grain":"range"}));
+    let (reply, sql, _) = super::super::perf_tests::captured(&conn, || {
+        crate::report::spend_report_in_zone(&conn, &query, 2 * DAY_MS, Tz::UTC).unwrap()
+    });
+    assert!(sql
+        .iter()
+        .any(|q| q.contains("FROM attribution_span_cell WHERE")));
+    let coverage = reply.attribution_coverage.unwrap();
+    assert_eq!(coverage.stamp_disagreement_calls, 1);
+}
+
+#[test]
+fn fast_reports_by_model_read_finished_days_and_stay_the_same() {
+    let mut conn = conn();
+    allowance(&conn, "payer", "1", "request");
+    plan(&conn, PlanLedger::Account, "provider", "account", 0, None);
+    let paid = paid_call(&mut conn, "early", Some(HOUR_MS), "payer", 1);
+    paid_call(&mut conn, "later", Some(9 * HOUR_MS), "payer", 2);
+    paid_call(&mut conn, "outside", Some(9 * HOUR_MS), "payer", 4);
+    let at = 5 * HOUR_MS;
+    call(
+        &mut conn,
+        "covered",
+        at,
+        "session-a",
+        "a",
+        "subscription_included",
+        1,
+    );
+    summary_fixture(&mut conn);
+    let mut spans = SummaryMaintenance::default();
+    assert!(span_step(&mut conn, &mut spans, DAY_MS, Tz::UTC));
+    let read = |conn: &Connection, query: &ReportRequest| {
+        let (reply, sql, _) = super::super::perf_tests::captured(conn, || {
+            crate::report::spend_report_in_zone(conn, query, 2 * DAY_MS, Tz::UTC).unwrap()
+        });
+        let spans = sql
+            .iter()
+            .any(|q| q.contains("FROM attribution_span_cell WHERE"));
+        (serde_json::to_string(&reply).unwrap(), spans)
+    };
+    let queries = [
+        json!({"grouping":["model"],"grain":"range"}),
+        json!({"grouping":["provider","model"],"grain":"day"}),
+        json!({"grouping":[],"grain":"day"}),
+        json!({"grouping":["model"],"grain":"range","where":{"provider":["provider"]}}),
+        json!({"grouping":["provider"],"grain":"day","where":{"model":["other"]}}),
+        json!({"grouping":["model"],"grain":"range","where":{"origin":["unmanaged"]}}),
+    ]
+    .map(request);
+    let fast: Vec<_> = queries.iter().map(|query| read(&conn, query)).collect();
+    assert!(fast.iter().all(|(_, spans)| *spans));
+    assert!(!fast[0].0.contains("attribution_coverage"));
+
+    // An owner that becomes known later leaves the ordinary hours valid, and
+    // they answer until the owners' rows have caught up.
+    conn.execute(
+        "INSERT INTO media_caller(event_key,agent_id) VALUES(?1,'new-owner')",
+        [paid],
+    )
+    .unwrap();
+    conn.execute("UPDATE attribution_span SET built=1", [])
+        .unwrap();
+    for (query, (expected, _)) in queries.iter().zip(&fast) {
+        let (reply, spans) = read(&conn, query);
+        assert!(!spans);
+        assert_eq!(&reply, expected);
+    }
+}
