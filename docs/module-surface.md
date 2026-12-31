@@ -2825,6 +2825,13 @@ Runners extend the hold, and then the expired step and the new one both count. T
   reply keeps the original split. For current amounts, read `spend.limits.status`.
   Limits are checked in that scope order (sign-ins in credential ID order),
   day before month within each scope.
+  `limit.reason` is left out when the request simply doesn't fit. `totals_unsynced`
+  means that the totals of other computers couldn't be checked. `declined` means that
+  the person answered no to the card of this very request: end the work that
+  asked, and don't wait for room under the limit. It stands on each repeat for as long as the
+  limits stay as they are. A card that nobody answered gives no reason, and
+  other requests of the same work don't get it. Test:
+  `budget_card_denial_dismissal_expiry_and_missing_presence_refuse_after_reload`.
 - `{"decision":"pending","limit":…, "card_id":…}` means do not spend yet.
   It requires `at_limit` set to `card` and Cingulate's
   `card-requester-astrocyte/v1`; without that capability Astrocyte refuses

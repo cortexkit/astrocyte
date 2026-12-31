@@ -30,6 +30,8 @@ fn check_late_bill_beside_refusal(refusal: &str) {
         assert_eq!(reply["decision"], "refuse");
         assert_eq!(waiting_reader(&state, retry, "striatum", NOW + 1), reply);
         assert_eq!(reply["limit"]["scope"], "overall");
+        let expected = (refusal == "denied").then(|| json!("declined"));
+        assert_eq!(reply["limit"].get("reason"), expected.as_ref());
     }
     assert!(!state.flush_budget_mirror().unwrap());
     linked(&state, "delayed-original", "metered_api");

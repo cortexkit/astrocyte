@@ -444,6 +444,8 @@ async fn run_card_replay_refused_replacement_decides_even_after_the_original_bil
         );
         let refused = approve_again(&state, &next, now + 3);
         assert_eq!(refused["decision"], "refuse");
+        let expected = (!timed_out).then(|| json!("declined"));
+        assert_eq!(refused["limit"].get("reason"), expected.as_ref());
         assert_eq!(approve_again(&state, &original, now + 3), refused);
         assert_eq!(holds(&state, "placement").unwrap(), held);
         assert_eq!(saved(&state, id), settled);

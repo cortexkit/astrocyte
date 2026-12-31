@@ -9,8 +9,8 @@ use astrocyte_core::budget_holds::{
 use astrocyte_core::budget_totals::{BudgetTotals, Scope};
 use astrocyte_core::verdict::project_spend;
 use cortexkit_role_budget::{
-    is_wire_id, ApprovalCard, CardPolicy, EstCovers, Kind, MediaSpend, Period, ReleaseRequest,
-    Scope as WireScope, SpendLimit, Verdict, VerdictAsk, VerdictReply, MAX_NANOS,
+    is_wire_id, ApprovalCard, CardPolicy, EstCovers, Kind, MediaSpend, Period, RefuseReason,
+    ReleaseRequest, Scope as WireScope, SpendLimit, Verdict, VerdictAsk, VerdictReply, MAX_NANOS,
 };
 use serde_json::json;
 
@@ -31,6 +31,9 @@ mod strict;
 use projection::{Crossings, LimitCrossing, RunLimitProjection};
 use run_permission::Permission;
 use run_replay::PauseLookup;
+
+/// Why a request is refused whose own card the person answered with no.
+const DECLINED: &str = "declined";
 
 type VerdictResult = Result<Verdict, (String, String)>;
 
@@ -958,9 +961,13 @@ impl Published {
                     .checked_add(remote.held_nanos)
                     .and_then(wire_amount)
             });
-        Ok(Verdict::Refuse {
-            limit: limit.wire_with_held(periods, spent, held),
-        })
+        let mut limit = limit.wire_with_held(periods, spent, held);
+        // A spender waits for room under a limit. After a no it must not: the person
+        // refused this request, and room that comes later doesn't change that.
+        if card.state == "denied" {
+            limit = limit.with_reason(RefuseReason::Other(DECLINED.into()));
+        }
+        Ok(Verdict::Refuse { limit })
     }
 
     fn grant_increment(

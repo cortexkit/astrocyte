@@ -798,6 +798,12 @@ async fn budget_card_denial_dismissal_expiry_and_missing_presence_refuse_after_r
         let refused = verdict(&state, request(id, 2, None), now);
         assert_eq!(refused["decision"], "refuse");
         assert!(refused.get("approval").is_none());
+        // Only a no ends the work that asked. Without an answer it waits for room.
+        let expected = (stored_status == "denied").then(|| json!("declined"));
+        assert_eq!(refused["limit"].get("reason"), expected.as_ref(), "{id}");
+        let mut without_card = request(id, 2, None);
+        without_card["card"] = json!("never");
+        assert_eq!(verdict(&state, without_card, now), refused);
         assert_eq!(verdict(&state, request(id, 1, None), now), refused);
         state.with_budget_ledger(|ledger, _, _| {
             assert_eq!(ledger.cards()[card].state, stored_status);
@@ -846,10 +852,15 @@ async fn budget_card_challenge_changes_and_release_ignore_late_answers() {
 
     peer.answer(month, "answered", Some(DENY), false);
     tick(&state, &peer, now).await;
-    assert_eq!(
-        verdict(&state, increment.clone(), now)["decision"],
-        "refuse"
-    );
+    let refused = verdict(&state, increment.clone(), now);
+    assert_eq!(refused["decision"], "refuse");
+    assert_eq!(refused["limit"]["reason"], "declined");
+    // Another step of the same work wasn't refused by the person.
+    let mut other = request("other", 2, Some(hold));
+    other["card"] = json!("never");
+    let other = verdict(&state, other, now);
+    assert_eq!(other["decision"], "refuse");
+    assert!(other["limit"].get("reason").is_none());
     limits(&state, 10, 2);
     let third = verdict(&state, increment.clone(), now);
     let changed = pending_id(&third);
