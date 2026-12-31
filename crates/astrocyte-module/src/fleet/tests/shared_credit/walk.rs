@@ -5,6 +5,9 @@ use super::readers::list_params;
 use super::*;
 
 fn list(local: &SharedState, params: Value) -> ops::OpResult {
+    // The other computers answer from this process. How long a slow machine takes for
+    // that must not count toward the read's own deadlines.
+    crate::fleet::reads::PAUSE_SESSION_CLOCK.set(Some(Arc::default()));
     ops::dispatch_with_clock(local, ops::OP_RUNS_LIST, params, || NOW)
 }
 
