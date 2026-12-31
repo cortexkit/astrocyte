@@ -1,0 +1,3682 @@
+[
+  {
+    "case": "missing-alternate",
+    "now_ms": 1800000000000,
+    "runner_capabilities": [],
+    "steps": [
+      {
+        "runner_reply": {
+          "body": {
+            "code": "spend_limit_reached",
+            "detail": {
+              "limit": {
+                "id": "credential-1",
+                "limit_nanos": 100,
+                "period": "day",
+                "resets_at_ms": 1800000060000,
+                "scope": "sign_in",
+                "spent_nanos": 100
+              }
+            },
+            "message": "The configured spending limit was reached."
+          },
+          "type": "error"
+        },
+        "runner_request": {
+          "method": "route.account_for",
+          "params": {
+            "admission_id": "serial-search-run",
+            "card": "never",
+            "conversation_key": "serial-search-run",
+            "decision_id": "dec_000000000000",
+            "initial_input_bytes": 4096,
+            "model": "model-c",
+            "provider": "example-subscription"
+          }
+        },
+        "tracker": [
+          {
+            "answer": {
+              "body": {
+                "result": {
+                  "decision": "refuse",
+                  "limit": {
+                    "id": "credential-1",
+                    "limit_nanos": 100,
+                    "period": "day",
+                    "resets_at_ms": 1800000060000,
+                    "scope": "sign_in",
+                    "spent_nanos": 100
+                  }
+                }
+              },
+              "type": "response"
+            },
+            "question": {
+              "method": "budget.verdict",
+              "params": {
+                "card": "never",
+                "credential_id": "credential-1",
+                "decision_id": "dec_000000000000",
+                "est_cost_nanos": 130048000,
+                "kind": "model",
+                "request_id": "serial-search-run"
+              }
+            }
+          }
+        ]
+      },
+      {
+        "runner_reply": {
+          "body": {
+            "code": "spend_limit_reached",
+            "detail": {
+              "limit": {
+                "id": "credential-1",
+                "limit_nanos": 100,
+                "period": "day",
+                "resets_at_ms": 1800000060000,
+                "scope": "sign_in",
+                "spent_nanos": 100
+              }
+            },
+            "message": "The configured spending limit was reached."
+          },
+          "type": "error"
+        },
+        "runner_request": {
+          "method": "route.account_for",
+          "params": {
+            "admission_id": "serial-search-run",
+            "card": "never",
+            "conversation_key": "serial-search-run",
+            "decision_id": "dec_000000000000",
+            "initial_input_bytes": 4096,
+            "model": "model-c",
+            "provider": "example-subscription"
+          }
+        },
+        "tracker": [
+          {
+            "answer": {
+              "body": {
+                "result": {
+                  "decision": "refuse",
+                  "limit": {
+                    "id": "credential-1",
+                    "limit_nanos": 100,
+                    "period": "day",
+                    "resets_at_ms": 1800000060000,
+                    "scope": "sign_in",
+                    "spent_nanos": 100
+                  }
+                }
+              },
+              "type": "response"
+            },
+            "question": {
+              "method": "budget.verdict",
+              "params": {
+                "card": "never",
+                "credential_id": "credential-1",
+                "decision_id": "dec_000000000000",
+                "est_cost_nanos": 130048000,
+                "kind": "model",
+                "request_id": "serial-search-run"
+              }
+            }
+          }
+        ]
+      }
+    ],
+    "tracker_capabilities": [
+      "budget/v1"
+    ]
+  },
+  {
+    "case": "missing-alternate",
+    "now_ms": 1800000000000,
+    "runner_capabilities": [
+      "spend-check-wait/v1",
+      "account-final-on-resume/v1",
+      "spend-keys-exhausted/v1"
+    ],
+    "steps": [
+      {
+        "runner_reply": {
+          "body": {
+            "code": "spend_limit_reached",
+            "detail": {
+              "limit": {
+                "id": "credential-1",
+                "limit_nanos": 100,
+                "period": "day",
+                "resets_at_ms": 1800000060000,
+                "scope": "sign_in",
+                "spent_nanos": 100
+              }
+            },
+            "message": "The configured spending limit was reached."
+          },
+          "type": "error"
+        },
+        "runner_request": {
+          "method": "route.account_for",
+          "params": {
+            "admission_id": "serial-search-run",
+            "card": "never",
+            "conversation_key": "serial-search-run",
+            "decision_id": "dec_000000000000",
+            "initial_input_bytes": 4096,
+            "model": "model-c",
+            "provider": "example-subscription"
+          }
+        },
+        "tracker": [
+          {
+            "answer": {
+              "body": {
+                "result": {
+                  "decision": "refuse",
+                  "limit": {
+                    "id": "credential-1",
+                    "limit_nanos": 100,
+                    "period": "day",
+                    "resets_at_ms": 1800000060000,
+                    "scope": "sign_in",
+                    "spent_nanos": 100
+                  }
+                }
+              },
+              "type": "response"
+            },
+            "question": {
+              "method": "budget.verdict",
+              "params": {
+                "card": "never",
+                "credential_id": "credential-1",
+                "decision_id": "dec_000000000000",
+                "est_cost_nanos": 130048000,
+                "kind": "model",
+                "request_id": "serial-search-run"
+              }
+            }
+          }
+        ]
+      },
+      {
+        "runner_reply": {
+          "body": {
+            "code": "spend_limit_reached",
+            "detail": {
+              "limit": {
+                "id": "credential-1",
+                "limit_nanos": 100,
+                "period": "day",
+                "resets_at_ms": 1800000060000,
+                "scope": "sign_in",
+                "spent_nanos": 100
+              }
+            },
+            "message": "The configured spending limit was reached."
+          },
+          "type": "error"
+        },
+        "runner_request": {
+          "method": "route.account_for",
+          "params": {
+            "admission_id": "serial-search-run",
+            "card": "never",
+            "conversation_key": "serial-search-run",
+            "decision_id": "dec_000000000000",
+            "initial_input_bytes": 4096,
+            "model": "model-c",
+            "provider": "example-subscription"
+          }
+        },
+        "tracker": [
+          {
+            "answer": {
+              "body": {
+                "result": {
+                  "decision": "refuse",
+                  "limit": {
+                    "id": "credential-1",
+                    "limit_nanos": 100,
+                    "period": "day",
+                    "resets_at_ms": 1800000060000,
+                    "scope": "sign_in",
+                    "spent_nanos": 100
+                  }
+                }
+              },
+              "type": "response"
+            },
+            "question": {
+              "method": "budget.verdict",
+              "params": {
+                "card": "never",
+                "credential_id": "credential-1",
+                "decision_id": "dec_000000000000",
+                "est_cost_nanos": 130048000,
+                "kind": "model",
+                "request_id": "serial-search-run"
+              }
+            }
+          }
+        ]
+      }
+    ],
+    "tracker_capabilities": [
+      "budget/v1"
+    ]
+  },
+  {
+    "case": "missing-alternate",
+    "now_ms": 1800000000000,
+    "runner_capabilities": [],
+    "steps": [
+      {
+        "runner_reply": {
+          "body": {
+            "code": "account_selection_unavailable",
+            "detail": {},
+            "message": "Routing could not check the spending limit. Retry the same account request."
+          },
+          "type": "error"
+        },
+        "runner_request": {
+          "method": "route.account_for",
+          "params": {
+            "admission_id": "serial-search-run",
+            "card": "never",
+            "conversation_key": "serial-search-run",
+            "decision_id": "dec_000000000000",
+            "initial_input_bytes": 4096,
+            "model": "model-c",
+            "provider": "example-subscription"
+          }
+        },
+        "tracker": [
+          {
+            "answer": {
+              "body": {
+                "result": {
+                  "decision": "refuse",
+                  "limit": {
+                    "id": "credential-1",
+                    "limit_nanos": 100,
+                    "period": "day",
+                    "resets_at_ms": 1800000060000,
+                    "scope": "sign_in",
+                    "spent_nanos": 100
+                  }
+                }
+              },
+              "type": "response"
+            },
+            "question": {
+              "method": "budget.verdict",
+              "params": {
+                "card": "never",
+                "credential_id": "credential-1",
+                "decision_id": "dec_000000000000",
+                "est_cost_nanos": 130048000,
+                "kind": "model",
+                "request_id": "serial-search-run",
+                "strict_placement": true
+              }
+            }
+          },
+          {
+            "answer": null,
+            "question": {
+              "method": "budget.verdict",
+              "params": {
+                "card": "never",
+                "credential_id": "credential-2",
+                "decision_id": "dec_000000000000",
+                "est_cost_nanos": 130048000,
+                "kind": "model",
+                "request_id": "serial-search-run",
+                "strict_placement": true
+              }
+            }
+          }
+        ]
+      },
+      {
+        "runner_reply": {
+          "body": {
+            "code": "spend_limit_reached",
+            "detail": {
+              "limit": {
+                "id": "credential-1",
+                "limit_nanos": 100,
+                "period": "day",
+                "resets_at_ms": 1800000060000,
+                "scope": "sign_in",
+                "spent_nanos": 100
+              }
+            },
+            "message": "The configured spending limit was reached."
+          },
+          "type": "error"
+        },
+        "runner_request": {
+          "method": "route.account_for",
+          "params": {
+            "admission_id": "serial-search-run",
+            "card": "never",
+            "conversation_key": "serial-search-run",
+            "decision_id": "dec_000000000000",
+            "initial_input_bytes": 4096,
+            "model": "model-c",
+            "provider": "example-subscription"
+          }
+        },
+        "tracker": [
+          {
+            "answer": {
+              "body": {
+                "result": {
+                  "decision": "refuse",
+                  "limit": {
+                    "id": "credential-2",
+                    "limit_nanos": 100,
+                    "period": "day",
+                    "resets_at_ms": 1800000060000,
+                    "scope": "sign_in",
+                    "spent_nanos": 100
+                  }
+                }
+              },
+              "type": "response"
+            },
+            "question": {
+              "method": "budget.verdict",
+              "params": {
+                "card": "never",
+                "credential_id": "credential-2",
+                "decision_id": "dec_000000000000",
+                "est_cost_nanos": 130048000,
+                "kind": "model",
+                "request_id": "serial-search-run",
+                "strict_placement": true
+              }
+            }
+          }
+        ]
+      }
+    ],
+    "tracker_capabilities": [
+      "budget/v1",
+      "budget-run-estimate/v1",
+      "budget-strict-placement/v1"
+    ]
+  },
+  {
+    "case": "missing-alternate",
+    "now_ms": 1800000000000,
+    "runner_capabilities": [
+      "spend-check-wait/v1",
+      "account-final-on-resume/v1",
+      "spend-keys-exhausted/v1"
+    ],
+    "steps": [
+      {
+        "runner_reply": {
+          "body": {
+            "code": "spend_check_unavailable",
+            "message": "Routing could not check the spending limit. Retry the same account request."
+          },
+          "type": "error"
+        },
+        "runner_request": {
+          "method": "route.account_for",
+          "params": {
+            "admission_id": "serial-search-run",
+            "card": "never",
+            "conversation_key": "serial-search-run",
+            "decision_id": "dec_000000000000",
+            "initial_input_bytes": 4096,
+            "model": "model-c",
+            "provider": "example-subscription"
+          }
+        },
+        "tracker": [
+          {
+            "answer": {
+              "body": {
+                "result": {
+                  "decision": "refuse",
+                  "limit": {
+                    "id": "credential-1",
+                    "limit_nanos": 100,
+                    "period": "day",
+                    "resets_at_ms": 1800000060000,
+                    "scope": "sign_in",
+                    "spent_nanos": 100
+                  }
+                }
+              },
+              "type": "response"
+            },
+            "question": {
+              "method": "budget.verdict",
+              "params": {
+                "card": "never",
+                "credential_id": "credential-1",
+                "decision_id": "dec_000000000000",
+                "est_cost_nanos": 130048000,
+                "kind": "model",
+                "request_id": "serial-search-run",
+                "strict_placement": true
+              }
+            }
+          },
+          {
+            "answer": null,
+            "question": {
+              "method": "budget.verdict",
+              "params": {
+                "card": "never",
+                "credential_id": "credential-2",
+                "decision_id": "dec_000000000000",
+                "est_cost_nanos": 130048000,
+                "kind": "model",
+                "request_id": "serial-search-run",
+                "strict_placement": true
+              }
+            }
+          }
+        ]
+      },
+      {
+        "runner_reply": {
+          "body": {
+            "code": "spend_limit_reached",
+            "detail": {
+              "keys_exhausted": true,
+              "limit": {
+                "id": "credential-1",
+                "limit_nanos": 100,
+                "period": "day",
+                "resets_at_ms": 1800000060000,
+                "scope": "sign_in",
+                "spent_nanos": 100
+              }
+            },
+            "message": "The configured spending limit was reached."
+          },
+          "type": "error"
+        },
+        "runner_request": {
+          "method": "route.account_for",
+          "params": {
+            "admission_id": "serial-search-run",
+            "card": "never",
+            "conversation_key": "serial-search-run",
+            "decision_id": "dec_000000000000",
+            "initial_input_bytes": 4096,
+            "model": "model-c",
+            "provider": "example-subscription"
+          }
+        },
+        "tracker": [
+          {
+            "answer": {
+              "body": {
+                "result": {
+                  "decision": "refuse",
+                  "limit": {
+                    "id": "credential-2",
+                    "limit_nanos": 100,
+                    "period": "day",
+                    "resets_at_ms": 1800000060000,
+                    "scope": "sign_in",
+                    "spent_nanos": 100
+                  }
+                }
+              },
+              "type": "response"
+            },
+            "question": {
+              "method": "budget.verdict",
+              "params": {
+                "card": "never",
+                "credential_id": "credential-2",
+                "decision_id": "dec_000000000000",
+                "est_cost_nanos": 130048000,
+                "kind": "model",
+                "request_id": "serial-search-run",
+                "strict_placement": true
+              }
+            }
+          }
+        ]
+      }
+    ],
+    "tracker_capabilities": [
+      "budget/v1",
+      "budget-run-estimate/v1",
+      "budget-strict-placement/v1"
+    ]
+  },
+  {
+    "case": "missing-final",
+    "now_ms": 1800000000000,
+    "runner_capabilities": [],
+    "steps": [
+      {
+        "runner_reply": {
+          "body": {
+            "code": "spend_limit_reached",
+            "detail": {
+              "limit": {
+                "id": "credential-1",
+                "limit_nanos": 100,
+                "period": "day",
+                "resets_at_ms": 1800000060000,
+                "scope": "sign_in",
+                "spent_nanos": 100
+              }
+            },
+            "message": "The configured spending limit was reached."
+          },
+          "type": "error"
+        },
+        "runner_request": {
+          "method": "route.account_for",
+          "params": {
+            "admission_id": "serial-search-run",
+            "conversation_key": "serial-search-run",
+            "decision_id": "dec_000000000000",
+            "initial_input_bytes": 4096,
+            "model": "model-c",
+            "provider": "example-subscription"
+          }
+        },
+        "tracker": [
+          {
+            "answer": {
+              "body": {
+                "result": {
+                  "decision": "refuse",
+                  "limit": {
+                    "id": "credential-1",
+                    "limit_nanos": 100,
+                    "period": "day",
+                    "resets_at_ms": 1800000060000,
+                    "scope": "sign_in",
+                    "spent_nanos": 100
+                  }
+                }
+              },
+              "type": "response"
+            },
+            "question": {
+              "method": "budget.verdict",
+              "params": {
+                "credential_id": "credential-1",
+                "decision_id": "dec_000000000000",
+                "est_cost_nanos": 130048000,
+                "kind": "model",
+                "request_id": "serial-search-run"
+              }
+            }
+          }
+        ]
+      },
+      {
+        "runner_reply": {
+          "body": {
+            "code": "spend_limit_reached",
+            "detail": {
+              "limit": {
+                "id": "credential-1",
+                "limit_nanos": 100,
+                "period": "day",
+                "resets_at_ms": 1800000060000,
+                "scope": "sign_in",
+                "spent_nanos": 100
+              }
+            },
+            "message": "The configured spending limit was reached."
+          },
+          "type": "error"
+        },
+        "runner_request": {
+          "method": "route.account_for",
+          "params": {
+            "admission_id": "serial-search-run",
+            "conversation_key": "serial-search-run",
+            "decision_id": "dec_000000000000",
+            "initial_input_bytes": 4096,
+            "model": "model-c",
+            "provider": "example-subscription"
+          }
+        },
+        "tracker": [
+          {
+            "answer": {
+              "body": {
+                "result": {
+                  "decision": "refuse",
+                  "limit": {
+                    "id": "credential-1",
+                    "limit_nanos": 100,
+                    "period": "day",
+                    "resets_at_ms": 1800000060000,
+                    "scope": "sign_in",
+                    "spent_nanos": 100
+                  }
+                }
+              },
+              "type": "response"
+            },
+            "question": {
+              "method": "budget.verdict",
+              "params": {
+                "credential_id": "credential-1",
+                "decision_id": "dec_000000000000",
+                "est_cost_nanos": 130048000,
+                "kind": "model",
+                "request_id": "serial-search-run"
+              }
+            }
+          }
+        ]
+      }
+    ],
+    "tracker_capabilities": [
+      "budget/v1"
+    ]
+  },
+  {
+    "case": "missing-final",
+    "now_ms": 1800000000000,
+    "runner_capabilities": [
+      "spend-check-wait/v1",
+      "account-final-on-resume/v1",
+      "spend-keys-exhausted/v1"
+    ],
+    "steps": [
+      {
+        "runner_reply": {
+          "body": {
+            "code": "spend_limit_reached",
+            "detail": {
+              "limit": {
+                "id": "credential-1",
+                "limit_nanos": 100,
+                "period": "day",
+                "resets_at_ms": 1800000060000,
+                "scope": "sign_in",
+                "spent_nanos": 100
+              }
+            },
+            "message": "The configured spending limit was reached."
+          },
+          "type": "error"
+        },
+        "runner_request": {
+          "method": "route.account_for",
+          "params": {
+            "admission_id": "serial-search-run",
+            "conversation_key": "serial-search-run",
+            "decision_id": "dec_000000000000",
+            "initial_input_bytes": 4096,
+            "model": "model-c",
+            "provider": "example-subscription"
+          }
+        },
+        "tracker": [
+          {
+            "answer": {
+              "body": {
+                "result": {
+                  "decision": "refuse",
+                  "limit": {
+                    "id": "credential-1",
+                    "limit_nanos": 100,
+                    "period": "day",
+                    "resets_at_ms": 1800000060000,
+                    "scope": "sign_in",
+                    "spent_nanos": 100
+                  }
+                }
+              },
+              "type": "response"
+            },
+            "question": {
+              "method": "budget.verdict",
+              "params": {
+                "credential_id": "credential-1",
+                "decision_id": "dec_000000000000",
+                "est_cost_nanos": 130048000,
+                "kind": "model",
+                "request_id": "serial-search-run"
+              }
+            }
+          }
+        ]
+      },
+      {
+        "runner_reply": {
+          "body": {
+            "code": "spend_limit_reached",
+            "detail": {
+              "limit": {
+                "id": "credential-1",
+                "limit_nanos": 100,
+                "period": "day",
+                "resets_at_ms": 1800000060000,
+                "scope": "sign_in",
+                "spent_nanos": 100
+              }
+            },
+            "message": "The configured spending limit was reached."
+          },
+          "type": "error"
+        },
+        "runner_request": {
+          "method": "route.account_for",
+          "params": {
+            "admission_id": "serial-search-run",
+            "conversation_key": "serial-search-run",
+            "decision_id": "dec_000000000000",
+            "initial_input_bytes": 4096,
+            "model": "model-c",
+            "provider": "example-subscription"
+          }
+        },
+        "tracker": [
+          {
+            "answer": {
+              "body": {
+                "result": {
+                  "decision": "refuse",
+                  "limit": {
+                    "id": "credential-1",
+                    "limit_nanos": 100,
+                    "period": "day",
+                    "resets_at_ms": 1800000060000,
+                    "scope": "sign_in",
+                    "spent_nanos": 100
+                  }
+                }
+              },
+              "type": "response"
+            },
+            "question": {
+              "method": "budget.verdict",
+              "params": {
+                "credential_id": "credential-1",
+                "decision_id": "dec_000000000000",
+                "est_cost_nanos": 130048000,
+                "kind": "model",
+                "request_id": "serial-search-run"
+              }
+            }
+          }
+        ]
+      }
+    ],
+    "tracker_capabilities": [
+      "budget/v1"
+    ]
+  },
+  {
+    "case": "missing-final",
+    "now_ms": 1800000000000,
+    "runner_capabilities": [],
+    "steps": [
+      {
+        "runner_reply": {
+          "body": {
+            "code": "account_selection_unavailable",
+            "detail": {},
+            "message": "Routing could not check the spending limit. Retry the same account request."
+          },
+          "type": "error"
+        },
+        "runner_request": {
+          "method": "route.account_for",
+          "params": {
+            "admission_id": "serial-search-run",
+            "conversation_key": "serial-search-run",
+            "decision_id": "dec_000000000000",
+            "initial_input_bytes": 4096,
+            "model": "model-c",
+            "provider": "example-subscription"
+          }
+        },
+        "tracker": [
+          {
+            "answer": {
+              "body": {
+                "result": {
+                  "decision": "refuse",
+                  "limit": {
+                    "id": "credential-1",
+                    "limit_nanos": 100,
+                    "period": "day",
+                    "resets_at_ms": 1800000060000,
+                    "scope": "sign_in",
+                    "spent_nanos": 100
+                  }
+                }
+              },
+              "type": "response"
+            },
+            "question": {
+              "method": "budget.verdict",
+              "params": {
+                "card": "never",
+                "credential_id": "credential-1",
+                "decision_id": "dec_000000000000",
+                "est_cost_nanos": 130048000,
+                "kind": "model",
+                "request_id": "serial-search-run",
+                "strict_placement": true
+              }
+            }
+          },
+          {
+            "answer": {
+              "body": {
+                "result": {
+                  "decision": "refuse",
+                  "limit": {
+                    "id": "credential-2",
+                    "limit_nanos": 100,
+                    "period": "day",
+                    "resets_at_ms": 1800000060000,
+                    "scope": "sign_in",
+                    "spent_nanos": 100
+                  }
+                }
+              },
+              "type": "response"
+            },
+            "question": {
+              "method": "budget.verdict",
+              "params": {
+                "card": "never",
+                "credential_id": "credential-2",
+                "decision_id": "dec_000000000000",
+                "est_cost_nanos": 130048000,
+                "kind": "model",
+                "request_id": "serial-search-run",
+                "strict_placement": true
+              }
+            }
+          },
+          {
+            "answer": null,
+            "question": {
+              "method": "budget.verdict",
+              "params": {
+                "credential_id": "credential-1",
+                "decision_id": "dec_000000000000",
+                "est_cost_nanos": 130048000,
+                "kind": "model",
+                "request_id": "serial-search-run",
+                "strict_placement": true
+              }
+            }
+          }
+        ]
+      },
+      {
+        "runner_reply": {
+          "body": {
+            "code": "spend_limit_reached",
+            "detail": {
+              "limit": {
+                "id": "credential-1",
+                "limit_nanos": 100,
+                "period": "day",
+                "resets_at_ms": 1800000060000,
+                "scope": "sign_in",
+                "spent_nanos": 100
+              }
+            },
+            "message": "The configured spending limit was reached."
+          },
+          "type": "error"
+        },
+        "runner_request": {
+          "method": "route.account_for",
+          "params": {
+            "admission_id": "serial-search-run",
+            "conversation_key": "serial-search-run",
+            "decision_id": "dec_000000000000",
+            "initial_input_bytes": 4096,
+            "model": "model-c",
+            "provider": "example-subscription"
+          }
+        },
+        "tracker": [
+          {
+            "answer": {
+              "body": {
+                "result": {
+                  "decision": "refuse",
+                  "limit": {
+                    "id": "credential-1",
+                    "limit_nanos": 100,
+                    "period": "day",
+                    "resets_at_ms": 1800000060000,
+                    "scope": "sign_in",
+                    "spent_nanos": 100
+                  }
+                }
+              },
+              "type": "response"
+            },
+            "question": {
+              "method": "budget.verdict",
+              "params": {
+                "credential_id": "credential-1",
+                "decision_id": "dec_000000000000",
+                "est_cost_nanos": 130048000,
+                "kind": "model",
+                "request_id": "serial-search-run",
+                "strict_placement": true
+              }
+            }
+          }
+        ]
+      }
+    ],
+    "tracker_capabilities": [
+      "budget/v1",
+      "budget-run-estimate/v1",
+      "budget-strict-placement/v1"
+    ]
+  },
+  {
+    "case": "missing-final",
+    "now_ms": 1800000000000,
+    "runner_capabilities": [
+      "spend-check-wait/v1",
+      "account-final-on-resume/v1",
+      "spend-keys-exhausted/v1"
+    ],
+    "steps": [
+      {
+        "runner_reply": {
+          "body": {
+            "code": "spend_check_unavailable",
+            "message": "Routing could not check the spending limit. Retry the same account request."
+          },
+          "type": "error"
+        },
+        "runner_request": {
+          "method": "route.account_for",
+          "params": {
+            "admission_id": "serial-search-run",
+            "conversation_key": "serial-search-run",
+            "decision_id": "dec_000000000000",
+            "initial_input_bytes": 4096,
+            "model": "model-c",
+            "provider": "example-subscription"
+          }
+        },
+        "tracker": [
+          {
+            "answer": {
+              "body": {
+                "result": {
+                  "decision": "refuse",
+                  "limit": {
+                    "id": "credential-1",
+                    "limit_nanos": 100,
+                    "period": "day",
+                    "resets_at_ms": 1800000060000,
+                    "scope": "sign_in",
+                    "spent_nanos": 100
+                  }
+                }
+              },
+              "type": "response"
+            },
+            "question": {
+              "method": "budget.verdict",
+              "params": {
+                "card": "never",
+                "credential_id": "credential-1",
+                "decision_id": "dec_000000000000",
+                "est_cost_nanos": 130048000,
+                "kind": "model",
+                "request_id": "serial-search-run",
+                "strict_placement": true
+              }
+            }
+          },
+          {
+            "answer": {
+              "body": {
+                "result": {
+                  "decision": "refuse",
+                  "limit": {
+                    "id": "credential-2",
+                    "limit_nanos": 100,
+                    "period": "day",
+                    "resets_at_ms": 1800000060000,
+                    "scope": "sign_in",
+                    "spent_nanos": 100
+                  }
+                }
+              },
+              "type": "response"
+            },
+            "question": {
+              "method": "budget.verdict",
+              "params": {
+                "card": "never",
+                "credential_id": "credential-2",
+                "decision_id": "dec_000000000000",
+                "est_cost_nanos": 130048000,
+                "kind": "model",
+                "request_id": "serial-search-run",
+                "strict_placement": true
+              }
+            }
+          },
+          {
+            "answer": null,
+            "question": {
+              "method": "budget.verdict",
+              "params": {
+                "credential_id": "credential-1",
+                "decision_id": "dec_000000000000",
+                "est_cost_nanos": 130048000,
+                "kind": "model",
+                "request_id": "serial-search-run",
+                "strict_placement": true
+              }
+            }
+          }
+        ]
+      },
+      {
+        "runner_reply": {
+          "body": {
+            "code": "spend_limit_reached",
+            "detail": {
+              "keys_exhausted": true,
+              "limit": {
+                "id": "credential-1",
+                "limit_nanos": 100,
+                "period": "day",
+                "resets_at_ms": 1800000060000,
+                "scope": "sign_in",
+                "spent_nanos": 100
+              }
+            },
+            "message": "The configured spending limit was reached."
+          },
+          "type": "error"
+        },
+        "runner_request": {
+          "method": "route.account_for",
+          "params": {
+            "admission_id": "serial-search-run",
+            "conversation_key": "serial-search-run",
+            "decision_id": "dec_000000000000",
+            "initial_input_bytes": 4096,
+            "model": "model-c",
+            "provider": "example-subscription"
+          }
+        },
+        "tracker": [
+          {
+            "answer": {
+              "body": {
+                "result": {
+                  "decision": "refuse",
+                  "limit": {
+                    "id": "credential-1",
+                    "limit_nanos": 100,
+                    "period": "day",
+                    "resets_at_ms": 1800000060000,
+                    "scope": "sign_in",
+                    "spent_nanos": 100
+                  }
+                }
+              },
+              "type": "response"
+            },
+            "question": {
+              "method": "budget.verdict",
+              "params": {
+                "credential_id": "credential-1",
+                "decision_id": "dec_000000000000",
+                "est_cost_nanos": 130048000,
+                "kind": "model",
+                "request_id": "serial-search-run",
+                "strict_placement": true
+              }
+            }
+          }
+        ]
+      }
+    ],
+    "tracker_capabilities": [
+      "budget/v1",
+      "budget-run-estimate/v1",
+      "budget-strict-placement/v1"
+    ]
+  },
+  {
+    "case": "limit-reached",
+    "now_ms": 1800000000000,
+    "runner_capabilities": [],
+    "steps": [
+      {
+        "runner_reply": {
+          "body": {
+            "code": "spend_limit_reached",
+            "detail": {
+              "limit": {
+                "id": "credential-1",
+                "limit_nanos": 100,
+                "period": "day",
+                "resets_at_ms": 1800000060000,
+                "scope": "sign_in",
+                "spent_nanos": 100
+              }
+            },
+            "message": "The configured spending limit was reached."
+          },
+          "type": "error"
+        },
+        "runner_request": {
+          "method": "route.account_for",
+          "params": {
+            "admission_id": "serial-search-run",
+            "card": "never",
+            "conversation_key": "serial-search-run",
+            "decision_id": "dec_000000000000",
+            "initial_input_bytes": 4096,
+            "model": "model-c",
+            "provider": "example-subscription"
+          }
+        },
+        "tracker": [
+          {
+            "answer": {
+              "body": {
+                "result": {
+                  "decision": "refuse",
+                  "limit": {
+                    "id": "credential-1",
+                    "limit_nanos": 100,
+                    "period": "day",
+                    "resets_at_ms": 1800000060000,
+                    "scope": "sign_in",
+                    "spent_nanos": 100
+                  }
+                }
+              },
+              "type": "response"
+            },
+            "question": {
+              "method": "budget.verdict",
+              "params": {
+                "card": "never",
+                "credential_id": "credential-1",
+                "decision_id": "dec_000000000000",
+                "est_cost_nanos": 130048000,
+                "kind": "model",
+                "request_id": "serial-search-run"
+              }
+            }
+          }
+        ]
+      },
+      {
+        "runner_reply": {
+          "body": {
+            "code": "spend_limit_reached",
+            "detail": {
+              "limit": {
+                "id": "credential-1",
+                "limit_nanos": 100,
+                "period": "day",
+                "resets_at_ms": 1800000060000,
+                "scope": "sign_in",
+                "spent_nanos": 100
+              }
+            },
+            "message": "The configured spending limit was reached."
+          },
+          "type": "error"
+        },
+        "runner_request": {
+          "method": "route.account_for",
+          "params": {
+            "admission_id": "serial-search-run",
+            "card": "never",
+            "conversation_key": "serial-search-run",
+            "decision_id": "dec_000000000000",
+            "initial_input_bytes": 4096,
+            "model": "model-c",
+            "provider": "example-subscription"
+          }
+        },
+        "tracker": [
+          {
+            "answer": {
+              "body": {
+                "result": {
+                  "decision": "refuse",
+                  "limit": {
+                    "id": "credential-1",
+                    "limit_nanos": 100,
+                    "period": "day",
+                    "resets_at_ms": 1800000060000,
+                    "scope": "sign_in",
+                    "spent_nanos": 100
+                  }
+                }
+              },
+              "type": "response"
+            },
+            "question": {
+              "method": "budget.verdict",
+              "params": {
+                "card": "never",
+                "credential_id": "credential-1",
+                "decision_id": "dec_000000000000",
+                "est_cost_nanos": 130048000,
+                "kind": "model",
+                "request_id": "serial-search-run"
+              }
+            }
+          }
+        ]
+      }
+    ],
+    "tracker_capabilities": [
+      "budget/v1"
+    ]
+  },
+  {
+    "case": "limit-reached",
+    "now_ms": 1800000000000,
+    "runner_capabilities": [
+      "spend-check-wait/v1",
+      "account-final-on-resume/v1",
+      "spend-keys-exhausted/v1"
+    ],
+    "steps": [
+      {
+        "runner_reply": {
+          "body": {
+            "code": "spend_limit_reached",
+            "detail": {
+              "limit": {
+                "id": "credential-1",
+                "limit_nanos": 100,
+                "period": "day",
+                "resets_at_ms": 1800000060000,
+                "scope": "sign_in",
+                "spent_nanos": 100
+              }
+            },
+            "message": "The configured spending limit was reached."
+          },
+          "type": "error"
+        },
+        "runner_request": {
+          "method": "route.account_for",
+          "params": {
+            "admission_id": "serial-search-run",
+            "card": "never",
+            "conversation_key": "serial-search-run",
+            "decision_id": "dec_000000000000",
+            "initial_input_bytes": 4096,
+            "model": "model-c",
+            "provider": "example-subscription"
+          }
+        },
+        "tracker": [
+          {
+            "answer": {
+              "body": {
+                "result": {
+                  "decision": "refuse",
+                  "limit": {
+                    "id": "credential-1",
+                    "limit_nanos": 100,
+                    "period": "day",
+                    "resets_at_ms": 1800000060000,
+                    "scope": "sign_in",
+                    "spent_nanos": 100
+                  }
+                }
+              },
+              "type": "response"
+            },
+            "question": {
+              "method": "budget.verdict",
+              "params": {
+                "card": "never",
+                "credential_id": "credential-1",
+                "decision_id": "dec_000000000000",
+                "est_cost_nanos": 130048000,
+                "kind": "model",
+                "request_id": "serial-search-run"
+              }
+            }
+          }
+        ]
+      },
+      {
+        "runner_reply": {
+          "body": {
+            "code": "spend_limit_reached",
+            "detail": {
+              "limit": {
+                "id": "credential-1",
+                "limit_nanos": 100,
+                "period": "day",
+                "resets_at_ms": 1800000060000,
+                "scope": "sign_in",
+                "spent_nanos": 100
+              }
+            },
+            "message": "The configured spending limit was reached."
+          },
+          "type": "error"
+        },
+        "runner_request": {
+          "method": "route.account_for",
+          "params": {
+            "admission_id": "serial-search-run",
+            "card": "never",
+            "conversation_key": "serial-search-run",
+            "decision_id": "dec_000000000000",
+            "initial_input_bytes": 4096,
+            "model": "model-c",
+            "provider": "example-subscription"
+          }
+        },
+        "tracker": [
+          {
+            "answer": {
+              "body": {
+                "result": {
+                  "decision": "refuse",
+                  "limit": {
+                    "id": "credential-1",
+                    "limit_nanos": 100,
+                    "period": "day",
+                    "resets_at_ms": 1800000060000,
+                    "scope": "sign_in",
+                    "spent_nanos": 100
+                  }
+                }
+              },
+              "type": "response"
+            },
+            "question": {
+              "method": "budget.verdict",
+              "params": {
+                "card": "never",
+                "credential_id": "credential-1",
+                "decision_id": "dec_000000000000",
+                "est_cost_nanos": 130048000,
+                "kind": "model",
+                "request_id": "serial-search-run"
+              }
+            }
+          }
+        ]
+      }
+    ],
+    "tracker_capabilities": [
+      "budget/v1"
+    ]
+  },
+  {
+    "case": "limit-reached",
+    "now_ms": 1800000000000,
+    "runner_capabilities": [],
+    "steps": [
+      {
+        "runner_reply": {
+          "body": {
+            "code": "spend_limit_reached",
+            "detail": {
+              "limit": {
+                "id": "credential-1",
+                "limit_nanos": 100,
+                "period": "day",
+                "resets_at_ms": 1800000060000,
+                "scope": "sign_in",
+                "spent_nanos": 100
+              }
+            },
+            "message": "The configured spending limit was reached."
+          },
+          "type": "error"
+        },
+        "runner_request": {
+          "method": "route.account_for",
+          "params": {
+            "admission_id": "serial-search-run",
+            "card": "never",
+            "conversation_key": "serial-search-run",
+            "decision_id": "dec_000000000000",
+            "initial_input_bytes": 4096,
+            "model": "model-c",
+            "provider": "example-subscription"
+          }
+        },
+        "tracker": [
+          {
+            "answer": {
+              "body": {
+                "result": {
+                  "decision": "refuse",
+                  "limit": {
+                    "id": "credential-1",
+                    "limit_nanos": 100,
+                    "period": "day",
+                    "resets_at_ms": 1800000060000,
+                    "scope": "sign_in",
+                    "spent_nanos": 100
+                  }
+                }
+              },
+              "type": "response"
+            },
+            "question": {
+              "method": "budget.verdict",
+              "params": {
+                "card": "never",
+                "credential_id": "credential-1",
+                "decision_id": "dec_000000000000",
+                "est_cost_nanos": 130048000,
+                "kind": "model",
+                "request_id": "serial-search-run",
+                "strict_placement": true
+              }
+            }
+          },
+          {
+            "answer": {
+              "body": {
+                "result": {
+                  "decision": "refuse",
+                  "limit": {
+                    "id": "credential-2",
+                    "limit_nanos": 100,
+                    "period": "day",
+                    "resets_at_ms": 1800000060000,
+                    "scope": "sign_in",
+                    "spent_nanos": 100
+                  }
+                }
+              },
+              "type": "response"
+            },
+            "question": {
+              "method": "budget.verdict",
+              "params": {
+                "card": "never",
+                "credential_id": "credential-2",
+                "decision_id": "dec_000000000000",
+                "est_cost_nanos": 130048000,
+                "kind": "model",
+                "request_id": "serial-search-run",
+                "strict_placement": true
+              }
+            }
+          }
+        ]
+      },
+      {
+        "runner_reply": {
+          "body": {
+            "code": "spend_limit_reached",
+            "detail": {
+              "limit": {
+                "id": "credential-1",
+                "limit_nanos": 100,
+                "period": "day",
+                "resets_at_ms": 1800000060000,
+                "scope": "sign_in",
+                "spent_nanos": 100
+              }
+            },
+            "message": "The configured spending limit was reached."
+          },
+          "type": "error"
+        },
+        "runner_request": {
+          "method": "route.account_for",
+          "params": {
+            "admission_id": "serial-search-run",
+            "card": "never",
+            "conversation_key": "serial-search-run",
+            "decision_id": "dec_000000000000",
+            "initial_input_bytes": 4096,
+            "model": "model-c",
+            "provider": "example-subscription"
+          }
+        },
+        "tracker": [
+          {
+            "answer": {
+              "body": {
+                "result": {
+                  "decision": "refuse",
+                  "limit": {
+                    "id": "credential-1",
+                    "limit_nanos": 100,
+                    "period": "day",
+                    "resets_at_ms": 1800000060000,
+                    "scope": "sign_in",
+                    "spent_nanos": 100
+                  }
+                }
+              },
+              "type": "response"
+            },
+            "question": {
+              "method": "budget.verdict",
+              "params": {
+                "card": "never",
+                "credential_id": "credential-1",
+                "decision_id": "dec_000000000000",
+                "est_cost_nanos": 130048000,
+                "kind": "model",
+                "request_id": "serial-search-run",
+                "strict_placement": true
+              }
+            }
+          },
+          {
+            "answer": {
+              "body": {
+                "result": {
+                  "decision": "refuse",
+                  "limit": {
+                    "id": "credential-2",
+                    "limit_nanos": 100,
+                    "period": "day",
+                    "resets_at_ms": 1800000060000,
+                    "scope": "sign_in",
+                    "spent_nanos": 100
+                  }
+                }
+              },
+              "type": "response"
+            },
+            "question": {
+              "method": "budget.verdict",
+              "params": {
+                "card": "never",
+                "credential_id": "credential-2",
+                "decision_id": "dec_000000000000",
+                "est_cost_nanos": 130048000,
+                "kind": "model",
+                "request_id": "serial-search-run",
+                "strict_placement": true
+              }
+            }
+          }
+        ]
+      }
+    ],
+    "tracker_capabilities": [
+      "budget/v1",
+      "budget-run-estimate/v1",
+      "budget-strict-placement/v1"
+    ]
+  },
+  {
+    "case": "limit-reached",
+    "now_ms": 1800000000000,
+    "runner_capabilities": [
+      "spend-check-wait/v1",
+      "account-final-on-resume/v1",
+      "spend-keys-exhausted/v1"
+    ],
+    "steps": [
+      {
+        "runner_reply": {
+          "body": {
+            "code": "spend_limit_reached",
+            "detail": {
+              "keys_exhausted": true,
+              "limit": {
+                "id": "credential-1",
+                "limit_nanos": 100,
+                "period": "day",
+                "resets_at_ms": 1800000060000,
+                "scope": "sign_in",
+                "spent_nanos": 100
+              }
+            },
+            "message": "The configured spending limit was reached."
+          },
+          "type": "error"
+        },
+        "runner_request": {
+          "method": "route.account_for",
+          "params": {
+            "admission_id": "serial-search-run",
+            "card": "never",
+            "conversation_key": "serial-search-run",
+            "decision_id": "dec_000000000000",
+            "initial_input_bytes": 4096,
+            "model": "model-c",
+            "provider": "example-subscription"
+          }
+        },
+        "tracker": [
+          {
+            "answer": {
+              "body": {
+                "result": {
+                  "decision": "refuse",
+                  "limit": {
+                    "id": "credential-1",
+                    "limit_nanos": 100,
+                    "period": "day",
+                    "resets_at_ms": 1800000060000,
+                    "scope": "sign_in",
+                    "spent_nanos": 100
+                  }
+                }
+              },
+              "type": "response"
+            },
+            "question": {
+              "method": "budget.verdict",
+              "params": {
+                "card": "never",
+                "credential_id": "credential-1",
+                "decision_id": "dec_000000000000",
+                "est_cost_nanos": 130048000,
+                "kind": "model",
+                "request_id": "serial-search-run",
+                "strict_placement": true
+              }
+            }
+          },
+          {
+            "answer": {
+              "body": {
+                "result": {
+                  "decision": "refuse",
+                  "limit": {
+                    "id": "credential-2",
+                    "limit_nanos": 100,
+                    "period": "day",
+                    "resets_at_ms": 1800000060000,
+                    "scope": "sign_in",
+                    "spent_nanos": 100
+                  }
+                }
+              },
+              "type": "response"
+            },
+            "question": {
+              "method": "budget.verdict",
+              "params": {
+                "card": "never",
+                "credential_id": "credential-2",
+                "decision_id": "dec_000000000000",
+                "est_cost_nanos": 130048000,
+                "kind": "model",
+                "request_id": "serial-search-run",
+                "strict_placement": true
+              }
+            }
+          }
+        ]
+      },
+      {
+        "runner_reply": {
+          "body": {
+            "code": "spend_limit_reached",
+            "detail": {
+              "keys_exhausted": true,
+              "limit": {
+                "id": "credential-1",
+                "limit_nanos": 100,
+                "period": "day",
+                "resets_at_ms": 1800000060000,
+                "scope": "sign_in",
+                "spent_nanos": 100
+              }
+            },
+            "message": "The configured spending limit was reached."
+          },
+          "type": "error"
+        },
+        "runner_request": {
+          "method": "route.account_for",
+          "params": {
+            "admission_id": "serial-search-run",
+            "card": "never",
+            "conversation_key": "serial-search-run",
+            "decision_id": "dec_000000000000",
+            "initial_input_bytes": 4096,
+            "model": "model-c",
+            "provider": "example-subscription"
+          }
+        },
+        "tracker": [
+          {
+            "answer": {
+              "body": {
+                "result": {
+                  "decision": "refuse",
+                  "limit": {
+                    "id": "credential-1",
+                    "limit_nanos": 100,
+                    "period": "day",
+                    "resets_at_ms": 1800000060000,
+                    "scope": "sign_in",
+                    "spent_nanos": 100
+                  }
+                }
+              },
+              "type": "response"
+            },
+            "question": {
+              "method": "budget.verdict",
+              "params": {
+                "card": "never",
+                "credential_id": "credential-1",
+                "decision_id": "dec_000000000000",
+                "est_cost_nanos": 130048000,
+                "kind": "model",
+                "request_id": "serial-search-run",
+                "strict_placement": true
+              }
+            }
+          },
+          {
+            "answer": {
+              "body": {
+                "result": {
+                  "decision": "refuse",
+                  "limit": {
+                    "id": "credential-2",
+                    "limit_nanos": 100,
+                    "period": "day",
+                    "resets_at_ms": 1800000060000,
+                    "scope": "sign_in",
+                    "spent_nanos": 100
+                  }
+                }
+              },
+              "type": "response"
+            },
+            "question": {
+              "method": "budget.verdict",
+              "params": {
+                "card": "never",
+                "credential_id": "credential-2",
+                "decision_id": "dec_000000000000",
+                "est_cost_nanos": 130048000,
+                "kind": "model",
+                "request_id": "serial-search-run",
+                "strict_placement": true
+              }
+            }
+          }
+        ]
+      }
+    ],
+    "tracker_capabilities": [
+      "budget/v1",
+      "budget-run-estimate/v1",
+      "budget-strict-placement/v1"
+    ]
+  },
+  {
+    "case": "no-other-key",
+    "now_ms": 1800000000000,
+    "runner_capabilities": [],
+    "steps": [
+      {
+        "runner_reply": {
+          "body": {
+            "result": {
+              "account": {
+                "account_id": "account-1",
+                "credential_id": "credential-1",
+                "method": "apikey",
+                "provider": "example-subscription"
+              },
+              "admission": {
+                "id": "fixture-source",
+                "state": "reserved"
+              },
+              "budget_hold": {
+                "expires_at_ms": 1900000000000,
+                "hold_id": "fixture-budget-hold",
+                "owner": "fixture-spending-owner"
+              },
+              "limits": {
+                "context_tokens": 200000,
+                "output_tokens": 64000,
+                "source": {
+                  "context_tokens": {
+                    "from": "catalog"
+                  },
+                  "output_tokens": {
+                    "from": "catalog"
+                  }
+                }
+              },
+              "pin": {
+                "admission_valid_until_ms": 1800000060000,
+                "affinity_expires_at_ms": 1800604800000,
+                "generation": 1,
+                "id": "pin_66acbac9a68ff98e9b7be53d",
+                "lease_valid_until_ms": 1800000120000,
+                "mode": "admit"
+              },
+              "reason": {
+                "code": "cold_scored",
+                "decision_id": "dec_000000000000",
+                "policy_version": "2",
+                "quota_age_band": "full",
+                "quota_fetched_at_ms": 1799999970000
+              }
+            }
+          },
+          "type": "response"
+        },
+        "runner_request": {
+          "method": "route.account_for",
+          "params": {
+            "admission_id": "fixture-source",
+            "conversation_key": "fixture-source",
+            "decision_id": "dec_000000000000",
+            "initial_input_bytes": 4096,
+            "model": "model-c",
+            "provider": "example-subscription"
+          }
+        },
+        "tracker": [
+          {
+            "answer": {
+              "body": {
+                "result": {
+                  "decision": "allow",
+                  "hold_expires_at_ms": 1900000000000,
+                  "hold_id": "fixture-budget-hold"
+                }
+              },
+              "type": "response"
+            },
+            "question": {
+              "method": "budget.verdict",
+              "params": {
+                "credential_id": "credential-1",
+                "decision_id": "dec_000000000000",
+                "est_cost_nanos": 130048000,
+                "kind": "model",
+                "request_id": "fixture-source"
+              }
+            }
+          }
+        ]
+      },
+      {
+        "runner_reply": {
+          "body": {
+            "code": "no_other_key",
+            "detail": {
+              "keys_exhausted": true
+            },
+            "message": "Routing found no eligible alternate key for this run"
+          },
+          "type": "error"
+        },
+        "runner_request": {
+          "method": "route.account_for",
+          "params": {
+            "admission_id": "fixture-alternate",
+            "conversation_key": "fixture-source",
+            "decision_id": "dec_000000000000",
+            "initial_input_bytes": 4096,
+            "model": "model-c",
+            "other_key": {
+              "admission_id": "fixture-source",
+              "limited_keys": [
+                "credential-1"
+              ]
+            },
+            "provider": "example-subscription"
+          }
+        },
+        "tracker": [
+          {
+            "answer": {
+              "body": {
+                "result": {
+                  "decision": "refuse",
+                  "limit": {
+                    "id": "credential-2",
+                    "limit_nanos": 100,
+                    "period": "day",
+                    "resets_at_ms": 1800000060000,
+                    "scope": "sign_in",
+                    "spent_nanos": 100
+                  }
+                }
+              },
+              "type": "response"
+            },
+            "question": {
+              "method": "budget.verdict",
+              "params": {
+                "card": "never",
+                "credential_id": "credential-2",
+                "decision_id": "dec_000000000000",
+                "est_cost_nanos": 130048000,
+                "kind": "model",
+                "request_id": "fixture-alternate"
+              }
+            }
+          }
+        ]
+      },
+      {
+        "runner_reply": {
+          "body": {
+            "code": "no_other_key",
+            "detail": {
+              "keys_exhausted": true
+            },
+            "message": "Routing found no eligible alternate key for this run"
+          },
+          "type": "error"
+        },
+        "runner_request": {
+          "method": "route.account_for",
+          "params": {
+            "admission_id": "fixture-alternate",
+            "conversation_key": "fixture-source",
+            "decision_id": "dec_000000000000",
+            "initial_input_bytes": 4096,
+            "model": "model-c",
+            "other_key": {
+              "admission_id": "fixture-source",
+              "limited_keys": [
+                "credential-1"
+              ]
+            },
+            "provider": "example-subscription"
+          }
+        },
+        "tracker": [
+          {
+            "answer": {
+              "body": {
+                "result": {
+                  "decision": "refuse",
+                  "limit": {
+                    "id": "credential-2",
+                    "limit_nanos": 100,
+                    "period": "day",
+                    "resets_at_ms": 1800000060000,
+                    "scope": "sign_in",
+                    "spent_nanos": 100
+                  }
+                }
+              },
+              "type": "response"
+            },
+            "question": {
+              "method": "budget.verdict",
+              "params": {
+                "card": "never",
+                "credential_id": "credential-2",
+                "decision_id": "dec_000000000000",
+                "est_cost_nanos": 130048000,
+                "kind": "model",
+                "request_id": "fixture-alternate"
+              }
+            }
+          }
+        ]
+      }
+    ],
+    "tracker_capabilities": [
+      "budget/v1"
+    ]
+  },
+  {
+    "case": "no-other-key",
+    "now_ms": 1800000000000,
+    "runner_capabilities": [
+      "spend-check-wait/v1",
+      "account-final-on-resume/v1",
+      "spend-keys-exhausted/v1"
+    ],
+    "steps": [
+      {
+        "runner_reply": {
+          "body": {
+            "result": {
+              "account": {
+                "account_id": "account-1",
+                "credential_id": "credential-1",
+                "method": "apikey",
+                "provider": "example-subscription"
+              },
+              "admission": {
+                "id": "fixture-source",
+                "state": "reserved"
+              },
+              "budget_hold": {
+                "expires_at_ms": 1900000000000,
+                "hold_id": "fixture-budget-hold",
+                "owner": "fixture-spending-owner"
+              },
+              "limits": {
+                "context_tokens": 200000,
+                "output_tokens": 64000,
+                "source": {
+                  "context_tokens": {
+                    "from": "catalog"
+                  },
+                  "output_tokens": {
+                    "from": "catalog"
+                  }
+                }
+              },
+              "pin": {
+                "admission_valid_until_ms": 1800000060000,
+                "affinity_expires_at_ms": 1800604800000,
+                "generation": 1,
+                "id": "pin_66acbac9a68ff98e9b7be53d",
+                "lease_valid_until_ms": 1800000120000,
+                "mode": "admit"
+              },
+              "reason": {
+                "code": "cold_scored",
+                "decision_id": "dec_000000000000",
+                "policy_version": "2",
+                "quota_age_band": "full",
+                "quota_fetched_at_ms": 1799999970000
+              }
+            }
+          },
+          "type": "response"
+        },
+        "runner_request": {
+          "method": "route.account_for",
+          "params": {
+            "admission_id": "fixture-source",
+            "conversation_key": "fixture-source",
+            "decision_id": "dec_000000000000",
+            "initial_input_bytes": 4096,
+            "model": "model-c",
+            "provider": "example-subscription"
+          }
+        },
+        "tracker": [
+          {
+            "answer": {
+              "body": {
+                "result": {
+                  "decision": "allow",
+                  "hold_expires_at_ms": 1900000000000,
+                  "hold_id": "fixture-budget-hold"
+                }
+              },
+              "type": "response"
+            },
+            "question": {
+              "method": "budget.verdict",
+              "params": {
+                "credential_id": "credential-1",
+                "decision_id": "dec_000000000000",
+                "est_cost_nanos": 130048000,
+                "kind": "model",
+                "request_id": "fixture-source"
+              }
+            }
+          }
+        ]
+      },
+      {
+        "runner_reply": {
+          "body": {
+            "code": "no_other_key",
+            "detail": {
+              "keys_exhausted": true
+            },
+            "message": "Routing found no eligible alternate key for this run"
+          },
+          "type": "error"
+        },
+        "runner_request": {
+          "method": "route.account_for",
+          "params": {
+            "admission_id": "fixture-alternate",
+            "conversation_key": "fixture-source",
+            "decision_id": "dec_000000000000",
+            "initial_input_bytes": 4096,
+            "model": "model-c",
+            "other_key": {
+              "admission_id": "fixture-source",
+              "limited_keys": [
+                "credential-1"
+              ]
+            },
+            "provider": "example-subscription"
+          }
+        },
+        "tracker": [
+          {
+            "answer": {
+              "body": {
+                "result": {
+                  "decision": "refuse",
+                  "limit": {
+                    "id": "credential-2",
+                    "limit_nanos": 100,
+                    "period": "day",
+                    "resets_at_ms": 1800000060000,
+                    "scope": "sign_in",
+                    "spent_nanos": 100
+                  }
+                }
+              },
+              "type": "response"
+            },
+            "question": {
+              "method": "budget.verdict",
+              "params": {
+                "card": "never",
+                "credential_id": "credential-2",
+                "decision_id": "dec_000000000000",
+                "est_cost_nanos": 130048000,
+                "kind": "model",
+                "request_id": "fixture-alternate"
+              }
+            }
+          }
+        ]
+      },
+      {
+        "runner_reply": {
+          "body": {
+            "code": "no_other_key",
+            "detail": {
+              "keys_exhausted": true
+            },
+            "message": "Routing found no eligible alternate key for this run"
+          },
+          "type": "error"
+        },
+        "runner_request": {
+          "method": "route.account_for",
+          "params": {
+            "admission_id": "fixture-alternate",
+            "conversation_key": "fixture-source",
+            "decision_id": "dec_000000000000",
+            "initial_input_bytes": 4096,
+            "model": "model-c",
+            "other_key": {
+              "admission_id": "fixture-source",
+              "limited_keys": [
+                "credential-1"
+              ]
+            },
+            "provider": "example-subscription"
+          }
+        },
+        "tracker": [
+          {
+            "answer": {
+              "body": {
+                "result": {
+                  "decision": "refuse",
+                  "limit": {
+                    "id": "credential-2",
+                    "limit_nanos": 100,
+                    "period": "day",
+                    "resets_at_ms": 1800000060000,
+                    "scope": "sign_in",
+                    "spent_nanos": 100
+                  }
+                }
+              },
+              "type": "response"
+            },
+            "question": {
+              "method": "budget.verdict",
+              "params": {
+                "card": "never",
+                "credential_id": "credential-2",
+                "decision_id": "dec_000000000000",
+                "est_cost_nanos": 130048000,
+                "kind": "model",
+                "request_id": "fixture-alternate"
+              }
+            }
+          }
+        ]
+      }
+    ],
+    "tracker_capabilities": [
+      "budget/v1"
+    ]
+  },
+  {
+    "case": "no-other-key",
+    "now_ms": 1800000000000,
+    "runner_capabilities": [],
+    "steps": [
+      {
+        "runner_reply": {
+          "body": {
+            "result": {
+              "account": {
+                "account_id": "account-1",
+                "credential_id": "credential-1",
+                "method": "apikey",
+                "provider": "example-subscription"
+              },
+              "admission": {
+                "id": "fixture-source",
+                "state": "reserved"
+              },
+              "budget_hold": {
+                "expires_at_ms": 1900000000000,
+                "hold_id": "fixture-budget-hold",
+                "owner": "fixture-spending-owner"
+              },
+              "limits": {
+                "context_tokens": 200000,
+                "output_tokens": 64000,
+                "source": {
+                  "context_tokens": {
+                    "from": "catalog"
+                  },
+                  "output_tokens": {
+                    "from": "catalog"
+                  }
+                }
+              },
+              "pin": {
+                "admission_valid_until_ms": 1800000060000,
+                "affinity_expires_at_ms": 1800604800000,
+                "generation": 1,
+                "id": "pin_08df8257f241bd96a030f50b",
+                "lease_valid_until_ms": 1800000120000,
+                "mode": "admit"
+              },
+              "reason": {
+                "code": "cold_scored",
+                "decision_id": "dec_000000000000",
+                "policy_version": "2",
+                "quota_age_band": "full",
+                "quota_fetched_at_ms": 1799999970000
+              },
+              "service_tier_chosen": "standard"
+            }
+          },
+          "type": "response"
+        },
+        "runner_request": {
+          "method": "route.account_for",
+          "params": {
+            "admission_id": "fixture-source",
+            "conversation_key": "fixture-source",
+            "decision_id": "dec_000000000000",
+            "initial_input_bytes": 4096,
+            "model": "model-c",
+            "provider": "example-subscription"
+          }
+        },
+        "tracker": [
+          {
+            "answer": {
+              "body": {
+                "result": {
+                  "decision": "allow",
+                  "hold_expires_at_ms": 1900000000000,
+                  "hold_id": "fixture-budget-hold"
+                }
+              },
+              "type": "response"
+            },
+            "question": {
+              "method": "budget.verdict",
+              "params": {
+                "card": "never",
+                "credential_id": "credential-1",
+                "decision_id": "dec_000000000000",
+                "est_cost_nanos": 130048000,
+                "kind": "model",
+                "request_id": "fixture-source",
+                "strict_placement": true
+              }
+            }
+          }
+        ]
+      },
+      {
+        "runner_reply": {
+          "body": {
+            "code": "no_other_key",
+            "detail": {
+              "keys_exhausted": true
+            },
+            "message": "Routing found no eligible alternate key for this run"
+          },
+          "type": "error"
+        },
+        "runner_request": {
+          "method": "route.account_for",
+          "params": {
+            "admission_id": "fixture-alternate",
+            "conversation_key": "fixture-source",
+            "decision_id": "dec_000000000000",
+            "initial_input_bytes": 4096,
+            "model": "model-c",
+            "other_key": {
+              "admission_id": "fixture-source",
+              "limited_keys": [
+                "credential-1"
+              ]
+            },
+            "provider": "example-subscription"
+          }
+        },
+        "tracker": [
+          {
+            "answer": {
+              "body": {
+                "result": {
+                  "decision": "refuse",
+                  "limit": {
+                    "id": "credential-2",
+                    "limit_nanos": 100,
+                    "period": "day",
+                    "resets_at_ms": 1800000060000,
+                    "scope": "sign_in",
+                    "spent_nanos": 100
+                  }
+                }
+              },
+              "type": "response"
+            },
+            "question": {
+              "method": "budget.verdict",
+              "params": {
+                "card": "never",
+                "credential_id": "credential-2",
+                "decision_id": "dec_000000000000",
+                "est_cost_nanos": 130048000,
+                "kind": "model",
+                "request_id": "fixture-alternate",
+                "strict_placement": true
+              }
+            }
+          }
+        ]
+      },
+      {
+        "runner_reply": {
+          "body": {
+            "code": "no_other_key",
+            "detail": {
+              "keys_exhausted": true
+            },
+            "message": "Routing found no eligible alternate key for this run"
+          },
+          "type": "error"
+        },
+        "runner_request": {
+          "method": "route.account_for",
+          "params": {
+            "admission_id": "fixture-alternate",
+            "conversation_key": "fixture-source",
+            "decision_id": "dec_000000000000",
+            "initial_input_bytes": 4096,
+            "model": "model-c",
+            "other_key": {
+              "admission_id": "fixture-source",
+              "limited_keys": [
+                "credential-1"
+              ]
+            },
+            "provider": "example-subscription"
+          }
+        },
+        "tracker": [
+          {
+            "answer": {
+              "body": {
+                "result": {
+                  "decision": "refuse",
+                  "limit": {
+                    "id": "credential-2",
+                    "limit_nanos": 100,
+                    "period": "day",
+                    "resets_at_ms": 1800000060000,
+                    "scope": "sign_in",
+                    "spent_nanos": 100
+                  }
+                }
+              },
+              "type": "response"
+            },
+            "question": {
+              "method": "budget.verdict",
+              "params": {
+                "card": "never",
+                "credential_id": "credential-2",
+                "decision_id": "dec_000000000000",
+                "est_cost_nanos": 130048000,
+                "kind": "model",
+                "request_id": "fixture-alternate",
+                "strict_placement": true
+              }
+            }
+          }
+        ]
+      }
+    ],
+    "tracker_capabilities": [
+      "budget/v1",
+      "budget-run-estimate/v1",
+      "budget-strict-placement/v1"
+    ]
+  },
+  {
+    "case": "no-other-key",
+    "now_ms": 1800000000000,
+    "runner_capabilities": [
+      "spend-check-wait/v1",
+      "account-final-on-resume/v1",
+      "spend-keys-exhausted/v1"
+    ],
+    "steps": [
+      {
+        "runner_reply": {
+          "body": {
+            "result": {
+              "account": {
+                "account_id": "account-1",
+                "credential_id": "credential-1",
+                "method": "apikey",
+                "provider": "example-subscription"
+              },
+              "admission": {
+                "id": "fixture-source",
+                "state": "reserved"
+              },
+              "budget_hold": {
+                "expires_at_ms": 1900000000000,
+                "hold_id": "fixture-budget-hold",
+                "owner": "fixture-spending-owner"
+              },
+              "limits": {
+                "context_tokens": 200000,
+                "output_tokens": 64000,
+                "source": {
+                  "context_tokens": {
+                    "from": "catalog"
+                  },
+                  "output_tokens": {
+                    "from": "catalog"
+                  }
+                }
+              },
+              "pin": {
+                "admission_valid_until_ms": 1800000060000,
+                "affinity_expires_at_ms": 1800604800000,
+                "generation": 1,
+                "id": "pin_08df8257f241bd96a030f50b",
+                "lease_valid_until_ms": 1800000120000,
+                "mode": "admit"
+              },
+              "reason": {
+                "code": "cold_scored",
+                "decision_id": "dec_000000000000",
+                "policy_version": "2",
+                "quota_age_band": "full",
+                "quota_fetched_at_ms": 1799999970000
+              },
+              "service_tier_chosen": "standard"
+            }
+          },
+          "type": "response"
+        },
+        "runner_request": {
+          "method": "route.account_for",
+          "params": {
+            "admission_id": "fixture-source",
+            "conversation_key": "fixture-source",
+            "decision_id": "dec_000000000000",
+            "initial_input_bytes": 4096,
+            "model": "model-c",
+            "provider": "example-subscription"
+          }
+        },
+        "tracker": [
+          {
+            "answer": {
+              "body": {
+                "result": {
+                  "decision": "allow",
+                  "hold_expires_at_ms": 1900000000000,
+                  "hold_id": "fixture-budget-hold"
+                }
+              },
+              "type": "response"
+            },
+            "question": {
+              "method": "budget.verdict",
+              "params": {
+                "card": "never",
+                "credential_id": "credential-1",
+                "decision_id": "dec_000000000000",
+                "est_cost_nanos": 130048000,
+                "kind": "model",
+                "request_id": "fixture-source",
+                "strict_placement": true
+              }
+            }
+          }
+        ]
+      },
+      {
+        "runner_reply": {
+          "body": {
+            "code": "no_other_key",
+            "detail": {
+              "keys_exhausted": true
+            },
+            "message": "Routing found no eligible alternate key for this run"
+          },
+          "type": "error"
+        },
+        "runner_request": {
+          "method": "route.account_for",
+          "params": {
+            "admission_id": "fixture-alternate",
+            "conversation_key": "fixture-source",
+            "decision_id": "dec_000000000000",
+            "initial_input_bytes": 4096,
+            "model": "model-c",
+            "other_key": {
+              "admission_id": "fixture-source",
+              "limited_keys": [
+                "credential-1"
+              ]
+            },
+            "provider": "example-subscription"
+          }
+        },
+        "tracker": [
+          {
+            "answer": {
+              "body": {
+                "result": {
+                  "decision": "refuse",
+                  "limit": {
+                    "id": "credential-2",
+                    "limit_nanos": 100,
+                    "period": "day",
+                    "resets_at_ms": 1800000060000,
+                    "scope": "sign_in",
+                    "spent_nanos": 100
+                  }
+                }
+              },
+              "type": "response"
+            },
+            "question": {
+              "method": "budget.verdict",
+              "params": {
+                "card": "never",
+                "credential_id": "credential-2",
+                "decision_id": "dec_000000000000",
+                "est_cost_nanos": 130048000,
+                "kind": "model",
+                "request_id": "fixture-alternate",
+                "strict_placement": true
+              }
+            }
+          }
+        ]
+      },
+      {
+        "runner_reply": {
+          "body": {
+            "code": "no_other_key",
+            "detail": {
+              "keys_exhausted": true
+            },
+            "message": "Routing found no eligible alternate key for this run"
+          },
+          "type": "error"
+        },
+        "runner_request": {
+          "method": "route.account_for",
+          "params": {
+            "admission_id": "fixture-alternate",
+            "conversation_key": "fixture-source",
+            "decision_id": "dec_000000000000",
+            "initial_input_bytes": 4096,
+            "model": "model-c",
+            "other_key": {
+              "admission_id": "fixture-source",
+              "limited_keys": [
+                "credential-1"
+              ]
+            },
+            "provider": "example-subscription"
+          }
+        },
+        "tracker": [
+          {
+            "answer": {
+              "body": {
+                "result": {
+                  "decision": "refuse",
+                  "limit": {
+                    "id": "credential-2",
+                    "limit_nanos": 100,
+                    "period": "day",
+                    "resets_at_ms": 1800000060000,
+                    "scope": "sign_in",
+                    "spent_nanos": 100
+                  }
+                }
+              },
+              "type": "response"
+            },
+            "question": {
+              "method": "budget.verdict",
+              "params": {
+                "card": "never",
+                "credential_id": "credential-2",
+                "decision_id": "dec_000000000000",
+                "est_cost_nanos": 130048000,
+                "kind": "model",
+                "request_id": "fixture-alternate",
+                "strict_placement": true
+              }
+            }
+          }
+        ]
+      }
+    ],
+    "tracker_capabilities": [
+      "budget/v1",
+      "budget-run-estimate/v1",
+      "budget-strict-placement/v1"
+    ]
+  },
+  {
+    "case": "wider-limit",
+    "now_ms": 1800000000000,
+    "runner_capabilities": [],
+    "steps": [
+      {
+        "runner_reply": {
+          "body": {
+            "code": "spend_limit_reached",
+            "detail": {
+              "limit": {
+                "id": "fixture-project",
+                "limit_nanos": 100,
+                "period": "day",
+                "resets_at_ms": 1800000060000,
+                "scope": "project",
+                "spent_nanos": 100
+              }
+            },
+            "message": "The configured spending limit was reached."
+          },
+          "type": "error"
+        },
+        "runner_request": {
+          "method": "route.account_for",
+          "params": {
+            "admission_id": "serial-search-run",
+            "conversation_key": "serial-search-run",
+            "decision_id": "dec_000000000000",
+            "initial_input_bytes": 4096,
+            "model": "model-c",
+            "provider": "example-subscription"
+          }
+        },
+        "tracker": [
+          {
+            "answer": {
+              "body": {
+                "result": {
+                  "decision": "refuse",
+                  "limit": {
+                    "id": "fixture-project",
+                    "limit_nanos": 100,
+                    "period": "day",
+                    "resets_at_ms": 1800000060000,
+                    "scope": "project",
+                    "spent_nanos": 100
+                  }
+                }
+              },
+              "type": "response"
+            },
+            "question": {
+              "method": "budget.verdict",
+              "params": {
+                "credential_id": "credential-1",
+                "decision_id": "dec_000000000000",
+                "est_cost_nanos": 130048000,
+                "kind": "model",
+                "request_id": "serial-search-run"
+              }
+            }
+          }
+        ]
+      },
+      {
+        "runner_reply": {
+          "body": {
+            "code": "spend_limit_reached",
+            "detail": {
+              "limit": {
+                "id": "fixture-project",
+                "limit_nanos": 100,
+                "period": "day",
+                "resets_at_ms": 1800000060000,
+                "scope": "project",
+                "spent_nanos": 100
+              }
+            },
+            "message": "The configured spending limit was reached."
+          },
+          "type": "error"
+        },
+        "runner_request": {
+          "method": "route.account_for",
+          "params": {
+            "admission_id": "serial-search-run",
+            "conversation_key": "serial-search-run",
+            "decision_id": "dec_000000000000",
+            "initial_input_bytes": 4096,
+            "model": "model-c",
+            "provider": "example-subscription"
+          }
+        },
+        "tracker": [
+          {
+            "answer": {
+              "body": {
+                "result": {
+                  "decision": "refuse",
+                  "limit": {
+                    "id": "fixture-project",
+                    "limit_nanos": 100,
+                    "period": "day",
+                    "resets_at_ms": 1800000060000,
+                    "scope": "project",
+                    "spent_nanos": 100
+                  }
+                }
+              },
+              "type": "response"
+            },
+            "question": {
+              "method": "budget.verdict",
+              "params": {
+                "credential_id": "credential-1",
+                "decision_id": "dec_000000000000",
+                "est_cost_nanos": 130048000,
+                "kind": "model",
+                "request_id": "serial-search-run"
+              }
+            }
+          }
+        ]
+      }
+    ],
+    "tracker_capabilities": [
+      "budget/v1"
+    ]
+  },
+  {
+    "case": "wider-limit",
+    "now_ms": 1800000000000,
+    "runner_capabilities": [
+      "spend-check-wait/v1",
+      "account-final-on-resume/v1",
+      "spend-keys-exhausted/v1"
+    ],
+    "steps": [
+      {
+        "runner_reply": {
+          "body": {
+            "code": "spend_limit_reached",
+            "detail": {
+              "limit": {
+                "id": "fixture-project",
+                "limit_nanos": 100,
+                "period": "day",
+                "resets_at_ms": 1800000060000,
+                "scope": "project",
+                "spent_nanos": 100
+              }
+            },
+            "message": "The configured spending limit was reached."
+          },
+          "type": "error"
+        },
+        "runner_request": {
+          "method": "route.account_for",
+          "params": {
+            "admission_id": "serial-search-run",
+            "conversation_key": "serial-search-run",
+            "decision_id": "dec_000000000000",
+            "initial_input_bytes": 4096,
+            "model": "model-c",
+            "provider": "example-subscription"
+          }
+        },
+        "tracker": [
+          {
+            "answer": {
+              "body": {
+                "result": {
+                  "decision": "refuse",
+                  "limit": {
+                    "id": "fixture-project",
+                    "limit_nanos": 100,
+                    "period": "day",
+                    "resets_at_ms": 1800000060000,
+                    "scope": "project",
+                    "spent_nanos": 100
+                  }
+                }
+              },
+              "type": "response"
+            },
+            "question": {
+              "method": "budget.verdict",
+              "params": {
+                "credential_id": "credential-1",
+                "decision_id": "dec_000000000000",
+                "est_cost_nanos": 130048000,
+                "kind": "model",
+                "request_id": "serial-search-run"
+              }
+            }
+          }
+        ]
+      },
+      {
+        "runner_reply": {
+          "body": {
+            "code": "spend_limit_reached",
+            "detail": {
+              "limit": {
+                "id": "fixture-project",
+                "limit_nanos": 100,
+                "period": "day",
+                "resets_at_ms": 1800000060000,
+                "scope": "project",
+                "spent_nanos": 100
+              }
+            },
+            "message": "The configured spending limit was reached."
+          },
+          "type": "error"
+        },
+        "runner_request": {
+          "method": "route.account_for",
+          "params": {
+            "admission_id": "serial-search-run",
+            "conversation_key": "serial-search-run",
+            "decision_id": "dec_000000000000",
+            "initial_input_bytes": 4096,
+            "model": "model-c",
+            "provider": "example-subscription"
+          }
+        },
+        "tracker": [
+          {
+            "answer": {
+              "body": {
+                "result": {
+                  "decision": "refuse",
+                  "limit": {
+                    "id": "fixture-project",
+                    "limit_nanos": 100,
+                    "period": "day",
+                    "resets_at_ms": 1800000060000,
+                    "scope": "project",
+                    "spent_nanos": 100
+                  }
+                }
+              },
+              "type": "response"
+            },
+            "question": {
+              "method": "budget.verdict",
+              "params": {
+                "credential_id": "credential-1",
+                "decision_id": "dec_000000000000",
+                "est_cost_nanos": 130048000,
+                "kind": "model",
+                "request_id": "serial-search-run"
+              }
+            }
+          }
+        ]
+      }
+    ],
+    "tracker_capabilities": [
+      "budget/v1"
+    ]
+  },
+  {
+    "case": "wider-limit",
+    "now_ms": 1800000000000,
+    "runner_capabilities": [],
+    "steps": [
+      {
+        "runner_reply": {
+          "body": {
+            "code": "spend_limit_reached",
+            "detail": {
+              "limit": {
+                "id": "fixture-project",
+                "limit_nanos": 100,
+                "period": "day",
+                "resets_at_ms": 1800000060000,
+                "scope": "project",
+                "spent_nanos": 100
+              }
+            },
+            "message": "The configured spending limit was reached."
+          },
+          "type": "error"
+        },
+        "runner_request": {
+          "method": "route.account_for",
+          "params": {
+            "admission_id": "serial-search-run",
+            "conversation_key": "serial-search-run",
+            "decision_id": "dec_000000000000",
+            "initial_input_bytes": 4096,
+            "model": "model-c",
+            "provider": "example-subscription"
+          }
+        },
+        "tracker": [
+          {
+            "answer": {
+              "body": {
+                "result": {
+                  "decision": "refuse",
+                  "limit": {
+                    "id": "credential-1",
+                    "limit_nanos": 100,
+                    "period": "day",
+                    "resets_at_ms": 1800000060000,
+                    "scope": "sign_in",
+                    "spent_nanos": 100
+                  }
+                }
+              },
+              "type": "response"
+            },
+            "question": {
+              "method": "budget.verdict",
+              "params": {
+                "card": "never",
+                "credential_id": "credential-1",
+                "decision_id": "dec_000000000000",
+                "est_cost_nanos": 130048000,
+                "kind": "model",
+                "request_id": "serial-search-run",
+                "strict_placement": true
+              }
+            }
+          },
+          {
+            "answer": {
+              "body": {
+                "result": {
+                  "decision": "refuse",
+                  "limit": {
+                    "id": "fixture-project",
+                    "limit_nanos": 100,
+                    "period": "day",
+                    "resets_at_ms": 1800000060000,
+                    "scope": "project",
+                    "spent_nanos": 100
+                  }
+                }
+              },
+              "type": "response"
+            },
+            "question": {
+              "method": "budget.verdict",
+              "params": {
+                "card": "never",
+                "credential_id": "credential-2",
+                "decision_id": "dec_000000000000",
+                "est_cost_nanos": 130048000,
+                "kind": "model",
+                "request_id": "serial-search-run",
+                "strict_placement": true
+              }
+            }
+          },
+          {
+            "answer": {
+              "body": {
+                "result": {
+                  "decision": "refuse",
+                  "limit": {
+                    "id": "fixture-project",
+                    "limit_nanos": 100,
+                    "period": "day",
+                    "resets_at_ms": 1800000060000,
+                    "scope": "project",
+                    "spent_nanos": 100
+                  }
+                }
+              },
+              "type": "response"
+            },
+            "question": {
+              "method": "budget.verdict",
+              "params": {
+                "credential_id": "credential-2",
+                "decision_id": "dec_000000000000",
+                "est_cost_nanos": 130048000,
+                "kind": "model",
+                "request_id": "serial-search-run",
+                "strict_placement": true
+              }
+            }
+          }
+        ]
+      },
+      {
+        "runner_reply": {
+          "body": {
+            "code": "spend_limit_reached",
+            "detail": {
+              "limit": {
+                "id": "fixture-project",
+                "limit_nanos": 100,
+                "period": "day",
+                "resets_at_ms": 1800000060000,
+                "scope": "project",
+                "spent_nanos": 100
+              }
+            },
+            "message": "The configured spending limit was reached."
+          },
+          "type": "error"
+        },
+        "runner_request": {
+          "method": "route.account_for",
+          "params": {
+            "admission_id": "serial-search-run",
+            "conversation_key": "serial-search-run",
+            "decision_id": "dec_000000000000",
+            "initial_input_bytes": 4096,
+            "model": "model-c",
+            "provider": "example-subscription"
+          }
+        },
+        "tracker": [
+          {
+            "answer": {
+              "body": {
+                "result": {
+                  "decision": "refuse",
+                  "limit": {
+                    "id": "fixture-project",
+                    "limit_nanos": 100,
+                    "period": "day",
+                    "resets_at_ms": 1800000060000,
+                    "scope": "project",
+                    "spent_nanos": 100
+                  }
+                }
+              },
+              "type": "response"
+            },
+            "question": {
+              "method": "budget.verdict",
+              "params": {
+                "credential_id": "credential-2",
+                "decision_id": "dec_000000000000",
+                "est_cost_nanos": 130048000,
+                "kind": "model",
+                "request_id": "serial-search-run",
+                "strict_placement": true
+              }
+            }
+          }
+        ]
+      }
+    ],
+    "tracker_capabilities": [
+      "budget/v1",
+      "budget-run-estimate/v1",
+      "budget-strict-placement/v1"
+    ]
+  },
+  {
+    "case": "wider-limit",
+    "now_ms": 1800000000000,
+    "runner_capabilities": [
+      "spend-check-wait/v1",
+      "account-final-on-resume/v1",
+      "spend-keys-exhausted/v1"
+    ],
+    "steps": [
+      {
+        "runner_reply": {
+          "body": {
+            "code": "spend_limit_reached",
+            "detail": {
+              "limit": {
+                "id": "fixture-project",
+                "limit_nanos": 100,
+                "period": "day",
+                "resets_at_ms": 1800000060000,
+                "scope": "project",
+                "spent_nanos": 100
+              }
+            },
+            "message": "The configured spending limit was reached."
+          },
+          "type": "error"
+        },
+        "runner_request": {
+          "method": "route.account_for",
+          "params": {
+            "admission_id": "serial-search-run",
+            "conversation_key": "serial-search-run",
+            "decision_id": "dec_000000000000",
+            "initial_input_bytes": 4096,
+            "model": "model-c",
+            "provider": "example-subscription"
+          }
+        },
+        "tracker": [
+          {
+            "answer": {
+              "body": {
+                "result": {
+                  "decision": "refuse",
+                  "limit": {
+                    "id": "credential-1",
+                    "limit_nanos": 100,
+                    "period": "day",
+                    "resets_at_ms": 1800000060000,
+                    "scope": "sign_in",
+                    "spent_nanos": 100
+                  }
+                }
+              },
+              "type": "response"
+            },
+            "question": {
+              "method": "budget.verdict",
+              "params": {
+                "card": "never",
+                "credential_id": "credential-1",
+                "decision_id": "dec_000000000000",
+                "est_cost_nanos": 130048000,
+                "kind": "model",
+                "request_id": "serial-search-run",
+                "strict_placement": true
+              }
+            }
+          },
+          {
+            "answer": {
+              "body": {
+                "result": {
+                  "decision": "refuse",
+                  "limit": {
+                    "id": "fixture-project",
+                    "limit_nanos": 100,
+                    "period": "day",
+                    "resets_at_ms": 1800000060000,
+                    "scope": "project",
+                    "spent_nanos": 100
+                  }
+                }
+              },
+              "type": "response"
+            },
+            "question": {
+              "method": "budget.verdict",
+              "params": {
+                "card": "never",
+                "credential_id": "credential-2",
+                "decision_id": "dec_000000000000",
+                "est_cost_nanos": 130048000,
+                "kind": "model",
+                "request_id": "serial-search-run",
+                "strict_placement": true
+              }
+            }
+          },
+          {
+            "answer": {
+              "body": {
+                "result": {
+                  "decision": "refuse",
+                  "limit": {
+                    "id": "fixture-project",
+                    "limit_nanos": 100,
+                    "period": "day",
+                    "resets_at_ms": 1800000060000,
+                    "scope": "project",
+                    "spent_nanos": 100
+                  }
+                }
+              },
+              "type": "response"
+            },
+            "question": {
+              "method": "budget.verdict",
+              "params": {
+                "credential_id": "credential-2",
+                "decision_id": "dec_000000000000",
+                "est_cost_nanos": 130048000,
+                "kind": "model",
+                "request_id": "serial-search-run",
+                "strict_placement": true
+              }
+            }
+          }
+        ]
+      },
+      {
+        "runner_reply": {
+          "body": {
+            "code": "spend_limit_reached",
+            "detail": {
+              "limit": {
+                "id": "fixture-project",
+                "limit_nanos": 100,
+                "period": "day",
+                "resets_at_ms": 1800000060000,
+                "scope": "project",
+                "spent_nanos": 100
+              }
+            },
+            "message": "The configured spending limit was reached."
+          },
+          "type": "error"
+        },
+        "runner_request": {
+          "method": "route.account_for",
+          "params": {
+            "admission_id": "serial-search-run",
+            "conversation_key": "serial-search-run",
+            "decision_id": "dec_000000000000",
+            "initial_input_bytes": 4096,
+            "model": "model-c",
+            "provider": "example-subscription"
+          }
+        },
+        "tracker": [
+          {
+            "answer": {
+              "body": {
+                "result": {
+                  "decision": "refuse",
+                  "limit": {
+                    "id": "fixture-project",
+                    "limit_nanos": 100,
+                    "period": "day",
+                    "resets_at_ms": 1800000060000,
+                    "scope": "project",
+                    "spent_nanos": 100
+                  }
+                }
+              },
+              "type": "response"
+            },
+            "question": {
+              "method": "budget.verdict",
+              "params": {
+                "credential_id": "credential-2",
+                "decision_id": "dec_000000000000",
+                "est_cost_nanos": 130048000,
+                "kind": "model",
+                "request_id": "serial-search-run",
+                "strict_placement": true
+              }
+            }
+          }
+        ]
+      }
+    ],
+    "tracker_capabilities": [
+      "budget/v1",
+      "budget-run-estimate/v1",
+      "budget-strict-placement/v1"
+    ]
+  },
+  {
+    "case": "missing-alternate",
+    "now_ms": 1800000000000,
+    "runner_capabilities": [
+      "spend-check-wait/v1"
+    ],
+    "steps": [
+      {
+        "runner_reply": {
+          "body": {
+            "code": "account_selection_unavailable",
+            "detail": {},
+            "message": "Routing could not check the spending limit. Retry the same account request."
+          },
+          "type": "error"
+        },
+        "runner_request": {
+          "method": "route.account_for",
+          "params": {
+            "admission_id": "serial-search-run",
+            "card": "never",
+            "conversation_key": "serial-search-run",
+            "decision_id": "dec_000000000000",
+            "initial_input_bytes": 4096,
+            "model": "model-c",
+            "provider": "example-subscription"
+          }
+        },
+        "tracker": [
+          {
+            "answer": {
+              "body": {
+                "result": {
+                  "decision": "refuse",
+                  "limit": {
+                    "id": "credential-1",
+                    "limit_nanos": 100,
+                    "period": "day",
+                    "resets_at_ms": 1800000060000,
+                    "scope": "sign_in",
+                    "spent_nanos": 100
+                  }
+                }
+              },
+              "type": "response"
+            },
+            "question": {
+              "method": "budget.verdict",
+              "params": {
+                "card": "never",
+                "credential_id": "credential-1",
+                "decision_id": "dec_000000000000",
+                "est_cost_nanos": 130048000,
+                "kind": "model",
+                "request_id": "serial-search-run",
+                "strict_placement": true
+              }
+            }
+          },
+          {
+            "answer": null,
+            "question": {
+              "method": "budget.verdict",
+              "params": {
+                "card": "never",
+                "credential_id": "credential-2",
+                "decision_id": "dec_000000000000",
+                "est_cost_nanos": 130048000,
+                "kind": "model",
+                "request_id": "serial-search-run",
+                "strict_placement": true
+              }
+            }
+          }
+        ]
+      },
+      {
+        "runner_reply": {
+          "body": {
+            "code": "spend_limit_reached",
+            "detail": {
+              "limit": {
+                "id": "credential-1",
+                "limit_nanos": 100,
+                "period": "day",
+                "resets_at_ms": 1800000060000,
+                "scope": "sign_in",
+                "spent_nanos": 100
+              }
+            },
+            "message": "The configured spending limit was reached."
+          },
+          "type": "error"
+        },
+        "runner_request": {
+          "method": "route.account_for",
+          "params": {
+            "admission_id": "serial-search-run",
+            "card": "never",
+            "conversation_key": "serial-search-run",
+            "decision_id": "dec_000000000000",
+            "initial_input_bytes": 4096,
+            "model": "model-c",
+            "provider": "example-subscription"
+          }
+        },
+        "tracker": [
+          {
+            "answer": {
+              "body": {
+                "result": {
+                  "decision": "refuse",
+                  "limit": {
+                    "id": "credential-2",
+                    "limit_nanos": 100,
+                    "period": "day",
+                    "resets_at_ms": 1800000060000,
+                    "scope": "sign_in",
+                    "spent_nanos": 100
+                  }
+                }
+              },
+              "type": "response"
+            },
+            "question": {
+              "method": "budget.verdict",
+              "params": {
+                "card": "never",
+                "credential_id": "credential-2",
+                "decision_id": "dec_000000000000",
+                "est_cost_nanos": 130048000,
+                "kind": "model",
+                "request_id": "serial-search-run",
+                "strict_placement": true
+              }
+            }
+          }
+        ]
+      }
+    ],
+    "tracker_capabilities": [
+      "budget/v1",
+      "budget-run-estimate/v1",
+      "budget-strict-placement/v1"
+    ]
+  },
+  {
+    "case": "missing-alternate",
+    "now_ms": 1800000000000,
+    "runner_capabilities": [
+      "account-final-on-resume/v1"
+    ],
+    "steps": [
+      {
+        "runner_reply": {
+          "body": {
+            "code": "account_selection_unavailable",
+            "detail": {},
+            "message": "Routing could not check the spending limit. Retry the same account request."
+          },
+          "type": "error"
+        },
+        "runner_request": {
+          "method": "route.account_for",
+          "params": {
+            "admission_id": "serial-search-run",
+            "card": "never",
+            "conversation_key": "serial-search-run",
+            "decision_id": "dec_000000000000",
+            "initial_input_bytes": 4096,
+            "model": "model-c",
+            "provider": "example-subscription"
+          }
+        },
+        "tracker": [
+          {
+            "answer": {
+              "body": {
+                "result": {
+                  "decision": "refuse",
+                  "limit": {
+                    "id": "credential-1",
+                    "limit_nanos": 100,
+                    "period": "day",
+                    "resets_at_ms": 1800000060000,
+                    "scope": "sign_in",
+                    "spent_nanos": 100
+                  }
+                }
+              },
+              "type": "response"
+            },
+            "question": {
+              "method": "budget.verdict",
+              "params": {
+                "card": "never",
+                "credential_id": "credential-1",
+                "decision_id": "dec_000000000000",
+                "est_cost_nanos": 130048000,
+                "kind": "model",
+                "request_id": "serial-search-run",
+                "strict_placement": true
+              }
+            }
+          },
+          {
+            "answer": null,
+            "question": {
+              "method": "budget.verdict",
+              "params": {
+                "card": "never",
+                "credential_id": "credential-2",
+                "decision_id": "dec_000000000000",
+                "est_cost_nanos": 130048000,
+                "kind": "model",
+                "request_id": "serial-search-run",
+                "strict_placement": true
+              }
+            }
+          }
+        ]
+      },
+      {
+        "runner_reply": {
+          "body": {
+            "code": "spend_limit_reached",
+            "detail": {
+              "limit": {
+                "id": "credential-1",
+                "limit_nanos": 100,
+                "period": "day",
+                "resets_at_ms": 1800000060000,
+                "scope": "sign_in",
+                "spent_nanos": 100
+              }
+            },
+            "message": "The configured spending limit was reached."
+          },
+          "type": "error"
+        },
+        "runner_request": {
+          "method": "route.account_for",
+          "params": {
+            "admission_id": "serial-search-run",
+            "card": "never",
+            "conversation_key": "serial-search-run",
+            "decision_id": "dec_000000000000",
+            "initial_input_bytes": 4096,
+            "model": "model-c",
+            "provider": "example-subscription"
+          }
+        },
+        "tracker": [
+          {
+            "answer": {
+              "body": {
+                "result": {
+                  "decision": "refuse",
+                  "limit": {
+                    "id": "credential-2",
+                    "limit_nanos": 100,
+                    "period": "day",
+                    "resets_at_ms": 1800000060000,
+                    "scope": "sign_in",
+                    "spent_nanos": 100
+                  }
+                }
+              },
+              "type": "response"
+            },
+            "question": {
+              "method": "budget.verdict",
+              "params": {
+                "card": "never",
+                "credential_id": "credential-2",
+                "decision_id": "dec_000000000000",
+                "est_cost_nanos": 130048000,
+                "kind": "model",
+                "request_id": "serial-search-run",
+                "strict_placement": true
+              }
+            }
+          }
+        ]
+      }
+    ],
+    "tracker_capabilities": [
+      "budget/v1",
+      "budget-run-estimate/v1",
+      "budget-strict-placement/v1"
+    ]
+  }
+]
