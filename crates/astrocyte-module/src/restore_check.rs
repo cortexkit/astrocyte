@@ -27,6 +27,7 @@ pub enum Refusal {
     SpendingHistoryHere,
     UndoSpendingPending,
     HereUnreadable,
+    InUse,
     StoreDamaged(String),
 }
 
@@ -37,6 +38,7 @@ impl Refusal {
                 Problem::SpendingHistoryHere.code()
             }
             Self::HereUnreadable | Self::StoreDamaged(_) => "here_unreadable",
+            Self::InUse => cortexkit_restore::answer::codes::IN_USE,
         }
     }
 

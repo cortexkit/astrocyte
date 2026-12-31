@@ -168,11 +168,12 @@ Test: `every_operation_name_reaches_its_own_handler`.
 `restore.here {}` is a read for an unscoped, direct caller on this computer.
 It returns `{"here_now":[]}` if the destination has no spending history.
 Otherwise it adds `"refused":{"code":"spending_history_here","values":{}}`.
-If the store cannot be checked, the code is `here_unreadable`. When SQLite
+If the store cannot be checked, the code is `here_unreadable`. The command
+`restore --here` says `in_use` while a running Tracker has the store. When SQLite
 reports damage, the reply also includes a `store_damaged` cause from `astrocyte`
 in the `disk` group. Its `folder` value is the absolute path to the data folder
-containing `store.db`. Other unreadable stores do not get this cause. Both
-refusal codes stop the restore. An empty answer is not permission to replace a
+containing `store.db`. Other unreadable stores do not get this cause. Every
+refusal code stops the restore. An empty answer is not permission to replace a
 store: the restore command must check again with the modules stopped, before
 anything changes.
 

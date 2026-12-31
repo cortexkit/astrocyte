@@ -2,6 +2,7 @@
 
 mod common;
 
+use astrocyte_core::store::{migrate_store, storage_descriptor_at_store};
 use common::{ckdev_binary, entries_under, output_within_guard};
 use cortexkit_restore::answer::Answer;
 use std::{fs, path::Path, process::Command};
@@ -46,4 +47,18 @@ fn stopped_here_does_not_start_the_tracker_or_fall_back_to_an_empty_home() {
     check(root, &["--run", "rr_1234", "--here"], 1, "run_unknown");
     assert_eq!(fs::read(db).unwrap(), b"damaged");
     assert_eq!(entries_under(root), before);
+}
+
+#[test]
+fn stopped_here_beside_the_running_tracker_says_in_use() {
+    let home = tempfile::tempdir().unwrap();
+    let folder = home.path().join("cortexkit").join("astrocyte");
+    fs::create_dir_all(&folder).unwrap();
+    let store = folder.join("store.db");
+    let descriptor = storage_descriptor_at_store(store.to_str().unwrap());
+    let running = cortexkit_store::open_sqlite(&descriptor).unwrap();
+    migrate_store(&running).unwrap();
+    check(home.path(), &["--here"], 1, "in_use");
+    drop(running);
+    check(home.path(), &["--here"], 0, "nothing");
 }

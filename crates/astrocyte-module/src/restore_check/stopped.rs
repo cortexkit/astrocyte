@@ -2,7 +2,7 @@
 
 use std::{ffi::OsString, fs, io, path::Path, process::ExitCode};
 
-use cortexkit_doctor::store::{Store, READ_PRAGMAS};
+use cortexkit_doctor::store::{NotRead, Store, READ_PRAGMAS};
 use cortexkit_restore::{
     answer::{codes, Answer, AnswerError, AnswerResult, Progress},
     call::Call,
@@ -35,6 +35,7 @@ fn inspect(path: &Path, data: Option<&Path>) -> Result<(), Refusal> {
     });
     match result {
         Ok(Some(checked)) => checked,
+        Err(NotRead::InUse) => Err(Refusal::InUse),
         Err(_) => Err(Refusal::HereUnreadable),
         Ok(None) => {
             // A missing database beside a write-ahead log isn't a new installation.
@@ -175,6 +176,10 @@ pub(super) fn destination_refusal(reason: Refusal) -> Answer {
                 .cause()
                 .with_module(DEFAULT_MODULE_ID)
                 .into(),
+        ),
+        Refusal::InUse => Answer::refused(
+            reason.code(),
+            "The spending records on this computer are in use. Nothing was changed.",
         ),
         Refusal::HereUnreadable | Refusal::StoreDamaged(_) => {
             let answer = Answer::refused(
