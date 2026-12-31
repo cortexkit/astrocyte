@@ -244,6 +244,100 @@ fn run_event_commit_cost_does_not_grow_with_unrelated_history() {
     assert!(small.abs_diff(large) <= 50, "{small} vs {large} VM steps");
 }
 
+fn chat_event(conn: &Connection, turn: &str, chat: &str, kind: Kind, at_ms: i64) {
+    let event_key = format!("{turn}-{kind:?}");
+    let event = RunEvent {
+        event_key: &event_key,
+        runner: Runner::Thalamus {
+            turn_id: turn,
+            harness: "pi",
+            ended_at_ms: None,
+        },
+        kind,
+        session_ref: chat,
+        epoch: None,
+        seq: None,
+        at_ms,
+        terminal: None,
+        error_class: None,
+        body: b"{}",
+    };
+    assert_eq!(
+        commit_event(conn, &event, &event_key, at_ms).unwrap(),
+        RecordOutcome::Inserted
+    );
+}
+
+fn turn_ended(conn: &Connection, turn: &str) -> bool {
+    conn.query_row(
+        "SELECT e.ended FROM execution_local_id k JOIN execution e ON e.execution_id=k.local_id
+         WHERE (k.kind,k.name)=('thalamus',?1)",
+        [turn],
+        |r| r.get(0),
+    )
+    .unwrap()
+}
+
+#[test]
+fn run_event_completion_ends_all_earlier_open_turns_in_either_arrival_order() {
+    for order in [[Kind::Ended, Kind::Started], [Kind::Started, Kind::Ended]] {
+        let conn = test_support::conn();
+        for (turn, at) in [("before", 5), ("boundary", 10), ("tie-boundary", 10)] {
+            chat_event(&conn, turn, "chat", Kind::Started, at);
+        }
+        chat_event(&conn, "boundary", "chat", Kind::Ended, 11);
+        chat_event(&conn, "middle", "chat", Kind::Started, 15);
+        chat_event(&conn, "tie-new", "chat", Kind::Started, 20);
+        chat_event(&conn, "elsewhere", "other", Kind::Started, 15);
+
+        for kind in order {
+            let at = if kind == Kind::Started { 20 } else { 21 };
+            chat_event(&conn, "complete", "chat", kind, at);
+            if kind == order[0] {
+                assert!(!turn_ended(&conn, "tie-boundary"));
+                assert!(!turn_ended(&conn, "middle"));
+            }
+        }
+        chat_event(&conn, "late", "chat", Kind::Started, 16);
+        for turn in ["before", "boundary", "tie-boundary", "middle", "late"] {
+            assert!(turn_ended(&conn, turn), "{turn} is still open");
+        }
+        assert!(!turn_ended(&conn, "tie-new"));
+        assert!(!turn_ended(&conn, "elsewhere"));
+    }
+}
+
+#[test]
+fn run_event_completion_cost_does_not_grow_with_finished_chat_history() {
+    let measure = |history| {
+        let conn = test_support::conn();
+        conn.execute(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < ?1)
+             INSERT INTO run_event (event_key,runner,kind,turn_id,session_ref,at_ms,body)
+             SELECT kind || i,'thalamus',kind,'finished-' || i,'chat',i,X'7B7D'
+             FROM n CROSS JOIN (SELECT 'started' AS kind UNION ALL SELECT 'ended')",
+            [history],
+        )
+        .unwrap();
+        for (turn, offset) in [("open-1", 1), ("open-2", 2), ("next", 3)] {
+            chat_event(&conn, turn, "chat", Kind::Started, history + offset);
+        }
+        let counter = VmCounter::start(&conn);
+        chat_event(&conn, "next", "chat", Kind::Ended, history + 4);
+        let steps = counter.steps();
+        assert!(turn_ended(&conn, "open-1"));
+        assert!(turn_ended(&conn, "open-2"));
+        steps
+    };
+    let small = measure(50_i64);
+    let large = measure(5_000_i64);
+    println!(
+        "Thalamus chat completion: {small} steps (50 finished), {large} steps (5000 finished)"
+    );
+    assert!(small > 0);
+    assert!(small.abs_diff(large) <= 50, "{small} vs {large} VM steps");
+}
+
 #[test]
 #[ignore = "requires a disposable VACUUM INTO copy in ASTROCYTE_RUN_EVENT_BENCH_STORE"]
 fn run_event_live_store_commit_cost() {

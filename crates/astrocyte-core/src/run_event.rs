@@ -147,8 +147,8 @@ fn record(
                     .execute([run_id])?;
             }
             refresh(run_id.or(turn_id).unwrap_or_default())?;
-            if let (Kind::Ended, Some(turn_id)) = (event.kind, turn_id) {
-                if let Some(earlier) = open_turn_before(tx, turn_id)? {
+            if let Some(turn_id) = turn_id {
+                for earlier in open_turns_before(tx, turn_id)? {
                     refresh(&earlier)?;
                 }
             }
@@ -157,30 +157,33 @@ fn record(
     }
 }
 
-/// The turn before this one on the same chat if its end is missing here.
-fn open_turn_before(tx: &Transaction<'_>, turn_id: &str) -> rusqlite::Result<Option<String>> {
-    tx.prepare_cached(
-        "SELECT earlier.turn_id FROM run_event this
+/// Once both events are present, find earlier turns on this chat whose own end is missing.
+fn open_turns_before(tx: &Transaction<'_>, turn_id: &str) -> rusqlite::Result<Vec<String>> {
+    // Turns strictly before the last complete start were renewed when it completed,
+    // or found it already complete when their own start arrived. Turns tied with that
+    // start did not have a strictly later start then, so include them in the range.
+    let mut statement = tx.prepare_cached(
+        "SELECT DISTINCT earlier.turn_id FROM run_event this
          CROSS JOIN run_event earlier INDEXED BY run_event_thalamus_chat
          WHERE this.runner='thalamus' AND this.kind='started' AND this.turn_id=?1
+           AND EXISTS (SELECT 1 FROM run_event e
+               WHERE e.runner='thalamus' AND e.kind='ended' AND e.turn_id=?1)
            AND earlier.runner='thalamus' AND earlier.kind='started'
            AND earlier.session_ref=this.session_ref AND earlier.at_ms<this.at_ms
            AND earlier.turn_id<>?1
-         ORDER BY earlier.at_ms DESC LIMIT 1",
-    )?
-    .query_row([turn_id], |row| row.get::<_, String>(0))
-    .optional()?
-    .map(|earlier| {
-        let ended: bool = tx
-            .prepare_cached(
-                "SELECT EXISTS (SELECT 1 FROM run_event
-                 WHERE runner='thalamus' AND kind='ended' AND turn_id=?1)",
-            )?
-            .query_row([&earlier], |row| row.get(0))?;
-        Ok((!ended).then_some(earlier))
-    })
-    .transpose()
-    .map(Option::flatten)
+           AND earlier.at_ms>=COALESCE((
+               SELECT previous.at_ms FROM run_event previous INDEXED BY run_event_thalamus_chat
+               WHERE previous.runner='thalamus' AND previous.kind='started'
+                 AND previous.session_ref=this.session_ref AND previous.at_ms<this.at_ms
+                 AND previous.turn_id<>?1 AND EXISTS (SELECT 1 FROM run_event e
+                     WHERE e.runner='thalamus' AND e.kind='ended' AND e.turn_id=previous.turn_id)
+               ORDER BY previous.at_ms DESC LIMIT 1
+           ), -9223372036854775808)
+           AND NOT EXISTS (SELECT 1 FROM run_event e
+               WHERE e.runner='thalamus' AND e.kind='ended' AND e.turn_id=earlier.turn_id)",
+    )?;
+    let turns = statement.query_map([turn_id], |row| row.get(0))?;
+    turns.collect()
 }
 
 /// Keep how a Model Runner run ended, as the last segment of its usage says it. This is
