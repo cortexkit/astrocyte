@@ -255,6 +255,35 @@ fn execution_turn_calls_same_time_claims_and_conflicts_preserve_the_first_payer(
     );
 }
 
+/// The random comparison below rests on this: a rebuild must not believe a summary.
+#[test]
+fn execution_turn_calls_rebuild_counts_from_the_ledger_despite_a_wrong_summary() {
+    let conn = test_support::conn();
+    write(&conn, |tx| {
+        append_calls(tx, 1, 3);
+        assert_eq!(drain_batch(tx).unwrap(), 1);
+    });
+    let summary = || text(&conn, "SELECT summary FROM execution_turn_calls");
+    let times = || {
+        text(
+            &conn,
+            "SELECT json_array(first_call_ms,last_call_ms) FROM execution",
+        )
+    };
+    let right = summary();
+    assert_eq!(times(), ["[1,3]"]);
+    write(&conn, |tx| {
+        tx.execute(
+            "UPDATE execution_turn_calls SET summary=json_set(summary,'$.last',99)",
+            [],
+        )
+        .unwrap();
+        rebuild(tx).unwrap();
+    });
+    assert_eq!(times(), ["[1,3]"]);
+    assert_eq!(summary(), right);
+}
+
 struct Random(u64);
 
 impl Random {
