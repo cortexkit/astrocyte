@@ -183,7 +183,7 @@ impl SharedState {
         request.can_wait = can_wait;
         // A placement for zero asks nobody anything, whatever it names. It needs no
         // approval, so the run joins the hold only at a step that costs something.
-        let free = request.max_cost_nanos.or(request.estimate) == Some(0);
+        let free = request.estimate == Some(0);
         request.run = run.filter(|_| placed_for.is_none() || !free);
         if request.kind == Kind::Model {
             request.placement_terms = Some(strict::original_terms(

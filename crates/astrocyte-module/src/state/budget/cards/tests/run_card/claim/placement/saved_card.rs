@@ -117,3 +117,26 @@ async fn placement_run_card_that_contradicts_itself_gives_no_permission() {
         );
     }
 }
+
+/// A question for one request has no run of its own, so only the mark names it.
+#[tokio::test]
+async fn placement_run_card_of_another_module_gives_no_permission() {
+    for (module, state_after) in [
+        ("striatum", "approved"),
+        ("broca", "approved"),
+        ("thalamus-harness", "abandoned"),
+        ("unknown", "abandoned"),
+    ] {
+        let (state, mut card) = answered(false).await;
+        assert!(run_question(&card).is_none());
+        card.filing_request.as_mut().unwrap().spender_module = module.into();
+        state
+            .ordered_write(|tx| {
+                store::save_card(tx, &card).map_err(|error| error.to_string())?;
+                Ok(((), true))
+            })
+            .unwrap();
+        state.reload_budget_with_clock(|| AT + 4).unwrap();
+        assert_eq!(saved(&state, &card.card_id).state, state_after, "{module}");
+    }
+}

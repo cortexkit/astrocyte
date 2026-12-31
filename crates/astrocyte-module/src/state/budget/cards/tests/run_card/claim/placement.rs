@@ -455,6 +455,11 @@ async fn placement_run_can_be_looked_up_by_its_runner_only() {
     for module in ["thalamus-harness", "unknown"] {
         assert_eq!(admit(&state, &lookup, module, AT + 4)["decision"], "refuse");
     }
+    // Routing asked for the placement, but the run's steps are the runner's.
+    let step = step("step-2", 1, placed["hold_id"].as_str());
+    assert_eq!(approve_again(&state, &step, AT + 5)["decision"], "allow");
+    let of_step = with(&lookup, "request_id", json!("step-2"));
+    assert_eq!(routing(&state, &of_step, AT + 6)["decision"], "refuse");
     assert!(saved(&state, &id).first_use().is_some());
 }
 
