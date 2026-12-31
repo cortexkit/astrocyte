@@ -32,9 +32,6 @@ use projection::{Crossings, LimitCrossing, RunLimitProjection};
 use run_permission::Permission;
 use run_replay::PauseLookup;
 
-/// Why a request is refused whose own card the person answered with no.
-const DECLINED: &str = "declined";
-
 type VerdictResult = Result<Verdict, (String, String)>;
 
 fn malformed(field: &str) -> (String, String) {
@@ -965,7 +962,7 @@ impl Published {
         // A spender waits for room under a limit. After a no it must not: the person
         // refused this request, and room that comes later doesn't change that.
         if card.state == "denied" {
-            limit = limit.with_reason(RefuseReason::Other(DECLINED.into()));
+            limit = limit.with_reason(RefuseReason::Declined);
         }
         Ok(Verdict::Refuse { limit })
     }
