@@ -144,8 +144,8 @@ next eligible full tick.
 ## 5. Retention belongs to THALAMUS
 
 THALAMUS marks a folder done before considering deletion. It deletes a done
-folder only after seeing its owner-session acknowledgement, then removes its
-declaration. It never deletes unacknowledged transcripts merely because
+folder only after seeing its owner-session acknowledgement at or after `done_at_ms`,
+with no further wait, then removes its declaration. It never deletes unacknowledged transcripts merely because
 astrocyte is absent, excluded or unable to catch up.
 
 ## 6. Tests

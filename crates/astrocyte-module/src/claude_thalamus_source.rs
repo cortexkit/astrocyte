@@ -31,6 +31,7 @@ struct Root {
     #[serde(default, deserialize_with = "deserialize_owner_session")]
     owner_session: Option<String>,
     state: SessionState,
+    done_at_ms: Option<i64>,
     #[serde(default, deserialize_with = "declared_roots::imported_through_bytes")]
     imported_through_bytes: Option<u64>,
 }
@@ -502,6 +503,11 @@ impl ClaudeThalamusSource {
         // a call still waiting for completion or its payer row must lose any
         // entry it already has, so its folder isn't deleted before recording.
         let waiting = cache.payer_wait.pending_sessions();
+        let done: HashMap<_, _> = roots
+            .iter()
+            .filter(|root| root.state == SessionState::Done && accepted.contains(&root.session))
+            .map(|root| (root.session.as_str(), root.done_at_ms))
+            .collect();
         if registry_valid
             || !waiting.is_empty()
             || !parser_pending.is_empty()
@@ -515,7 +521,8 @@ impl ClaudeThalamusSource {
                 .iter()
                 .filter(|r| {
                     (!registry_valid
-                        || (accepted.contains(&r.session) && !cache.blocked.contains(&r.session)))
+                        || (done.contains_key(r.session.as_str())
+                            && !cache.blocked.contains(&r.session)))
                         && !waiting.contains(&r.session)
                         && !parser_pending.contains(&r.session)
                         && !deferred_sessions.contains(&r.session)
@@ -527,7 +534,13 @@ impl ClaudeThalamusSource {
                     && !cache.blocked.contains(&session)
                     && !waiting.contains(&session)
                 {
-                    entries.entry(session).or_insert(at);
+                    // A session can be continued and be done again. THALAMUS compares
+                    // the time with `done_at_ms`, so an older one never counts.
+                    let done_at = done.get(session.as_str()).copied().flatten();
+                    let read_at = entries.entry(session).or_insert(at);
+                    if done_at.is_some_and(|done_at| *read_at < done_at) {
+                        *read_at = at;
+                    }
                 }
             }
             let ack = Ack {
@@ -1055,6 +1068,34 @@ mod tests {
         f.tick(200);
         assert_eq!(f.events().len(), 2);
         assert_eq!(f.acks()["read_through"], json!([]));
+    }
+
+    #[test]
+    fn a_session_done_a_second_time_is_acknowledged_for_that_time() {
+        let f = Fixture::new();
+        f.call(SESSION, "one", true);
+        f.declare(vec![f.root(SESSION, true)]);
+        f.tick(100);
+        let read_at = |at| json!([{"session":SESSION,"at_ms":at}]);
+        assert_eq!(f.acks()["read_through"], read_at(100));
+        f.declare(vec![f.root(SESSION, false)]);
+        f.tick(200);
+        assert_eq!(f.acks()["read_through"], json!([]));
+        f.call(SESSION, "two", true);
+        f.declare(vec![f.root(SESSION, true)]);
+        f.tick(300);
+        assert_eq!(f.events().len(), 2);
+        assert_eq!(f.acks()["read_through"], read_at(300));
+        // Continued and done again between two reads.
+        f.call(SESSION, "three", true);
+        let mut again = f.root(SESSION, true);
+        again["done_at_ms"] = json!(350);
+        f.declare(vec![again]);
+        f.tick(400);
+        assert_eq!(f.events().len(), 3);
+        assert_eq!(f.acks()["read_through"], read_at(400));
+        f.tick(500);
+        assert_eq!(f.acks()["read_through"], read_at(400));
     }
 
     #[test]
