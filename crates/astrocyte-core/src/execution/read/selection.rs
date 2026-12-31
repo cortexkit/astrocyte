@@ -66,7 +66,8 @@ pub(super) struct Query {
     filter: String,
     owner_filter: String,
     status: String,
-    unfiltered: bool,
+    /// Walk the runs by their start time instead of sorting the matching ones.
+    by_start: bool,
     pub(super) params: Vec<Value>,
 }
 
@@ -138,7 +139,7 @@ impl Query {
             filter,
             owner_filter,
             status,
-            unfiltered: request.filters.is_empty(),
+            by_start: request.filters.dense(),
             params,
         })
     }
@@ -203,14 +204,14 @@ impl Query {
         n: usize,
     ) -> Result<(String, Vec<Value>), ReportError> {
         let mut params = self.params.clone();
-        let (from, sort) = if self.unfiltered {
+        let (from, sort) = if self.by_start {
             (START_LOOKUP, "k.sort_start_ms")
         } else {
             (LIST_LOOKUP, "e.sort_start_ms")
         };
         let mut sql = format!("{} {}", candidate_sql(&self.status, from), self.filter);
         if let Some(after) = after {
-            if !self.unfiltered {
+            if !self.by_start {
                 // Only the timestamp bound can seek an index before joining the key.
                 sql.push_str(" AND e.sort_start_ms<=?");
                 params.push(after.sort_start_ms.into());

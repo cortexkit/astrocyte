@@ -343,7 +343,13 @@ impl Filters {
     }
 
     fn is_empty(&self) -> bool {
-        !self.executions_only()
+        self.runner.is_none() && self.dense()
+    }
+
+    /// Whether a page fills up after few runs. That's so without filters and with a
+    /// runner, because each runner has many. The other filters can match few runs.
+    fn dense(&self) -> bool {
+        self.status.is_none()
             && self.workspace.is_none()
             && self.project_id.is_none()
             && self.alfonso.is_none()

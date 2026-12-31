@@ -20,12 +20,12 @@ const PLAN_COUNT: i64 = 19;
 const PAGE: usize = 50;
 const REPEATS: usize = 13;
 
-fn query() -> Query {
+fn query(filters: &Filters) -> Query {
     Query::new(
         &RangeRequest {
             from_ms: NOW - 7 * DAY,
             to_ms: NOW,
-            filters: &Filters::default(),
+            filters,
             include_unmanaged: false,
         },
         StatusSnapshot::default(),
@@ -44,7 +44,7 @@ fn explain(conn: &Connection, sql: &str, params: &[Value]) -> Vec<String> {
 }
 
 #[test]
-fn runs_v2_unfiltered_page_seeks_wire_order_without_sorting() {
+fn runs_v2_page_of_all_or_one_runner_seeks_wire_order_without_sorting() {
     let conn = test_support::conn();
     let cursor = Cursor {
         sort_start_ms: NOW - DAY,
@@ -52,18 +52,25 @@ fn runs_v2_unfiltered_page_seeks_wire_order_without_sorting() {
         revision: 0,
         digest: String::new(),
     };
-    let (sql, params) = query().page_sql(Some((&cursor).into()), PAGE).unwrap();
-    let plan = explain(&conn, &sql, &params);
-    assert!(
-        plan.iter()
-            .any(|line| line.starts_with("SEARCH k USING PRIMARY KEY")
-                && line.contains("sort_start_ms,kind,name")),
-        "{plan:?}"
-    );
-    assert!(
-        !plan.iter().any(|line| line.contains("ORDER BY")),
-        "{plan:?}"
-    );
+    for filters in [
+        serde_json::json!({}),
+        serde_json::json!({"runner":[{"runner":"broca"},{"runner":"thalamus","harness":"pi"}]}),
+    ] {
+        let (sql, params) = query(&serde_json::from_value(filters).unwrap())
+            .page_sql(Some((&cursor).into()), PAGE)
+            .unwrap();
+        let plan = explain(&conn, &sql, &params);
+        assert!(
+            plan.iter()
+                .any(|line| line.starts_with("SEARCH k USING PRIMARY KEY")
+                    && line.contains("sort_start_ms,kind,name")),
+            "{plan:?}"
+        );
+        assert!(
+            !plan.iter().any(|line| line.contains("ORDER BY")),
+            "{plan:?}"
+        );
+    }
 }
 
 #[test]
@@ -206,13 +213,13 @@ fn compare_selection(conn: &Connection) {
     // to break timestamp ties by the text kind and name.
     conn.execute_batch("CREATE INDEX execution_start_before ON execution(sort_start_ms DESC)")
         .unwrap();
-    let mut before = query();
-    before.unfiltered = false;
+    let mut before = query(&Filters::default());
+    before.by_start = false;
     let sorted = read("before (join and sort)", &before);
     object_size(conn, "execution_start_before");
     conn.execute_batch("DROP INDEX execution_start_before")
         .unwrap();
-    let ordered = read("after (ordered walk)", &query());
+    let ordered = read("after (ordered walk)", &query(&Filters::default()));
     object_size(conn, "execution_start");
     assert_eq!(ordered.len(), PAGE + 1);
     assert_eq!(sorted, ordered);

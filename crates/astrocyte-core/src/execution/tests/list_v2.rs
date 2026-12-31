@@ -299,6 +299,53 @@ fn runs_list_v2_filters_use_job_attribution_and_any_matching_member() {
     assert!(rows(&page(&conn, member_project, running, 200)).is_empty());
 }
 
+/// The runs of one runner are walked in the order of the list, the others are sorted.
+#[test]
+fn runs_list_v2_pages_of_one_runner_are_the_pages_of_all_without_the_others() {
+    let conn = test_support::conn();
+    for i in 0..40 {
+        let (runner, id) = (["broca", "thalamus"][i % 2], format!("run-{i}"));
+        let at = 10 + i64::try_from(i / 3).unwrap();
+        if runner == "broca" {
+            call(&conn, runner, "pi", &id, json!({"run_ref":id}), at);
+        } else {
+            call(&conn, runner, "pi", &id, json!({}), at);
+            payer_link(&conn, &id, &id, &id, &id, &id);
+        }
+    }
+    let pages = |filter: Value| {
+        let (mut keys, mut after) = (Vec::new(), Value::Null);
+        loop {
+            let reply = list(&conn, filter.clone(), after, 3);
+            keys.extend(rows(&reply).iter().map(|row| row["key"].clone()));
+            after = reply["next"].clone();
+            if after.is_null() {
+                return (keys, reply["totals"]["executions"].clone());
+            }
+        }
+    };
+    let (all, _) = pages(json!({}));
+    assert_eq!(all.len(), 40);
+    for runner in ["broca", "thalamus"] {
+        let expected: Vec<_> = all
+            .iter()
+            .filter(|key| key["id"]["runner"] == runner)
+            .cloned()
+            .collect();
+        for filter in [
+            json!({"runner":[{"runner":runner}]}),
+            json!({"runner":[{"runner":runner,"harness":"pi"}]}),
+            json!({"runner":[{"runner":runner}],"alfonso":[null]}),
+        ] {
+            assert_eq!(pages(filter), (expected.clone(), json!(20)));
+        }
+    }
+    assert_eq!(
+        pages(json!({"runner":[{"runner":"broca","harness":"codex"}]})).0,
+        [] as [Value; 0]
+    );
+}
+
 #[test]
 fn runs_list_v2_matches_earlier_calls_by_their_own_task() {
     let conn = test_support::conn();
