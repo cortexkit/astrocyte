@@ -2,7 +2,7 @@
 # No subc dependency: everything here is unit-testable without a daemon.
 [package]
 name = "astrocyte-core"
-version = "0.1.7"
+version = "0.1.8"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/cortexkit/astrocyte"
