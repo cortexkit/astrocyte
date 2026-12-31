@@ -268,3 +268,112 @@ fn fast_reports_ordinary_span_without_a_payer_falls_back_to_hours() {
         .unwrap();
     assert_eq!(json_report(&reply), json_report(&read()));
 }
+
+#[test]
+fn fast_runs_fee_days_use_complete_spans_and_match_hourly_replies() {
+    use crate::execution::{read, StatusSnapshot};
+
+    let now = 30 * DAY_MS;
+    let mut conn = conn();
+    plan(
+        &conn,
+        PlanLedger::Account,
+        "provider",
+        "account",
+        0,
+        Some(15 * DAY_MS),
+    );
+    plan(
+        &conn,
+        PlanLedger::Account,
+        "provider",
+        "account",
+        15 * DAY_MS,
+        None,
+    );
+    for day in 0..30 {
+        for (number, offset) in [
+            HOUR_MS,
+            2 * HOUR_MS,
+            MIDNIGHT_IN_KOLKATA - 1,
+            MIDNIGHT_IN_KOLKATA,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            event(
+                &mut conn,
+                &format!("covered-{day}-{number}"),
+                day * DAY_MS + offset,
+                "a",
+                Some("account"),
+                None,
+                "subscription_included",
+                8,
+            );
+        }
+    }
+    event_with_runner(
+        &mut conn,
+        "outside",
+        HOUR_MS,
+        "a",
+        Some("account"),
+        None,
+        "subscription_included",
+        100,
+        None,
+    );
+    summary_fixture(&mut conn);
+    for zone in [Tz::UTC, KOLKATA] {
+        finish_spans(&mut conn, zone, now, 30);
+        let query = serde_json::from_value(json!({"v":2,"from_ms":HOUR_MS + 1,"to_ms":now,
+            "include_unmanaged":true}))
+        .unwrap();
+        let list = |conn: &Connection| {
+            let reply = read::list(
+                conn,
+                &query,
+                Some("computer"),
+                StatusSnapshot::default(),
+                now,
+                zone,
+            )
+            .unwrap();
+            serde_json::to_string(&reply).unwrap()
+        };
+        let (fast, fast_sql, fast_steps) = captured(&conn, || list(&conn));
+        let tx = conn.transaction().unwrap();
+        tx.execute("DELETE FROM valuation_span_cell", []).unwrap();
+        let (slow, slow_sql, slow_steps) = captured(&tx, || list(&tx));
+        assert_eq!(fast, slow, "{zone}");
+        let weight_reads = |sql: &[String]| {
+            sql.iter()
+                .filter(|query| query.contains("FROM valuation_cell\n"))
+                .count()
+        };
+        assert_eq!(weight_reads(&fast_sql), 0, "{zone}");
+        assert_eq!(weight_reads(&slow_sql), 30, "{zone}");
+        println!(
+            "{zone}: fee days {} -> {} SQL statements, {slow_steps} -> {fast_steps} VM steps",
+            slow_sql.len(),
+            fast_sql.len()
+        );
+        tx.rollback().unwrap();
+        if zone == Tz::UTC {
+            let tx = conn.transaction().unwrap();
+            // A built span must not hide that its valuation belongs to an old
+            // generation, even if its attribution and population still match.
+            tx.execute(
+                "UPDATE valuation_hour SET config_generation=NULL WHERE kind=0 AND hour_number=1",
+                [],
+            )
+            .unwrap();
+            let (stale, sql, _) = captured(&tx, || list(&tx));
+            assert_eq!(weight_reads(&sql), 1);
+            tx.execute("DELETE FROM valuation_span_cell", []).unwrap();
+            assert_eq!(stale, list(&tx));
+            assert_ne!(stale, fast);
+        }
+    }
+}

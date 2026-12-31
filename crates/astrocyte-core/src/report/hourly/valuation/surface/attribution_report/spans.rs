@@ -2,6 +2,8 @@
 use super::*;
 
 pub(in crate::report::hourly::valuation::surface) mod ordinary;
+mod weights;
+pub(in crate::report::hourly::valuation) use weights::day_weights;
 
 const HOURS_PER_DAY: i64 = 24;
 const DAYS_PER_READ: usize = 32;
@@ -189,11 +191,7 @@ pub(in crate::report::hourly::valuation::surface) fn eligible_spans(
         let first = hours.partition_point(|hour| hour.hour.number < span.first);
         let after = hours.partition_point(|hour| hour.hour.number <= span.last);
         let covered = &hours[first..after];
-        if covered.is_empty()
-            || covered
-                .iter()
-                .any(|hour| !hour.main_current || !hour.split_current)
-        {
+        if covered.is_empty() || covered.iter().any(|hour| !hour.span_current()) {
             continue;
         }
         let mut expected = 0;
@@ -565,10 +563,7 @@ fn reduced_parts(
 ) -> Result<Option<Vec<SpanCells>>, ReportError> {
     let cache = valuation_cache_state(tx)?;
     let hours = read_hours(tx, &cache, Some([hour, hour]))?;
-    if hours
-        .iter()
-        .any(|hour| !hour.main_current || !hour.split_current)
-    {
+    if hours.iter().any(|hour| !hour.span_current()) {
         return Ok(None);
     }
     if hours.is_empty() {
@@ -643,10 +638,7 @@ fn merged(tx: &Transaction<'_>, span: Span) -> Result<Option<SpanCells>, ReportE
     // transaction; no source write can invalidate the span in between.
     let cache = valuation_cache_state(tx)?;
     let hours = read_hours(tx, &cache, Some([span.first, span.last]))?;
-    if hours
-        .iter()
-        .any(|hour| !hour.main_current || !hour.split_current)
-    {
+    if hours.iter().any(|hour| !hour.span_current()) {
         return Ok(None);
     }
     let mut dictionary = Dictionary::new(tx, [true; 2]);

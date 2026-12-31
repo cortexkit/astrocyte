@@ -17,16 +17,26 @@ pub(crate) fn hours_sql(refreshing: bool) -> String {
     )
 }
 
-pub(super) struct HourStatus {
-    pub(super) hour: Hour,
-    pub(super) clean: bool,
+pub(in crate::report::hourly::valuation) struct HourStatus {
+    pub(in crate::report::hourly::valuation) hour: Hour,
+    pub(in crate::report::hourly::valuation) clean: bool,
     pub(super) main_current: bool,
     pub(super) waiting: bool,
     pub(super) split_current: bool,
     pub(super) expected: u64,
 }
 
-pub(super) fn read_hours(
+impl HourStatus {
+    pub(in crate::report::hourly::valuation) fn value_current(&self) -> bool {
+        self.main_current
+    }
+
+    fn span_current(&self) -> bool {
+        self.main_current && self.split_current
+    }
+}
+
+pub(in crate::report::hourly::valuation) fn read_hours(
     conn: &Connection,
     cache: &CacheState,
     bounds: Option<[i64; 2]>,

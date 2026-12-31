@@ -1,7 +1,11 @@
 //! Exact call valuation for execution ownership, which is not an Explore grouping.
 use super::{
     fees::{Allocation, DayMember, DayWeights, FeeDays, DAY_MS},
-    surface, *,
+    surface::{
+        self,
+        attribution_report::{read_hours, spans, HourStatus},
+    },
+    *,
 };
 use crate::report::hourly::atoms;
 
@@ -68,29 +72,22 @@ impl<'a> Valuer<'a> {
 
     // The exact fallback and plan-fee denominators retain Explore's treatment
     // of pending rate history. These marks do not gate cached Runs cells.
-    fn load_explore_hours(&mut self, from: i64, to: i64) -> Result<(), ReportError> {
-        let query = format!(
-            "{} AND s.hour_number BETWEEN ?1 AND ?2",
-            surface::hour_states(self.cache.refreshing)
-        );
-        let mut stmt = self.conn.prepare_cached(&query)?;
-        let mut rows = stmt.query(params![
-            from.div_euclid(HOUR_MS),
-            (to - 1).div_euclid(HOUR_MS)
-        ])?;
-        while let Some(row) = rows.next()? {
-            let summary_clean = eligible(row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?);
+    fn load_explore_hours(&mut self, from: i64, to: i64) -> Result<Vec<HourStatus>, ReportError> {
+        let hours = read_hours(
+            self.conn,
+            &self.cache,
+            Some([from.div_euclid(HOUR_MS), (to - 1).div_euclid(HOUR_MS)]),
+        )?;
+        for hour in &hours {
             self.explore_hours.insert(
-                row.get(0)?,
+                hour.hour.number,
                 HourState {
-                    summary_clean,
-                    value_current: self.cache.current
-                        && summary_clean
-                        && row.get::<_, Option<bool>>(5)?.unwrap_or(false),
+                    summary_clean: hour.clean,
+                    value_current: hour.value_current(),
                 },
             );
         }
-        Ok(())
+        Ok(hours)
     }
 
     /// Full cached hours are usable only against the same ledger, valuation,
@@ -256,7 +253,10 @@ impl<'a> Valuer<'a> {
         if end > self.now_ms {
             return Ok(result);
         }
-        self.load_explore_hours(day, end)?;
+        let hours = self.load_explore_hours(day, end)?;
+        if let Some(weights) = spans::day_weights(self.conn, (day, end), &hours)? {
+            return Ok(weights);
+        }
         let mut dictionary = Values::new(self.conn);
         let first = day.div_euclid(HOUR_MS);
         let end = end.div_euclid(HOUR_MS);
