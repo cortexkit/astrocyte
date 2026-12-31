@@ -40,7 +40,7 @@ dependencies = [
 
 [[package]]
 name = "astrocyte-core"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -64,7 +64,7 @@ dependencies = [
 
 [[package]]
 name = "astrocyte-module"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "astrocyte-core",
  "astrocyte-module",
@@ -117,7 +117,7 @@ dependencies = [
 
 [[package]]
 name = "astrocyte-readers"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "chrono",
  "cortexkit-usage-steps",
