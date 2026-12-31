@@ -835,6 +835,10 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 127,
         statements: migrations::v120_v139::V127,
     },
+    Migration {
+        version: 128,
+        statements: migrations::v120_v139::V128,
+    },
 ];
 
 pub const STORE_CHAIN: MarkedChain<'static> = MarkedChain::new(MIGRATIONS, &[]);
@@ -1633,6 +1637,40 @@ mod tests {
                 Ok(())
             })
             .unwrap();
+    }
+
+    #[test]
+    fn quota_history_migration_128_adds_only_empty_projections() {
+        let (_directory, store) = migration_store();
+        let (before, _) = migration_parts(128);
+        assert_eq!(store.migrate("astrocyte", before).unwrap().recorded, 127);
+        let old = store.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO window_sample(provider,account_ref,pool_key,fetched_at_instant,used_percent)
+                 VALUES ('claude','workspace','primary',-1,12);
+                 INSERT INTO credential_window_sample(provider,credential_ref,pool_key,fetched_at_instant,used_percent)
+                 VALUES ('deepseek','key','primary',1,34);",
+            )?;
+            Ok((table_rows(conn, "window_sample"), table_rows(conn, "credential_window_sample")))
+        }).unwrap();
+        let through_v128 = &MIGRATIONS[..=before.len()];
+        let outcome = store.migrate("astrocyte", through_v128).unwrap();
+        assert_eq!((outcome.applied, outcome.recorded), (1, 128));
+        store
+            .with_conn(|conn| {
+                assert_eq!(
+                    old,
+                    (
+                        table_rows(conn, "window_sample"),
+                        table_rows(conn, "credential_window_sample")
+                    )
+                );
+                assert!(table_rows(conn, "quota_hour").is_empty());
+                assert!(table_rows(conn, "quota_hour_cursor").is_empty());
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(store.migrate("astrocyte", through_v128).unwrap().applied, 0);
     }
 
     #[test]

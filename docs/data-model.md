@@ -1,11 +1,11 @@
 # Data model
 
 astrocyte keeps one SQLite ledger at `<data home>/cortexkit/astrocyte/store.db`.
-The schema is the `MIGRATIONS` chain in `crates/astrocyte-core/src/store.rs`, now at version 127.
+The schema is the `MIGRATIONS` chain in `crates/astrocyte-core/src/store.rs`, now at version 128.
 A schema change appends a migration; an applied migration is never edited.
 Startup and Doctor use `STORE_CHAIN` to check a newer store. It is refused
-unless the store records a required version this build knows. No step through
-125 is marked harmless. See the [rollback guidance](operations.md#8-going-back-to-an-earlier-version).
+unless the store records a required version this build knows. No step is marked
+harmless. See the [rollback guidance](operations.md#8-going-back-to-an-earlier-version).
 
 Connection initialization checks JSON, triggers and partial indexes, verifies
 foreign-key enforcement, and sets a 5000 ms busy timeout. The report connection
@@ -116,6 +116,8 @@ of one.
 | `person_window_sample` | Source-instant quota history of one person in an account that several people share, identified by provider, account, person and pool (migration 107). An account's readings are here only while its quota source reports several people for it; see [shared accounts](#shared-accounts). | insert; delete only under the quota retention rule |
 | `quota_reset_period` | Rebuildable quota history index: for each provider, account or credential, person and pool, stores each reset as a UTC epoch millisecond and the earliest reading that reported it. | insert or lower earliest instant |
 | `quota_retention_cursor` | Each row records the exclusive end of the latest UTC hour thinned for one quota stream. Here and in `quota_reset_period`, `person_id` is empty for a whole account or a credential. | upsert with a completed stream-hour |
+| `quota_hour` | Derived fold of a finished UTC hour, keyed by account or credential, provider, identity, pool and hour. It includes the fold state before and after the hour. | upkeep adds it; reading inserts and deletes invalidate it |
+| `quota_hour_cursor` | Next hour for finished-hour upkeep of an account or credential series. | upsert after a bounded batch |
 | `attribution_fact` | Each row preserves one publisher's verbatim fact and indexed subject, parent, workload, task and project evidence. | insert only; corrections append with `supersedes` |
 | `job_fact` | Each row preserves a Prefrontal job fact, including its reported lifecycle and attribution in the original body. | insert only; corrections append with `supersedes` |
 | `job_fact_replay` | The singleton marks the start of a replay of Agent Coordination's owner facts from the first one. Migration 118 removes it where facts were set aside for their task name, so they are read once more. | insert with the first replay page |
@@ -846,6 +848,16 @@ peak among them, and a multiplier recompute uses the same thinned history.
 Recorded multiplier observations are not changed. Deleted rows free pages for
 reuse within the SQLite file, but do not shrink it. Shrinking the file would
 require an offline `VACUUM`, which retention does not run.
+
+Quota history can use a finished UTC hour without folding its readings again.
+It uses the stored fold only if the range includes the whole hour and its
+incoming reset horizon and previous percentage match exactly. Other stretches
+are read from the readings in order. The first reading of the chart still uses
+the existing predecessor lookup. Account series with readings by person and
+the person series themselves use the raw path. An hour with more than 4,096
+readings is left raw. Upkeep catches up over the last 31 days and then wakes when
+another UTC hour finishes. It does not rebuild hours it has already passed if
+a late reading or thinning invalidates them.
 
 `window_sample` and `credential_window_sample` store nullable `model_scope`
 (`all` or `subset`) with each new reading. After migration 68, a null value
@@ -2060,3 +2072,12 @@ or invalid value leaves it null and does not discard the reading. Replacement
 keys do not change earlier samples. Local history still uses `credential_ref`;
 the proof is used only when every accepted sample in the widened interval has
 the same valid value. No display label is stored.
+
+## Schema 128: finished quota hours
+
+Migration 128 adds empty derived tables and insert and delete triggers. It does
+not read or rewrite historical readings. The previous binary's normal version
+check still refuses the newer ledger. Its reading inserts and retention deletes
+would otherwise keep the new projection safe: SQLite runs the invalidation
+triggers when those writes occur, and the previous binary does not use either
+new table.

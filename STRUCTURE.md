@@ -43,7 +43,7 @@ Internal records live in the ignored `.cortexkit/` folder, which tracks only
   `report/hourly/valuation/` holds list value, fees and deduced cost.
 - `execution.rs` owns the Runs projection and reads; `runs.rs` holds their shared types
   and detail items.
-- `quota_history.rs`: recorded quota readings, bucketed.
+- `quota_history.rs`: UTC quota charts and finished-hour folds.
 - `cache_diagnostics.rs`: harness steps per session and their cache verdicts.
 - `step_feed.rs`: the live step feed table, retention and paged read.
 - `capacity.rs`: insula quota windows, readings and freshness.

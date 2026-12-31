@@ -129,7 +129,7 @@ pub(super) fn summary_tick_within(
     // layout that the span walk never saw if the zone changes and changes back.
     let zone = state.allowance_time_zone();
     let span = span_step(state, summaries, stop, zone);
-    paid_tick(
+    if paid_tick(
         state,
         summaries,
         stop,
@@ -137,6 +137,49 @@ pub(super) fn summary_tick_within(
         current_time_ms,
         zone,
     ) || span
+    {
+        return true;
+    }
+    quota_hour_tick(
+        state,
+        summaries,
+        stop,
+        budget.saturating_sub(started.elapsed()),
+    )
+}
+
+fn quota_hour_tick(
+    state: &SharedState,
+    summaries: &mut astrocyte_core::report::SummaryMaintenance,
+    stop: &AtomicBool,
+    budget: Duration,
+) -> bool {
+    let started = std::time::Instant::now();
+    let mut slowest = Duration::ZERO;
+    while !stop.load(Ordering::Relaxed) && started.elapsed().saturating_add(slowest) < budget {
+        let batch_started = std::time::Instant::now();
+        let more = summaries
+            .quota_hours
+            .step(current_time_ms(), |upkeep, hour| {
+                state.ordered_tail_write(|tx| {
+                    interrupt_on_stop(tx, stop, || Ok(upkeep.batch(tx, hour)))
+                        .map_err(|error| error.to_string())?
+                        .map(|batch| (batch, false))
+                        .map_err(|error| format!("quota hour batch: {error}"))
+                })
+            });
+        match more {
+            Ok(false) => return false,
+            Ok(true) => slowest = slowest.max(batch_started.elapsed()),
+            Err(error) => {
+                if !stop.load(Ordering::Relaxed) {
+                    tracing::warn!(target: "summary", %error, "quota hour build failed");
+                }
+                return false;
+            }
+        }
+    }
+    !stop.load(Ordering::Relaxed)
 }
 
 fn summary_tick_at(

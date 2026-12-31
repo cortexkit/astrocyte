@@ -8,6 +8,9 @@ use crate::multiplier::clean::{reset_tolerance_ms, RESET_TOLERANCE_MS};
 use crate::quota_series::{SeriesKind, SeriesLogin};
 use serde::{Deserialize, Serialize};
 
+mod hours;
+pub use hours::Maintenance as QuotaHourMaintenance;
+
 const HOUR_MS: i64 = 3_600_000;
 const DAY_MS: i64 = 24 * HOUR_MS;
 const NANOS_PER_MS: i64 = 1_000_000;
@@ -254,6 +257,7 @@ fn clamp_instant(value: i128) -> i64 {
 }
 
 /// One recorded counter: a login's readings of one pool.
+#[derive(Clone)]
 struct Series {
     provider: String,
     login: SeriesLogin,
@@ -573,6 +577,7 @@ fn previous_accepted(
     series: &Series,
     start: i64,
     period: Option<(i64, i64)>,
+    limit: i64,
 ) -> rusqlite::Result<Option<f64>> {
     let kind = series.kind();
     let [provider, identity, pool, person] = series.key();
@@ -591,10 +596,12 @@ fn previous_accepted(
     let mut statement = conn.prepare_cached(&format!(
         "SELECT COALESCE(raw_used_percent,used_percent),window_minutes,{reset} FROM {table} s
          WHERE {}
-           AND fetched_at_instant<?5 AND fetched_at_instant>=?6 ORDER BY fetched_at_instant DESC",
+           AND fetched_at_instant<?5 AND fetched_at_instant>=?6 ORDER BY fetched_at_instant DESC LIMIT ?7",
         series_predicate(kind)
     ))?;
-    let mut rows = statement.query(params![provider, identity, pool, person, start, first])?;
+    let mut rows = statement.query(params![
+        provider, identity, pool, person, start, first, limit
+    ])?;
     while let Some(row) = rows.next()? {
         let minutes: Option<i64> = row.get(1)?;
         let reset: Option<i64> = row.get(2)?;
@@ -611,11 +618,22 @@ fn read_window(
     bounds: (i64, i64),
     grain_ms: i64,
 ) -> rusqlite::Result<Option<(Window, WindowMeta)>> {
+    let resets = raw_resets(conn, series);
+    if series.kind() != SeriesKind::Person && series.other_form(conn, Seek::Newest)?.is_none() {
+        return hours::read(conn, series, bounds, grain_ms, resets);
+    }
+    read_window_with(conn, series, bounds, grain_ms, "resets_at", resets)
+}
+
+fn raw_resets<'a>(
+    conn: &'a Connection,
+    series: &'a Series,
+) -> impl FnMut(&rusqlite::Row<'_>, i64) -> rusqlite::Result<Option<i64>> + 'a {
     let [provider, identity, pool, person] = series.key();
     let credential = series.kind().credential();
     let mut last_raw_reset: Option<(_, Vec<u8>, _)> = None;
     let mut point_lookup = None;
-    read_window_with(conn, series, bounds, grain_ms, "resets_at", |row, at| {
+    move |row, at| {
         // Compare the storage class and bytes so SQLite can still interpret
         // malformed resets the same way, even if the text isn't UTF-8.
         let raw = row.get_ref(3)?;
@@ -653,7 +671,7 @@ fn read_window(
         })?;
         last_raw_reset = Some((kind, bytes.to_vec(), reset));
         Ok(reset)
-    })
+    }
 }
 
 fn read_window_with(
@@ -664,21 +682,11 @@ fn read_window_with(
     reset_column: &str,
     mut reset_at: impl FnMut(&rusqlite::Row<'_>, i64) -> rusqlite::Result<Option<i64>>,
 ) -> rusqlite::Result<Option<(Window, WindowMeta)>> {
-    // The latest reset time seen so far: the current allowance period's end.
-    let mut horizon = None;
-    let mut previous = None;
     // A series with an earlier stretch reads its current one from the
     // beginning: a recorded period doesn't say in which stretch it was seen.
-    let from = match series.stretch_start(conn, Seek::Before(start))? {
-        Some(stretch) => stretch,
-        None => {
-            if let Some(before) = start.checked_sub(1) {
-                let period = reset_period_at(conn, series, (i64::MIN, before))?;
-                previous = previous_accepted(conn, series, start, period)?;
-                horizon = period.map(|(reset, _)| reset);
-            }
-            start
-        }
+    let (from, mut state) = match series.stretch_start(conn, Seek::Before(start))? {
+        Some(stretch) => (stretch, FoldState::default()),
+        None => (start, seed(conn, series, start, -1)?),
     };
     // `stretch_start` only looks before the range, so an interruption exactly at
     // its first instant has to be found here.
@@ -686,87 +694,71 @@ fn read_window_with(
     let mut statement = conn.prepare_cached(&samples_sql(series.kind(), reset_column))?;
     let [provider, identity, pool, person] = series.key();
     let mut rows = statement.query(params![provider, identity, pool, person, from, end])?;
-    let of = |kinds: &[SeriesKind], value: &String| {
-        kinds.contains(&series.kind()).then(|| value.clone())
-    };
-    let login = &series.login;
-    let mut window = Window {
-        quota_provider: series.provider.clone(),
-        account: of(&[SeriesKind::Account, SeriesKind::Person], &login.identity),
-        person: of(&[SeriesKind::Person], &login.person),
-        credential: of(&[SeriesKind::Credential], &login.identity),
-        pool: series.pool.clone(),
-        window_minutes: None,
-        buckets: Vec::new(),
-        resets: Vec::new(),
-    };
-    let mut last_accepted_ms = None;
-    let mut same_key = None;
+    let mut output = FoldOutput::default();
     while let Some(row) = rows.next()? {
         let at_ns: i64 = row.get(0)?;
-        let used: f64 = row.get(1)?;
-        let at_ms = at_ns.div_euclid(NANOS_PER_MS);
-        let start_ms = at_ms.div_euclid(grain_ms) * grain_ms;
-        let minutes: Option<i64> = row.get(2)?;
-        let reset = reset_at(row, at_ns)?;
-        let tolerance = minutes.map_or(RESET_TOLERANCE_MS, reset_tolerance_ms);
         if interrupted_at.is_some_and(|other| other < at_ns) {
-            horizon = None;
-            previous = None;
+            state = FoldState::default();
             interrupted_at = series.other_form(conn, Seek::After(at_ns))?;
         }
+        state.fold(
+            row,
+            at_ns,
+            &mut reset_at,
+            (at_ns >= start).then_some(&mut output),
+            grain_ms,
+        )?;
+    }
+    Ok(output.finish(series))
+}
+
+fn seed(conn: &Connection, series: &Series, start: i64, limit: i64) -> rusqlite::Result<FoldState> {
+    let Some(before) = start.checked_sub(1) else {
+        return Ok(FoldState::default());
+    };
+    let period = reset_period_at(conn, series, (i64::MIN, before))?;
+    Ok(FoldState {
+        horizon: period.map(|(reset, _)| reset),
+        previous: previous_accepted(conn, series, start, period, limit)?,
+    })
+}
+
+#[derive(Clone, Copy, Default)]
+struct FoldState {
+    horizon: Option<i64>,
+    previous: Option<f64>,
+}
+
+impl FoldState {
+    fn fold(
+        &mut self,
+        row: &rusqlite::Row<'_>,
+        at_ns: i64,
+        reset_at: &mut impl FnMut(&rusqlite::Row<'_>, i64) -> rusqlite::Result<Option<i64>>,
+        output: Option<&mut FoldOutput>,
+        grain_ms: i64,
+    ) -> rusqlite::Result<()> {
+        let used: f64 = row.get(1)?;
+        let minutes: Option<i64> = row.get(2)?;
+        let reset = reset_at(row, at_ns)?;
         // A reading whose reset time is older than the current period's is a
         // provider's cached answer from the previous allowance. The subscription
         // multiplier skips it, and so does this history, so it can't draw a
         // spike back to the old period's usage.
-        if !accepted(horizon, reset, minutes) {
-            continue;
+        if !accepted(self.horizon, reset, minutes) {
+            return Ok(());
         }
-        if at_ns < start {
-            horizon = horizon.max(reset);
-            previous = Some(used);
-            continue;
-        }
-        // The first accepted sample can establish proof. A later one can
-        // revoke it, but cannot make up for a missing or different earlier ID.
-        if series.kind().credential() {
-            if last_accepted_ms.is_none() {
-                same_key = row
-                    .get_ref(4)?
-                    .as_str()
-                    .ok()
-                    .filter(|value| crate::capacity::valid_same_key(value))
-                    .map(str::to_owned);
-            } else if same_key.is_some() && row.get_ref(4)?.as_str().ok() != same_key.as_deref() {
-                same_key = None;
-            }
-        }
-        last_accepted_ms = Some(at_ms);
-        window.window_minutes = minutes;
-        if let Some(bucket) = window
-            .buckets
-            .last_mut()
-            .filter(|bucket| bucket.start_ms == start_ms)
-        {
-            bucket.used_percent_max = bucket.used_percent_max.max(used);
-            bucket.samples += 1;
-        } else {
-            window.buckets.push(Bucket {
-                start_ms,
-                used_percent_max: used,
-                samples: 1,
-            });
-        }
-        // A reset is the window's reset time moving forward into a new
-        // allowance period, the boundary the subscription multiplier uses. A
-        // drop in the percent alone is not one: readings from two sources can
-        // differ by a point and alternate, and providers re-state the same reset
-        // time with seconds of jitter, which the tolerance absorbs. A reading
-        // with no reset time can't start a period.
-        if let (Some(old), Some(new)) = (horizon, reset) {
-            if new.saturating_sub(old) > tolerance {
-                if let Some(from_percent) = previous {
-                    window.resets.push(Reset {
+        if let Some(output) = output {
+            let at_ms = at_ns.div_euclid(NANOS_PER_MS);
+            let same_key = row.get_ref(4)?.as_str().ok();
+            output.record(grain_ms, at_ms, minutes, used, 1, same_key);
+            // A reset is the reset time moving into a new allowance period.
+            // A drop in percent alone or jitter in the time is not a reset.
+            let tolerance = minutes.map_or(RESET_TOLERANCE_MS, reset_tolerance_ms);
+            if let (Some(old), Some(new), Some(from_percent)) = (self.horizon, reset, self.previous)
+            {
+                if new.saturating_sub(old) > tolerance {
+                    output.resets.push(Reset {
                         at_ms,
                         from_percent,
                         to_percent: used,
@@ -774,22 +766,88 @@ fn read_window_with(
                 }
             }
         }
-        horizon = horizon.max(reset);
-        previous = Some(used);
+        self.horizon = self.horizon.max(reset);
+        self.previous = Some(used);
+        Ok(())
     }
-    Ok(last_accepted_ms.map(|last_accepted_ms| {
-        (
-            window,
-            WindowMeta {
-                last_accepted_ms,
-                same_key,
-            },
-        )
-    }))
+}
+
+#[derive(Default)]
+struct FoldOutput {
+    last: Option<WindowMeta>,
+    minutes: Option<i64>,
+    buckets: Vec<Bucket>,
+    resets: Vec<Reset>,
+}
+
+impl FoldOutput {
+    fn record(
+        &mut self,
+        grain_ms: i64,
+        at_ms: i64,
+        minutes: Option<i64>,
+        used: f64,
+        samples: u64,
+        same_key: Option<&str>,
+    ) {
+        // The first accepted reading can establish proof. Later readings can
+        // revoke it but cannot make up for a missing or different earlier ID.
+        match &mut self.last {
+            Some(last) => {
+                last.last_accepted_ms = at_ms;
+                if last.same_key.as_deref() != same_key {
+                    last.same_key = None;
+                }
+            }
+            None => {
+                self.last = Some(WindowMeta {
+                    last_accepted_ms: at_ms,
+                    same_key: same_key
+                        .filter(|key| crate::capacity::valid_same_key(key))
+                        .map(str::to_owned),
+                })
+            }
+        }
+        self.minutes = minutes;
+        let start_ms = at_ms.div_euclid(grain_ms) * grain_ms;
+        if let Some(bucket) = self
+            .buckets
+            .last_mut()
+            .filter(|bucket| bucket.start_ms == start_ms)
+        {
+            bucket.used_percent_max = bucket.used_percent_max.max(used);
+            bucket.samples += samples;
+        } else {
+            self.buckets.push(Bucket {
+                start_ms,
+                used_percent_max: used,
+                samples,
+            });
+        }
+    }
+
+    fn finish(self, series: &Series) -> Option<(Window, WindowMeta)> {
+        let of = |kinds: &[SeriesKind], value: &String| {
+            kinds.contains(&series.kind()).then(|| value.clone())
+        };
+        let login = &series.login;
+        let window = Window {
+            quota_provider: series.provider.clone(),
+            account: of(&[SeriesKind::Account, SeriesKind::Person], &login.identity),
+            person: of(&[SeriesKind::Person], &login.person),
+            credential: of(&[SeriesKind::Credential], &login.identity),
+            pool: series.pool.clone(),
+            window_minutes: self.minutes,
+            buckets: self.buckets,
+            resets: self.resets,
+        };
+        self.last.map(|last| (window, last))
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    mod finished_hours;
     mod key_proof;
     mod reset_scan;
 
@@ -1029,7 +1087,8 @@ mod tests {
                         pool: "primary".into(),
                     },
                     150 * NANOS_PER_MS,
-                    Some(lookup())
+                    Some(lookup()),
+                    -1,
                 )
                 .unwrap(),
                 Some(79.0)

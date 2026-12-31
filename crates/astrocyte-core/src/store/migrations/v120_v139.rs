@@ -206,6 +206,59 @@ CREATE TRIGGER execution_payer_link AFTER INSERT ON thalamus_payer_run_link BEGI
 END;
 "#;
 
+pub(in crate::store) const V128: &str = r#"
+CREATE TABLE quota_hour (
+    credential INTEGER NOT NULL CHECK(credential IN (0,1)),
+    provider TEXT NOT NULL,
+    identity TEXT NOT NULL,
+    pool_key TEXT NOT NULL,
+    hour INTEGER NOT NULL,
+    horizon_in INTEGER,
+    previous_in INTEGER,
+    samples INTEGER NOT NULL,
+    max_percent INTEGER,
+    last_ms INTEGER,
+    window_minutes INTEGER,
+    resets BLOB,
+    same_key TEXT,
+    horizon_out INTEGER,
+    previous_out INTEGER,
+    PRIMARY KEY(credential,provider,identity,pool_key,hour)
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE quota_hour_cursor (
+    credential INTEGER NOT NULL CHECK(credential IN (0,1)),
+    provider TEXT NOT NULL,
+    identity TEXT NOT NULL,
+    pool_key TEXT NOT NULL,
+    next_hour INTEGER NOT NULL,
+    PRIMARY KEY(credential,provider,identity,pool_key)
+) STRICT, WITHOUT ROWID;
+
+-- SQLite division truncates toward zero. Subtract one for a negative remainder
+-- so the key is the UTC hour even before the epoch.
+CREATE TRIGGER quota_hour_account_insert AFTER INSERT ON window_sample BEGIN
+    DELETE FROM quota_hour WHERE credential=0 AND provider=NEW.provider AND identity=NEW.account_ref
+        AND pool_key=NEW.pool_key AND hour=NEW.fetched_at_instant / 3600000000000
+            - (NEW.fetched_at_instant % 3600000000000 < 0);
+END;
+CREATE TRIGGER quota_hour_account_delete AFTER DELETE ON window_sample BEGIN
+    DELETE FROM quota_hour WHERE credential=0 AND provider=OLD.provider AND identity=OLD.account_ref
+        AND pool_key=OLD.pool_key AND hour=OLD.fetched_at_instant / 3600000000000
+            - (OLD.fetched_at_instant % 3600000000000 < 0);
+END;
+CREATE TRIGGER quota_hour_credential_insert AFTER INSERT ON credential_window_sample BEGIN
+    DELETE FROM quota_hour WHERE credential=1 AND provider=NEW.provider AND identity=NEW.credential_ref
+        AND pool_key=NEW.pool_key AND hour=NEW.fetched_at_instant / 3600000000000
+            - (NEW.fetched_at_instant % 3600000000000 < 0);
+END;
+CREATE TRIGGER quota_hour_credential_delete AFTER DELETE ON credential_window_sample BEGIN
+    DELETE FROM quota_hour WHERE credential=1 AND provider=OLD.provider AND identity=OLD.credential_ref
+        AND pool_key=OLD.pool_key AND hour=OLD.fetched_at_instant / 3600000000000
+            - (OLD.fetched_at_instant % 3600000000000 < 0);
+END;
+"#;
+
 pub(in crate::store) const V126: &str = r#"
 DROP TRIGGER attribution_span_hour_changed;
 DROP TRIGGER attribution_span_hour_inserted;

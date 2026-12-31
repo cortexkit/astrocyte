@@ -850,6 +850,7 @@ struct Build {
 /// the persistent revision fences out any source write between those snapshots.
 #[derive(Default)]
 pub struct SummaryMaintenance {
+    pub quota_hours: crate::quota_history::QuotaHourMaintenance,
     pending: Option<Build>,
     paid: paid::Maintenance,
     spans: valuation::surface::attribution_report::spans::Maintenance,
