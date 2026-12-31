@@ -771,28 +771,31 @@ impl Range {
             return Ok(());
         };
         let serialized = Value::Text(json_text(days)?);
-        let (cte, from, prefix) = if request.filters.is_empty() {
+        let (cte, from, mut params) = if request.filters.is_empty() {
             (
                 String::new(),
                 "FROM valuation_run_day c WHERE (c.owner_id,c.attribution)=(0,0)",
-                &[][..],
+                Vec::new(),
             )
         } else {
+            // Stored days are only read when no ownership change is pending, so
+            // the activity bounds of an execution cover all of its calls.
+            let mut params = query.params.clone();
+            params.extend([
+                first.saturating_mul(DAY_MS).into(),
+                last.saturating_add(1).saturating_mul(DAY_MS).into(),
+            ]);
             (
-                format!("WITH matched AS ({}) ", query.matched()),
+                format!("WITH matched AS ({}) ", query.matched_activity()),
                 "FROM matched m CROSS JOIN valuation_run_day c
                   ON (c.owner_id,c.attribution)=(m.execution_id,0) WHERE true",
-                query.params.as_slice(),
+                params,
             )
         };
         let from = format!(
             "{from} AND c.day BETWEEN ? AND ? AND +c.day IN (SELECT value FROM json_each(?))"
         );
-        let params = prefix
-            .iter()
-            .cloned()
-            .chain([(*first).into(), (*last).into(), serialized.clone()])
-            .collect();
+        params.extend([(*first).into(), (*last).into(), serialized.clone()]);
         self.aggregate_executions(
             conn,
             valuer,

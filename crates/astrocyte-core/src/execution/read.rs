@@ -378,24 +378,33 @@ impl Filters {
             }
             query.push(')');
         }
+        // Resolve the requested names once per statement, not once per execution.
         if let Some(work) = &self.work {
             query.push_str(
-                " AND EXISTS (SELECT 1 FROM json_each(?) w
-                CROSS JOIN summary_value d ON d.value=json_extract(w.value,'$.workload')
-                WHERE (json_extract(w.value,'$.task') IS NULL AND e.workload=d.value_id)
-                OR EXISTS (SELECT 1 FROM summary_value s CROSS JOIN execution_task t
-                    ON (t.execution_id,t.workload,t.task)=(e.execution_id,d.value_id,s.value_id)
-                    WHERE s.value=json_extract(w.value,'$.task')))",
+                " AND (e.workload IN (SELECT d.value_id FROM json_each(?) w
+                    CROSS JOIN summary_value d ON d.value=json_extract(w.value,'$.workload')
+                    WHERE json_extract(w.value,'$.task') IS NULL)
+                OR EXISTS (SELECT 1 FROM execution_task t WHERE t.execution_id=e.execution_id
+                    AND (t.workload,t.task) IN (SELECT d.value_id,s.value_id FROM json_each(?) w
+                        CROSS JOIN summary_value d ON d.value=json_extract(w.value,'$.workload')
+                        CROSS JOIN summary_value s ON s.value=json_extract(w.value,'$.task'))))",
             );
-            bindings.push(Value::Text(json_text(work)?));
+            let work = Value::Text(json_text(work)?);
+            bindings.extend([work.clone(), work]);
         }
         if let Some(runners) = &self.runner {
-            query.push_str(" AND EXISTS (SELECT 1 FROM json_each(?) f
-                CROSS JOIN summary_value d ON d.value=json_extract(f.value,'$.runner')
-                CROSS JOIN execution_runner r ON (r.execution_id,r.runner)=(e.execution_id,d.value_id)
-                WHERE json_extract(f.value,'$.harness') IS NULL OR r.harness=(
-                    SELECT value_id FROM summary_value WHERE value=json_extract(f.value,'$.harness') AND value<>''))");
-            bindings.push(Value::Text(json_text(runners)?));
+            query.push_str(
+                " AND EXISTS (SELECT 1 FROM execution_runner r WHERE r.execution_id=e.execution_id
+                AND (r.runner IN (SELECT d.value_id FROM json_each(?) f
+                        CROSS JOIN summary_value d ON d.value=json_extract(f.value,'$.runner')
+                        WHERE json_extract(f.value,'$.harness') IS NULL)
+                    OR (r.runner,r.harness) IN (SELECT d.value_id,h.value_id FROM json_each(?) f
+                        CROSS JOIN summary_value d ON d.value=json_extract(f.value,'$.runner')
+                        CROSS JOIN summary_value h ON h.value=json_extract(f.value,'$.harness')
+                        WHERE h.value<>'')))",
+            );
+            let runners = Value::Text(json_text(runners)?);
+            bindings.extend([runners.clone(), runners]);
         }
         Ok(())
     }
