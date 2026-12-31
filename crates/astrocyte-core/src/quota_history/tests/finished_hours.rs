@@ -170,6 +170,27 @@ fn quota_finished_hours_fall_back_immediately_after_late_readings_and_thinning()
     assert_eq!(history.windows[0].resets.len(), 1);
 }
 
+/// The late reading repeats the percentage, so only the reset time tells that the
+/// next hour's stored readings belong to the allowance before it.
+#[test]
+fn quota_finished_hours_notice_a_late_reset_time_without_a_new_percentage() {
+    let conn = conn();
+    sample(&conn, false, "workspace", -2, 10.0, None, PERIOD_ONE);
+    sample(&conn, false, "workspace", 1, 50.0, None, PERIOD_ONE);
+    build(&conn, HOUR_MS);
+    let query = request(-HOUR_MS, HOUR_MS, "hour");
+    let buckets = || {
+        quota_history(&conn, &query).unwrap().windows[0]
+            .buckets
+            .len()
+    };
+    assert_eq!(buckets(), 2);
+    sample(&conn, false, "workspace", -1, 10.0, None, PERIOD_TWO);
+    assert_eq!(hours(&conn, false, "workspace"), [0]);
+    assert_eq!(buckets(), 1);
+    assert_raw(&conn, &query);
+}
+
 #[test]
 fn quota_finished_month_does_not_step_the_raw_bucket_scan_and_idles_without_sql() {
     let conn = conn();

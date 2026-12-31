@@ -69,3 +69,34 @@ pub(in crate::report::hourly::valuation::surface) fn read(
     }
     Ok(cells)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::paid_extras::PaidExtraError;
+
+    #[test]
+    fn fast_reports_ordinary_merge_leaves_credit_faults_and_negative_prices_to_the_hours() {
+        let mut key = (Default::default(), Some("USD".to_owned()), None);
+        let dimensions: &mut [Option<String>; GROUPING_DIMENSIONS] = &mut key.0;
+        dimensions[Grouping::Producer as usize] = Some("broca".into());
+        dimensions[Grouping::ChargeBasis as usize] = Some("metered_api".into());
+        assert!(credits::metered_usd(&key));
+        let merges = |change: fn(&mut ValuedCell)| {
+            let mut cell = ValuedCell::default();
+            change(&mut cell);
+            let member = PlanMember {
+                plan: "api".into(),
+                plan_account: None,
+                record: None,
+            };
+            let cells = Cells::from([((key.clone(), member), cell)]);
+            merge(&mut Cells::new(), cells).unwrap()
+        };
+        assert!(merges(|cell| cell.recorded.cell.heads = 1));
+        assert!(!merges(|cell| cell.recorded.cell.heads = -1));
+        assert!(!merges(
+            |cell| cell.recorded.cell.credit_fault = Some(PaidExtraError::Mark)
+        ));
+    }
+}
