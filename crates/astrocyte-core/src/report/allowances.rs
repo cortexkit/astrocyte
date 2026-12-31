@@ -559,23 +559,6 @@ impl Plan {
         Self::months(conn, zone, None, now)
     }
 
-    /// Each span is already widened to its report's bucket boundaries. Count
-    /// months in the allowance calendar, with no usage requests for the gaps.
-    pub(super) fn for_spans(
-        conn: &Connection,
-        zone: Tz,
-        spans: impl IntoIterator<Item = (i64, i64)>,
-    ) -> Result<Self, ReportError> {
-        let Some(first) = first_month(conn)? else {
-            return Ok(Self::empty(zone));
-        };
-        let mut months = BTreeSet::new();
-        for (from, to) in spans {
-            months.extend(month_starts(zone, first, Some(from), to - 1)?);
-        }
-        Self::load_months(conn, zone, months)
-    }
-
     fn months(
         conn: &Connection,
         zone: Tz,
@@ -754,6 +737,162 @@ fn add_usage(into: &mut Usage, part: Usage) -> Result<(), ReportError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    fn at(instant: &str) -> i64 {
+        DateTime::parse_from_rfc3339(instant)
+            .unwrap()
+            .timestamp_millis()
+    }
+
+    fn allowance_history(first_month: &str, keys: usize) -> Connection {
+        let conn = crate::test_support::conn();
+        for key in 0..keys {
+            conn.execute(
+                "INSERT INTO vault_allowance_history VALUES(?1,?2,'1','token',1)",
+                (format!("key-{key:02}"), first_month),
+            )
+            .unwrap();
+        }
+        conn
+    }
+
+    fn report_request(from_ms: i64, to_ms: i64, grain: &str) -> ReportRequest {
+        serde_json::from_value(json!({"grain":grain,"timezone":"UTC","grouping":["model"],
+            "from_ms":from_ms,"to_ms":to_ms}))
+        .unwrap()
+    }
+
+    fn request_spans(plan: &Plan, zone: Tz) -> Vec<(i64, i64)> {
+        plan.requests()
+            .iter()
+            .map(|request| {
+                assert_eq!(request.validate().unwrap(), zone);
+                (request.from_ms, request.to_ms)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn report_allowance_months_use_the_bucket_ends_at_the_st_johns_rollback() {
+        let conn = allowance_history("2009-10", 1);
+        let zone = chrono_tz::America::St_Johns;
+        // Both ends of the request's UTC hour bucket fall in October, but the clock
+        // visits November for one minute between them on November 1 UTC.
+        for from in [at("2009-11-01T02:25:00Z"), at("2009-10-25T02:25:00Z")] {
+            let plan =
+                Plan::load(&conn, &report_request(from, from + 1, "hour"), zone, None).unwrap();
+            assert_eq!(
+                request_spans(&plan, zone),
+                [(
+                    at("2009-10-01T00:00:00-02:30"),
+                    at("2009-11-01T00:00:00-02:30")
+                )]
+            );
+        }
+    }
+
+    #[test]
+    fn report_allowance_months_use_normalized_bounds_in_the_allowance_zone() {
+        let conn = allowance_history("2024-10", 1);
+        let zone = chrono_tz::Asia::Kolkata;
+        for (start, months) in [
+            (
+                "2024-10-10T05:30:00Z",
+                ("2024-10-01T00:00:00+05:30", "2024-11-01T00:00:00+05:30"),
+            ),
+            // This request starts in February here, but its UTC bucket also covers January.
+            (
+                "2025-01-31T18:31:00Z",
+                ("2025-01-01T00:00:00+05:30", "2025-03-01T00:00:00+05:30"),
+            ),
+        ] {
+            let from = at(start);
+            let plan =
+                Plan::load(&conn, &report_request(from, from + 1, "hour"), zone, None).unwrap();
+            assert_eq!(request_spans(&plan, zone), [(at(months.0), at(months.1))]);
+        }
+        let from = at("2025-01-31T18:31:00Z");
+        let mut query = report_request(from, from + 1, "hour");
+        query
+            .filters
+            .insert("origin".into(), vec![Some("unmanaged".into())]);
+        conn.execute("DROP TABLE vault_allowance_history", [])
+            .unwrap();
+        assert!(
+            super::super::spend_report_in_zone(&conn, &query, from, zone)
+                .unwrap()
+                .rows
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn report_allowance_key_batches_count_each_peers_usage_once() {
+        let conn = allowance_history("2025-01", 65);
+        let start = at("2025-01-01T00:00:00Z");
+        let day = 86_400_000;
+        let zone = chrono_tz::UTC;
+        let plan = Plan::load(
+            &conn,
+            &report_request(start, start + 3 * day, "day"),
+            zone,
+            None,
+        )
+        .unwrap();
+        assert_eq!(request_spans(&plan, zone), [(start, start + 31 * day); 2]);
+        let parts = plan
+            .requests()
+            .iter()
+            .zip([64, 1])
+            .map(|(request, size)| {
+                assert_eq!(request.keys.len(), size);
+                request
+                    .keys
+                    .iter()
+                    .map(|key| {
+                        (
+                            key.credential.clone(),
+                            vec![("2025-01-02".into(), "2".into())],
+                        )
+                    })
+                    .collect()
+            })
+            .collect();
+        let usage = plan.peer_usage(parts).unwrap();
+        let billing = plan
+            .billing(plan.local_usage(&conn).unwrap(), [usage])
+            .unwrap();
+        let expected: BTreeMap<_, _> = (0..65)
+            .map(|key| {
+                (
+                    format!("key-{key:02}"),
+                    json!({"2025-01-02":["1000000000","2000000000"]}),
+                )
+            })
+            .collect();
+        assert_eq!(json!(billing.part().unwrap())["fractions"], json!(expected));
+    }
+
+    #[test]
+    fn report_allowance_requests_keep_the_fourteen_month_batch_limit() {
+        let conn = allowance_history("2024-01", 1);
+        let start = at("2024-02-01T00:00:00Z");
+        let end = at("2026-03-01T00:00:00Z");
+        let seam = at("2025-04-01T00:00:00Z");
+        let zone = chrono_tz::UTC;
+        let plan = Plan::up_to(&conn, zone, end - 1).unwrap();
+        assert_eq!(
+            request_spans(&plan, zone),
+            [
+                (at("2024-01-01T00:00:00Z"), at("2025-03-01T00:00:00Z")),
+                (at("2025-03-01T00:00:00Z"), end),
+            ]
+        );
+        // The bounded planner uses the report's selected months rather than all history.
+        let plan = Plan::between(&conn, zone, start, end).unwrap();
+        assert_eq!(request_spans(&plan, zone), [(start, seam), (seam, end)]);
+    }
 
     #[test]
     fn allowance_interval_does_not_use_cells_when_the_clock_leaves_and_reenters_a_date() {

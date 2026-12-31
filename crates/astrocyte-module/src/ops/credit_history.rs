@@ -33,55 +33,48 @@ pub(super) fn schema(mut schema: Value) -> Value {
 }
 
 #[test]
-fn shared_credit_public_options_match_both_dispatchers_and_schemas() {
+fn shared_credit_report_options_match_dispatch_and_schema() {
     use crate::{ops, state::test_state};
 
     let state = test_state();
-    for (method, base) in [
-        (
-            ops::OP_REPORT,
-            json!({"grain":"day","timezone":"UTC","grouping":[]}),
-        ),
-        (ops::OP_OVERVIEW, ops::overview::params()),
-    ] {
-        let schema = ops::operation_params_schema(method);
-        let mut fleet = base.clone();
-        fleet["computers"] = json!("fleet");
-        fleet["credit_history"] = json!("shared");
-        for origin in [None, Some("cortexkit"), Some("unmanaged")] {
-            let mut selected = fleet.clone();
-            if let Some(origin) = origin {
-                selected["where"]["origin"] = json!([origin]);
-            }
-            assert!(
-                ops::tests::schema_accepts(&schema, &selected).is_ok(),
-                "{method}"
-            );
-            let error = ops::dispatch_with_clock(&state, method, selected, || 500).unwrap_err();
-            assert_eq!(error.0, "fleet_unavailable", "{method}");
+    let method = ops::OP_REPORT;
+    let base = json!({"grain":"day","timezone":"UTC","grouping":[]});
+    let schema = ops::operation_params_schema(method);
+    let mut fleet = base.clone();
+    fleet["computers"] = json!("fleet");
+    fleet["credit_history"] = json!("shared");
+    for origin in [None, Some("cortexkit"), Some("unmanaged")] {
+        let mut selected = fleet.clone();
+        if let Some(origin) = origin {
+            selected["where"]["origin"] = json!([origin]);
         }
-        let mut invalid = Vec::new();
-        for member in [Value::Null, json!(true), json!([]), json!("other")] {
-            let mut input = fleet.clone();
-            input["credit_history"] = member;
-            invalid.push(input);
-        }
-        let mut input = base;
-        input["credit_history"] = json!("shared");
-        invalid.push(input.clone());
-        input["computers"] = json!("this");
+        assert!(
+            ops::tests::schema_accepts(&schema, &selected).is_ok(),
+            "{method}"
+        );
+        let error = ops::dispatch_with_clock(&state, method, selected, || 500).unwrap_err();
+        assert_eq!(error.0, "fleet_unavailable", "{method}");
+    }
+    let mut invalid = Vec::new();
+    for member in [Value::Null, json!(true), json!([]), json!("other")] {
+        let mut input = fleet.clone();
+        input["credit_history"] = member;
         invalid.push(input);
-        for input in invalid {
-            assert!(
-                ops::tests::schema_accepts(&schema, &input).is_err(),
-                "{method}: {input}"
-            );
-            let error = ops::dispatch_with_clock(&state, method, input, || {
-                panic!("refused before dispatch")
-            })
-            .unwrap_err();
-            assert_eq!(error.0, "malformed", "{method}");
-        }
+    }
+    let mut input = base;
+    input["credit_history"] = json!("shared");
+    invalid.push(input.clone());
+    input["computers"] = json!("this");
+    invalid.push(input);
+    for input in invalid {
+        assert!(
+            ops::tests::schema_accepts(&schema, &input).is_err(),
+            "{method}: {input}"
+        );
+        let error =
+            ops::dispatch_with_clock(&state, method, input, || panic!("refused before dispatch"))
+                .unwrap_err();
+        assert_eq!(error.0, "malformed", "{method}");
     }
 }
 

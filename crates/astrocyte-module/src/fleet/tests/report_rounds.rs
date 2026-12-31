@@ -3,28 +3,19 @@ use super::{
     *,
 };
 
-mod deadline;
-mod fixture;
-mod parity;
-mod rejected;
-
 const DAY: i64 = 86_400_000;
-const NOVEMBER: i64 = 1_730_419_200_000;
-const DECEMBER: i64 = NOVEMBER + 30 * DAY;
-const JANUARY: i64 = DECEMBER + 31 * DAY;
+const JANUARY: i64 = 1_735_689_600_000;
 const FEBRUARY: i64 = JANUARY + 31 * DAY;
 
 fn params() -> Value {
     json!({
-        "computers":"fleet", "timezone":"UTC", "grain":"day", "split":"model",
-        "current":{"from_ms":AT,"to_ms":AT+1,"compare_to_ms":AT+1},
-        "previous":{"from_ms":NOVEMBER+1,"to_ms":NOVEMBER+2,"compare_to_ms":NOVEMBER+1},
-        "compare_grain":"hour", "lists":["provider","alfonso"],
+        "computers":"fleet", "timezone":"UTC", "grain":"day", "grouping":["model"],
+        "from_ms":AT,"to_ms":AT+1,
     })
 }
 
 fn read(state: &SharedState, input: Value) -> ops::OpResult {
-    ops::dispatch_with_clock(state, ops::OP_OVERVIEW, input, || NOW)
+    ops::dispatch_with_clock(state, ops::OP_REPORT, input, || NOW)
 }
 
 fn remote_entry(reply: &Value) -> &Value {
@@ -36,26 +27,19 @@ fn seed_plan(state: &SharedState) {
     state.reconcile_budget_in_utc_for_test(NOW);
     state
         .with_conn(|conn| {
-            for month in ["2024-11", "2025-01"] {
+            for key in 0..64 {
                 conn.execute(
-                    "INSERT OR IGNORE INTO vault_allowance_history VALUES(?1,?2,'0.01','usd',?3)",
-                    (KEY, month, AT),
+                    "INSERT INTO vault_allowance_history VALUES(?1,'2025-01','0.01','usd',?2)",
+                    (format!("apikey:anthropic:zz-{key:02}"), AT),
                 )
                 .unwrap();
-                for key in 0..64 {
-                    conn.execute(
-                        "INSERT INTO vault_allowance_history VALUES(?1,?2,'0.01','usd',?3)",
-                        (format!("apikey:anthropic:zz-{key:02}"), month, AT),
-                    )
-                    .unwrap();
-                }
             }
             Ok(())
         })
         .unwrap();
 }
 
-fn peer_roster() -> Reply {
+pub(super) fn peer_roster() -> Reply {
     roster(vec![computer(OWNER, "owner", json!("Peer"), true, true)])
 }
 
@@ -97,7 +81,7 @@ impl Drop for ReadCount {
 }
 
 #[test]
-fn overview_fleet_uses_one_clock_and_report_snapshot_after_the_usage_round() {
+fn fleet_report_uses_one_clock_and_report_snapshot_after_the_usage_round() {
     let local = state(LOCAL);
     let peer = state(OWNER);
     seed_plan(&local);
@@ -137,77 +121,55 @@ fn overview_fleet_uses_one_clock_and_report_snapshot_after_the_usage_round() {
     daemon.install(&local);
 
     let clock_reads = std::cell::Cell::new(0);
-    let reply = ops::dispatch_with_clock(&local, ops::OP_OVERVIEW, params(), || {
+    let reply = ops::dispatch_with_clock(&local, ops::OP_REPORT, params(), || {
         clock_reads.set(clock_reads.get() + 1);
         NOW
     })
     .unwrap();
     assert_eq!(clock_reads.get(), 1);
     assert_eq!(local_tx.get(), 2);
-    assert_eq!(peer_tx.get(), 5);
+    assert_eq!(peer_tx.get(), 3);
 
     let requests = daemon.requests();
-    assert_eq!(requests.len(), 6);
+    assert_eq!(requests.len(), 4);
     assert_eq!(requests[0].0, "callosum");
     assert_eq!(requests[0].1["method"], "callosum.remote_providers_read");
-    let mut keys = std::collections::BTreeMap::<i64, std::collections::BTreeSet<&str>>::new();
-    let mut batches = std::collections::BTreeMap::<i64, Vec<usize>>::new();
-    for (target, call) in &requests[1..5] {
+    let mut keys = std::collections::BTreeSet::new();
+    let mut batches = Vec::new();
+    for (target, call) in &requests[1..3] {
         assert_eq!(target, "fed:owner:astrocyte");
         assert_eq!(call["method"], ops::OP_SHARE_READ);
         let part = &call["params"];
         assert_eq!(part["part"], "allowance_usage");
         assert_eq!(part["time_zone"], "UTC");
         assert_eq!(part["origin"], "cortexkit");
-        let month = part["from_ms"].as_i64().unwrap();
-        let end = match month {
-            NOVEMBER => DECEMBER,
-            JANUARY => FEBRUARY,
-            _ => panic!("unexpected allowance month {month}"),
-        };
-        assert_eq!(part["to_ms"], end);
+        assert_eq!(part["from_ms"], JANUARY);
+        assert_eq!(part["to_ms"], FEBRUARY);
         let batch = part["keys"].as_array().unwrap();
-        batches.entry(month).or_default().push(batch.len());
+        batches.push(batch.len());
         for key in batch {
             assert_eq!(key["unit"], "usd");
-            assert!(keys
-                .entry(month)
-                .or_default()
-                .insert(key["credential"].as_str().unwrap()));
+            assert!(keys.insert(key["credential"].as_str().unwrap().to_owned()));
         }
     }
     let expected_keys: std::collections::BTreeSet<_> = std::iter::once(KEY.to_owned())
         .chain((0..64).map(|key| format!("apikey:anthropic:zz-{key:02}")))
         .collect();
-    for month in [NOVEMBER, JANUARY] {
-        batches.get_mut(&month).unwrap().sort_unstable();
-        assert_eq!(batches[&month], [1, 64]);
-        assert_eq!(
-            keys[&month]
-                .iter()
-                .map(|key| (*key).to_owned())
-                .collect::<std::collections::BTreeSet<_>>(),
-            expected_keys
-        );
-    }
-    let share = &requests[5].1["params"];
-    assert_eq!(share["part"], "overview");
+    assert_eq!(batches, [64, 1]);
+    assert_eq!(keys, expected_keys);
+    let share = &requests[3].1["params"];
+    assert_eq!(share["part"], "report");
     assert_eq!(share["now_ms"], NOW);
     assert_eq!(share["where"]["origin"], json!(["cortexkit"]));
     assert!(share.get("computers").is_none());
     assert!(share["allowance"].is_object());
     assert_eq!(reply["first_recorded_ms"], AT);
-    assert_eq!(reply["current"]["totals"][0]["total_nanos"], 2_000_000);
-    assert_eq!(reply["current"]["rows"][0]["events_total"], 2);
-    assert_eq!(reply["lists"]["provider"]["rows"][0]["events_total"], 2);
-    assert_eq!(reply["lists"]["alfonso"]["rows"][0]["events_total"], 2);
-    assert_eq!(reply["compare"]["rows"], json!([]));
+    assert_eq!(reply["totals"][0]["total_nanos"], 2_000_000);
+    assert_eq!(reply["rows"][0]["events_total"], 2);
     let date = ops::dispatch(&local, ops::OP_FIRST_RECORDED, json!({"computers":"this"})).unwrap();
     assert_eq!(date["first_recorded_ms"], reply["first_recorded_ms"]);
-    assert_eq!(
-        remote_entry(&reply),
-        &json!({"computer":OWNER,"name":"Peer","included":true})
-    );
+    assert_eq!(remote_entry(&reply)["computer"], OWNER);
+    assert_eq!(remote_entry(&reply)["included"], true);
 }
 
 fn record_synced_usage(local: &SharedState) {
@@ -228,19 +190,22 @@ fn record_synced_usage(local: &SharedState) {
 }
 
 #[test]
-fn overview_fleet_keeps_complete_usage_but_discards_partial_or_invalid_usage() {
-    // A failed share excludes the peer from every chart and breakdown. Its live
+fn fleet_report_keeps_complete_usage_but_discards_partial_or_invalid_usage() {
+    // A failed share excludes the peer from the report. Its live
     // usage can still affect a local call's discount if it answered each query.
-    for (usage_failure, reason, paid) in [
-        (None, "error", 1_000_000),
-        (Some("partial"), "busy", 4_000_000),
-        (Some("invalid"), "error", 4_000_000),
+    for (usage_reply, reason, paid) in [
+        ("complete", "error", 1_000_000),
+        ("empty", "error", 0),
+        ("partial", "busy", 4_000_000),
+        ("invalid", "error", 4_000_000),
     ] {
         let local = state(LOCAL);
         let peer = state(OWNER);
         seed_plan(&local);
         record_synced_usage(&local);
-        seed(&peer, false);
+        if usage_reply != "empty" {
+            seed(&peer, false);
+        }
         peer.with_conn(|conn| {
             conn.execute_batch("INSERT INTO usage_event(event_id,producer,producer_ref,charge_basis,occurred_at_ms,recorded_at_ms)
                 VALUES ('early','fixture','early','unknown',-100,1)").unwrap();
@@ -260,9 +225,9 @@ fn overview_fleet_keeps_complete_usage_but_discards_partial_or_invalid_usage() {
                     "allowance_usage" => {
                         if part["from_ms"] == JANUARY && part["keys"].as_array().unwrap().len() == 1
                         {
-                            match usage_failure {
-                                Some("partial") => return Reply::Refusal("fed_busy", "busy"),
-                                Some("invalid") => {
+                            match usage_reply {
+                                "partial" => return Reply::Refusal("fed_busy", "busy"),
+                                "invalid" => {
                                     return Reply::Result(
                                         json!({"unexpected-key": [["2025-01-15", "1"]]}),
                                     )
@@ -270,24 +235,18 @@ fn overview_fleet_keeps_complete_usage_but_discards_partial_or_invalid_usage() {
                                 _ => {}
                             }
                         }
-                        let reply = fixture::serve(peer, part.clone()).await;
+                        let reply = serve_share(peer, part.clone()).await;
                         if part["from_ms"] == JANUARY
                             && part["keys"].as_array().unwrap().len() == 64
                         {
-                            assert_eq!(reply[KEY], json!([["2025-01-15", "6000000"]]));
+                            let expected = if usage_reply == "empty" {
+                                json!([])
+                            } else {
+                                json!([["2025-01-15", "6000000"]])
+                            };
+                            assert_eq!(reply[KEY], expected);
                         }
                         Reply::Result(reply)
-                    }
-                    "overview" => {
-                        let reply = tokio::task::spawn_blocking(move || {
-                            dispatch_share_read(&peer, request["params"].clone())
-                        })
-                        .await
-                        .unwrap()
-                        .unwrap();
-                        let mut part = fixture::unpack(&reply);
-                        part.now_ms = NOW - 1;
-                        Reply::Result(fixture::pack(&part))
                     }
                     "report" => Reply::Refusal("internal", "store is busy"),
                     other => panic!("unexpected share {other}"),
@@ -304,19 +263,13 @@ fn overview_fleet_keeps_complete_usage_but_discards_partial_or_invalid_usage() {
             &json!({"computer":OWNER,"name":"Peer","included":false,"reason":reason})
         );
         assert_eq!(reply["first_recorded_ms"], AT);
-        for rows in [
-            &reply["current"]["rows"],
-            &reply["lists"]["provider"]["rows"],
-            &reply["lists"]["alfonso"]["rows"],
-        ] {
-            assert_eq!(rows.as_array().unwrap().len(), 1);
-            assert_eq!(rows[0]["events_total"], 1);
-            assert_eq!(rows[0]["total_nanos"], paid);
-        }
-        assert_eq!(reply["compare"]["rows"], json!([]));
+        assert_eq!(reply["rows"].as_array().unwrap().len(), 1);
+        assert_eq!(reply["rows"][0]["events_total"], 1);
+        assert_eq!(reply["rows"][0]["total_nanos"], paid);
+        assert_eq!(reply["totals"][0]["total_nanos"], paid);
         let calls = daemon.requests();
-        // The rejected batch arrived after the peer had already returned
-        // nonzero live usage for the same month.
+        // In the failure cases the rejected batch arrived after the peer had
+        // already returned nonzero live usage for the same month.
         let january_batches: Vec<_> = calls
             .iter()
             .filter_map(|(_, call)| {
@@ -329,32 +282,15 @@ fn overview_fleet_keeps_complete_usage_but_discards_partial_or_invalid_usage() {
         assert_eq!(
             calls
                 .iter()
-                .filter(|(_, req)| req["params"]["part"] == "overview")
+                .filter(|(_, req)| req["params"]["part"] == "report")
                 .count(),
-            usize::from(usage_failure.is_none())
+            usize::from(matches!(usage_reply, "complete" | "empty"))
         );
-        if usage_failure.is_none() {
-            let control = ops::dispatch_with_clock(
-                &local,
-                ops::OP_REPORT,
-                json!({
-                    "computers":"fleet", "grouping":["model"], "grain":"day", "timezone":"UTC",
-                    "from_ms":AT, "to_ms":AT+1,
-                }),
-                || NOW,
-            )
-            .unwrap();
-            assert_eq!(control["rows"][0]["total_nanos"], paid);
-            assert_eq!(
-                control["totals"][0]["total_nanos"],
-                reply["current"]["totals"][0]["total_nanos"]
-            );
-        }
     }
 }
 
 #[test]
-fn overview_fleet_skips_unmanaged_allowances_and_cancels_before_reporting() {
+fn fleet_report_skips_unmanaged_allowances_and_cancels_before_reporting() {
     let local = state(LOCAL);
     seed_plan(&local);
     let peer = state(OWNER);
@@ -375,7 +311,7 @@ fn overview_fleet_skips_unmanaged_allowances_and_cancels_before_reporting() {
                 cancel.cancel();
                 return Reply::Refusal("fed_busy", "busy");
             }
-            assert_eq!(part["part"], "overview");
+            assert_eq!(part["part"], "report");
             assert_eq!(part["where"]["origin"], json!(["unmanaged"]));
             assert!(part.get("allowance").is_none());
             tokio::task::spawn_blocking(move || {
@@ -396,7 +332,7 @@ fn overview_fleet_skips_unmanaged_allowances_and_cancels_before_reporting() {
     assert_eq!(remote_entry(&reply)["included"], true);
     let calls = daemon.requests();
     assert_eq!(calls.len(), 2);
-    assert_eq!(calls[1].1["params"]["part"], "overview");
+    assert_eq!(calls[1].1["params"]["part"], "report");
 
     unmanaged["credit_history"] = json!("shared");
     let mut shared = read(&local, unmanaged).unwrap();
@@ -407,7 +343,7 @@ fn overview_fleet_skips_unmanaged_allowances_and_cancels_before_reporting() {
     let calls = daemon.requests();
     assert!(calls[2..]
         .iter()
-        .all(|(target, call)| target == "callosum" || call["params"]["part"] == "overview"));
+        .all(|(target, call)| target == "callosum" || call["params"]["part"] == "report"));
 
     let cancelled = for_caller(&gone, || read(&local, params()));
     assert_eq!(cancelled.unwrap_err(), crate::abandoned_read::refusal());
@@ -424,7 +360,7 @@ fn overview_fleet_skips_unmanaged_allowances_and_cancels_before_reporting() {
 }
 
 #[test]
-fn overview_fleet_cancels_during_peer_report_without_opening_a_local_snapshot() {
+fn fleet_report_cancels_during_peer_report_without_opening_a_local_snapshot() {
     let local = state(LOCAL);
     let snapshots = ReadCount::watch(&local);
     let gone = CancellationToken::new();
@@ -438,7 +374,7 @@ fn overview_fleet_cancels_during_peer_report_without_opening_a_local_snapshot() 
             if target == "callosum" {
                 return peer_roster();
             }
-            assert_eq!(call["params"]["part"], "overview");
+            assert_eq!(call["params"]["part"], "report");
             cancel.cancel();
             std::future::pending().await
         }
@@ -450,4 +386,74 @@ fn overview_fleet_cancels_during_peer_report_without_opening_a_local_snapshot() 
     assert_eq!(cancelled.unwrap_err(), crate::abandoned_read::refusal());
     assert_eq!(snapshots.get(), 0);
     assert_eq!(daemon.requests().len(), 2);
+}
+
+#[test]
+fn fleet_report_keeps_healthy_computers_when_a_report_reply_cannot_decode() {
+    let local = state(LOCAL);
+    let healthy = state(OTHER);
+    allowance_vectors::seed_metered(&healthy, false, 3_000_000, "broca");
+    let daemon = Daemon::start(move |target, call| {
+        let healthy = healthy.clone();
+        async move {
+            if open(&call) {
+                return Reply::Invalid;
+            }
+            if target == "callosum" {
+                return roster(vec![
+                    computer(OWNER, "owner", json!("Peer"), true, true),
+                    computer(OTHER, "healthy", json!("Healthy"), true, true),
+                ]);
+            }
+            assert_eq!(call["params"]["part"], "report");
+            match target.as_str() {
+                "fed:owner:astrocyte" => Reply::Result(json!({"rows":null})),
+                "fed:healthy:astrocyte" => {
+                    Reply::Result(serve_share(healthy, call["params"].clone()).await)
+                }
+                _ => panic!("unexpected target {target}"),
+            }
+        }
+    });
+    daemon.install(&local);
+    let reply = read(&local, params()).unwrap();
+    assert_eq!(remote_entry(&reply)["reason"], "error");
+    assert_eq!(remote_entry(&reply)["included"], false);
+    assert_eq!(reply["computers"][2]["computer"], OTHER);
+    assert_eq!(reply["computers"][2]["included"], true);
+    assert_eq!(reply["rows"][0]["events_total"], 1);
+    assert_eq!(reply["totals"][0]["total_nanos"], 3_000_000);
+}
+
+#[test]
+fn fleet_report_accepts_an_undated_peer_with_zero_coverage() {
+    let local = state(LOCAL);
+    let peer = state(OWNER);
+    let coverage = json!({"attributed_calls":0, "unattributed_calls":0});
+    let peer_coverage = coverage.clone();
+    let daemon = Daemon::start(move |target, call| {
+        let peer = peer.clone();
+        let coverage = peer_coverage.clone();
+        async move {
+            if open(&call) {
+                return Reply::Invalid;
+            }
+            if target == "callosum" {
+                return peer_roster();
+            }
+            assert_eq!(call["params"]["part"], "report");
+            let part = serve_share(peer, call["params"].clone()).await;
+            assert!(part.get("first_recorded_ms").is_none());
+            assert_eq!(part["attribution_coverage"], coverage);
+            Reply::Result(part)
+        }
+    });
+    daemon.install(&local);
+    let mut input = params();
+    input["grouping"] = json!(["alfonso"]);
+    let reply = read(&local, input).unwrap();
+    assert_eq!(remote_entry(&reply)["included"], true);
+    assert!(reply.get("first_recorded_ms").is_none());
+    assert_eq!(reply["rows"], json!([]));
+    assert_eq!(reply["attribution_coverage"], coverage);
 }

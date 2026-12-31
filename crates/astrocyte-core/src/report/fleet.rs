@@ -12,8 +12,6 @@ use crate::report::valuation::surface::{self, ListValue, RowValuation};
 use crate::report::valuation::{PlanMember, PlanRecord, PlanRecordId};
 use crate::runs::Quantity;
 
-mod compact;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FeeSpan {
     pub start_ms: i64,
@@ -556,66 +554,6 @@ impl ReportPart {
             data_through_ms: fees.data_through_ms,
         }
     }
-
-    pub(super) fn first_recorded_ms(&self) -> Option<i64> {
-        self.disclosures.first_recorded_ms
-    }
-
-    pub(super) fn has_attribution_coverage(&self) -> bool {
-        self.disclosures.attribution_coverage.is_some()
-    }
-
-    pub(super) fn check_buckets(
-        &self,
-        grouping: &[String],
-        (start, end): (i64, i64),
-        timezone: Tz,
-        grain: Grain,
-    ) -> Result<(), ReportError> {
-        if self.fee_span
-            != Some(FeeSpan {
-                start_ms: start,
-                end_ms: end,
-            })
-        {
-            return Err(ReportError::Integrity(
-                "overview fee span differs from its request",
-            ));
-        }
-        let mut rows = BTreeSet::new();
-        for row in &self.rows {
-            let edges = (row.bucket_start_ms, row.bucket_end_ms);
-            if edges.0 < start
-                || edges.1 > end
-                || analytics::bounds(edges.0, timezone, grain)? != edges
-            {
-                return Err(ReportError::Integrity(
-                    "overview row is outside its report buckets",
-                ));
-            }
-            if row.grouping.len() != grouping.len()
-                || !grouping.iter().all(|key| row.grouping.contains_key(key))
-            {
-                return Err(ReportError::Integrity(
-                    "overview row has unexpected grouping keys",
-                ));
-            }
-            if !rows.insert((edges, &row.grouping, row.currency.as_deref())) {
-                return Err(ReportError::Integrity("overview slot repeats a row"));
-            }
-        }
-        let mut currencies = BTreeSet::new();
-        if !self
-            .totals
-            .iter()
-            .all(|total| currencies.insert(total.currency.as_deref()))
-        {
-            return Err(ReportError::Integrity(
-                "overview slot repeats a currency total",
-            ));
-        }
-        Ok(())
-    }
 }
 
 #[derive(Clone)]
@@ -676,7 +614,7 @@ pub fn read_billed_part_with_hits(
     })
 }
 
-pub(super) fn read_projected_part(
+fn read_projected_part(
     conn: &Connection,
     request: &ReportRequest,
     now_ms: i64,
@@ -700,17 +638,6 @@ pub(super) fn read_projected_part(
         surface::read(conn, request, now_ms, billing)?
     };
     read.into_part(conn, request)
-}
-
-/// Read compatible attribution breakdowns in the caller's snapshot, keeping
-/// exact fee inputs for the fleet merger. A range report still has day rows.
-pub fn read_billed_attribution_parts(
-    conn: &Connection,
-    requests: &[ReportRequest],
-    now_ms: i64,
-    billing: &allowances::Billing,
-) -> Result<Vec<ReportPart>, ReportError> {
-    surface::attribution_report::Batch::new(requests)?.parts(conn, now_ms, billing.into())
 }
 
 #[derive(Debug, Serialize)]
@@ -1057,17 +984,6 @@ pub fn merge(
         local_id,
         parts.iter().map(|(id, part)| (id.as_str(), part)),
     )
-}
-
-/// Exercise every check the merger makes for one computer, including fee
-/// allocation and rendering, without copying the input part.
-pub(super) fn check_single_part(
-    request: &ReportRequest,
-    now_ms: i64,
-    computer: &str,
-    part: &ReportPart,
-) -> Result<(), ReportError> {
-    merge_parts(request, now_ms, computer, std::iter::once((computer, part))).map(|_| ())
 }
 
 fn merge_parts<'a>(
@@ -1513,6 +1429,38 @@ mod tests {
             fetched: true,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn report_fleet_refuses_overflow_that_only_occurs_when_shares_combine() {
+        let query = request("day", &["provider"]);
+        let parts = [i64::MAX, 1].map(|nanos| {
+            let mut part = empty_part(None);
+            part.rows = vec![usage_row("EUR", nanos, Some(1))];
+            totals_from_rows(&mut part);
+            let single = merge(
+                &query,
+                DAY_MS,
+                "single",
+                BTreeMap::from([("single".into(), round_trip(&part))]),
+            )
+            .unwrap();
+            assert_eq!(single.report.totals[0].total_nanos, nanos);
+            part
+        });
+        let [local, peer] = parts;
+        assert!(matches!(
+            merge(
+                &query,
+                DAY_MS,
+                "local",
+                BTreeMap::from([
+                    ("local".into(), round_trip(&local)),
+                    ("peer".into(), round_trip(&peer)),
+                ])
+            ),
+            Err(ReportError::Arithmetic)
+        ));
     }
 
     #[test]

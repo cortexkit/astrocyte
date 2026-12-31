@@ -210,18 +210,14 @@ fn bad_request(
     assert_eq!(routed_value(state, request).unwrap_err().0, "malformed");
 }
 
-fn figures() -> [Value; 5] {
+fn figures() -> [Value; 4] {
     let report = json!({"v":1,"part":"report","now_ms":2*DAY,"grouping":[],"grain":"day",
         "timezone":"UTC","where":{"origin":["cortexkit"]},"from_ms":0,"to_ms":2*DAY});
-    let overview = json!({"v":1,"part":"overview","now_ms":2*DAY,
-        "timezone":"UTC","where":{"origin":["cortexkit"]},
-        "current":{"from_ms":0,"to_ms":2*DAY,"compare_to_ms":2*DAY},
-        "previous":{"from_ms":-2*DAY,"to_ms":0,"compare_to_ms":0},"grain":"day","split":"model","lists":[]});
     let list = json!({"v":1,"part":"runs_list","now_ms":2*DAY,"from_ms":0,"to_ms":2*DAY,"include_unmanaged":true});
     let detail = json!({"v":1,"part":"runs_detail","now_ms":2*DAY,"key":key(COMPUTER),"limit":1});
     let summary =
         json!({"v":1,"part":"runs_detail","now_ms":2*DAY,"key":key(COMPUTER),"view":"summary"});
-    [report, overview, list, detail, summary]
+    [report, list, detail, summary]
 }
 
 fn conflicts() -> Value {
@@ -342,12 +338,11 @@ fn shared_credit_share_refuses_invalid_conflicts_before_reading_figures() {
         let part = request["part"].as_str().unwrap();
         let op = match part {
             "report" => ops::OP_REPORT,
-            "overview" => ops::OP_OVERVIEW,
             "runs_list" => ops::OP_RUNS_LIST,
             "runs_detail" => ops::OP_RUNS_DETAIL,
             other => panic!("unexpected part {other}"),
         };
-        if matches!(part, "report" | "overview") {
+        if part == "report" {
             let mut outside = request.clone();
             outside["where"]["origin"] = json!(["unmanaged"]);
             bad_request(&state, &schema, outside, false);
@@ -361,7 +356,7 @@ fn shared_credit_share_refuses_invalid_conflicts_before_reading_figures() {
         }
         assert_eq!(
             ops::dispatch(&state, op, public).unwrap_err().0,
-            if op == ops::OP_REPORT || op == ops::OP_OVERVIEW {
+            if op == ops::OP_REPORT {
                 "malformed"
             } else {
                 "invalid_request"
@@ -387,7 +382,7 @@ fn shared_credit_share_decoder_checks_hit_arrays_and_keeps_inner_figure_types() 
     let state = fixture();
     seed_priced_calls(&state);
     let conflicts = CreditConflicts::decode(conflicts(), None).unwrap();
-    let [_, _, mut request, _, _] = figures();
+    let [_, mut request, _, _] = figures();
     let legacy = routed_value(&state, request.clone()).unwrap();
     let row_count = Some((|part: &RunsPart| part.rows.len()) as fn(&RunsPart) -> usize);
     let legacy: FigureReply<RunsPart> = decode_figure_reply(legacy, None, row_count).unwrap();

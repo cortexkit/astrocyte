@@ -687,105 +687,8 @@ pub(in crate::report) fn read(
     billing: ReportBilling<'_>,
 ) -> Result<ReportRead, ReportError> {
     let parsed = ParsedReport::new(request)?;
-    let projections = vec![OrdinaryProjection::new(request, parsed.grouping.clone())];
-    let read = project_ordinary(conn, &parsed, projections, now_ms, billing)?;
-    Ok(ReportRead {
-        output: read
-            .outputs
-            .into_iter()
-            .next()
-            .ok_or(ReportError::Integrity("missing ordinary report projection"))?,
-        totals: read.totals,
-        inputs: read.inputs,
-    })
-}
-
-pub(in crate::report) struct OrdinaryBatch<'a> {
-    common: ParsedReport,
-    projections: Vec<OrdinaryProjection<'a>>,
-}
-
-impl<'a> OrdinaryBatch<'a> {
-    pub(in crate::report) fn new(requests: &[&'a ReportRequest]) -> Result<Self, ReportError> {
-        fn validate(request: &ReportRequest) -> Result<ParsedReport, ReportError> {
-            let (parsed, attribution) = analytics::validate(request)?;
-            if attribution || parsed.range.is_none() {
-                return Err(ReportError::Integrity("expected a bounded ordinary report"));
-            }
-            Ok(parsed)
-        }
-
-        let Some((&first, rest)) = requests.split_first() else {
-            return Err(ReportError::Integrity("empty ordinary report batch"));
-        };
-        let common = validate(first)?;
-        let mut projections = vec![OrdinaryProjection::new(first, common.grouping.clone())];
-        for &request in rest {
-            let parsed = validate(request)?;
-            if request.filters != first.filters
-                || parsed.timezone != common.timezone
-                || parsed.grain != common.grain
-                || parsed.range != common.range
-            {
-                return Err(ReportError::Integrity(
-                    "ordinary reports must share filters, timezone, grain and bounds",
-                ));
-            }
-            projections.push(OrdinaryProjection::new(request, parsed.grouping));
-        }
-        Ok(Self {
-            common,
-            projections,
-        })
-    }
-
-    pub(in crate::report) fn reports(
-        self,
-        conn: &Connection,
-        now: i64,
-        billing: &Billing,
-    ) -> Result<Vec<SpendReport>, ReportError> {
-        let first = self.projections[0].request;
-        let requests: Vec<_> = self.projections.iter().map(|p| p.request).collect();
-        let read = project_ordinary(conn, &self.common, self.projections, now, billing.into())?;
-        let fees = read.inputs.fee_view(
-            first,
-            now,
-            &read.totals,
-            read.outputs.first().is_some_and(ReportOutput::has_usd),
-        )?;
-        requests
-            .into_iter()
-            .zip(read.outputs)
-            .map(|(request, output)| {
-                output.finish(
-                    request,
-                    request.grain == "range",
-                    &read.totals,
-                    read.inputs.range,
-                    &fees,
-                )
-            })
-            .collect()
-    }
-
-    pub(in crate::report) fn parts(
-        self,
-        conn: &Connection,
-        now: i64,
-        billing: ReportBilling<'_>,
-    ) -> Result<Vec<ReportPart>, ReportError> {
-        let requests: Vec<_> = self.projections.iter().map(|p| p.request).collect();
-        let read = project_ordinary(conn, &self.common, self.projections, now, billing)?;
-        let fees = read.inputs.part_fees(conn)?;
-        let count = requests.len();
-        Ok(requests
-            .into_iter()
-            .zip(read.outputs)
-            .zip(std::iter::repeat_n(fees, count))
-            .map(|((request, output), fees)| output.into_part(request, &read.totals, fees))
-            .collect())
-    }
+    let projection = OrdinaryProjection::new(request, parsed.grouping.clone());
+    project_ordinary(conn, &parsed, projection, now_ms, billing)
 }
 
 struct OrdinaryProjection<'a> {
@@ -826,19 +729,13 @@ impl<'a> OrdinaryProjection<'a> {
     }
 }
 
-struct OrdinaryRead {
-    outputs: Vec<ReportOutput>,
-    totals: BTreeMap<Option<String>, Accumulator>,
-    inputs: ReportInputs,
-}
-
 fn project_ordinary(
     conn: &Connection,
     parsed: &ParsedReport,
-    mut projections: Vec<OrdinaryProjection<'_>>,
+    mut projection: OrdinaryProjection<'_>,
     now_ms: i64,
     billing: ReportBilling<'_>,
-) -> Result<OrdinaryRead, ReportError> {
+) -> Result<ReportRead, ReportError> {
     // Read credit evidence in the pass that supplies the final rows. Bounded
     // charts always use valuation cells. Unbounded reports use recorded rows
     // unless they need the plan membership that only valuation can supply.
@@ -847,7 +744,7 @@ fn project_ordinary(
     let recorded = if parsed.range.is_none() {
         Some(recorded_without_plans(
             conn,
-            projections[0].request,
+            projection.request,
             now_ms,
             !paid_extras,
         )?)
@@ -1005,16 +902,13 @@ fn project_ordinary(
                     selected,
                     pending,
                     |key, member, date, payer, fraction, list| {
-                        for projection in &mut projections {
-                            projection.credits.observe(
-                                bucket(&projection.grouping, bounds, key, member),
-                                date,
-                                payer,
-                                fraction,
-                                list,
-                            )?;
-                        }
-                        Ok(())
+                        projection.credits.observe(
+                            bucket(&projection.grouping, bounds, key, member),
+                            date,
+                            payer,
+                            fraction,
+                            list,
+                        )
                     },
                 )?;
                 for ((key, member), cell) in selected {
@@ -1060,56 +954,43 @@ fn project_ordinary(
                         Ok(())
                     };
                     accumulate(totals.entry(key.1.clone()).or_default())?;
-                    for projection in &mut projections {
-                        accumulate(
-                            projection
-                                .buckets
-                                .entry(bucket(&projection.grouping, bounds, key, &display))
-                                .or_default(),
-                        )?;
-                    }
+                    accumulate(
+                        projection
+                            .buckets
+                            .entry(bucket(&projection.grouping, bounds, key, &display))
+                            .or_default(),
+                    )?;
                 }
             }
             at = until;
         }
     }
-    let outputs = if let Some(mut report) = recorded {
+    let output = if let Some(mut report) = recorded {
         // Plan membership needs an event time. Undated events can be disclosed
         // when grouping alone, but cannot satisfy an explicit plan filter.
         if plan_filter {
             (report.undated, report.rate_staleness) = dated_disclosures(&totals, now_ms)?;
         }
-        let projection = projections.pop().ok_or(ReportError::Integrity(
-            "missing unbounded ordinary projection",
-        ))?;
-        vec![projection.render(report, paid_extras)?]
+        projection.render(report, paid_extras)?
     } else {
         let (undated, rate_staleness) = dated_disclosures(&totals, now_ms)?;
-        let base = SpendReport {
+        let report = SpendReport {
             totals: Vec::new(),
             rows: Vec::new(),
             first_recorded_ms: first_recorded_ms(conn, parsed.origin)?,
             undated,
             ingest_freshness: load_ingest_freshness(conn)?,
             rate_staleness,
-            hierarchy_resolution: None,
+            hierarchy_resolution: projection
+                .grouping
+                .contains(&Grouping::Project)
+                .then_some(Availability::Unavailable),
             attribution_coverage: None,
         };
-        let count = projections.len();
-        projections
-            .into_iter()
-            .zip(std::iter::repeat_n(base, count))
-            .map(|(projection, mut report)| {
-                report.hierarchy_resolution = projection
-                    .grouping
-                    .contains(&Grouping::Project)
-                    .then_some(Availability::Unavailable);
-                projection.render(report, true)
-            })
-            .collect::<Result<Vec<_>, _>>()?
+        projection.render(report, true)?
     };
-    Ok(OrdinaryRead {
-        outputs,
+    Ok(ReportRead {
+        output,
         totals,
         inputs: ReportInputs {
             day,

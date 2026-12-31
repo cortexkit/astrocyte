@@ -12,9 +12,7 @@ use astrocyte_core::{
     quota_history::{quota_part, QuotaHistoryRequest},
     report::{
         allowances::{Billing, Plan, UsagePart},
-        first_recorded_ms, fleet as report,
-        overview::Selection,
-        ReportError, ReportRequest,
+        first_recorded_ms, fleet as report, ReportError, ReportRequest,
     },
     usage_origin::Origin,
 };
@@ -39,9 +37,7 @@ use crate::{
 };
 
 mod credit;
-mod overview;
 mod runs;
-pub(crate) use overview::read_overview;
 
 #[cfg(test)]
 type SessionClock = Arc<std::sync::OnceLock<tokio::runtime::Handle>>;
@@ -137,7 +133,6 @@ type RemoteReply<T> = std::result::Result<T, Failure>;
 
 enum BillingRead<'a> {
     Report(&'a ReportRequest),
-    Overview(&'a Selection),
     Runs,
 }
 
@@ -234,15 +229,10 @@ struct Session {
     #[cfg(test)]
     _clock: Option<tokio::sync::oneshot::Sender<()>>,
     runtime: tokio::runtime::Runtime,
-    deadline: Option<Instant>,
 }
 
 impl Session {
     fn discover(state: &SharedState) -> Result<Self> {
-        Self::discover_with_deadline(state, None)
-    }
-
-    fn discover_with_deadline(state: &SharedState, deadline: Option<Instant>) -> Result<Self> {
         let local = state.attested_computer().ok_or_else(unavailable)?;
         let client = state.fleet_client();
         let access = client.access(state).ok_or_else(unavailable)?;
@@ -264,8 +254,7 @@ impl Session {
             handle.set(runtime.handle().clone()).unwrap();
             stop
         });
-        let Discovery::Roster(roster) = round(&runtime, client.discover_before(&access, deadline))?
-        else {
+        let Discovery::Roster(roster) = round(&runtime, client.discover(&access))? else {
             return Err(unavailable());
         };
         Ok(Self {
@@ -275,7 +264,6 @@ impl Session {
             #[cfg(test)]
             _clock: clock,
             runtime,
-            deadline,
         })
     }
 
@@ -283,14 +271,10 @@ impl Session {
         &self,
         jobs: BTreeMap<String, Vec<Value>>,
     ) -> Result<BTreeMap<String, RemoteReply<Vec<T>>>> {
-        round(&self.runtime, async {
-            match self.deadline {
-                Some(deadline) => {
-                    client::fetch_with_deadline(&self.access, &self.roster, jobs, deadline).await
-                }
-                None => client::fetch(&self.access, &self.roster, jobs).await,
-            }
-        })
+        round(
+            &self.runtime,
+            client::fetch(&self.access, &self.roster, jobs),
+        )
     }
 
     fn fetch<T: DeserializeOwned>(
@@ -387,8 +371,7 @@ impl Session {
         let (entries, parts, warnings) = if shared && origin == Origin::CortexKit {
             let (credit, rejected) =
                 self.shared_credit(state, now, BillingRead::Report(request))?;
-            let (entries, peers) =
-                self.all_shared_checked(&share, &credit, rejected, |_, _| Ok(()))?;
+            let (entries, peers) = self.all_shared(&share, &credit, rejected)?;
             let (mut parts, mut hits) = split_figure_replies(peers);
             let (local, local_hits) = state.with_read_op(|conn| {
                 match &credit.conflicts {
@@ -454,20 +437,15 @@ impl Session {
         let zone = state.allowance_time_zone().zone();
         let inputs = state.with_read_op(|conn| -> Result<_> {
             let plan = match read {
-                BillingRead::Report(request) => {
-                    Plan::load(conn, request, zone, Some(now)).map(Some)
-                }
-                BillingRead::Overview(selection) => selection.allowance_plan(conn, zone),
-                BillingRead::Runs => Plan::up_to(conn, zone, now).map(Some),
+                BillingRead::Report(request) => Plan::load(conn, request, zone, Some(now)),
+                BillingRead::Runs => Plan::up_to(conn, zone, now),
             }
             .map_err(map_report_error)?;
-            plan.map(|plan| plan.local_usage(conn).map(|usage| (plan, usage)))
-                .transpose()
+            plan.local_usage(conn)
+                .map(|usage| (plan, usage))
                 .map_err(map_report_error)
         })?;
-        let Some((plan, usage)) = inputs else {
-            return Ok((Billing::default(), BTreeMap::new()));
-        };
+        let (plan, usage) = inputs;
         let queries = plan
             .requests()
             .iter()

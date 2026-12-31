@@ -36,7 +36,7 @@ pub(super) fn refuse_device_read(method: &str, route: &RouteBind) -> Option<Hand
         return None;
     }
     let required = match method {
-        ops::OP_STEPS_SUMMARY | ops::OP_STEPS_HOSTS | ops::OP_FIRST_RECORDED | ops::OP_OVERVIEW
+        ops::OP_STEPS_SUMMARY | ops::OP_STEPS_HOSTS | ops::OP_FIRST_RECORDED
             if route.paired_device != Some(FederatedPeerClass::App) =>
         {
             "a paired desktop"
@@ -177,11 +177,45 @@ mod tests {
     use tokio::{net::TcpStream, task::JoinHandle, time::timeout};
 
     mod first_recorded;
-    mod overview;
-    mod overview_samples;
     mod phone_samples;
     mod route_bind_samples;
     mod shared_credit;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn removed_overview_is_an_unknown_method_on_app_and_phone_routes() {
+        let mut route = ServingRoute::start().await;
+        let app = format!("fed-app:{PEER_FINGERPRINT}");
+        let phone = format!("fed-phone:{PEER_FINGERPRINT}");
+        route.bind(5, Principal::Direct, "local", None, false).await;
+        route
+            .bind(
+                6,
+                reserved("callosum"),
+                &app,
+                Some(FederatedPeerClass::App),
+                false,
+            )
+            .await;
+        route
+            .bind(
+                7,
+                reserved("callosum"),
+                &phone,
+                Some(FederatedPeerClass::Phone),
+                false,
+            )
+            .await;
+        let params = json!({
+            "timezone":"UTC", "grain":"day", "split":"model", "lists":[],
+            "current":{"from_ms":4,"to_ms":5,"compare_to_ms":5},
+            "previous":{"from_ms":2,"to_ms":3,"compare_to_ms":2},
+        });
+        for channel in [5, 6, 7] {
+            let reply = route.call(channel, "spend.overview", &params).await;
+            assert_refused(&reply, "unknown_method", &format!("channel {channel}"));
+        }
+        route.finish().await;
+    }
 
     const LOCAL_BOX: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
     // The peer computer's fingerprint as Connected Devices stamps it on a

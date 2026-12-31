@@ -3,7 +3,7 @@ use std::path::Path;
 use sha2::{Digest, Sha256};
 
 use super::super::allowance_vectors::{seed_call, Call};
-use super::readers::{list_params, multi_month, overview_params};
+use super::readers::{list_params, multi_month};
 use super::*;
 
 const DIR: &str = concat!(
@@ -29,22 +29,21 @@ fn empty() -> Value {
     served(ops::OP_REPORT, params, result)
 }
 
-fn disputed() -> Value {
+#[test]
+fn shared_credit_report_keeps_both_computers_billed_when_one_lacks_a_setting() {
     let local = state(LOCAL);
     seed(&local, true);
     let peer = state(OWNER);
     seed(&peer, false);
     let daemon = serve_peer(OWNER, &peer);
     daemon.install(&local);
-    let params = overview_params(AT, AT + 1);
-    let result =
-        ops::dispatch_with_clock(&local, ops::OP_OVERVIEW, params.clone(), || NOW).unwrap();
+    let result = report(&local, report_params()).unwrap();
     assert_eq!(
         result["credit_warnings"],
         json!([{"month":"2025-01","keys":1}])
     );
-    assert_eq!(result["current"]["totals"][0]["total_nanos"], 12_000_000);
-    served(ops::OP_OVERVIEW, params, result)
+    assert_eq!(result["totals"][0]["total_nanos"], 12_000_000);
+    assert_eq!(entry(&result, OWNER)["included"], true);
 }
 
 fn incomplete() -> Value {
@@ -125,11 +124,16 @@ fn paged_runs(disputed: bool) -> Value {
     json!({"pages":[served(ops::OP_RUNS_LIST, params, first), served(ops::OP_RUNS_LIST, next, second)]})
 }
 
-fn samples() -> [(&'static str, String); 6] {
+const RETIRED_SAMPLE: &str = "disputed-overview.json";
+const RETIRED_BODY: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/test-vectors/shared-credit-history-v1/disputed-overview.json"
+));
+
+fn samples() -> [(&'static str, String); 5] {
     let (params, result) = multi_month();
     [
         ("empty-report.json", empty()),
-        ("disputed-overview.json", disputed()),
         ("incomplete-computer.json", incomplete()),
         (
             "multi-month-report.json",
@@ -147,10 +151,16 @@ fn samples() -> [(&'static str, String); 6] {
 }
 
 fn checksums(samples: &[(&str, String)]) -> String {
-    samples
+    let mut sums: Vec<_> = samples
         .iter()
         .map(|(name, bytes)| format!("{:x}  {name}\n", Sha256::digest(bytes)))
-        .collect()
+        .collect();
+    // Keep checking the entire published set, including the retired sample's bytes.
+    sums.insert(
+        1,
+        format!("{:x}  {RETIRED_SAMPLE}\n", Sha256::digest(RETIRED_BODY)),
+    );
+    sums.concat()
 }
 
 #[test]
@@ -178,5 +188,6 @@ fn shared_credit_write_served_samples() {
     for (name, result) in &samples {
         std::fs::write(dir.join(name), result).unwrap();
     }
+    std::fs::write(dir.join(RETIRED_SAMPLE), RETIRED_BODY).unwrap();
     std::fs::write(dir.join("SHA256SUMS"), checksums(&samples)).unwrap();
 }

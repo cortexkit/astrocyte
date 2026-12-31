@@ -12,7 +12,6 @@ workspace = true
 
 [dependencies]
 base64 = { workspace = true }
-ruzstd = { workspace = true }
 cortexkit-role-media = { workspace = true }
 cortexkit-usage-steps = { workspace = true }
 cortexkit-role-llm-runner = { workspace = true }

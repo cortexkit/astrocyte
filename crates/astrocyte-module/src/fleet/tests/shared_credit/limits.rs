@@ -129,22 +129,13 @@ fn shared_credit_checks_the_local_calendar_before_asking_peers() {
         roster(vec![computer(OWNER, "owner", json!("Peer"), true, true)])
     });
     daemon.install(&local);
-    let overview = json!({"timezone":"UTC","grain":"day","split":"model","lists":[],
-        "computers":"fleet","credit_history":"shared",
-        "current":{"from_ms":AT,"to_ms":AT+1,"compare_to_ms":AT},
-        "previous":{"from_ms":AT-DAY,"to_ms":AT-DAY+1,"compare_to_ms":AT-DAY}});
-    for (method, params) in [
-        (ops::OP_REPORT, report_params()),
-        (ops::OP_OVERVIEW, overview),
-    ] {
-        let error = ops::dispatch_with_clock(&local, method, params, || NOW).unwrap_err();
-        assert_eq!(
-            error,
-            (
-                "credit_history_too_large".into(),
-                "The monthly credit history is too large to combine.".into()
-            )
-        );
-    }
+    let error = report(&local, report_params()).unwrap_err();
+    assert_eq!(
+        error,
+        (
+            "credit_history_too_large".into(),
+            "The monthly credit history is too large to combine.".into()
+        )
+    );
     assert_eq!(daemon.requests().len(), 1);
 }

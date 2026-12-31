@@ -18,11 +18,13 @@ use tokio_util::sync::CancellationToken;
 #[cfg(test)]
 mod allowance_vectors;
 #[cfg(test)]
+mod deadlines;
+#[cfg(test)]
 mod origin;
 #[cfg(test)]
-mod overview;
-#[cfg(test)]
 mod paid_extras_report;
+#[cfg(test)]
+mod report_rounds;
 #[cfg(test)]
 mod runs_summary;
 #[cfg(test)]
@@ -53,8 +55,6 @@ pub enum Reply {
     Result(Value),
     Refusal(&'static str, &'static str),
     Unavailable(Value),
-    #[cfg(test)]
-    RoutedError(subc_protocol::ErrorBody),
     Invalid,
 }
 
@@ -132,8 +132,6 @@ impl Daemon {
                                             Reply::Result(result) => (FrameType::Response, json!({"result":result})),
                                             Reply::Refusal(code, message) => (FrameType::Error, json!({"code":code,"message":message})),
                                             Reply::Unavailable(detail) => (FrameType::Error, json!({"code":"target_unavailable","message":"unavailable","detail":detail})),
-                                            #[cfg(test)]
-                                            Reply::RoutedError(error) => (FrameType::Error, json!(error)),
                                             Reply::Invalid => (FrameType::Response, json!({"wrong":7})),
                                         }
                                     };
@@ -194,6 +192,13 @@ fn state(id: &str) -> SharedState {
 #[cfg(test)]
 fn open(request: &Value) -> bool {
     request["op"] == "route.open"
+}
+
+#[cfg(test)]
+async fn serve_share(state: SharedState, params: Value) -> Value {
+    tokio::task::spawn_blocking(move || dispatch_share_read(&state, params).unwrap())
+        .await
+        .unwrap()
 }
 
 #[cfg(test)]

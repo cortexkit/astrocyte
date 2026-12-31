@@ -3,13 +3,6 @@ use super::*;
 
 const PAID: i64 = 6_000_000;
 
-pub(super) fn overview_params(from: i64, to: i64) -> Value {
-    json!({"grain":"day","timezone":"UTC","split":"model","lists":[],
-        "computers":"fleet","credit_history":"shared",
-        "current":{"from_ms":from,"to_ms":to,"compare_to_ms":to},
-        "previous":{"from_ms":from-DAY,"to_ms":from,"compare_to_ms":from}})
-}
-
 pub(super) fn list_params(from: i64, to: i64) -> Value {
     json!({"v":2,"from_ms":from,"to_ms":to,"computers":"fleet","credit_history":"shared","limit":1})
 }
@@ -47,7 +40,7 @@ fn usd_total(reply: &Value) -> &Value {
 }
 
 #[test]
-fn shared_credit_peer_only_witness_reaches_report_and_overview_and_all_readers_agree() {
+fn shared_credit_peer_only_witness_reaches_report_and_runs() {
     let local = state(LOCAL);
     let peer = state(OWNER);
     let prior = AT - 2 * DAY;
@@ -93,13 +86,6 @@ fn shared_credit_peer_only_witness_reaches_report_and_overview_and_all_readers_a
         report_request["from_ms"] = json!(AT + 2);
         report_request["to_ms"] = json!(AT + 3);
         let report = report(&local, report_request).unwrap();
-        let overview = ops::dispatch_with_clock(
-            &local,
-            ops::OP_OVERVIEW,
-            overview_params(AT + 2, AT + 3),
-            || NOW,
-        )
-        .unwrap();
         let list =
             ops::dispatch_with_clock(&local, ops::OP_RUNS_LIST, list_params(AT, AT + 3), || NOW)
                 .unwrap();
@@ -111,9 +97,6 @@ fn shared_credit_peer_only_witness_reaches_report_and_overview_and_all_readers_a
         )
         .unwrap();
         check_report_totals(usd_total(&report), expected, PAID, PAID - expected);
-        let current = usd_total(&overview["current"]);
-        assert_eq!(current["total_nanos"], expected, "overview: {overview}");
-        assert_eq!(current["list_value"]["nanos"], PAID);
         for figures in [
             &list["totals"],
             &list["rows"][0]["whole"],
@@ -126,7 +109,7 @@ fn shared_credit_peer_only_witness_reaches_report_and_overview_and_all_readers_a
         } else {
             assert_eq!(list["totals"]["allowance_credit"], usd(PAID - expected));
         }
-        for result in [&report, &overview, &list, &detail] {
+        for result in [&report, &list, &detail] {
             assert_eq!(result["credit_warnings"], warning);
             assert!(result.get("credit_hits").is_none());
         }
@@ -138,20 +121,20 @@ fn shared_credit_peer_only_witness_reaches_report_and_overview_and_all_readers_a
             let params = &request["params"];
             matches!(
                 params["part"].as_str(),
-                Some("report" | "overview" | "runs_list" | "runs_detail")
+                Some("report" | "runs_list" | "runs_detail")
             )
             .then_some(params)
         })
         .collect();
-    assert_eq!(figures.len(), 8);
-    for request in &figures[..4] {
+    assert_eq!(figures.len(), 6);
+    for request in &figures[..3] {
         assert_eq!(
             request["allowance"]["fractions"][KEY]["2025-01-15"],
             json!(["2000000", "6000000"])
         );
         assert!(request.get("credit_conflicts").is_none());
     }
-    for request in &figures[4..] {
+    for request in &figures[3..] {
         assert_eq!(
             request["credit_conflicts"]["pairs"],
             json!([[KEY, "2025-01"]])
@@ -184,7 +167,7 @@ fn check_heads(state: &SharedState, expected: &[i64]) {
 }
 
 #[test]
-fn shared_credit_overview_warns_when_only_local_figures_witness() {
+fn shared_credit_report_warns_when_only_local_figures_witness() {
     let local = state(LOCAL);
     seed(&local, true);
     let peer = state(OWNER);
@@ -192,7 +175,7 @@ fn shared_credit_overview_warns_when_only_local_figures_witness() {
         &peer,
         false,
         "broca",
-        "outside-both-windows",
+        "outside-report-window",
         Call {
             at: AT - 2 * DAY,
             ..Call::default()
@@ -200,14 +183,12 @@ fn shared_credit_overview_warns_when_only_local_figures_witness() {
     );
     let daemon = serve_peer(OWNER, &peer);
     daemon.install(&local);
-    let selected = ops::dispatch_with_clock(
-        &local,
-        ops::OP_OVERVIEW,
-        overview_params(AT, AT + 1),
-        || NOW,
-    )
-    .unwrap();
-    assert_eq!(selected["current"]["totals"][0]["total_nanos"], PAID);
+    let mut params = report_params();
+    params["from_ms"] = json!(AT);
+    params["to_ms"] = json!(AT + 1);
+    let selected = report(&local, params).unwrap();
+    assert_eq!(usd_total(&selected)["total_nanos"], PAID);
+    assert_eq!(entry(&selected, OWNER)["totals"], json!([]));
     assert_eq!(
         selected["credit_warnings"],
         json!([{"month":"2025-01","keys":1}])

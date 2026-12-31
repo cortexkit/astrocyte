@@ -27,7 +27,6 @@ use serde_json::{json, Map, Value};
 use subc_client_rs::HandlerOutcome;
 
 mod credit;
-pub(super) mod overview;
 
 use credit::{
     cortexkit_origin, history_read_error, malformed_history, refuse_unmanaged_credit, wire_value,
@@ -47,13 +46,12 @@ pub enum SharePart {
     MultiplierHours,
     AllowanceUsage,
     FirstRecorded,
-    Overview,
     AllowanceCalendar,
     AllowanceEvidence,
 }
 
 impl SharePart {
-    const ALL: [Self; 10] = [
+    const ALL: [Self; 9] = [
         Self::Report,
         Self::Quota,
         Self::RunsList,
@@ -61,7 +59,6 @@ impl SharePart {
         Self::MultiplierHours,
         Self::AllowanceUsage,
         Self::FirstRecorded,
-        Self::Overview,
         Self::AllowanceCalendar,
         Self::AllowanceEvidence,
     ];
@@ -75,7 +72,6 @@ impl SharePart {
             Self::MultiplierHours => "multiplier_hours",
             Self::AllowanceUsage => "allowance_usage",
             Self::FirstRecorded => "first_recorded",
-            Self::Overview => "overview",
             Self::AllowanceCalendar => "allowance_calendar",
             Self::AllowanceEvidence => "allowance_evidence",
         }
@@ -97,7 +93,6 @@ enum Request {
     MultiplierHours(MultiplierHoursRequest),
     AllowanceUsage(UsageRequest),
     FirstRecorded(FirstRecordedRequest),
-    Overview(overview::Request),
     AllowanceCalendar(CalendarRequest),
     AllowanceEvidence(EvidenceRequest),
 }
@@ -322,7 +317,6 @@ fn decode(params: Value) -> Result<Request, Refusal> {
             Ok(Request::AllowanceEvidence(request))
         }
         SharePart::FirstRecorded => Ok(Request::FirstRecorded(decode_members(members)?)),
-        SharePart::Overview => overview::Request::decode(members).map(Request::Overview),
     }
 }
 
@@ -395,7 +389,6 @@ fn read_share(state: &SharedState, params: Value, routed: bool) -> ShareResult {
             origin: request.origin,
             first_recorded_ms: first_recorded::local(state, request.origin)?,
         })?),
-        Request::Overview(request) => request.read(state, routed),
         Request::AllowanceUsage(request) => {
             let part =
                 state.with_read_op(|conn| request.read_part(conn).map_err(map_report_error))?;
@@ -584,7 +577,6 @@ pub(super) fn params_schema() -> Value {
         }),
     );
     let report = origin_and_allowance_schema(operation_params_schema(super::OP_REPORT), &allowance);
-    let overview = origin_and_allowance_schema(overview::selection_schema(), &allowance);
     let quota = operation_params_schema(super::OP_QUOTA_HISTORY);
     let mut runs = operation_params_schema(super::OP_RUNS_LIST);
     runs.as_object_mut().unwrap().remove("allOf");
@@ -625,7 +617,6 @@ pub(super) fn params_schema() -> Value {
         part_schema(&closed_object(&["origin"], json!({
             "origin": first_recorded::origin_schema()
         })), SharePart::FirstRecorded, &integer),
-        part_schema(&overview, SharePart::Overview, &integer),
         part_schema(&credit::calendar_schema(), SharePart::AllowanceCalendar, &integer),
         part_schema(&credit::evidence_schema(), SharePart::AllowanceEvidence, &integer),
     ]})
@@ -658,7 +649,7 @@ fn part_schema(public: &Value, part: SharePart, integer: &Value) -> Value {
     required.extend([json!("v"), json!("part")]);
     if matches!(
         part,
-        SharePart::Report | SharePart::RunsList | SharePart::RunsDetail | SharePart::Overview
+        SharePart::Report | SharePart::RunsList | SharePart::RunsDetail
     ) {
         required.push(json!("now_ms"));
         shape["properties"]["now_ms"] = integer.clone();
@@ -689,7 +680,6 @@ mod tests {
     use sha2::{Digest, Sha256};
 
     mod origin;
-    mod overview;
     mod shared_credit;
 
     const COMPUTER: &str = "00000000000000000000000000000001";
@@ -765,7 +755,6 @@ mod tests {
                 && tag != "allowance_calendar"
                 && tag != "allowance_evidence"
                 && tag != "first_recorded"
-                && tag != "overview"
                 && part["properties"].get("view").is_none()
         });
         for part in parts {

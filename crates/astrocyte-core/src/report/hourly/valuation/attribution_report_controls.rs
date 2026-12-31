@@ -1,5 +1,5 @@
 use super::*;
-use crate::report::{allowances, fleet, spend_attribution_reports_in_zone, spend_report_in_zone};
+use crate::report::{allowances, fleet, spend_report_in_zone};
 use sha2::{Digest, Sha256};
 
 const NOW: i64 = 4 * DAY_MS;
@@ -112,7 +112,7 @@ fn fingerprint(value: impl Serialize) -> String {
 }
 
 #[test]
-fn attribution_batch_single_request_controls() {
+fn attribution_report_single_request_controls() {
     let mut conn = fixture();
     let mut queries = breakdowns();
     queries.extend([
@@ -173,7 +173,7 @@ fn usd(report: &SpendReport) -> &SpendTotal {
 }
 
 #[test]
-fn attribution_batch_credit_owners_come_only_from_the_selected_calls() {
+fn attribution_report_credit_owners_come_only_from_the_selected_calls() {
     let mut conn = conn();
     conn.execute(
         "INSERT INTO vault_allowance_history VALUES('free','1970-01','2','token',1)",
@@ -255,15 +255,13 @@ fn attribution_batch_credit_owners_come_only_from_the_selected_calls() {
 }
 
 #[test]
-fn attribution_batch_projects_once_and_preserves_credit_rounding() {
+fn attribution_report_preserves_credit_rounding_and_fee_denominators() {
     let mut conn = fully_rated_fixture();
     let mut queries = breakdowns();
-    for phase in ["dirty", "unvalued", "cached", "attribution dirty"] {
+    summaries(&mut conn);
+    prepare(&mut conn);
+    for phase in ["cached", "attribution dirty"] {
         match phase {
-            "unvalued" => {
-                summaries(&mut conn);
-                prepare(&mut conn);
-            }
             "cached" => {
                 drain(&mut conn);
             }
@@ -276,16 +274,6 @@ fn attribution_batch_projects_once_and_preserves_credit_rounding() {
             _ => {}
         }
         let tx = conn.unchecked_transaction().unwrap();
-        let read = || spend_attribution_reports_in_zone(&tx, &queries, NOW, ZONE).unwrap();
-        if matches!(phase, "dirty" | "unvalued") {
-            let controls = queries
-                .iter()
-                .map(|query| spend_report_in_zone(&tx, query, NOW, ZONE).unwrap())
-                .collect::<Vec<_>>();
-            same_bytes(read(), controls);
-            continue;
-        }
-        let (reports, sql, _) = super::super::perf_tests::captured(&tx, read);
         let counts = |sql: &[String]| {
             let cell = |text: &&String| text.contains("FROM attribution_valuation_cell WHERE");
             let allowance = |text: &&String| {
@@ -303,19 +291,13 @@ fn attribution_batch_projects_once_and_preserves_credit_rounding() {
             ]
         };
         let expected_cells = if phase == "cached" { 3 } else { 2 };
-        assert_eq!(counts(&sql), [expected_cells, 2, 1]);
-        let (controls, repeated, _) = super::super::perf_tests::captured(&tx, || {
+        let (reports, sql, _) = super::super::perf_tests::captured(&tx, || {
             queries
                 .iter()
                 .map(|query| spend_report_in_zone(&tx, query, NOW, ZONE).unwrap())
                 .collect::<Vec<_>>()
         });
-        assert_eq!(
-            counts(&repeated),
-            [3 * expected_cells, 6, 3],
-            "three single reads are not a shared pass"
-        );
-        same_bytes(&reports, &controls);
+        assert_eq!(counts(&sql), [3 * expected_cells, 6, 3]);
         for ((report, query), (a, b)) in reports.iter().zip(&queries).zip([
             (Some("project-a"), None),
             (Some("agent-a"), Some("agent-b")),
@@ -382,13 +364,10 @@ fn attribution_batch_projects_once_and_preserves_credit_rounding() {
     queries[0].grain = "range".into();
     queries[0].from_ms = Some(SEAM + 10);
     let tx = conn.unchecked_transaction().unwrap();
-    let reports = spend_attribution_reports_in_zone(&tx, &queries, NOW, ZONE).unwrap();
-    for (report, query) in reports.iter().zip(&queries) {
-        same_bytes(
-            report,
-            &spend_report_in_zone(&tx, query, NOW, ZONE).unwrap(),
-        );
-    }
+    let reports: Vec<_> = queries
+        .iter()
+        .map(|query| spend_report_in_zone(&tx, query, NOW, ZONE).unwrap())
+        .collect();
     assert_eq!(usd(&reports[0]).allowance_credit, AllowanceCredit::usd(2));
     assert_eq!(usd(&reports[3]).allowance_credit, AllowanceCredit::usd(3));
     let billed = reports[3]
@@ -404,7 +383,8 @@ fn attribution_batch_projects_once_and_preserves_credit_rounding() {
             "where":{"alfonso":["agent-a"]}
         }))
     });
-    for report in spend_attribution_reports_in_zone(&tx, &filtered, NOW, ZONE).unwrap() {
+    for query in &filtered {
+        let report = spend_report_in_zone(&tx, query, NOW, ZONE).unwrap();
         assert_eq!(usd(&report).allowance_credit, AllowanceCredit::usd(1));
         assert_eq!(
             report
@@ -419,7 +399,7 @@ fn attribution_batch_projects_once_and_preserves_credit_rounding() {
 }
 
 #[test]
-fn attribution_batch_fleet_allocates_fees_after_combining_computer_weights() {
+fn attribution_fleet_report_allocates_fees_after_combining_computer_weights() {
     let mut local = fully_rated_fixture();
     let mut peer = fully_rated_fixture();
     call(
@@ -446,25 +426,15 @@ fn attribution_batch_fleet_allocates_fees_after_combining_computer_weights() {
             [plan.local_usage(&peer).unwrap()],
         )
         .unwrap();
-    let parts = |db| fleet::read_billed_attribution_parts(db, &queries, NOW, &billing).unwrap();
-    for ((query, local_part), peer_part) in queries.iter().zip(parts(&local)).zip(parts(&peer)) {
-        let control = |db| fleet::read_billed_part(db, query, NOW, &billing).unwrap();
-        let inputs = |local_part, peer_part| {
-            BTreeMap::from([("local".into(), local_part), ("peer".into(), peer_part)])
-        };
+    for query in &queries {
+        let part = |db| fleet::read_billed_part(db, query, NOW, &billing).unwrap();
         let merged = fleet::merge(
             query,
             NOW,
             "local",
-            inputs(local_part.clone(), peer_part.clone()),
+            BTreeMap::from([("local".into(), part(&local)), ("peer".into(), part(&peer))]),
         )
         .unwrap();
-        let expected =
-            fleet::merge(query, NOW, "local", inputs(control(&local), control(&peer))).unwrap();
-        same_bytes(local_part, control(&local));
-        same_bytes(peer_part, control(&peer));
-        same_bytes(&merged.report, &expected.report);
-        same_bytes(&merged.computers, &expected.computers);
         let total = merged
             .report
             .totals
@@ -484,56 +454,15 @@ fn attribution_batch_fleet_allocates_fees_after_combining_computer_weights() {
 }
 
 #[test]
-fn attribution_batch_refuses_incompatible_requests_without_reading() {
-    let conn = Connection::open_in_memory().unwrap();
-    let queries = breakdowns();
-    let invalid = |batch: &[ReportRequest]| {
-        assert!(matches!(
-            spend_attribution_reports_in_zone(&conn, batch, NOW, ZONE),
-            Err(ReportError::Integrity(_) | ReportError::Refused(_))
-        ));
-        assert!(matches!(
-            fleet::read_billed_attribution_parts(
-                &conn,
-                batch,
-                NOW,
-                &allowances::Billing::default()
-            ),
-            Err(ReportError::Integrity(_) | ReportError::Refused(_))
-        ));
-    };
-    invalid(&[]);
-    invalid(&[queries.clone(), queries.clone()].concat());
-    for change in [
-        json!({"grouping":[]}),
-        json!({"grouping":["alfonso","project_id"]}),
-        json!({"grouping":["model"]}),
-        json!({"grouping":["task"]}),
-        json!({"where":{"model":["b"]}}),
-        json!({"where":{"origin":["unmanaged"],"model":["a"]}}),
-        json!({"where":{"project":["/recorded/folder"]}}),
-        json!({"timezone":"UTC"}),
-        json!({"grain":"week"}),
-        json!({"grain":"hour", "timezone":"UTC"}),
-        json!({"from_ms":null,"to_ms":null}),
-        json!({"to_ms":SEAM + 3 * DAY_MS}),
-    ] {
-        let mut changed = serde_json::to_value(&queries[1]).unwrap();
-        changed
-            .as_object_mut()
-            .unwrap()
-            .extend(change.as_object().unwrap().clone());
-        invalid(&[queries[0].clone(), serde_json::from_value(changed).unwrap()]);
-    }
+fn empty_hourly_attribution_reports_have_no_rows_or_totals() {
     let empty = super::conn();
     let hourly = ["alfonso", "workload"].map(|group| {
         request(json!({
             "grouping":[group], "grain":"hour", "from_ms":1, "to_ms":HOUR_MS,
         }))
     });
-    let reports = spend_attribution_reports_in_zone(&empty, &hourly, NOW, chrono_tz::UTC).unwrap();
-    assert_eq!(reports.len(), 2);
-    assert!(reports
-        .iter()
-        .all(|report| report.rows.is_empty() && report.totals.is_empty()));
+    for query in &hourly {
+        let report = spend_report_in_zone(&empty, query, NOW, chrono_tz::UTC).unwrap();
+        assert!(report.rows.is_empty() && report.totals.is_empty());
+    }
 }

@@ -45,13 +45,6 @@ impl Session {
         let zone = state.allowance_time_zone().zone();
         let calendar = match read {
             BillingRead::Report(request) => CalendarRequest::for_report(request, zone, now),
-            BillingRead::Overview(selection) => CalendarRequest::for_spans(
-                zone,
-                selection
-                    .reports()
-                    .iter()
-                    .map(|report| report.normalized_range()),
-            ),
             BillingRead::Runs => CalendarRequest::through(zone, now),
         }
         .map_err(read_error)?;
@@ -62,14 +55,12 @@ impl Session {
         let ids = self.credit_peers(&BTreeMap::new());
         let mut rejected = BTreeMap::new();
         let mut calendars = BTreeMap::new();
-        let phases = if self.deadline.is_some() { 3 } else { 2 };
-        let deadline = self.deadline.unwrap_or_else(|| {
-            self.runtime
-                .block_on(async { Instant::now() + client::COMPUTER_TIMEOUT })
-        });
+        let deadline = self
+            .runtime
+            .block_on(async { Instant::now() + client::COMPUTER_TIMEOUT });
         if !ids.is_empty() {
             let body = body(HistoryParams::new(SharePart::AllowanceCalendar, &calendar))?;
-            let replies = self.credit_round(ids, &[body], deadline, phases, |_, reply| {
+            let replies = self.credit_round(ids, &[body], deadline, 2, |_, reply| {
                 calendar
                     .decode_part_bounded(reply, FRAME_LIMIT, HEADER_LEN)
                     .map_err(invalid_evidence)
@@ -137,7 +128,7 @@ impl Session {
                 calendars.into_keys().collect(),
                 &bodies,
                 deadline,
-                phases - 1,
+                1,
                 |index, reply| {
                     plan.requests()[index]
                         .decode_part(reply)
@@ -206,21 +197,19 @@ impl Session {
         })
     }
 
-    pub(super) fn all_shared_checked<T: DeserializeOwned>(
+    pub(super) fn all_shared<T: DeserializeOwned>(
         &self,
         share: &Value,
         credit: &Credit,
         rejected: BTreeMap<String, Failure>,
-        check: impl Fn(&str, &T) -> RemoteReply<()>,
     ) -> Result<SharedFigures<T>> {
         let ids = self.credit_peers(&rejected);
         let mut replies = BTreeMap::new();
         if !ids.is_empty() {
             let body = credit.figure_body(share)?;
-            let deadline = self.deadline.unwrap_or_else(|| {
-                self.runtime
-                    .block_on(async { Instant::now() + client::COMPUTER_TIMEOUT })
-            });
+            let deadline = self
+                .runtime
+                .block_on(async { Instant::now() + client::COMPUTER_TIMEOUT });
             replies = self
                 .credit_round(ids, &[body], deadline, 1, |_, reply| {
                     share_read::decode_figure_reply(reply, credit.conflicts.as_ref(), None)
@@ -235,7 +224,7 @@ impl Session {
                 })
                 .collect();
         }
-        Ok(self.collect_figures(replies, rejected, |id, reply| check(id, &reply.figures)))
+        Ok(self.collect_figures(replies, rejected, |_, _| Ok(())))
     }
 
     /// Runs list can give each computer different walk state. Preflight every

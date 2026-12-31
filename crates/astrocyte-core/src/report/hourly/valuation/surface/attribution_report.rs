@@ -332,7 +332,7 @@ impl AllowanceRead<'_> {
         live: &mut Live<'_>,
         dictionary: &mut Dictionary<'_>,
         request: &Request<'_>,
-        outputs: &mut [Output<'_>],
+        output: &mut Output<'_>,
         range: (i64, i64),
         bounds: (i64, i64),
     ) -> Result<(), ReportError> {
@@ -341,15 +341,13 @@ impl AllowanceRead<'_> {
                 match adjustment {
                     Adjustment::Conflict(index) => self.billing.hit(index),
                     Adjustment::Discount(fraction) => {
-                        for output in &mut *outputs {
-                            output.credits.observe(
-                                bucket(output.grouping, bounds, key),
-                                date,
-                                payer,
-                                fraction,
-                                nanos,
-                            )?;
-                        }
+                        output.credits.observe(
+                            bucket(output.grouping, bounds, key),
+                            date,
+                            payer,
+                            fraction,
+                            nanos,
+                        )?;
                     }
                 }
             }
@@ -462,7 +460,7 @@ impl Population {
     fn observe(
         &mut self,
         request: &Request<'_>,
-        outputs: &mut [Output<'_>],
+        output: &mut Output<'_>,
         slice: Slice<'_>,
         cells: &ReportCells,
     ) -> Result<(), ReportError> {
@@ -487,13 +485,11 @@ impl Population {
             self.staleness.merge(&cell.value.recorded.cell)?;
             let total = self.totals.entry(key.currency.clone()).or_default();
             slice.accumulate(total, key, member, cell)?;
-            for output in &mut *outputs {
-                let row = output
-                    .buckets
-                    .entry(bucket(output.grouping, slice.bounds, key))
-                    .or_default();
-                slice.accumulate(row, key, member, cell)?;
-            }
+            let row = output
+                .buckets
+                .entry(bucket(output.grouping, slice.bounds, key))
+                .or_default();
+            slice.accumulate(row, key, member, cell)?;
         }
         Ok(())
     }
@@ -591,139 +587,15 @@ pub(in crate::report) fn read(
     billing: ReportBilling<'_>,
 ) -> Result<ReportRead, ReportError> {
     let request = Request::new(raw)?;
-    let projected = project(conn, &request, std::slice::from_ref(raw), now, billing)?;
-    Ok(ReportRead {
-        output: projected
-            .outputs
-            .into_iter()
-            .next()
-            .ok_or(ReportError::Integrity("missing attribution projection"))?,
-        totals: projected.totals,
-        inputs: projected.inputs,
-    })
-}
-
-pub(in crate::report) struct Batch<'a> {
-    common: Request<'a>,
-    requests: &'a [ReportRequest],
-}
-
-impl<'a> Batch<'a> {
-    pub(in crate::report) fn new(requests: &'a [ReportRequest]) -> Result<Self, ReportError> {
-        fn validate(raw: &ReportRequest) -> Result<Request<'_>, ReportError> {
-            if !analytics::attribution_request(raw)? || raw.grouping.len() != 1 {
-                return Err(ReportError::Integrity(
-                    "expected one attribution report dimension",
-                ));
-            }
-            let request = Request::new(raw)?;
-            if request.parsed.range.is_none()
-                || !matches!(request.parsed.grain, Grain::Day | Grain::Hour)
-            {
-                return Err(ReportError::Refused(ReportRefusal::InvalidRange));
-            }
-            Ok(request)
-        }
-
-        let Some((first, rest)) = requests.split_first() else {
-            return Err(ReportError::Integrity("empty attribution report batch"));
-        };
-        if requests.len() > 5 {
-            return Err(ReportError::Integrity(
-                "too many attribution report breakdowns",
-            ));
-        }
-        let common = validate(first)?;
-        for raw in rest {
-            let request = validate(raw)?;
-            if raw.filters != first.filters {
-                return Err(ReportError::Integrity(
-                    "attribution reports must share filters",
-                ));
-            }
-            if request.parsed.timezone != common.parsed.timezone
-                || request.parsed.grain != common.parsed.grain
-                || request.parsed.range != common.parsed.range
-            {
-                return Err(ReportError::Integrity(
-                    "attribution reports must share timezone, grain and bounds",
-                ));
-            }
-        }
-        Ok(Self { common, requests })
-    }
-
-    pub(in crate::report) fn first(&self) -> &'a ReportRequest {
-        self.common.raw
-    }
-
-    pub(in crate::report) fn reports(
-        self,
-        conn: &Connection,
-        now: i64,
-        billing: &Billing,
-    ) -> Result<Vec<SpendReport>, ReportError> {
-        let read = project(conn, &self.common, self.requests, now, billing.into())?;
-        let fees = read.inputs.fee_view(
-            self.first(),
-            now,
-            &read.totals,
-            read.outputs.first().is_some_and(ReportOutput::has_usd),
-        )?;
-        self.requests
-            .iter()
-            .zip(read.outputs)
-            .map(|(request, output)| {
-                output.finish(
-                    request,
-                    request.grain == "range",
-                    &read.totals,
-                    read.inputs.range,
-                    &fees,
-                )
-            })
-            .collect()
-    }
-
-    pub(in crate::report) fn parts(
-        self,
-        conn: &Connection,
-        now: i64,
-        billing: ReportBilling<'_>,
-    ) -> Result<Vec<ReportPart>, ReportError> {
-        let read = project(conn, &self.common, self.requests, now, billing)?;
-        let fees = read.inputs.part_fees(conn)?;
-        Ok(self
-            .requests
-            .iter()
-            .zip(read.outputs)
-            .zip(std::iter::repeat_n(fees, self.requests.len()))
-            .map(|((request, output), fees)| output.into_part(request, &read.totals, fees))
-            .collect())
-    }
-}
-
-struct ProjectionRead {
-    outputs: Vec<ReportOutput>,
-    totals: BTreeMap<Option<String>, Accumulator>,
-    inputs: ReportInputs,
-}
-
-#[cfg(test)]
-thread_local! {
-    pub(in crate::report) static PROJECTION_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    project(conn, &request, now, billing)
 }
 
 fn project(
     conn: &Connection,
     request: &Request<'_>,
-    projections: &[ReportRequest],
     now: i64,
     billing: ReportBilling<'_>,
-) -> Result<ProjectionRead, ReportError> {
-    #[cfg(test)]
-    PROJECTION_READS.set(PROJECTION_READS.get() + 1);
-
+) -> Result<ReportRead, ReportError> {
     let origin_sql = usage_origin::event_sql(request.parsed.origin);
     let (from, to) = request.range(conn, now)?;
     let cache = valuation_cache_state(conn)?;
@@ -743,9 +615,10 @@ fn project(
     let mut dictionary = Dictionary::new(
         conn,
         ["provider", "model"].map(|dimension| {
-            projections
+            request
+                .raw
+                .grouping
                 .iter()
-                .flat_map(|projection| &projection.grouping)
                 .chain(request.raw.filters.keys())
                 .any(|name| name == dimension)
         }),
@@ -756,14 +629,11 @@ fn project(
         resolver: crate::attribution::Resolver::default(),
     };
     let mut population_output = Population::default();
-    let mut outputs: Vec<_> = projections
-        .iter()
-        .map(|projection| Output {
-            grouping: &projection.grouping,
-            buckets: BTreeMap::new(),
-            credits: credits::Credits::default(),
-        })
-        .collect();
+    let mut output = Output {
+        grouping: &request.raw.grouping,
+        buckets: BTreeMap::new(),
+        credits: credits::Credits::default(),
+    };
     let mut day = DayWeights::default();
     let first = day_start(from).div_euclid(HOUR_MS);
     let fee_last = (to - 1).div_euclid(DAY_MS) * 24 + 23;
@@ -829,14 +699,14 @@ fn project(
                     &mut live,
                     &mut dictionary,
                     request,
-                    &mut outputs,
+                    &mut output,
                     (at, until),
                     ready.bounds,
                 )?;
             }
             population_output.observe(
                 request,
-                &mut outputs,
+                &mut output,
                 Slice {
                     bounds: ready.bounds,
                     hour,
@@ -935,7 +805,7 @@ fn project(
                     &mut live,
                     &mut dictionary,
                     request,
-                    &mut outputs,
+                    &mut output,
                     (at, until),
                     bounds,
                 )?;
@@ -956,7 +826,7 @@ fn project(
                 };
                 population_output.observe(
                     request,
-                    &mut outputs,
+                    &mut output,
                     Slice {
                         bounds,
                         hour,
@@ -993,7 +863,7 @@ fn project(
                 .insert("missing_occurred_at".into(), undated.events_undated);
         }
     }
-    let report = SpendReport {
+    let mut report = SpendReport {
         totals: population_output.recorded_totals()?,
         rows: Vec::new(),
         first_recorded_ms: first_recorded_ms(conn, request.parsed.origin)?,
@@ -1002,35 +872,24 @@ fn project(
         rate_staleness: population_output.staleness.staleness(now),
         hierarchy_resolution: None,
         // A report without an owner in it says nothing about missing owners.
-        attribution_coverage: projections
+        attribution_coverage: output
+            .grouping
             .iter()
-            .any(|projection| {
-                projection
-                    .grouping
-                    .iter()
-                    .chain(request.raw.filters.keys())
-                    .any(|name| analytics::is_attribution_dimension(name))
-            })
+            .chain(request.raw.filters.keys())
+            .any(|name| analytics::is_attribution_dimension(name))
             .then_some(population_output.coverage),
     };
-    let reports = std::iter::repeat_n(report, outputs.len());
-    let outputs = reports
-        .zip(outputs)
-        .map(|(mut report, output)| {
-            report.rows = output
-                .buckets
-                .iter()
-                .map(|(key, acc)| render_row(key.clone(), acc))
-                .collect::<Result<_, _>>()?;
-            output.credits.apply(&mut report, output.grouping)?;
-            Ok(ReportOutput {
-                report,
-                buckets: output.buckets,
-            })
-        })
-        .collect::<Result<_, ReportError>>()?;
-    Ok(ProjectionRead {
-        outputs,
+    report.rows = output
+        .buckets
+        .iter()
+        .map(|(key, acc)| render_row(key.clone(), acc))
+        .collect::<Result<_, _>>()?;
+    output.credits.apply(&mut report, output.grouping)?;
+    Ok(ReportRead {
+        output: ReportOutput {
+            report,
+            buckets: output.buckets,
+        },
         totals: population_output.totals,
         inputs: ReportInputs {
             day,

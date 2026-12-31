@@ -1,5 +1,4 @@
 use super::*;
-use crate::report::valuation::surface::OrdinaryBatch;
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use std::sync::{Arc, Mutex};
 
@@ -225,50 +224,43 @@ fn incomplete_ready_and_pending_hours_keep_recorded_money() {
 }
 
 #[test]
-fn ordinary_batch_accepts_common_normalized_bounds_only() {
-    let chart = request(&["project", "charge_basis"], 1, DAY_MS - 1);
-    let mut list = request(&["model"], 2, DAY_MS);
-    list.grain = "range".into();
-    assert!(OrdinaryBatch::new(&[&chart, &list]).is_ok());
-
-    for different in [
-        ReportRequest {
-            grain: "hour".into(),
-            ..list.clone()
-        },
-        ReportRequest {
-            timezone: "Asia/Kolkata".into(),
-            ..list.clone()
-        },
-        ReportRequest {
-            to_ms: Some(DAY_MS + 1),
-            ..list.clone()
-        },
-        ReportRequest {
-            filters: BTreeMap::from([("origin".into(), vec![Some("unmanaged".into())])]),
-            ..list.clone()
-        },
-        ReportRequest {
-            filters: BTreeMap::from([("plan".into(), vec![Some("api".into())])]),
-            ..list.clone()
-        },
-        ReportRequest {
-            grouping: vec!["alfonso".into()],
-            ..list.clone()
-        },
-        ReportRequest {
-            from_ms: None,
-            to_ms: None,
-            ..list.clone()
-        },
+fn ordinary_report_validates_unmanaged_requests_before_reading() {
+    let conn = Connection::open_in_memory().unwrap();
+    for (edits, expected) in [
+        (json!({"from_ms":3,"to_ms":1}), "invalid_range"),
+        (json!({"timezone":"unknown/zone"}), "invalid_timezone"),
+        (
+            json!({"where":{"origin":["unmanaged"],"model":[]}}),
+            "invalid_filter",
+        ),
+        (
+            json!({"grouping":["harness"],"grain":"range","where":{"origin":["unmanaged"],"alfonso":[null]}}),
+            "combination_unavailable",
+        ),
+        (
+            json!({"grouping":[],"grain":"hour","timezone":"Asia/Kolkata"}),
+            "hour_timezone_unsupported",
+        ),
+        (
+            json!({"grouping":[],"grain":"hour","to_ms":31*DAY_MS+1}),
+            "range_too_large",
+        ),
+        (json!({"to_ms":400*DAY_MS+1}), "range_too_large"),
+        (json!({"grouping":["model","model"]}), "invalid_grouping"),
     ] {
-        assert!(OrdinaryBatch::new(&[&chart, &different]).is_err());
+        let mut input = json!({"grouping":["model"],"grain":"day","timezone":"UTC",
+            "from_ms":1,"to_ms":DAY_MS+2,"where":{"origin":["unmanaged"]}});
+        input
+            .as_object_mut()
+            .unwrap()
+            .extend(edits.as_object().unwrap().clone());
+        let query = serde_json::from_value(input).unwrap();
+        let Err(ReportError::Refused(actual)) = spend_report(&conn, &query, NOW) else {
+            panic!("expected {expected} for {query:?}");
+        };
+        assert_eq!(actual.code(), expected, "{query:?}");
+        if expected == "invalid_grouping" {
+            assert_eq!(actual, ReportRefusal::DuplicateGrouping("model".into()));
+        }
     }
-    let invalid = ReportRequest {
-        grouping: vec!["model".into(), "model".into()],
-        ..list
-    };
-    assert!(matches!(OrdinaryBatch::new(&[&chart, &invalid]),
-        Err(ReportError::Refused(ReportRefusal::DuplicateGrouping(name))) if name == "model"));
-    assert!(OrdinaryBatch::new(&[]).is_err());
 }

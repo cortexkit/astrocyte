@@ -5,9 +5,7 @@ use crate::report::{
         shared::{CalendarRequest, CreditConflicts, EvidencePlan},
         AllowancePart, Billing,
     },
-    fleet,
-    overview::{self, SelectionRequest, Slot},
-    ReportRequest,
+    fleet, ReportRequest,
 };
 
 fn conflicts(pairs: &[(&str, &str)], billing: Option<&Billing>) -> CreditConflicts {
@@ -240,11 +238,10 @@ fn shared_credit_witnesses_follow_both_midnights_in_one_hour() {
 }
 
 #[test]
-fn shared_credit_witnesses_overview_keeps_previous_usage_after_comparison_cutoff() {
+fn shared_credit_witnesses_report_deduplicates_hits_and_keeps_priced_calls_without_usage() {
     let conn = test_support::conn();
     let utc_hour = |at: i64| at.div_euclid(HOUR) * HOUR;
-    let (previous_start, current_start, current_end) =
-        (utc_hour(FROM), utc_hour(SECOND_DAY), utc_hour(TO));
+    let (previous_start, current_start) = (utc_hour(FROM), utc_hour(SECOND_DAY));
     // Both sides disagree about a request allowance. The local priced call
     // measures tokens, not requests, but still witnesses the dispute.
     write(&conn, |tx| {
@@ -287,52 +284,38 @@ fn shared_credit_witnesses_overview_keeps_previous_usage_after_comparison_cutoff
     let month = "2025-01".parse().unwrap();
     pairs.push(("repeat".into(), month));
     paid(&conn, "prev", None, "repeat", previous_start + 1, 11);
-    paid(&conn, "curr", None, "repeat", current_start + 1, 19);
+    paid(&conn, "curr", None, "repeat", current_start - 1, 19);
     let conflicts = CreditConflicts::new(Kolkata, pairs, None).unwrap();
-    let selection = serde_json::from_value::<SelectionRequest>(json!({
-        "timezone":UTC.name(), "grain":"hour", "split":"model", "compare_grain":"hour",
-        "lists":["provider","workload"],
-        "previous":{"from_ms":previous_start,"to_ms":current_start,"compare_to_ms":previous_start + HOUR},
-        "current":{"from_ms":current_start,"to_ms":current_end,"compare_to_ms":current_start + HOUR},
+    let request: ReportRequest = serde_json::from_value(json!({
+        "timezone":UTC.name(), "grain":"hour", "grouping":["model"],
+        "from_ms":previous_start,"to_ms":current_start,
     }))
-    .unwrap()
-    .validate()
     .unwrap();
-    let (parts, hits) =
-        overview::read_billed_parts_with_hits(&conn, &selection, TO, &shared.billing, &conflicts)
+    let (part, hits) =
+        fleet::read_billed_part_with_hits(&conn, &request, TO, &shared.billing, &conflicts)
             .unwrap();
     assert_eq!(hits, [0, 1]);
     assert_eq!(
-        json!(&parts),
-        json!(overview::read_billed_parts(&conn, &selection, TO, &shared.billing).unwrap())
+        json!(&part),
+        json!(fleet::read_billed_part(&conn, &request, TO, &shared.billing).unwrap())
     );
-    let merged = overview::merge(
-        &selection,
-        TO,
-        COMPUTER,
-        [(COMPUTER.to_owned(), parts)].into(),
-    )
-    .unwrap();
-    let previous = &merged
-        .iter()
-        .find(|row| row.slot == Slot::Previous)
-        .unwrap()
-        .report;
+    let merged =
+        fleet::merge(&request, TO, COMPUTER, [(COMPUTER.to_owned(), part)].into()).unwrap();
     assert_eq!(
-        previous
+        merged
+            .report
             .totals
             .iter()
             .find(|total| total.currency.as_deref() == Some("USD"))
             .unwrap()
             .total_nanos,
-        18
+        37
     );
-    assert!(previous
+    assert!(merged
+        .report
         .rows
         .iter()
         .any(|row| row.bucket_start_ms >= previous_start + HOUR && row.total_nanos == 7));
-    let projected = overview::project_fleet(&selection, &merged).unwrap();
-    assert_eq!(json!(projected)["changes"]["calls"]["rows"], json!([]));
     assert_eq!(
         charge_heads(&conn),
         [

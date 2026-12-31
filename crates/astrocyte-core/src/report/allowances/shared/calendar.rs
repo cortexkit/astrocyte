@@ -73,63 +73,46 @@ impl CalendarRequest {
     pub fn for_report(request: &ReportRequest, time_zone: Tz, now_ms: i64) -> Result<Self, Error> {
         let (parsed, _) = analytics::validate(request)?;
         match parsed.range {
-            Some(span) => Self::for_spans(time_zone, [span]),
+            Some(span) => Self::for_span(time_zone, span),
             None => Self::through(time_zone, now_ms),
         }
     }
 
-    /// Convert normalized report bounds to whole months in the spending zone,
-    /// merging overlapping or adjacent months without filling gaps between slots.
-    pub fn for_spans(
-        time_zone: Tz,
-        spans: impl IntoIterator<Item = (i64, i64)>,
-    ) -> Result<Self, Error> {
-        let mut ranges = Vec::new();
-        for (from, to) in spans {
-            if from >= to {
-                return Err(ReportError::Calendar.into());
-            }
-            let start = Month::at_ms(time_zone, from)?;
-            let end = Month::at_ms(time_zone, to - 1)?;
-            let mut first = start.min(end);
-            let mut last = start.max(end);
-            // Both ends can be in October even if the clock reached November
-            // and then went back. Check the first instant of the next month
-            // and, for the reverse case, the last instant of the previous one.
-            if let Some(next) = last.next() {
-                let midnight = super::super::midnight(time_zone, next.start())?;
-                if (from..to).contains(&midnight) {
-                    last = next;
-                }
-            }
-            if let Some(previous) = first.previous() {
-                let before = first.start().and_time(NaiveTime::MIN) - TimeDelta::milliseconds(1);
-                if time_zone
-                    .from_local_datetime(&before)
-                    .latest()
-                    .is_some_and(|at| (from..to).contains(&at.timestamp_millis()))
-                {
-                    first = previous;
-                }
-            }
-            ranges.push((first, last));
+    /// Convert normalized report bounds to whole months in the spending zone.
+    pub(super) fn for_span(time_zone: Tz, (from, to): (i64, i64)) -> Result<Self, Error> {
+        if from >= to {
+            return Err(ReportError::Calendar.into());
         }
-        ranges.sort_unstable();
-        let mut merged = Vec::<MonthSpan>::new();
-        for (first, last) in ranges {
-            if let Some(prior) = merged
-                .last_mut()
-                .filter(|prior| first <= prior.last || prior.last.next() == Some(first))
+        let start = Month::at_ms(time_zone, from)?;
+        let end = Month::at_ms(time_zone, to - 1)?;
+        let mut first = start.min(end);
+        let mut last = start.max(end);
+        // Both ends can be in October even if the clock reached November
+        // and then went back. Check the first instant of the next month
+        // and, for the reverse case, the last instant of the previous one.
+        if let Some(next) = last.next() {
+            let midnight = super::super::midnight(time_zone, next.start())?;
+            if (from..to).contains(&midnight) {
+                last = next;
+            }
+        }
+        if let Some(previous) = first.previous() {
+            let before = first.start().and_time(NaiveTime::MIN) - TimeDelta::milliseconds(1);
+            if time_zone
+                .from_local_datetime(&before)
+                .latest()
+                .is_some_and(|at| (from..to).contains(&at.timestamp_millis()))
             {
-                prior.last = prior.last.max(last);
-            } else {
-                merged.push(MonthSpan {
-                    first: Some(first),
-                    last,
-                });
+                first = previous;
             }
         }
-        Self::new(time_zone, merged)
+        Self::new(
+            time_zone,
+            vec![MonthSpan {
+                first: Some(first),
+                last,
+            }],
+        )
     }
 
     pub fn new(time_zone: Tz, spans: Vec<MonthSpan>) -> Result<Self, Error> {

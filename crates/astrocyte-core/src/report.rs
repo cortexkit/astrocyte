@@ -18,7 +18,6 @@ mod analytics;
 mod credit;
 pub mod fleet;
 pub(crate) mod hourly;
-pub mod overview;
 use analytics::{ParsedReport, Quantities};
 pub use analytics::{ReportTokens, UnitQuantity, UsageQuantities};
 pub use hourly::{valuation, SummaryMaintenance, SummaryOutcome};
@@ -1531,19 +1530,6 @@ fn read_billed_report(
         );
     }
     valuation::surface::report(conn, request, now_ms, fold_range, billing)
-}
-
-/// Read one to five compatible attribution breakdowns in the caller's snapshot.
-/// `zone` is the allowance calendar, as in [`spend_report_in_zone`].
-pub fn spend_attribution_reports_in_zone(
-    conn: &Connection,
-    requests: &[ReportRequest],
-    now_ms: i64,
-    zone: Tz,
-) -> Result<Vec<SpendReport>, ReportError> {
-    let batch = valuation::surface::attribution_report::Batch::new(requests)?;
-    let billing = local_billing(conn, batch.first(), zone)?;
-    batch.reports(conn, now_ms, &billing)
 }
 
 fn local_billing(

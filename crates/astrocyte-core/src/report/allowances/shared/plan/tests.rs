@@ -60,8 +60,7 @@ fn shared_credit_includes_the_month_between_repeated_midnights() {
     let start = time("2009-11-01T02:00:00Z");
     let zone = chrono_tz::America::St_Johns;
     let window = |a, b| {
-        CalendarRequest::for_spans(zone, [(start + a * 60_000_i64, start + b * 60_000_i64)])
-            .unwrap()
+        CalendarRequest::for_span(zone, (start + a * 60_000_i64, start + b * 60_000_i64)).unwrap()
     };
     for (a, b, first, last) in [
         (0_i64, 60_i64, "2009-10", "2009-11"),
@@ -83,15 +82,11 @@ fn shared_credit_includes_the_month_between_repeated_midnights() {
 }
 
 #[test]
-fn overview_calendar_keeps_gaps_and_merges_months_shared_by_slots() {
-    let calendar = CalendarRequest::for_spans(
-        UTC,
-        [
-            (time("2026-04-04T00:00:00Z"), time("2026-05-01T00:00:00Z")),
-            (time("2026-01-29T00:00:00Z"), time("2026-02-02T00:00:00Z")),
-            (time("2026-02-09T00:00:00Z"), time("2026-03-01T00:00:00Z")),
-        ],
-    )
+fn shared_credit_calendar_keeps_gaps_in_a_peers_request() {
+    let calendar = CalendarRequest::decode(json!({"time_zone":"UTC", "spans":[
+        {"first":"2026-01","last":"2026-02"},
+        {"first":"2026-04","last":"2026-04"}
+    ]}))
     .unwrap();
     assert_eq!(
         calendar.spans(),

@@ -3,14 +3,14 @@ use super::*;
 use crate::attribution::Publisher;
 use crate::broca::{record_scope_in_tx, CallKind, ScopeStamp};
 
-#[path = "attribution_batch_tests.rs"]
-mod batch_tests;
 #[path = "fast_report_tests.rs"]
 mod fast_report_tests;
 #[path = "live_rate_tests.rs"]
 mod live_rate_tests;
 #[path = "live_session_tests.rs"]
 mod live_session_tests;
+#[path = "attribution_report_controls.rs"]
+mod report_controls;
 
 fn record_call(
     conn: &mut Connection,

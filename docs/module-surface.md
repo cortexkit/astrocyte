@@ -132,7 +132,6 @@ Test: `every_operation_name_reaches_its_own_handler`.
 | `spend.limits.subscribe` | read, watch | none |
 | `spend.report` | read | `grouping` (string array), `grain`, `timezone`; optional paired `from_ms`/`to_ms`, `where`, `computers`, `credit_history` |
 | `spend.first_recorded` | read | `computers?` (`this` or `fleet`), `origin?` (`cortexkit` or `unmanaged`) |
-| `spend.overview` | read | `timezone`, `current`, `previous`, `grain`, `split`, `lists`; optional `where`, `computers`, `compare_grain`, `credit_history` |
 | `spend.share.read` | peer read | `v: 1`, `part` and fields per part (see §4.6) |
 | `spend.subscription.report` | read | none |
 | `spend.workclass.report` | read | none |
@@ -452,7 +451,7 @@ Reads never write. A refusal on a read is one of the codes below.
 
 ### Fleet reads
 
-`spend.report`, `spend.first_recorded`, `spend.overview`, `spend.quota.history`,
+`spend.report`, `spend.first_recorded`, `spend.quota.history`,
 `usage.runs.list` and `usage.runs.detail` accept `computers: "this"` or `computers: "fleet"`.
 Omitting `computers` is the same as `"this"`: the reply is byte-for-byte the
 local reply, and no discovery or peer request runs. `"fleet"` needs this
@@ -461,8 +460,8 @@ either is unavailable the read refuses `fleet_unavailable`; a successful
 roster with no other participating computers still gives a fleet reply.
 Local apps can request `"fleet"`, as can Callosum's paired desktop app routes
 (`fed-app:`). Paired phone routes (`fed-phone:`) can also request `"fleet"` for
-the reads they can call, which do not include `spend.first_recorded` or
-`spend.overview`. Other `reserved:callosum` relay routes, including
+the reads they can call, which do not include `spend.first_recorded`.
+Other `reserved:callosum` relay routes, including
 `fed-computer:` share routes, get `not_permitted` before discovery. Where an
 operation already admits flows, flow routes can still read `"this"` but get
 `not_permitted` for `"fleet"`. For exact request and reply samples, see
@@ -488,8 +487,7 @@ fleet. Fleet reports remain unavailable and the Tracker keeps the computers
 it knows about for shared allowances. An update, a restore, a timeout, a
 malformed reply or another discovery failure with no valid cached roster is
 transient. Peer reads run in parallel. Each batch has a three-second deadline
-including route open, except that `spend.overview` uses a single 15-second
-deadline across discovery and all share phases. If a share reply is oversized, its
+including route open. If a share reply is oversized, its
 computer is excluded with `reason: "error"`. If the merged fleet reply is
 oversized, the read refuses `reply_too_large` rather than truncating it or
 dropping a successful computer.
@@ -510,7 +508,7 @@ dropping a successful computer.
 
  ### Shared monthly credit history
 
- `spend.report`, `spend.overview`, `usage.runs.list` and `usage.runs.detail`
+ `spend.report`, `usage.runs.list` and `usage.runs.detail`
  (including `view: "summary"`) accept `credit_history: "shared"` only with
  `computers: "fleet"`. Send the member only when the Tracker lists
  `shared-credit-history/v1` in `capabilities.provides`, and show the warnings
@@ -525,8 +523,7 @@ dropping a successful computer.
  asking Tracker's spending-calendar month. Each entry is `{month: "YYYY-MM",
  keys: N}`, where `N` is the positive number of distinct disputed recorded key
  references with priced metered usage in the selected figures. Those figures
- keep the recorded charge without credit for the affected keys and months. For
- Overview, either selected window can witness a dispute. Runs detail uses the
+ keep the recorded charge without credit for the affected keys and months. Runs detail uses the
  whole run on every page and in the summary. Runs list uses the selected range
  totals on every page, plus the whole figures of the runs returned on that page.
  A clean or empty selection has `credit_warnings: []`. The array never
@@ -606,28 +603,6 @@ or `spend.limits.media_check`.
   and to paired desktop apps with `spend.report` permission through Callosum,
   never to phones, flows or peer computers. See
   [first-recorded-v1](../crates/astrocyte-module/test-vectors/first-recorded-v1/README.md).
-
-- `spend.overview` reads the current split chart, leading changes, and whole-period
-  breakdowns for one selection. Its two required windows each have `from_ms`,
-  `to_ms` and `compare_to_ms`; the cutoffs affect only changes. An optional
-  `compare_grain` adds the ungrouped previous chart. The operation has the same
-  population default and filter syntax as `spend.report`. A fleet reply includes
-  only computers that contributed to every result and uses the same `computers`
-  fields as `spend.first_recorded`. When `computers` is `fleet`, the list of
-  computers, their allowance usage and their charts share one 15-second deadline
-  for remote work. Discovery still has its own shorter limit. A known offline
-  computer does not delay a reply. A computer that misses the deadline has
-  `included: false` and `reason: "timeout"`. Local reporting and returning the
-  combined result to the app can take additional time. Other reads keep their
-  own deadlines. A complete allowance usage reply still
-  affects the shared allowance if that computer fails to return its Overview
-  figures. Only `current.totals` includes `paid_extras`, when present, for
-  each currency including null. It is part of the cost, not an additional fee.
-  The operation is available to local desktop
-  apps and through Callosum to paired desktops with `spend.report` permission,
-  never to phones, flows or peer computers. Clients must not call `spend.overview`
-  unless `capabilities.provides` includes `spend-overview/v1`. See the
-  [Overview samples](../crates/astrocyte-module/test-vectors/spend-overview-v1/README.md).
 
 - `spend.report`, served to local apps and to paired phones and desktop apps
   through Callosum: `totals`, `rows`, `undated`, `ingest_freshness`,
@@ -2355,7 +2330,7 @@ detail whose owner doesn't is `computer_unavailable`. Test:
 
 Fleet list and detail omit fee-derived figures and pending-fee markers from rows,
 models and totals, including `fee_share`, `deduced` and `totals.unspread_fees`.
-Use fleet `spend.report` or a supported `spend.overview` read for fee-derived
+Use fleet `spend.report` for fee-derived
 figures across computers.
 
 See [usage-runs-v2.2](../crates/astrocyte-module/test-vectors/usage-runs-v2.2/README.md)
@@ -2531,7 +2506,6 @@ show the current requirements for `report` and `allowance_usage`.
 |---|---|---|
 | `report` | Public `spend.report` fields except `computers`, plus `now_ms`. `where.origin` is required. Only CortexKit shares accept optional `allowance`. | Report figures before plan fees, exact list-value numerators, the fee span and plan records. Manually entered plans include matching account aliases. Vault plans can include the `person` for the sign-in. The reply gives whole-day and row weights, the days when each plan's valuation is not current, fetch status, and `data_through_ms` and `first_recorded_ms` when known. |
 | `first_recorded` | Required `origin` (`cortexkit` or `unmanaged`). | Both `origin` (echoed) and `first_recorded_ms` (signed integer or null if no dated call) are required. No peer fan-out. The caller excludes a reply with a missing field, invalid type or wrong origin as `error`. |
-| `overview` | `now_ms`, `timezone`, `where` with explicit `origin`, `current` and `previous` windows, `grain`, `split` and `lists`. Optional `compare_grain` and, for CortexKit only, `allowance` as in `report`. | Local figures before plan fee allocation, from one snapshot without peer fan-out. The reply format is internal to Spending Tracker and may change. |
 | `quota` | Public `spend.quota.history` fields except `computers`. | Quota windows, with the optional `person` of [4.5](#45-quota-history-spendquotahistory), their last accepted sample times, optional `same_key` for proved key-only windows, and `earliest_sample_ms` and `data_through_ms` when known. |
 | `runs_list` | V2 list fields except `v`, `computers` and `after`, plus `now_ms`, optional `position`, `first_revision`, `figures_only` and `allowance`. | Page after the optional fleet order tuple `{sort_start_ms, kind, id, computer}`, with revision, retirements and exact totals. `figures_only: true` requests figures but no rows; omission means false. `first_revision` is the baseline from the first reply. |
 | `runs_detail` | V2 detail fields except `v` and `computers`, plus `now_ms` and optional `allowance`. The summary view takes neither page member. | The requested local detail variant; a key owned by another computer is `not_found`. |
@@ -2553,20 +2527,6 @@ There is no unfiltered retry. An unmanaged report does not
 ask for allowance usage, and an unmanaged share with `allowance` is `malformed`
 with the message `share read params: allowance is not allowed with unmanaged origin`.
 
-For `overview`, each window has integer `from_ms`, `to_ms` and `compare_to_ms`.
-The cutoff is inside its own interval (either endpoint is allowed). `grain` and
-`compare_grain` accept `hour` or `day`. `split` accepts `model`, `alfonso`,
-`parent_alfonso`, `workload`, `project_id`, `workspace`, `runner`, `harness`,
-`provider`, `account`, `charge_basis`, `plan` or `project`. `lists` is an ordered
-array of at most four distinct names from `model`, `alfonso`, `workload`,
-`project_id`, `provider` and `harness`, excluding the split. `where.origin` must
-be present as a one-element array containing `cortexkit` or `unmanaged`.
-Missing or null origin is `malformed`; an empty array, `[null]`, an unknown
-origin name or more than one origin is `invalid_filter`. For `unmanaged`, omit
-`allowance`. For either origin, a null allowance is `malformed`.
-The [Overview samples](../crates/astrocyte-module/test-vectors/spend-overview-v1/README.md)
-include the schema for this part's request, but not its private reply.
-
 For `allowance_calendar` and `allowance_evidence`, months are `YYYY-MM` with
 years from `0001` through `9999`. Evidence entries have `credential` and `state`.
 `unused` means no eligible metered call for that month; `missing` and `removed`
@@ -2580,13 +2540,13 @@ A calendar with more than 4,096 intervals is refused with
 `credit_history_too_large`. A reply that exceeds the frame limit, regardless
 of interval count, uses `reply_too_large` with the exact encoded body size.
 
-The four figure parts (`report`, `overview`, `runs_list`, `runs_detail`) keep
+The three figure parts (`report`, `runs_list`, `runs_detail`) keep
 their ordinary reply shapes when there are no disputes. If there are disputes,
 the asker adds `credit_conflicts:{time_zone,pairs}`. Each pair is
 `[credential,"YYYY-MM"]`, ordered by credential bytes and then month. The
 nonempty array is unique and contains at most 65,536 pairs. Any accompanying
 `allowance` must use the same zone and cannot give a fraction to a disputed
-pair. Unmanaged-only report and Overview shares refuse `credit_conflicts`;
+pair. Unmanaged-only report shares refuse `credit_conflicts`;
 `runs_list` may still include Unmanaged usage at its recorded cost, without
 counting it as a witness.
 

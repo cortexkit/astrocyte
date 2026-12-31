@@ -143,7 +143,7 @@ fn shared_credit_report_obeys_january_history_in_both_directions() {
 }
 
 #[test]
-fn shared_credit_overview_witnesses_priced_usage_after_the_previous_cutoff() {
+fn shared_credit_report_witnesses_priced_usage_with_disputed_units() {
     let local = state(LOCAL);
     seed(&local, true);
     local.reconcile_budget_in_utc_for_test(NOW);
@@ -153,28 +153,19 @@ fn shared_credit_overview_witnesses_priced_usage_after_the_previous_cutoff() {
     setting(&peer, "2025-01", Some("10"), Some("request"));
     let daemon = serve_peer(OWNER, &peer);
     daemon.install(&local);
-    let mut params = report_params();
-    let combined = report(&local, params.clone()).unwrap();
+    let combined = report(&local, report_params()).unwrap();
     assert_eq!(combined["rows"][0]["metered_nanos"], 12_000_000);
     assert_eq!(
         combined["credit_warnings"],
         json!([{"month":"2025-01","keys":1}])
     );
-    params = json!({"grain":"day","timezone":"UTC","split":"model","lists":["provider"],
-        "computers":"fleet","credit_history":"shared",
-        "current":{"from_ms":FEBRUARY,"to_ms":FEBRUARY+DAY,"compare_to_ms":FEBRUARY},
-        "previous":{"from_ms":AT,"to_ms":AT+1,"compare_to_ms":AT}});
-    let overview = ops::dispatch_with_clock(&local, ops::OP_OVERVIEW, params, || NOW).unwrap();
-    assert_eq!(overview["credit_warnings"], combined["credit_warnings"]);
-    assert_eq!(entry(&overview, OWNER)["included"], true);
-    assert!(overview.get("credit_hits").is_none());
-    for part in daemon.requests().iter().filter_map(|(_, request)| {
-        let part = &request["params"];
-        matches!(part["part"].as_str(), Some("report" | "overview")).then_some(part)
-    }) {
-        assert!(part.get("allowance").is_none());
-        assert_eq!(part["credit_conflicts"]["pairs"], json!([[KEY, "2025-01"]]));
-    }
+    assert_eq!(entry(&combined, OWNER)["included"], true);
+    assert!(combined.get("credit_hits").is_none());
+    let requests = daemon.requests();
+    let part = &requests.last().unwrap().1["params"];
+    assert_eq!(part["part"], "report");
+    assert!(part.get("allowance").is_none());
+    assert_eq!(part["credit_conflicts"]["pairs"], json!([[KEY, "2025-01"]]));
 }
 
 #[test]
