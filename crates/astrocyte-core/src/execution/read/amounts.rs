@@ -569,7 +569,32 @@ impl Range {
         query: &Query,
         billed: &mut Billed,
     ) -> Result<(), ReportError> {
-        let free = billed.in_range(conn, request.from_ms, request.to_ms)?;
+        let Some((from, to)) = billed.range(conn, request.from_ms, request.to_ms)? else {
+            return Ok(());
+        };
+        let mut stored = BTreeSet::new();
+        let mut gaps = Vec::new();
+        let mut at = from;
+        for &hour in valuer
+            .paid_hours()
+            .range(from.div_euclid(HOUR_MS)..to.div_euclid(HOUR_MS))
+        {
+            let start = hour * HOUR_MS;
+            let end = start + HOUR_MS;
+            if start < from || !billed.projection().one_local_day(start, end)? {
+                continue;
+            }
+            if at < start {
+                gaps.push((at, start));
+            }
+            stored.insert(hour);
+            at = end;
+        }
+        if at < to {
+            gaps.push((at, to));
+        }
+        self.cached_credit(conn, request, query, billed, &stored)?;
+        let free = billed.in_gaps(conn, &gaps, (from, to))?;
         let keys: Vec<_> = free.keys().copied().collect();
         for keys in keys.chunks(5_000) {
             let selected = (
@@ -594,6 +619,73 @@ impl Range {
                     Owner::Unmanaged(harness) => self.unmanaged.entry(harness).or_default(),
                 };
                 call.credit(&mut amount.credits)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn cached_credit(
+        &mut self,
+        conn: &Connection,
+        request: &RangeRequest<'_>,
+        query: &Query,
+        billed: &mut Billed,
+        hours: &BTreeSet<i64>,
+    ) -> Result<(), ReportError> {
+        let (Some(&first), Some(&last)) = (hours.first(), hours.last()) else {
+            return Ok(());
+        };
+        let keys = billed
+            .projection()
+            .interval_keys(first * HOUR_MS, (last + 1) * HOUR_MS)?;
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let bindings = query.params.iter().cloned().chain([
+            json_text(&keys)?.into(),
+            first.into(),
+            last.into(),
+            json_text(hours)?.into(),
+            (!request.filters.executions_only()).into(),
+        ]);
+        let mut stmt = conn.prepare_cached(&format!(
+            "WITH matched AS ({}) SELECT c.hour_number,p.value,c.nanos,c.owner_id,k.kind,k.name,t.value
+              FROM summary_value p CROSS JOIN valuation_run_paid_cell c INDEXED BY valuation_run_paid_payer
+                ON c.payer=p.value_id
+              LEFT JOIN execution_atom a ON a.atom_id=c.owner_id
+              LEFT JOIN matched m ON m.execution_id=a.execution_id
+              LEFT JOIN execution_local_id k ON k.local_id=c.owner_id AND c.owner_id<0
+              LEFT JOIN summary_value t ON t.value_id=c.attribution AND c.owner_id<0
+              WHERE p.value IN (SELECT value FROM json_each(?))
+                AND c.hour_number BETWEEN ? AND ? AND +c.hour_number IN (SELECT value FROM json_each(?))
+                AND (m.execution_id IS NOT NULL OR (? AND k.kind='earlier'))",
+            query.matched(),
+        ))?;
+        let mut rows = stmt.query(rusqlite::params_from_iter(bindings))?;
+        while let Some(row) = rows.next()? {
+            let hour: i64 = row.get(0)?;
+            let key: String = row.get(1)?;
+            if row.get::<_, i64>(3)? < 0 && !request.filters.is_empty() {
+                let tuple = decode(&row.get::<_, String>(6)?)?;
+                if !request.filters.ungrouped(&tuple) {
+                    continue;
+                }
+            }
+            let Some(day) = billed.projection().day(hour * HOUR_MS)? else {
+                continue;
+            };
+            match day.lookup(&key) {
+                Some(crate::report::allowances::Adjustment::Conflict(index)) => billed.hit(index),
+                Some(crate::report::allowances::Adjustment::Discount(fraction)) => {
+                    let nanos = runs_storage::paid_nanos(row, 2)?;
+                    let amount = if row.get::<_, i64>(3)? > 0 {
+                        &mut self.executions
+                    } else {
+                        self.other_group(&row.get::<_, String>(4)?, row.get(5)?)?
+                    };
+                    amount.credits.observe(day.date, &key, fraction, nanos)?;
+                }
+                None => {}
             }
         }
         Ok(())

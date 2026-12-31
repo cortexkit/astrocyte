@@ -12,6 +12,7 @@ use crate::report::hourly::atoms;
 pub(crate) mod cells;
 pub(crate) mod days;
 pub(super) mod maintenance;
+mod paid;
 
 pub(crate) struct Call {
     pub key: i64,
@@ -50,6 +51,7 @@ pub(crate) struct Valuer<'a> {
     book: PlanBook,
     explore_hours: BTreeMap<i64, HourState>,
     run_hours: BTreeMap<i64, Option<bool>>,
+    paid_hours: BTreeSet<i64>,
     weights: BTreeMap<i64, DayWeights>,
     resolver: crate::attribution::Resolver,
     cache: surface::CacheState,
@@ -63,6 +65,7 @@ impl<'a> Valuer<'a> {
             book: PlanBook::load(conn)?,
             explore_hours: BTreeMap::new(),
             run_hours: BTreeMap::new(),
+            paid_hours: BTreeSet::new(),
             weights: BTreeMap::new(),
             resolver: crate::attribution::Resolver::for_runs_calls(),
             cache: surface::valuation_cache_state(conn)?,
@@ -94,9 +97,16 @@ impl<'a> Valuer<'a> {
     /// and attribution revisions that the builder read.
     pub(crate) fn ready_hours(&mut self, from: i64, to: i64) -> Result<BTreeSet<i64>, ReportError> {
         self.load_explore_hours(from, to)?;
+        let paid = "r.paid_built";
+        #[cfg(test)]
+        let paid = if crate::report::hourly::runs_storage::paid_schema(self.conn)? {
+            paid
+        } else {
+            "0"
+        };
         let mut stmt = self.conn.prepare_cached(&format!(
             "SELECT v.hour_number,
-            CASE WHEN {RUN_REVISIONS_CURRENT} THEN r.valued END
+            CASE WHEN {RUN_REVISIONS_CURRENT} THEN r.valued END, {paid}
             FROM valuation_hour v
             LEFT JOIN valuation_run_hour r USING(kind,hour_number)
             LEFT JOIN summary_atom_hour h USING(kind,hour_number)
@@ -113,9 +123,16 @@ impl<'a> Valuer<'a> {
             self.run_hours.insert(hour, valued);
             if valued.is_some() {
                 hours.insert(hour);
+                if row.get::<_, Option<bool>>(2)?.unwrap_or(false) {
+                    self.paid_hours.insert(hour);
+                }
             }
         }
         Ok(hours)
+    }
+
+    pub(crate) fn paid_hours(&self) -> &BTreeSet<i64> {
+        &self.paid_hours
     }
 
     pub(crate) fn values_current(&self, hour: i64) -> bool {

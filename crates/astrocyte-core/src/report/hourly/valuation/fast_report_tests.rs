@@ -4,6 +4,8 @@ use super::*;
 mod half_hour_report_tests;
 #[path = "ordinary_span_tests.rs"]
 mod ordinary_span_tests;
+#[path = "runs_paid_tests.rs"]
+mod runs_paid_tests;
 
 fn paid_call(conn: &mut Connection, id: &str, at: Option<i64>, payer: &str, tokens: i64) -> i64 {
     paid_call_in_folder(conn, id, at, Some(payer), tokens, None)

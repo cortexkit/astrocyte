@@ -18,6 +18,11 @@ fn migration_129_schema_matches_clean_store_from_127() {
     assert_upgrades_match_clean(129, [127, 128]);
 }
 
+#[test]
+fn migration_130_schema_matches_clean_store() {
+    assert_upgrades_match_clean(130, [128, 129]);
+}
+
 fn assert_upgrades_match_clean(target: u32, versions: impl IntoIterator<Item = u32>) {
     fn schema(store: &SqliteStore) -> Vec<(String, String, String, Option<String>)> {
         store

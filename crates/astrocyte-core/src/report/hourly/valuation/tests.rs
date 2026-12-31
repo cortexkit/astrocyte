@@ -882,8 +882,12 @@ fn ledger_regression_failed_rate_reload_keeps_clean_and_dirty_list_value_equal()
 }
 
 fn summaries(conn: &mut Connection) {
+    summaries_with_limit(conn, 1000);
+}
+
+fn summaries_with_limit(conn: &mut Connection, limit: usize) {
     let mut maintenance = SummaryMaintenance::default();
-    for _ in 0..1000 {
+    for _ in 0..limit {
         let dirty: bool = conn
             .query_row("SELECT EXISTS(SELECT 1 FROM summary_dirty_hour)", [], |r| {
                 r.get(0)

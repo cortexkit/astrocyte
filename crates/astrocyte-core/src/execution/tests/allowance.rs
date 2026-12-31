@@ -3,6 +3,8 @@ use super::{run_figures::rebuild_hours, *};
 use crate::report::{spend_report_in_zone, SpendReport};
 use chrono_tz::{Asia::Kolkata, Tz, UTC};
 
+#[path = "allowance/stored.rs"]
+mod stored;
 #[path = "allowance/witnesses.rs"]
 mod witnesses;
 

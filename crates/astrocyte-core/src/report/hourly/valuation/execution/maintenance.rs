@@ -50,11 +50,12 @@ pub(in crate::report::hourly::valuation) struct Maintenance {
     pending: Option<Build>,
     after: Option<Hour>,
     days: Option<days::Pending>,
+    paid: paid::Backfill,
 }
 
 impl Maintenance {
     pub(in crate::report::hourly::valuation) fn has_pending(&self) -> bool {
-        self.pending.is_some() || self.days.is_some()
+        self.pending.is_some() || self.days.is_some() || self.paid.has_pending()
     }
 
     #[cfg(test)]
@@ -70,6 +71,9 @@ impl Maintenance {
     ) -> Result<bool, ReportError> {
         if self.days.is_some() {
             return Ok(true);
+        }
+        if self.paid.has_pending() {
+            return run(&mut || self.paid.read(conn));
         }
         if self.pending.is_none() {
             #[cfg(test)]
@@ -112,6 +116,9 @@ impl Maintenance {
                             Ok(true)
                         });
                     }
+                    if self.paid.select(conn, open_hour)? {
+                        return run(&mut || self.paid.read(conn));
+                    }
                     if self.after.is_some() {
                         next(None)?
                     } else {
@@ -126,12 +133,15 @@ impl Maintenance {
             let Some(revisions) = revisions(conn, hour)? else {
                 return Ok(false);
             };
+            let paid = hour.kind == 0;
+            #[cfg(test)]
+            let paid = paid && crate::report::hourly::runs_storage::paid_schema(conn)?;
             self.pending = Some(Build {
                 hour,
                 revisions,
                 generations: generations(conn)?,
                 after: None,
-                cells: Builder::new(),
+                cells: Builder::new(paid),
                 fetched: true,
                 ready: false,
             });
@@ -181,6 +191,9 @@ impl Maintenance {
     ) -> Result<bool, ReportError> {
         if let Some(days) = self.days.take() {
             return days.publish(tx);
+        }
+        if self.paid.has_pending() {
+            return self.paid.publish(tx);
         }
         let Some(build) = self.pending.take() else {
             return Ok(false);

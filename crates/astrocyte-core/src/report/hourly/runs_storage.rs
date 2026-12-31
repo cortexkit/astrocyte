@@ -14,6 +14,33 @@ use crate::{
 use rusqlite::{types::Value, Connection, Row, ToSql};
 use std::collections::HashMap;
 
+pub(crate) const PAYER: &str = "coalesce(e.resolved_credential,e.auth_selection)";
+pub(crate) const PAID_NANOS: &str = "(SELECT SUM(c.charge_nanos) FROM priced_charge c
+    WHERE c.event_key=e.event_key AND c.outcome='priced' AND NOT EXISTS (
+        SELECT 1 FROM priced_charge next WHERE next.supersedes=c.charge_key))";
+
+pub(crate) fn paid_scope() -> String {
+    let managed = crate::usage_origin::columns_sql(
+        crate::usage_origin::Origin::CortexKit,
+        "e.producer",
+        "e.runner",
+    );
+    format!("e.charge_basis='metered_api' AND e.currency='USD' AND {managed}")
+}
+
+pub(crate) fn paid_nanos(row: &Row<'_>, column: usize) -> Result<i128, ReportError> {
+    super::parse_exact(row.get(column)?)
+}
+
+#[cfg(test)]
+pub(crate) fn paid_schema(conn: &Connection) -> Result<bool, ReportError> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='valuation_run_paid_cell')",
+        [],
+        |row| row.get(0),
+    )?)
+}
+
 pub(crate) const RECORDED: &str = "c.calls,c.unpriced,c.pending,c.covered,c.usd_nanos,c.other_money,
     c.token_input,c.token_output,c.token_reasoning,c.token_cache_read,c.token_cache_write,c.token_cache_5m,c.token_cache_1h,c.extra";
 pub(crate) const VALUED: &str =

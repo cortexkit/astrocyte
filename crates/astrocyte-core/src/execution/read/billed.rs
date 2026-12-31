@@ -1,14 +1,16 @@
 //! What the monthly allowances of keys take off the cost in Runs.
 //!
-//! The stored Runs cells hold list prices and don't name the key that paid. The free
-//! part of a day changes with every call that the key pays for in that month, so
-//! nothing of it is stored: each read looks up the calls that an allowance pays for.
+//! The free part changes with the key's monthly usage. Apply it at read time
+//! to stored paid sums or individual calls.
 use super::{json_text, ReportError};
 use crate::{
     allowance::BilledFraction,
-    report::allowances::{
-        first_month, month_at, shared::CreditConflicts, Adjustment, Billing, Credits, Plan,
-        Projection,
+    report::{
+        allowances::{
+            first_month, month_at, shared::CreditConflicts, Adjustment, Billing, Credits, Plan,
+            Projection,
+        },
+        hourly::runs_storage::{paid_scope, PAID_NANOS, PAYER},
     },
 };
 use chrono::{Months, NaiveDate};
@@ -104,7 +106,7 @@ impl Billed {
         Some(std::mem::take(&mut conflicts.hits).into_iter().collect())
     }
 
-    fn projection(&self) -> Projection<'_> {
+    pub(super) fn projection(&self) -> Projection<'_> {
         Projection::new(
             &self.billing,
             self.conflicts.as_ref().map(|plan| &plan.index),
@@ -135,23 +137,33 @@ impl Billed {
         Ok(())
     }
 
-    /// Priced calls that can affect allowance credit or witness a dispute.
-    pub(super) fn in_range(
+    pub(super) fn range(
         &mut self,
         conn: &Connection,
         from: i64,
         to: i64,
-    ) -> Result<BTreeMap<i64, PricedCall>, ReportError> {
+    ) -> Result<Option<(i64, i64)>, ReportError> {
         self.load(conn, from, to)?;
-        let Some((from, to)) = self.projection().span(from, to)? else {
+        self.projection().span(from, to)
+    }
+
+    /// Priced calls in the parts of the range not covered by stored paid sums.
+    pub(super) fn in_gaps(
+        &self,
+        conn: &Connection,
+        gaps: &[(i64, i64)],
+        bounds: (i64, i64),
+    ) -> Result<BTreeMap<i64, PricedCall>, ReportError> {
+        if gaps.is_empty() {
             return Ok(BTreeMap::new());
-        };
+        }
         self.calls(
             conn,
-            "usage_event e INDEXED BY usage_event_budget_occurred
-             WHERE e.occurred_at_ms>=? AND e.occurred_at_ms<?",
-            vec![from.into(), to.into()],
-            (from, to),
+            "json_each(?) g CROSS JOIN usage_event e INDEXED BY usage_event_budget_occurred
+             WHERE e.occurred_at_ms>=json_extract(g.value,'$[0]')
+               AND e.occurred_at_ms<json_extract(g.value,'$[1]')",
+            vec![json_text(&gaps)?.into()],
+            bounds,
         )
     }
 
@@ -204,19 +216,10 @@ impl Billed {
             return Ok(BTreeMap::new());
         }
         bindings.push(json_text(&keys)?.into());
-        let managed = crate::usage_origin::columns_sql(
-            crate::usage_origin::Origin::CortexKit,
-            "e.producer",
-            "e.runner",
-        );
+        let scope = paid_scope();
         let mut stmt = conn.prepare_cached(&format!(
-            "SELECT e.event_key,e.occurred_at_ms,COALESCE(e.resolved_credential,e.auth_selection),
-                    e.provider,e.model,
-                    (SELECT SUM(c.charge_nanos) FROM priced_charge c
-                      WHERE c.event_key=e.event_key AND c.outcome='priced' AND NOT EXISTS (
-                          SELECT 1 FROM priced_charge next WHERE next.supersedes=c.charge_key))
-             FROM {source} AND e.charge_basis='metered_api' AND e.currency='USD' AND {managed}
-               AND COALESCE(e.resolved_credential,e.auth_selection) IN (SELECT value FROM json_each(?))"
+            "SELECT e.event_key,e.occurred_at_ms,{PAYER},e.provider,e.model,{PAID_NANOS}
+             FROM {source} AND {scope} AND {PAYER} IN (SELECT value FROM json_each(?))"
         ))?;
         let mut rows = stmt.query(rusqlite::params_from_iter(bindings))?;
         let mut calls = BTreeMap::new();

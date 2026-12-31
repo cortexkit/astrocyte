@@ -363,3 +363,16 @@ CREATE TABLE valuation_span_cell (
 );
 UPDATE attribution_span SET built=0 WHERE built=1;
 "#;
+
+pub(in crate::store) const V130: &str = r#"
+ALTER TABLE valuation_run_hour ADD COLUMN paid_built INTEGER NOT NULL DEFAULT 0;
+CREATE TABLE valuation_run_paid_cell (
+    hour_number INTEGER NOT NULL,
+    owner_id INTEGER NOT NULL REFERENCES execution_local_id(local_id),
+    attribution INTEGER NOT NULL REFERENCES summary_value(value_id),
+    payer INTEGER NOT NULL REFERENCES summary_value(value_id),
+    nanos TEXT NOT NULL,
+    PRIMARY KEY(hour_number,owner_id,attribution,payer)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX valuation_run_paid_payer ON valuation_run_paid_cell(payer,hour_number);
+"#;

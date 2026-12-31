@@ -1,7 +1,7 @@
 # Data model
 
 astrocyte keeps one SQLite ledger at `<data home>/cortexkit/astrocyte/store.db`.
-The schema is the `MIGRATIONS` chain in `crates/astrocyte-core/src/store.rs`, now at version 129.
+The schema is the `MIGRATIONS` chain in `crates/astrocyte-core/src/store.rs`, now at version 130.
 A schema change appends a migration; an applied migration is never edited.
 Startup and Doctor use `STORE_CHAIN` to check a newer store. It is refused
 unless the store records a required version this build knows. No step is marked
@@ -168,7 +168,8 @@ of one.
 | `attribution_span_cell` | Each row holds recorded and list-value inputs by the attribution valuation key without the hour. A run of whole hours merges current hourly rows; a partial hour uses the report's per-call reduction over the exact interval. | The summary pass publishes both sets of cells and their shared built mark together. Rebuilding in a new allowance time zone replaces the old spans once the new ones for that day are ready. |
 | `valuation_span_cell` | Holds the ordinary valuation sums by the hourly key without the hour or folder, retaining the plan member and payer. Bounded reports that need neither folder grouping nor folder filtering can use these cells. | Migration 129 marks existing spans unbuilt without filling the new table. Reports use the hourly or live path until upkeep rebuilds the spans. |
 | `valuation_run_cell` | Each row holds typed Runs counters, token sums and exact valuation inputs by hour and integer keys for the atom or ungrouped category, provider, model and attribution. Totals scan the counters in this table rather than a copy in a covering index. | The valuation pass replaces these rows. |
-| `valuation_run_hour` | Each row records which atom, valuation and attribution revisions the Runs cells reflect. | Runs valuation publishes these marks independently of report valuation. |
+| `valuation_run_hour` | Each row records which atom, valuation and attribution revisions the Runs cells reflect, and whether the hour's paid cells have been built. | Runs valuation publishes these marks independently of report valuation. |
+| `valuation_run_paid_cell` | Holds the current priced USD metered amounts for managed calls by UTC hour, owner, attribution and paying key, even when the key has no allowance. | Runs valuation builds this alongside the hour's figures. On upgrade, upkeep fills the paid cells without rebuilding existing figures. |
 | `valuation_run_dirty_hour` | Each row queues a Runs valuation hour without changing ordinary report cells. | Changes to the inputs queue hours; successful Runs valuation removes these keys. |
 | `valuation_run_day` | Each row reduces clean hourly figures in integer columns for a UTC day and owner ID, including execution, ungrouped category and population totals. A bit mask records which hours are pending valuation. | The Runs day pass replaces these rows. |
 | `valuation_run_day_dirty` | Each row queues a UTC day and owner for rebuilding, with a revision fence. | queue |

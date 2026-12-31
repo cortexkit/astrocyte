@@ -54,7 +54,7 @@ impl<'a> Projection<'a> {
         }))
     }
 
-    pub(in crate::report) fn one_local_day(self, from: i64, to: i64) -> Result<bool, ReportError> {
+    pub(crate) fn one_local_day(self, from: i64, to: i64) -> Result<bool, ReportError> {
         match self.conflicts {
             Some(conflicts) => one_local_day(conflicts.time_zone(), from, to),
             None => self.billing.one_local_day(from, to),

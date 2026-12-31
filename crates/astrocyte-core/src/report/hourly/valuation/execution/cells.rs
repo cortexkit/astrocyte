@@ -50,22 +50,73 @@ pub(crate) struct Cell {
     pub weights: Vec<(PlanMember, i128)>,
 }
 
-type Owner = (String, String);
+pub(super) type Owner = (String, String);
 type Model = (Option<String>, Option<String>);
-type OwnerRow = (Option<String>, Option<String>, String);
+pub(super) type OwnerRow = (Option<String>, Option<String>, String);
 type CellKey = (Owner, Model, Option<attribution::Attribution>);
+
+pub(super) fn owners(
+    conn: &Connection,
+    events: &str,
+) -> Result<BTreeMap<i64, OwnerRow>, ReportError> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT c.event_key,c.atom,e.runner,e.producer
+        FROM execution_call_atom c JOIN usage_event e USING(event_key)
+        WHERE c.event_key IN ({events})"
+    ))?;
+    let rows = stmt.query_map([], |row| {
+        Ok((row.get(0)?, (row.get(1)?, row.get(2)?, row.get(3)?)))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+pub(super) fn owner((atom, runner, producer): OwnerRow) -> Result<(Owner, bool), ReportError> {
+    if let Some(atom) = atom {
+        let (runner, id) = atom
+            .split_once(':')
+            .ok_or(ReportError::Integrity("invalid valuation atom"))?;
+        Ok(((runner.into(), id.into()), false))
+    } else {
+        let owner = match Ungrouped::classify(runner.as_deref(), producer) {
+            Ungrouped::Earlier(reason) => ("earlier".into(), reason.into()),
+            Ungrouped::Unmanaged(producer) => ("unmanaged".into(), producer),
+        };
+        Ok((owner, true))
+    }
+}
+
+pub(super) fn owner_ids(
+    tx: &Transaction<'_>,
+    ids: &mut HashMap<Option<String>, i64>,
+    (kind, id): &Owner,
+    tuple: Option<&attribution::Attribution>,
+) -> Result<(i64, i64), ReportError> {
+    if let Some(tuple) = tuple {
+        let owner = tx
+            .prepare_cached(
+                "SELECT local_id FROM execution_local_id WHERE (kind,name)=(?1,?2) AND local_id<0",
+            )?
+            .query_row(params![kind, id], |row| row.get(0))?;
+        Ok((owner, value_id(tx, ids, &Some(encode(tuple)?))?))
+    } else {
+        Ok((local_id(tx, kind, id)?, 0))
+    }
+}
 
 #[derive(Default)]
 pub(in crate::report::hourly::valuation) struct Builder {
     cells: BTreeMap<CellKey, (Cell, BTreeMap<PlanMember, i128>)>,
     owners: BTreeMap<i64, OwnerRow>,
     resolver: crate::attribution::Resolver,
+    paid: Option<paid::Sums>,
+    paid_calls: paid::Calls,
 }
 
 impl Builder {
-    pub(in crate::report::hourly::valuation) fn new() -> Self {
+    pub(in crate::report::hourly::valuation) fn new(paid: bool) -> Self {
         Self {
             resolver: crate::attribution::Resolver::for_runs_calls(),
+            paid: paid.then(paid::Sums::default),
             ..Self::default()
         }
     }
@@ -75,14 +126,25 @@ impl Builder {
         conn: &Connection,
         filter: &str,
     ) -> Result<(), ReportError> {
-        let mut stmt = conn.prepare(&format!("SELECT c.event_key,c.atom,e.runner,e.producer
-            FROM execution_call_atom c JOIN usage_event e USING(event_key)
-            WHERE c.event_key IN (SELECT event_key FROM usage_event INDEXED BY usage_event_summary_time WHERE {filter})"))?;
-        self.owners = stmt
-            .query_map([], |row| {
-                Ok((row.get(0)?, (row.get(1)?, row.get(2)?, row.get(3)?)))
-            })?
-            .collect::<rusqlite::Result<_>>()?;
+        self.owners = owners(
+            conn,
+            &format!(
+            "SELECT event_key FROM usage_event INDEXED BY usage_event_summary_time WHERE {filter}"
+        ),
+        )?;
+        if self.paid.is_some() {
+            // Apply the paid conditions outside the chunk's ORDER BY.
+            match paid::read_calls(
+                conn,
+                &format!("usage_event e WHERE e.event_key IN (
+                    SELECT event_key FROM usage_event INDEXED BY usage_event_summary_time WHERE {filter})"),
+                "",
+                [],
+            )? {
+                Some((calls, _)) => self.paid_calls = calls,
+                None => self.paid = None,
+            }
+        }
         Ok(())
     }
 
@@ -95,25 +157,23 @@ impl Builder {
         value: Option<&ListValue>,
     ) -> Result<(), ReportError> {
         let LoadedCall { ledger, event, .. } = call;
-        let (atom, runner, producer) =
-            self.owners
-                .remove(&event.key)
-                .ok_or(ReportError::Integrity(
-                    "valuation call has no classification",
-                ))?;
-        let (owner, tuple) = if let Some(atom) = atom {
-            let (runner, id) = atom
-                .split_once(':')
-                .ok_or(ReportError::Integrity("invalid valuation atom"))?;
-            ((runner.to_owned(), id.to_owned()), None)
+        let (owner, ungrouped) = owner(self.owners.remove(&event.key).ok_or(
+            ReportError::Integrity("valuation call has no classification"),
+        )?)?;
+        let tuple = if ungrouped {
+            Some(attribution::resolve(&mut self.resolver, conn, ledger, event, stamps)?.0)
         } else {
-            let owner = match Ungrouped::classify(runner.as_deref(), producer) {
-                Ungrouped::Earlier(reason) => ("earlier".into(), reason.into()),
-                Ungrouped::Unmanaged(producer) => ("unmanaged".into(), producer),
-            };
-            let tuple = attribution::resolve(&mut self.resolver, conn, ledger, event, stamps)?.0;
-            (owner, Some(tuple))
+            None
         };
+        if let Some((sums, (payer, nanos))) =
+            self.paid.as_mut().zip(self.paid_calls.remove(&event.key))
+        {
+            sums.record(owner.clone(), tuple.clone(), payer, nanos)?;
+            if sums.len() > MAX_PUBLICATION_ROWS {
+                self.paid = None;
+                self.paid_calls.clear();
+            }
+        }
         let (cell, weights) = self
             .cells
             .entry((owner, atoms::event_model(ledger, event), tuple))
@@ -154,20 +214,10 @@ impl Builder {
         super::days::queue_hour(tx, hour)?;
         let owned = params![hour.kind, hour.number];
         let mut publication = runs_storage::Publication::open(tx, &CELLS, owned)?;
-        let mut bucket = tx.prepare_cached(
-            "SELECT local_id FROM execution_local_id WHERE (kind,name)=(?1,?2) AND local_id<0",
-        )?;
         let mut dictionary = HashMap::new();
-        for (((kind, id), (provider, model), tuple), (mut cell, weights)) in self.cells {
+        for ((key, (provider, model), tuple), (mut cell, weights)) in self.cells {
             cell.weights = weights.into_iter().collect();
-            let (owner, attribution) = if let Some(tuple) = tuple {
-                (
-                    bucket.query_row(params![kind, id], |row| row.get::<_, i64>(0))?,
-                    value_id(tx, &mut dictionary, &Some(encode(&tuple)?))?,
-                )
-            } else {
-                (local_id(tx, &kind, &id)?, 0)
-            };
+            let (owner, attribution) = owner_ids(tx, &mut dictionary, &key, tuple.as_ref())?;
             let keys = [
                 hour.kind,
                 hour.number,
@@ -180,7 +230,8 @@ impl Builder {
         }
         publication.finish()?;
         tx.execute(
-            "INSERT OR REPLACE INTO valuation_run_hour VALUES(?1,?2,?3,?4,?5,?6)",
+            "INSERT OR REPLACE INTO valuation_run_hour(kind,hour_number,revision,attribution_revision,atom_revision,valued)
+             VALUES(?1,?2,?3,?4,?5,?6)",
             params![
                 hour.kind,
                 hour.number,
@@ -190,6 +241,9 @@ impl Builder {
                 valued
             ],
         )?;
+        if let Some(paid) = self.paid {
+            paid.publish(tx, hour.number)?;
+        }
         super::days::queue_hour(tx, hour)?;
         Ok(())
     }
