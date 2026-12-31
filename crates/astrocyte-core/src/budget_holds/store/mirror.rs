@@ -1,4 +1,6 @@
-use super::super::{placement::CheckSaved, valid_run_id, RunIdentity, RunSpender, SavedField};
+use super::super::{
+    placement::CheckSaved, valid_run_id, RunIdentity, RunSpender, SavedField, ROUTING_MODULE,
+};
 use super::{decode, encode, CardProof, RequestTerms};
 use rusqlite::{params, Connection, Row, Transaction};
 use serde::{Deserialize, Serialize};
@@ -88,6 +90,16 @@ impl BudgetCard {
                 .proof
                 .as_ref()
                 .is_some_and(|proof| proof.run_mark.as_ref().is_some())
+    }
+
+    /// Whether AI Model Routing asked, for a run that a runner takes. The run is
+    /// then named by the card's proof, because the module that asked isn't its runner.
+    pub fn names_run_for_routing(&self) -> bool {
+        self.names_run()
+            && self
+                .filing_request
+                .as_ref()
+                .is_some_and(|request| request.spender_module == ROUTING_MODULE)
     }
 
     pub fn named_run(&self) -> Option<(RunIdentity, &str)> {
@@ -188,8 +200,9 @@ pub struct CardFilingRequest {
     /// whenever a card is sent again under its ID.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub balance: Option<CardBalance>,
-    /// Only direct runner steps can carry an offer. Its absence is always a
-    /// single-request question, including when restoring an older card.
+    /// A runner's step can carry an offer, and so can a placement that names its
+    /// run. Its absence is always a single-request question, including when
+    /// restoring an older card.
     #[serde(default, skip_serializing_if = "SavedField::is_absent")]
     pub run: SavedField<RunQuestion>,
 }

@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use astrocyte_core::budget_holds::{
     store::{BudgetCard, CardBalance, CardContext, CardFilingRequest, CardProof, LimitKey},
     AllowanceGrant, Hold, HoldOwner, Increment, Lapsed, RequestTerms, ReservationAmounts,
-    ReservedSpend, RunBinding, RunIdentity, SavedField,
+    ReservedSpend, RunBinding, RunIdentity, SavedField, ROUTING_MODULE,
 };
 use astrocyte_core::budget_totals::{BudgetTotals, Scope};
 use astrocyte_core::verdict::project_spend;
@@ -170,20 +170,28 @@ impl SharedState {
 
     fn check_spending(
         &self,
-        ask: VerdictAsk,
+        mut ask: VerdictAsk,
         spender_module: &str,
         can_wait: bool,
         clock: impl FnOnce() -> i64,
     ) -> Result<(VerdictReply, bool), (String, String)> {
+        let run = run::requested(&mut ask, spender_module)?;
         let strict = strict::requested(&ask, spender_module)?;
         let strict_ask = strict.then(|| ask.clone());
-        let run = run::requested(&ask, spender_module);
+        let placed_for = run.clone().filter(|_| spender_module == ROUTING_MODULE);
         let mut request = Ask::try_from(ask)?;
         request.can_wait = can_wait;
-        request.run = run;
+        // A placement for zero asks nobody anything, whatever it names. It needs no
+        // approval, so the run joins the hold only at a step that costs something.
+        let free = request.max_cost_nanos.or(request.estimate) == Some(0);
+        request.run = run.filter(|_| placed_for.is_none() || !free);
         if request.kind == Kind::Model {
-            request.placement_terms =
-                Some(strict::original_terms(&request, spender_module, strict));
+            request.placement_terms = Some(strict::original_terms(
+                &request,
+                spender_module,
+                strict,
+                placed_for,
+            ));
         }
         let mut terms = media::request_terms(&request);
         let mut clock = Some(clock);
@@ -236,32 +244,45 @@ impl SharedState {
             {
                 return Ok((VerdictReply::new(verdict), limited));
             }
-        } else {
+        }
+        // A strict repeat that gets here asks for no more than its card said. Only
+        // a card about a run that Routing named can be one of its own.
+        if !strict
+            || published
+                .ledger
+                .run_card(&request.request_id)
+                .is_some_and(BudgetCard::names_run_for_routing)
+        {
             if let Some(verdict) = published
-                .prepare_run_retry(settings, &mut request, &mut terms, spender_module, now)
+                .prepare_run_retry(
+                    settings,
+                    &mut request,
+                    &mut terms,
+                    (spender_module, strict),
+                    now,
+                )
                 .map_err(internal)?
             {
                 return Ok((published.with_card_reply(verdict), limited));
             }
-            if request.run_retry.is_none() && request.run_recheck == run_replay::Recheck::No {
-                match published.pause_lookup(settings, &request, now) {
-                    PauseLookup::Hold(hold) => {
-                        return Ok((VerdictReply::new(granted(hold)), limited))
-                    }
-                    PauseLookup::ReplayBlocked(card) => {
-                        let verdict = published
-                            .replay_blocked_card(card, &request, settings, now)
-                            .map_err(internal)?;
-                        return Ok((published.with_card_reply(verdict), limited));
-                    }
-                    PauseLookup::CheckPlacementCard => check_placement_card = true,
-                    PauseLookup::NotPaused => {
-                        if let Some(verdict) = published
-                            .replay_bound_increment(settings, &mut request, spender_module, now)
-                            .map_err(internal)?
-                        {
-                            return Ok((VerdictReply::new(verdict), limited));
-                        }
+        }
+        if !strict && request.run_retry.is_none() && request.run_recheck == run_replay::Recheck::No
+        {
+            match published.pause_lookup(settings, &request, now) {
+                PauseLookup::Hold(hold) => return Ok((VerdictReply::new(granted(hold)), limited)),
+                PauseLookup::ReplayBlocked(card) => {
+                    let verdict = published
+                        .replay_blocked_card(card, &request, settings, now)
+                        .map_err(internal)?;
+                    return Ok((published.with_card_reply(verdict), limited));
+                }
+                PauseLookup::CheckPlacementCard => check_placement_card = true,
+                PauseLookup::NotPaused => {
+                    if let Some(verdict) = published
+                        .replay_bound_increment(settings, &mut request, spender_module, now)
+                        .map_err(internal)?
+                    {
+                        return Ok((VerdictReply::new(verdict), limited));
                     }
                 }
             }
@@ -325,7 +346,10 @@ impl SharedState {
             .validate()
             .map_err(|error| (error.code.to_owned(), error.field))?;
         let hold_id = &request.hold_id;
-        self.with_open_budget_ledger(|ledger| {
+        self.with_budget_ledger_and_links(|ledger, matched| {
+            if ledger.is_closed() {
+                return None;
+            }
             if let Some(run) = request
                 .ended_run_id
                 .and_then(|id| run::identity(spender_module, id))
@@ -334,15 +358,21 @@ impl SharedState {
             }
             let Some(hold) = ledger.holds.by_hold_id(hold_id) else {
                 ledger.abandon_unplaced_run_cards(hold_id, spender_module, now);
-                return false;
+                return Some(false);
             };
             let request_id = hold.request_id().to_owned();
+            // An expired hold counts here, too: giving it back says that nothing used
+            // it. Expiry alone doesn't, because its first call can still be running.
+            let used = hold.was_extended() || matched.known_link(&request_id);
             if hold.is_open(now) && !hold.is_released() {
                 ledger.holds.release(hold_id, now);
                 ledger.stage_hold(&request_id, now);
             }
             ledger.abandon_open_cards(&request_id, hold_id, now);
-            true
+            if !used {
+                ledger.abandon_placement_approval(&request_id, now);
+            }
+            Some(true)
         })
         .ok_or_else(|| internal("the budget ledger is closed".into()))
     }

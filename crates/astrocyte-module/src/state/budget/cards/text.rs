@@ -30,10 +30,12 @@ pub(super) fn valid_run(card: &BudgetCard, q: &RunQuestion) -> bool {
             "overall" | "alfonso" | "project" | "sign_in"
         )
         || card.credential_id.as_deref().is_none_or(str::is_empty)
-        || !matches!(
-            request.spender_module.as_str(),
-            "broca" | "thalamus-harness"
-        )
+        || card.named_run().is_none_or(|(run, computer)| {
+            run.run_id != q.run_id
+                || computer != q.computer
+                || !can_ask_for(&request.spender_module, &run)
+        })
+        || card.saved_run_reset() != Some(q.resets_at_ms)
         || request.wording.is_some()
         || !request
             .balance

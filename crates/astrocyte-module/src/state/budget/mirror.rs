@@ -324,6 +324,32 @@ impl BudgetLedger {
         }
     }
 
+    /// End the approval that was given for a run when Routing asked for this hold, if
+    /// the hold is given back before the run used it. No runner reports the end of a
+    /// run that never started, so the approval would otherwise last all period.
+    pub(super) fn abandon_placement_approval(&mut self, request_id: &str, now: i64) {
+        let Some(run) = self
+            .holds
+            .by_request(request_id)
+            .and_then(Hold::placement_terms)
+            .and_then(|terms| terms.placed_for.as_ref())
+        else {
+            return;
+        };
+        let given: Vec<_> = self
+            .cards_for_run(run)
+            .filter(|card| {
+                card.names_run_for_routing()
+                    && card.first_use().is_some()
+                    && card.request_id == request_id
+            })
+            .cloned()
+            .collect();
+        for card in given {
+            self.abandon_card(card, now);
+        }
+    }
+
     pub(super) fn abandon_unplaced_run_cards(&mut self, hold_id: &str, spender: &str, now: i64) {
         let cards: Vec<_> = self
             .run_cards

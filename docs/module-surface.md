@@ -122,7 +122,7 @@ Test: `every_operation_name_reaches_its_own_handler`.
 
 | Operation | Kind | Request fields (required unless marked `?`) |
 |---|---|---|
-| `budget.verdict` | admission | `request_id`, `kind`, `est_cost_nanos?`, `max_cost_nanos?`, `agent_id?`, `project_id?`, `credential_id?`, `decision_id?`, `hold_id?`, `media?`, `card?`, `est_covers?`, `strict_placement?`, `run_id?` |
+| `budget.verdict` | admission | `request_id`, `kind`, `est_cost_nanos?`, `max_cost_nanos?`, `agent_id?`, `project_id?`, `credential_id?`, `decision_id?`, `hold_id?`, `media?`, `card?`, `est_covers?`, `strict_placement?`, `run_id?`, `run?` |
 | `budget.release` | admission | `hold_id`, `ended_run_id?` |
 | `budget.withdraw` | admission | `request_id` |
  | `spend.limits.status` | read | `view?` |
@@ -2655,7 +2655,8 @@ exceed the frame limit refuses `reply_too_large`.
 
 Astrocyte advertises `budget/v1`, `budget-media/v1`, `media-output-facts/v1`,
 `budget-card-wait/v1`, `budget-unpriced/v1`, `budget-unpriced-extend/v1`, `budget-run-estimate/v1`,
-`budget-strict-placement/v1`, `budget-run-approval/v1` and `budget-limits-known/v1`.
+`budget-strict-placement/v1`, `budget-run-approval/v1`, `budget-run-approval-placement/v1`
+and `budget-limits-known/v1`.
 
 On routes that name `limits-known/v1`, every `allow` includes `limits`.
 `none` means the Tracker has a complete settings view and no limit or rule
@@ -2763,6 +2764,36 @@ cannot give this run a second allowance. Without the full retry, the same
 runner can claim only the original request, not permission for later steps.
 Another step that needs the same open question gets `refuse`, not the first
 step's card. An interrupted shutdown retires outstanding run approvals.
+
+AI Model Routing can name the run that a hold is for with
+`"run":{"runner":"broca","run_id":"example-run"}`, under `budget-run-approval-placement/v1`.
+`runner` is the module ID of the runner as the daemon attested it to Routing, and
+`run_id` is the runner's own ID. The hold and its card then belong to that run as if
+its own step had asked: the card can offer to allow the run up to an amount, and
+one approval covers the placement and the run's later steps. The steps are checked as
+always, and nothing in them says where the approval came from.
+Only `striatum` may send `run`, on a `model` request with `credential_id` that places
+a hold. It never stands beside `hold_id`, `run_id` or `est_covers`. Anything else gets
+`malformed` with `detail.field: "run"`. A runner other than `broca` or
+`thalamus-harness` makes an ordinary request, as without `run`. A zero estimate
+with `run` never asks a person anything and uses no approval: the hold is placed, and
+the run joins it at its first step that costs something.
+
+A repeat with `strict_placement` must name the same run, or it gets
+`placement_mismatch`. An ordinary repeat keeps the first request's run. If it names
+another run or none, it can claim the placement alone and gives no permission for
+later steps. The runner that `run` names can look the placement up as before.
+
+The approval ends when the hold is released before the run used it, whoever
+releases it and also after the hold expired, because no runner reports the end of
+a run that never started. Used means that a step extended the hold, or that a call was
+matched to it. A hold that merely expires doesn't end the approval: the first
+step doesn't ask, so it can still be running or be billed later. Otherwise the approval
+ends like one that a step was given. An expired hold reserves nothing until it is
+extended again. A step that asks for a new hold instead is therefore checked without
+the unbilled cost of the expired one, against a run's approval as against a limit.
+Runners extend the hold, and then the expired step and the new one both count. The example exchanges are in
+[`budget-run-placement-v1`](../crates/astrocyte-module/test-vectors/budget-run-placement-v1/README.md).
 
 - `{"decision":"allow"}` permits spend without a reservation. When a hold
   is placed or extended, the reply includes `hold_id` and `hold_expires_at_ms`.

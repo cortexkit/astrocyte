@@ -1,9 +1,9 @@
 use astrocyte_core::budget_holds::{
     store::BudgetCard, Hold, PlacementKind, PlacementTerms, PredecessorSummary, RequestTerms,
-    SavedField,
+    RunIdentity, SavedField, ROUTING_MODULE,
 };
 use cortexkit_role_budget::{
-    EstCovers, Kind, UnpricedVerdictRequest, Verdict, VerdictAsk, VerdictRequest,
+    EstCovers, Kind, PlacementRun, UnpricedVerdictRequest, Verdict, VerdictAsk, VerdictRequest,
 };
 
 use super::super::match_index::MatchState;
@@ -29,20 +29,28 @@ pub(super) fn requested(ask: &VerdictAsk, spender: &str) -> Result<bool, (String
     };
     match strict {
         None => Ok(false),
-        Some(true) if kind == Kind::Model && spender == "striatum" && !extension && !names_run => {
+        Some(true)
+            if kind == Kind::Model && spender == ROUTING_MODULE && !extension && !names_run =>
+        {
             Ok(true)
         }
         Some(_) => Err(malformed("strict_placement")),
     }
 }
 
-pub(super) fn original_terms(request: &Ask, spender: &str, strict: bool) -> RequestTerms {
+pub(super) fn original_terms(
+    request: &Ask,
+    spender: &str,
+    strict: bool,
+    placed_for: Option<RunIdentity>,
+) -> RequestTerms {
     RequestTerms {
         placement: SavedField::Valid(PlacementTerms {
             kind: PlacementKind::Model,
             spender_module: spender.into(),
             strict,
         }),
+        placed_for: placed_for.map_or(SavedField::Absent, SavedField::Valid),
         ..media::terms_for_grant(request)
     }
 }
@@ -68,6 +76,11 @@ fn saved_ask(
         Some("run") => Some(EstCovers::Run),
         _ => return None,
     };
+    let run = match &terms.placed_for {
+        SavedField::Absent => None,
+        SavedField::Valid(run) => Some(PlacementRun::new(run.runner.as_str(), &run.run_id)),
+        SavedField::Damaged => return None,
+    };
     if let Some(estimate) = terms.est_cost_nanos {
         let mut ask = VerdictRequest::new(id, kind, estimate);
         ask.agent_id = agent.cloned();
@@ -75,6 +88,7 @@ fn saved_ask(
         ask.credential_id = credential.cloned();
         ask.max_cost_nanos = terms.max_cost_nanos;
         ask.est_covers = coverage;
+        ask.run = run;
         ask.validate().ok()?;
         Some(VerdictAsk::Priced(ask))
     } else if terms.max_cost_nanos.is_none() && coverage.is_none() {
@@ -82,6 +96,7 @@ fn saved_ask(
         ask.agent_id = agent.cloned();
         ask.project_id = project.cloned();
         ask.credential_id = credential.cloned();
+        ask.run = run;
         ask.validate().ok()?;
         Some(VerdictAsk::Unpriced(ask))
     } else {
@@ -154,7 +169,7 @@ impl Published {
         let lost = hold
             .is_some_and(|hold| *hold.predecessor_summary() == PredecessorSummary::LostSuccessor);
         if let Some(card) = card.filter(|card| card.is_outstanding()) {
-            if card.names_run() || !covered_card(ask, card, spender) {
+            if !covered_card(ask, card, spender) {
                 return Ok(mismatch);
             }
             if BudgetLedger::is_marked_placement_card(card) {

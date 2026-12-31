@@ -571,6 +571,24 @@ impl SharedState {
         operation(ledger, totals.as_deref(), matched)
     }
 
+    /// Like [`Self::with_budget_ledger`], but with the links of calls to holds, also
+    /// those of calls that aren't priced.
+    fn with_budget_ledger_and_links<T>(
+        &self,
+        operation: impl FnOnce(&mut BudgetLedger, &MatchIndex) -> T,
+    ) -> T {
+        let mut published = self
+            .0
+            .budget
+            .published
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Published {
+            ledger, matched, ..
+        } = &mut *published;
+        operation(ledger, matched)
+    }
+
     fn with_open_budget_ledger<T>(
         &self,
         operation: impl FnOnce(&mut BudgetLedger) -> T,

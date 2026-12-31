@@ -22,14 +22,20 @@ fn differs(supplied: Option<&str>, saved: Option<&str>) -> bool {
     supplied.is_some() && supplied != saved
 }
 
+/// Whether a repeat contradicts the saved request of a run. If Routing asked for the
+/// run, its ordinary repeat keeps the first terms, whatever it names now. The runner
+/// may ask about that hold, too, for example to look it up after a restart.
 fn conflicts(
     request: &Ask,
     spender: &str,
-    run: &RunIdentity,
+    (run, for_routing): (&RunIdentity, bool),
     owner: &HoldOwner,
     key: Option<&str>,
     hold_id: Option<&str>,
 ) -> bool {
+    if for_routing && spender == ROUTING_MODULE {
+        return false;
+    }
     spender != run.runner.as_str()
         || differs(request.stated_run.as_deref(), Some(&run.run_id))
         || differs(
@@ -94,12 +100,14 @@ impl Published {
         PauseLookup::Hold(hold)
     }
 
+    /// `covered` says that a strict repeat was already compared with the card and
+    /// asks for nothing that the card didn't say.
     pub(super) fn prepare_run_retry(
         &mut self,
         settings: &SpendLimits,
         request: &mut Ask,
         terms: &mut Option<RequestTerms>,
-        spender: &str,
+        (spender, covered): (&str, bool),
         now: i64,
     ) -> Result<Option<Verdict>, String> {
         let Some(card) = self.ledger.run_card(&request.request_id).cloned() else {
@@ -150,7 +158,7 @@ impl Published {
             && conflicts(
                 request,
                 spender,
-                &run,
+                (&run, card.names_run_for_routing()),
                 &owner,
                 card.credential_id.as_deref(),
                 card.hold_id.as_deref(),
@@ -182,15 +190,17 @@ impl Published {
                 (terms.max_cost_nanos.is_none() || request.max_cost_nanos.is_some())
                     && (terms.est_covers.is_none() || request.est_covers.is_some())
             });
-        let proved = request.kind == Kind::Model
-            && has_quote
-            && request.run.as_ref() == Some(&run)
-            && self.fleet.own().is_some_and(|id| id.as_str() == computer)
-            && request.credential_id == card.credential_id
-            && request.hold_id == card.hold_id
-            && !run::conflicting_owner(request, &owner)
-            && (existing.is_some()
-                || (request.agent_id == card.agent_id && request.project_id == card.project_id));
+        let same_question = covered
+            || (request.kind == Kind::Model
+                && has_quote
+                && request.run.as_ref() == Some(&run)
+                && request.credential_id == card.credential_id
+                && request.hold_id == card.hold_id
+                && !run::conflicting_owner(request, &owner)
+                && (existing.is_some()
+                    || (request.agent_id == card.agent_id
+                        && request.project_id == card.project_id)));
+        let proved = same_question && self.fleet.own().is_some_and(|id| id.as_str() == computer);
         // The card still targets its original placement or extension. If its
         // answer has to be abandoned, recheck the card's saved target and quote.
         // An omitted hold_id does not turn an extension into a new placement.
@@ -290,7 +300,7 @@ impl Published {
         if conflicts(
             request,
             spender,
-            &binding.run,
+            (&binding.run, placement && hold.placed_by_routing()),
             hold.owner(),
             saved_key,
             Some(hold.hold_id()),
