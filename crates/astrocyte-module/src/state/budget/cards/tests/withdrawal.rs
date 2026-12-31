@@ -168,6 +168,41 @@ async fn budget_card_wait_withdraw_loses_to_an_answer_and_grants_the_same_reques
     });
 }
 
+/// Withdrawing the card of a later step leaves the run's reservation as it was. Only
+/// `budget.release` gives that money back.
+#[tokio::test]
+async fn budget_card_wait_withdraw_of_a_later_step_keeps_the_reservation_until_the_release() {
+    let state = test_state();
+    prepare(&state, 5, 100);
+    let peer = Fake::default();
+    let run = ask(&state, &request("run", 1, None), NOW);
+    let hold = run["hold_id"].as_str().unwrap();
+    let pending = ask(&state, &request("run:step-2", 9, Some(hold)), NOW);
+    file(&state, &peer).await;
+    assert_eq!(
+        withdraw(&state, &peer, "run", OWNER).await,
+        json!({"result":{"withdrawn":false}}),
+        "the run's own ID isn't the question's"
+    );
+    assert_eq!(
+        withdraw(&state, &peer, "run:step-2", OWNER).await,
+        json!({"result":{"withdrawn":true}})
+    );
+    assert_eq!(peer_state(&peer, pending_id(&pending)), "withdrawn");
+    assert!(state.flush_budget_mirror().unwrap());
+    state.reload_budget().unwrap();
+    let now = NOW + 20_000;
+    let never = |id| {
+        let mut params = request(id, 5, None);
+        params["card"] = json!("never");
+        params
+    };
+    assert_eq!(ask(&state, &never("before"), now)["decision"], "refuse");
+    assert!(state.budget_release(hold, now));
+    let later = now + 3 * 60_000;
+    assert_eq!(ask(&state, &never("after"), later)["decision"], "allow");
+}
+
 #[tokio::test]
 async fn budget_card_wait_poller_retires_a_withdrawn_card_without_latching_a_refusal() {
     let state = test_state();
