@@ -17,23 +17,27 @@ pub(crate) fn hours_sql(refreshing: bool) -> String {
     )
 }
 
-struct HourStatus {
-    hour: Hour,
-    clean: bool,
-    main_current: bool,
-    waiting: bool,
-    split_current: bool,
-    expected: u64,
+pub(super) struct HourStatus {
+    pub(super) hour: Hour,
+    pub(super) clean: bool,
+    pub(super) main_current: bool,
+    pub(super) waiting: bool,
+    pub(super) split_current: bool,
+    pub(super) expected: u64,
 }
 
-fn read_hours(
+pub(super) fn read_hours(
     conn: &Connection,
     cache: &CacheState,
-    first: i64,
-    last: i64,
+    bounds: Option<[i64; 2]>,
 ) -> Result<Vec<HourStatus>, ReportError> {
-    let mut stmt = conn.prepare_cached(&hours_sql(cache.refreshing))?;
-    let mut rows = stmt.query(params![first, last])?;
+    let sql = if bounds.is_some() {
+        hours_sql(cache.refreshing)
+    } else {
+        format!("{} ORDER BY s.hour_number", hour_states(cache.refreshing))
+    };
+    let mut stmt = conn.prepare_cached(&sql)?;
+    let mut rows = stmt.query(rusqlite::params_from_iter(bounds.into_iter().flatten()))?;
     let mut hours = Vec::new();
     while let Some(row) = rows.next()? {
         let clean = eligible(row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?);
@@ -50,7 +54,11 @@ fn read_hours(
             waiting,
             split_current: (main_current || waiting)
                 && row.get::<_, Option<bool>>(7)?.unwrap_or(false),
-            expected: read_sql_integer(row, 6)?,
+            expected: if bounds.is_some() {
+                read_sql_integer(row, 6)?
+            } else {
+                0
+            },
         });
     }
     Ok(hours)
@@ -258,6 +266,11 @@ struct Live<'c> {
 }
 impl Live<'_> {
     fn cells(&mut self, filter: &str) -> Result<(ReportCells, bool), ReportError> {
+        let (cells, fetched) = self.both(filter)?;
+        Ok((cells.attribution, fetched))
+    }
+
+    fn both(&mut self, filter: &str) -> Result<(spans::SpanCells, bool), ReportError> {
         let mut ordinary = Cells::new();
         let mut projection = ValuationProjection::new();
         let (_, fetched) = reduce_both(
@@ -271,7 +284,13 @@ impl Live<'_> {
                 ..Default::default()
             },
         )?;
-        Ok((projection.into_iter().collect(), fetched))
+        Ok((
+            spans::SpanCells {
+                attribution: projection.into_iter().collect(),
+                ordinary,
+            },
+            fetched,
+        ))
     }
 }
 fn population(cells: &ReportCells) -> Result<u64, ReportError> {
@@ -661,7 +680,7 @@ fn project(
         billing,
         paid: paid_calls,
     };
-    let hours = read_hours(conn, &cache, first, last)?;
+    let hours = read_hours(conn, &cache, Some([first, last]))?;
     let mut ready_spans = spans::eligible_spans(conn, &request.parsed, (from, to), &hours)?;
     let mut index = 0;
     'hours: while let Some(&HourStatus {
@@ -786,11 +805,11 @@ fn project(
                 }
                 if slices.len() > 1 {
                     stored_parts = spans::matching_parts(
-                        conn,
-                        &mut dictionary,
                         &candidates,
                         &slices,
                         expected,
+                        |built| spans::read_cells(conn, &mut dictionary, built),
+                        population,
                     )?;
                 }
             }

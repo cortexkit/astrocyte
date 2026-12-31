@@ -1,6 +1,8 @@
 //! Finished portions of UTC days, split on the local calendar.
 use super::*;
 
+pub(in crate::report::hourly::valuation::surface) mod ordinary;
+
 const HOURS_PER_DAY: i64 = 24;
 const DAYS_PER_READ: usize = 32;
 const SPAN_CELLS_SQL: &str =
@@ -29,10 +31,10 @@ const CELLS: Table = Table {
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) struct Span {
+pub(in crate::report::hourly::valuation::surface) struct Span {
     pub(super) first: i64,
     pub(super) last: i64,
-    pub(super) range: (i64, i64),
+    pub(in crate::report::hourly::valuation::surface) range: (i64, i64),
 }
 
 impl Span {
@@ -90,9 +92,9 @@ fn day_spans(first: i64, zone: Tz) -> Result<Vec<Span>, ReportError> {
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct Built {
+pub(in crate::report::hourly::valuation::surface) struct Built {
     pub(super) id: i64,
-    pub(super) span: Span,
+    pub(in crate::report::hourly::valuation::surface) span: Span,
 }
 
 pub(super) fn built_in(
@@ -134,20 +136,20 @@ pub(super) fn read_cells(
     dictionary.read_cells(rows, false)
 }
 
-pub(super) struct Ready {
-    pub(super) built: Built,
-    pub(super) after: usize,
-    pub(super) expected: u64,
-    pub(super) bounds: (i64, i64),
+pub(in crate::report::hourly::valuation::surface) struct Ready {
+    pub(in crate::report::hourly::valuation::surface) built: Built,
+    pub(in crate::report::hourly::valuation::surface) after: usize,
+    pub(in crate::report::hourly::valuation::surface) expected: u64,
+    pub(in crate::report::hourly::valuation::surface) bounds: (i64, i64),
 }
 
 #[derive(Default)]
-pub(super) struct Eligible {
-    pub(super) whole: BTreeMap<usize, Vec<Ready>>,
-    pub(super) parts: BTreeMap<i64, Vec<Built>>,
+pub(in crate::report::hourly::valuation::surface) struct Eligible {
+    pub(in crate::report::hourly::valuation::surface) whole: BTreeMap<usize, Vec<Ready>>,
+    pub(in crate::report::hourly::valuation::surface) parts: BTreeMap<i64, Vec<Built>>,
 }
 
-pub(super) fn eligible_spans(
+pub(in crate::report::hourly::valuation::surface) fn eligible_spans(
     conn: &Connection,
     parsed: &ParsedReport,
     (from, to): (i64, i64),
@@ -215,13 +217,13 @@ pub(super) fn eligible_spans(
     Ok(result)
 }
 
-pub(super) fn matching_parts(
-    conn: &Connection,
-    dictionary: &mut Dictionary<'_>,
+pub(in crate::report::hourly::valuation::surface) fn matching_parts<T>(
     candidates: &[Built],
     slices: &[(i64, i64)],
     expected: u64,
-) -> Result<Vec<ReportCells>, ReportError> {
+    mut read: impl FnMut(Built) -> Result<T, ReportError>,
+    count_cells: impl Fn(&T) -> Result<u64, ReportError>,
+) -> Result<Vec<T>, ReportError> {
     let matches: Option<Vec<_>> = slices
         .iter()
         .map(|range| candidates.iter().find(|built| built.span.range == *range))
@@ -232,8 +234,8 @@ pub(super) fn matching_parts(
     let mut parts = Vec::with_capacity(matches.len());
     let mut count = 0;
     for built in matches {
-        let cells = read_cells(conn, dictionary, *built)?;
-        add_count(&mut count, population(&cells)?)?;
+        let cells = read(*built)?;
+        add_count(&mut count, count_cells(&cells)?)?;
         parts.push(cells);
     }
     Ok(if count == expected { parts } else { Vec::new() })
@@ -515,7 +517,7 @@ fn day_rows(conn: &Connection, day: i64) -> Result<Stored, ReportError> {
 fn publish_span(
     tx: &Transaction<'_>,
     span: Span,
-    cells: Option<ReportCells>,
+    cells: Option<SpanCells>,
 ) -> Result<bool, ReportError> {
     let id = tx
         .query_row(
@@ -538,7 +540,8 @@ fn publish_span(
         )
     };
     if let Some(cells) = cells {
-        publish_cells(tx, id, cells)?;
+        publish_cells(tx, id, cells.attribution)?;
+        ordinary::publish(tx, id, cells.ordinary)?;
         tx.execute(
             "UPDATE attribution_span SET built=1 WHERE span_id=?1 AND built=0",
             [id],
@@ -549,13 +552,19 @@ fn publish_span(
     }
 }
 
+#[derive(Default)]
+pub(super) struct SpanCells {
+    pub(super) attribution: ReportCells,
+    pub(super) ordinary: Cells,
+}
+
 fn reduced_parts(
     tx: &Transaction<'_>,
     hour: i64,
     parts: &[Span],
-) -> Result<Option<Vec<ReportCells>>, ReportError> {
+) -> Result<Option<Vec<SpanCells>>, ReportError> {
     let cache = valuation_cache_state(tx)?;
-    let hours = read_hours(tx, &cache, hour, hour)?;
+    let hours = read_hours(tx, &cache, Some([hour, hour]))?;
     if hours
         .iter()
         .any(|hour| !hour.main_current || !hour.split_current)
@@ -563,7 +572,9 @@ fn reduced_parts(
         return Ok(None);
     }
     if hours.is_empty() {
-        return Ok(Some((0..parts.len()).map(|_| Vec::new()).collect()));
+        return Ok(Some(
+            (0..parts.len()).map(|_| SpanCells::default()).collect(),
+        ));
     }
     let plans = PlanBook::load(tx)?;
     let mut live = Live {
@@ -575,12 +586,18 @@ fn reduced_parts(
     let mut count = 0;
     for part in parts {
         let (at, until) = part.range;
-        let (cells, fetched) =
-            live.cells(&format!("occurred_at_ms>={at} AND occurred_at_ms<{until}"))?;
+        let (mut cells, fetched) =
+            live.both(&format!("occurred_at_ms>={at} AND occurred_at_ms<{until}"))?;
         if !fetched {
             return Ok(None);
         }
-        add_count(&mut count, population(&cells)?)?;
+        add_count(&mut count, population(&cells.attribution)?)?;
+        let mut folded = Cells::new();
+        cells.ordinary = if ordinary::merge(&mut folded, cells.ordinary)? {
+            folded
+        } else {
+            Cells::new()
+        };
         result.push(cells);
     }
     Ok((count == hours[0].expected).then_some(result))
@@ -595,8 +612,17 @@ fn all_built(desired: &[Span], stored: &[(i64, Span, bool)]) -> bool {
 }
 
 fn merge_cell(value: &mut ProjectedValue, cell: ProjectedValue) -> Result<(), ReportError> {
-    let source = cell.value.recorded;
-    let recorded = &mut value.value.recorded;
+    merge_value(&mut value.value, cell.value)?;
+    sum(&mut value.metered, cell.metered)?;
+    add_count(
+        &mut value.stamp_disagreement_calls,
+        cell.stamp_disagreement_calls,
+    )
+}
+
+fn merge_value(value: &mut ValuedCell, cell: ValuedCell) -> Result<(), ReportError> {
+    let source = cell.recorded;
+    let recorded = &mut value.recorded;
     recorded.cell.merge_recorded(&source.cell)?;
     recorded.base_rate_tier_untested_tokens = checked_add(
         recorded.base_rate_tier_untested_tokens,
@@ -608,20 +634,15 @@ fn merge_cell(value: &mut ProjectedValue, cell: ProjectedValue) -> Result<(), Re
     for (key, money) in source.money {
         merge_money(&mut recorded.money, &key, &money)?;
     }
-    sum(&mut value.metered, cell.metered)?;
-    sum(&mut value.value.numerator, cell.value.numerator)?;
-    merge_unvalued(&mut value.value.unvalued, &cell.value.unvalued)?;
-    add_count(
-        &mut value.stamp_disagreement_calls,
-        cell.stamp_disagreement_calls,
-    )
+    sum(&mut value.numerator, cell.numerator)?;
+    merge_unvalued(&mut value.unvalued, &cell.unvalued)
 }
 
-fn merged(tx: &Transaction<'_>, span: Span) -> Result<Option<ReportCells>, ReportError> {
+fn merged(tx: &Transaction<'_>, span: Span) -> Result<Option<SpanCells>, ReportError> {
     // Both the source cells and the publication mark belong to the same writer
     // transaction; no source write can invalidate the span in between.
     let cache = valuation_cache_state(tx)?;
-    let hours = read_hours(tx, &cache, span.first, span.last)?;
+    let hours = read_hours(tx, &cache, Some([span.first, span.last]))?;
     if hours
         .iter()
         .any(|hour| !hour.main_current || !hour.split_current)
@@ -630,6 +651,7 @@ fn merged(tx: &Transaction<'_>, span: Span) -> Result<Option<ReportCells>, Repor
     }
     let mut dictionary = Dictionary::new(tx, [true; 2]);
     let mut merged = BTreeMap::new();
+    let mut ordinary = Some(Cells::new());
     for HourStatus { hour, expected, .. } in hours {
         let cells = dictionary.cells(tx, hour, false)?;
         if !current_cells(&cells, expected, true)? {
@@ -638,8 +660,17 @@ fn merged(tx: &Transaction<'_>, span: Span) -> Result<Option<ReportCells>, Repor
         for (key, cell) in cells {
             merge_cell(merged.entry(key).or_default(), cell)?;
         }
+        if let Some(target) = &mut ordinary {
+            let cells = stored_cells(tx, hour)?;
+            if event_count(&cells)? != expected || !ordinary::merge(target, cells)? {
+                ordinary = None;
+            }
+        }
     }
-    Ok(Some(merged.into_iter().collect()))
+    Ok(Some(SpanCells {
+        attribution: merged.into_iter().collect(),
+        ordinary: ordinary.unwrap_or_default(),
+    }))
 }
 
 fn publish_cells(tx: &Transaction<'_>, id: i64, cells: ReportCells) -> Result<(), ReportError> {

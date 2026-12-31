@@ -1,7 +1,7 @@
 # Data model
 
 astrocyte keeps one SQLite ledger at `<data home>/cortexkit/astrocyte/store.db`.
-The schema is the `MIGRATIONS` chain in `crates/astrocyte-core/src/store.rs`, now at version 128.
+The schema is the `MIGRATIONS` chain in `crates/astrocyte-core/src/store.rs`, now at version 129.
 A schema change appends a migration; an applied migration is never edited.
 Startup and Doctor use `STORE_CHAIN` to check a newer store. It is refused
 unless the store records a required version this build knows. No step is marked
@@ -165,7 +165,8 @@ of one.
 | `paid_call_cell` | Each row totals the nonzero recorded USD charges of CortexKit metered calls by payer and attribution cell key, for a whole UTC hour or one part of an hour cut by local midnight. Amounts are exact integer text. | The summary pass fills these rows for all paying keys. A changed summary or attribution revision makes them stale. |
 | `paid_key_usage` | Each row totals the allowance quantity by payer and unit for the same parts as `paid_call_cell`. This includes USD and measured units, even for keys with no allowance. | The summary pass fills these rows alongside `paid_call_cell`, under the same completion marks. |
 | `attribution_span` | Each row identifies the exact endpoints of a finished run of whole hours within one UTC day and one local day, or a part of an hour cut by local midnight. The calendar uses the computer's allowance time zone and can include hours with no calls. | Inserting an attribution hour or updating its attribution or valuation revision clears the span's built mark. |
-| `attribution_span_cell` | Each row holds recorded and list-value inputs by the attribution valuation key without the hour. A run of whole hours merges current hourly rows; a partial hour uses the report's per-call reduction over the exact interval. | The summary pass publishes the cells and the built mark together. Rebuilding in a new allowance time zone replaces the old spans once the new ones for that day are ready. |
+| `attribution_span_cell` | Each row holds recorded and list-value inputs by the attribution valuation key without the hour. A run of whole hours merges current hourly rows; a partial hour uses the report's per-call reduction over the exact interval. | The summary pass publishes both sets of cells and their shared built mark together. Rebuilding in a new allowance time zone replaces the old spans once the new ones for that day are ready. |
+| `valuation_span_cell` | Holds the ordinary valuation sums by the hourly key without the hour or folder, retaining the plan member and payer. Bounded reports that need neither folder grouping nor folder filtering can use these cells. | Migration 129 marks existing spans unbuilt without filling the new table. Reports use the hourly or live path until upkeep rebuilds the spans. |
 | `valuation_run_cell` | Each row holds typed Runs counters, token sums and exact valuation inputs by hour and integer keys for the atom or ungrouped category, provider, model and attribution. Totals scan the counters in this table rather than a copy in a covering index. | The valuation pass replaces these rows. |
 | `valuation_run_hour` | Each row records which atom, valuation and attribution revisions the Runs cells reflect. | Runs valuation publishes these marks independently of report valuation. |
 | `valuation_run_dirty_hour` | Each row queues a Runs valuation hour without changing ordinary report cells. | Changes to the inputs queue hours; successful Runs valuation removes these keys. |

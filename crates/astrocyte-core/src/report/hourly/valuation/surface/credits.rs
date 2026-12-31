@@ -62,6 +62,18 @@ impl Credits {
     }
 }
 
+pub(super) fn metered_usd(key: &Key) -> bool {
+    key_origin(key) == Origin::CortexKit
+        && key.1.as_deref() == Some("USD")
+        && key.0[Grouping::ChargeBasis as usize].as_deref() == Some("metered_api")
+}
+
+pub(super) fn needs_base_calls(cells: &Cells) -> bool {
+    cells.iter().any(|((key, _), cell)| {
+        metered_usd(key) && key.2.is_none() && cell.recorded.cell.heads != 0
+    })
+}
+
 pub(super) fn ordinary(
     conn: &Connection,
     parsed: &ParsedReport,
@@ -82,24 +94,20 @@ pub(super) fn ordinary(
         return Ok(());
     }
     let (from, to) = range;
-    let metered = |key: &Key| {
-        key_origin(key) == Origin::CortexKit
-            && key.1.as_deref() == Some("USD")
-            && key.0[Grouping::ChargeBasis as usize].as_deref() == Some("metered_api")
-    };
     if billing.projection.one_local_day(from, to)? {
         let Some(day) = billing.projection.day(from)? else {
             return Ok(());
         };
         // Older cells never named metered payers. An unnamed cell can
         // conceal an allowance key, so look up the interval's actual calls.
-        if !cells.iter().any(|((key, _), cell)| {
-            metered(key) && key.2.is_none() && cell.recorded.cell.heads != 0
-        }) {
+        if !needs_base_calls(cells) {
             let pending_member = PlanMember::non_pool("pending");
             for ((key, member), cell) in cells {
                 let member = if pending { &pending_member } else { member };
-                if !metered(key) || !selects(parsed, key, member) || cell.recorded.cell.heads == 0 {
+                if !metered_usd(key)
+                    || !selects(parsed, key, member)
+                    || cell.recorded.cell.heads == 0
+                {
                     continue;
                 }
                 if let Some(payer) = key.2.as_deref() {

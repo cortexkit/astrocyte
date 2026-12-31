@@ -617,6 +617,50 @@ fn paid_valuation_call(conn: &mut Connection, model: &str, at: i64, nanos: i64) 
 }
 
 #[test]
+fn fast_reports_ordinary_spans_keep_bought_credit_in_whole_and_cut_hours() {
+    let mut conn = conn();
+    let now = fees::DAY_MS;
+    let cut = 18 * HOUR_MS + 30 * MINUTE;
+    for (model, at, nanos) in [
+        ("whole", HOUR_MS, 11),
+        ("early", cut - 1, 21),
+        ("late", cut, 31),
+    ] {
+        paid_valuation_call(&mut conn, model, at, nanos);
+    }
+    summaries(&mut conn);
+    drain(&mut conn);
+    let zone = chrono_tz::Asia::Kolkata;
+    let mut maintenance = SummaryMaintenance::default();
+    for _ in 0..5 {
+        if maintenance.read_span(&conn, now, zone).unwrap() {
+            let tx = conn.transaction().unwrap();
+            assert!(maintenance.publish_span(&tx).unwrap());
+            tx.commit().unwrap();
+        }
+    }
+    let query = ReportRequest {
+        from_ms: Some(0),
+        to_ms: Some(now),
+        ..request("range", zone.name(), &["plan"])
+    };
+    let read = || crate::report::spend_report_in_zone(&conn, &query, now, zone).unwrap();
+    let (cached, sql, _) = super::perf_tests::captured(&conn, read);
+    assert_eq!(cached.totals[0].paid_extras, Some(extras(63, 0, 3, 0, 0)));
+    assert_eq!(
+        sql.iter()
+            .filter(|q| q.contains("FROM valuation_span_cell WHERE"))
+            .count(),
+        3
+    );
+    conn.execute("DELETE FROM valuation_span_cell", []).unwrap();
+    assert_eq!(
+        serde_json::to_string(&cached).unwrap(),
+        serde_json::to_string(&read()).unwrap()
+    );
+}
+
+#[test]
 fn fleet_report_keeps_bought_credit_once_per_call_across_computers() {
     let mut here = conn();
     let mut there = conn();

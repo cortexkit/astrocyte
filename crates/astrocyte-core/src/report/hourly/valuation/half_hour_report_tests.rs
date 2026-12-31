@@ -113,6 +113,12 @@ fn fast_reports_migration_126_preserves_json_without_using_cut_hours_whole() {
         .unwrap()
     };
     assert!(marked(&conn));
+    // The report assertions exercised the migration in isolation. Upkeep now
+    // publishes ordinary cells too, so bring the fixture up to that schema.
+    let (_, migration_127) = crate::store::migration_parts(127);
+    let (_, migration_129) = crate::store::migration_parts(129);
+    conn.execute_batch(migration_127.statements).unwrap();
+    conn.execute_batch(migration_129.statements).unwrap();
     assert!(span_step(
         &mut conn,
         &mut SummaryMaintenance::default(),

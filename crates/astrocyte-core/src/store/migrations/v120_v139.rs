@@ -348,3 +348,18 @@ WHEN NEW.kind=0 BEGIN
       AND first_hour BETWEEN NEW.hour_number-23 AND NEW.hour_number AND last_hour>=NEW.hour_number;
 END;
 "#;
+
+pub(in crate::store) const V129: &str = r#"
+CREATE TABLE valuation_span_cell (
+    span_id INTEGER NOT NULL REFERENCES attribution_span(span_id) ON DELETE CASCADE,
+    currency INTEGER NOT NULL REFERENCES summary_value(value_id),
+    provider INTEGER NOT NULL REFERENCES summary_value(value_id),
+    model INTEGER NOT NULL REFERENCES summary_value(value_id),
+    cell_key TEXT NOT NULL CHECK(json_valid(cell_key)),
+    recorded TEXT NOT NULL CHECK(json_valid(recorded)),
+    list_numerator TEXT NOT NULL,
+    unvalued TEXT NOT NULL CHECK(json_valid(unvalued)),
+    PRIMARY KEY(span_id,currency,provider,model,cell_key)
+);
+UPDATE attribution_span SET built=0 WHERE built=1;
+"#;

@@ -2,6 +2,7 @@
 use super::*;
 use crate::money::round_nano_num;
 use crate::report::allowances::{Billing, ReportBilling};
+use attribution_report::{read_hours, spans, HourStatus};
 use fees::{day_span, Allocation, DayMember, DayWeights, FeeDays, PoolDay, Weights, DAY_MS};
 use fleet::{ExactListValue, FeeSpan, PartFees, ReportPart, ShareRow, ShareTotal};
 
@@ -729,6 +730,16 @@ impl<'a> OrdinaryProjection<'a> {
     }
 }
 
+fn span_credits_fit(
+    parsed: &ParsedReport,
+    billing: ReportBilling<'_>,
+    (from, to): (i64, i64),
+    cells: &Cells,
+) -> Result<bool, ReportError> {
+    Ok(parsed.origin == Origin::Unmanaged
+        || (!credits::needs_base_calls(cells) && billing.projection.one_local_day(from, to)?))
+}
+
 fn project_ordinary(
     conn: &Connection,
     parsed: &ParsedReport,
@@ -782,45 +793,63 @@ fn project_ordinary(
     let mut day = DayWeights::default();
     let mut totals: BTreeMap<Option<String>, Accumulator> = BTreeMap::new();
     let mut dictionary = Values::new(conn);
-    // Keep the bounded predicate separate so SQLite can seek by hour as well as kind.
-    let (predicate, bounds) = if parsed.range.is_some() {
-        (
-            " AND s.hour_number BETWEEN ?1 AND ?2",
-            Some([
-                day_start(from).div_euclid(HOUR_MS),
-                parsed.last_scan_hour(to)?,
-            ]),
-        )
+    let bounds = if parsed.range.is_some() {
+        Some([
+            day_start(from).div_euclid(HOUR_MS),
+            parsed.last_scan_hour(to)?,
+        ])
     } else {
-        ("", None)
+        None
     };
-    let mut stmt = conn.prepare_cached(&format!(
-        "{}{predicate} ORDER BY s.hour_number",
-        hour_states(cache.refreshing)
-    ))?;
-    let mut hours = stmt.query(rusqlite::params_from_iter(bounds.into_iter().flatten()))?;
-    while let Some(row) = hours.next()? {
-        let hour = Hour {
-            kind: 0,
-            number: row.get(0)?,
-        };
-        let (start, last) = interval(hour)?;
-        let end = last.checked_add(1).ok_or(ReportError::Calendar)?;
-        let summary_clean = eligible(row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?);
-        let current =
-            cache.current && summary_clean && row.get::<_, Option<bool>>(5)?.unwrap_or(false);
+    let hours = read_hours(conn, &cache, bounds)?;
+    let mut spans = if let Some(range) = parsed.range.filter(|_| {
+        cache.current
+            && !parsed.grouping.contains(&Grouping::Project)
+            && !parsed.filters.iter().any(|(d, _)| *d == Grouping::Project)
+    }) {
+        spans::eligible_spans(conn, parsed, range, &hours)?
+    } else {
+        spans::Eligible::default()
+    };
+    let mut index = 0;
+    while let Some(&HourStatus {
+        hour,
+        clean: summary_clean,
+        main_current: current,
+        split_current,
+        expected,
+        ..
+    }) = hours.get(index)
+    {
+        let mut whole = None;
+        for ready in spans.whole.remove(&index).into_iter().flatten() {
+            let cells = spans::ordinary::read(conn, &mut dictionary, ready.built)?;
+            if event_count(&cells)? == ready.expected
+                && span_credits_fit(parsed, billing, ready.built.span.range, &cells)?
+            {
+                whole = Some((ready, cells));
+                break;
+            }
+        }
+        let (mut start, last) = interval(hour)?;
+        let mut end = last.checked_add(1).ok_or(ReportError::Calendar)?;
+        let mut span_bounds = None;
+        index += 1;
         // The hour's count includes both origins and all dimensions, before
         // any report filters. A partial cache cannot stand in for that hour.
-        let expected = if summary_clean && parsed.range.is_some() {
-            Some(read_sql_integer::<u64>(row, 6)?)
-        } else {
-            None
-        };
-        let (cells, fetched) = if current {
+        let expected = (summary_clean && parsed.range.is_some()).then_some(expected);
+        let mut cached_hour = false;
+        let (cells, fetched) = if let Some((ready, cells)) = whole {
+            (start, end) = ready.built.span.range;
+            span_bounds = Some(ready.bounds);
+            index = ready.after;
+            (cells, true)
+        } else if current {
             let cells = stored_cells(conn, hour)?;
             if expected.is_some() && expected != Some(event_count(&cells)?) {
                 live(conn, &hour.filter(), &plans, paid_extras)?
             } else {
+                cached_hour = true;
                 (cells, true)
             }
         } else if !summary_clean {
@@ -876,15 +905,58 @@ fn project_ordinary(
                 observe_member(member)?;
             }
         }
-        let mut at = start;
-        while at < end {
+        let next_slice = |at| {
+            if let Some(bounds) = span_bounds {
+                return Ok((bounds, end));
+            }
             let bounds = analytics::bounds(at, parsed.timezone, parsed.grain)?;
             let until = analytics::slice_end(at, end, bounds.1, parsed.timezone, parsed.grain)?;
+            Ok::<_, ReportError>((bounds, until))
+        };
+        let mut stored_parts = Vec::new();
+        if cached_hour && split_current {
+            if let (Some(candidates), Some(expected)) = (spans.parts.remove(&hour.number), expected)
+            {
+                let mut slices = Vec::new();
+                let mut at = start;
+                while at < end {
+                    let (_, until) = next_slice(at)?;
+                    slices.push((at, until));
+                    at = until;
+                }
+                if slices.len() > 1 {
+                    stored_parts = spans::matching_parts(
+                        &candidates,
+                        &slices,
+                        expected,
+                        |built| spans::ordinary::read(conn, &mut dictionary, built),
+                        event_count,
+                    )?;
+                }
+            }
+        }
+        let mut stored_parts = stored_parts.iter();
+        let mut at = start;
+        while at < end {
+            let (bounds, until) = next_slice(at)?;
+            let stored = stored_parts.next();
             if parsed.includes_bucket(bounds.0) {
+                let stored = match stored {
+                    Some(cells)
+                        if at >= from
+                            && until <= to
+                            && span_credits_fit(parsed, billing, (at, until), cells)? =>
+                    {
+                        Some(cells)
+                    }
+                    _ => None,
+                };
                 // Only a calendar seam needs a finer read than the hourly payload.
                 let split;
                 let selected = if at == start && until == end {
                     &cells
+                } else if let Some(stored) = stored {
+                    stored
                 } else {
                     let filter = format!("occurred_at_ms>={at} AND occurred_at_ms<{until}");
                     split = if pending && summary_clean {

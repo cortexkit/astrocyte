@@ -2,18 +2,32 @@ use super::*;
 
 #[path = "half_hour_report_tests.rs"]
 mod half_hour_report_tests;
+#[path = "ordinary_span_tests.rs"]
+mod ordinary_span_tests;
 
 fn paid_call(conn: &mut Connection, id: &str, at: Option<i64>, payer: &str, tokens: i64) -> i64 {
+    paid_call_in_folder(conn, id, at, Some(payer), tokens, None)
+}
+
+fn paid_call_in_folder(
+    conn: &mut Connection,
+    id: &str,
+    at: Option<i64>,
+    payer: Option<&str>,
+    tokens: i64,
+    folder: Option<&str>,
+) -> i64 {
     let mut event: ingest::EventRecordRequest = serde_json::from_value(json!({
         "producer":"opencode", "producer_ref":id, "provider":"provider", "model":"a",
         "harness":"opencode", "session":"session-a", "occurred_at_ms":at, "charge_basis":"metered_api",
+        "project_root":folder,
         "measurements":[
             {"role":"input","unit":"token","kind":"billed","source":"fixture","quantity_units":tokens,"quantity_exponent":0},
             {"role":"request","unit":"request","kind":"billed","source":"fixture","quantity_units":1,"quantity_exponent":0}]
     })).unwrap();
     event.runner = (id != "outside").then(|| "thalamus".into());
-    event.auth_selection = Some("selected-key".into());
-    event.resolved_credential = Some(payer.into());
+    event.auth_selection = payer.map(|_| "selected-key".into());
+    event.resolved_credential = payer.map(str::to_owned);
     let saved = ingest::record_event(conn, &event, 1).unwrap();
     let key = conn
         .query_row(
@@ -266,6 +280,7 @@ fn fast_reports_span_falls_back_for_new_owners_plans_and_catalog_prices() {
         1,
     );
     let query = request(json!({"grouping":["alfonso"],"grain":"range"}));
+    let ordinary = request(json!({"grouping":["harness"],"grain":"range"}));
     let read = |conn: &Connection| {
         crate::report::spend_report_in_zone(conn, &query, 2 * DAY_MS, Tz::UTC).unwrap()
     };
@@ -297,8 +312,15 @@ fn fast_reports_span_falls_back_for_new_owners_plans_and_catalog_prices() {
         assert!(!sql
             .iter()
             .any(|q| q.contains("FROM attribution_span_cell WHERE")));
+        let ordinary_read =
+            || crate::report::spend_report_in_zone(conn, &ordinary, 2 * DAY_MS, Tz::UTC).unwrap();
+        let (ordinary_before, sql, _) = super::super::perf_tests::captured(conn, ordinary_read);
+        assert!(!sql
+            .iter()
+            .any(|q| q.contains("FROM valuation_span_cell WHERE")));
         conn.execute("UPDATE attribution_span SET built=0", [])
             .unwrap();
+        assert_eq!(json!(ordinary_before), json!(ordinary_read()));
         assert_eq!(
             serde_json::to_string(&actual).unwrap(),
             serde_json::to_string(&read(conn)).unwrap()
@@ -506,7 +528,16 @@ fn fast_reports_span_matches_hourly_on_madrids_clock_change() {
     assert!(sql
         .iter()
         .any(|q| q.contains("FROM attribution_span_cell WHERE")));
+    let ordinary = request(json!({"grouping":["harness"], "timezone":zone.name(),
+        "from_ms":start, "to_ms":start + DAY_MS}));
+    let read_ordinary =
+        || crate::report::spend_report_in_zone(&conn, &ordinary, start + DAY_MS, zone).unwrap();
+    let (cached_ordinary, sql, _) = super::super::perf_tests::captured(&conn, read_ordinary);
+    assert!(sql
+        .iter()
+        .any(|q| q.contains("FROM valuation_span_cell WHERE")));
     conn.execute("DELETE FROM attribution_span", []).unwrap();
+    assert_eq!(json!(cached_ordinary), json!(read_ordinary()));
     assert_eq!(
         serde_json::to_string(&cached).unwrap(),
         serde_json::to_string(&read()).unwrap()

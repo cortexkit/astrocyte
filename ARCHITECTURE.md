@@ -45,7 +45,7 @@ against fusiform. It serves spend and usage diagnostics over subc.
 ## Durable state
 
 The leased SQLite store uses WAL, FULL sync, foreign keys and a 5 s busy timeout.
-The `STORE_CHAIN` in `store.rs` is at version 128, with no steps marked safe to downgrade across.
+The `STORE_CHAIN` in `store.rs` is at version 129, with no steps marked safe to downgrade across.
 Startup and Doctor use it to check newer stores. Immutable-table triggers reject
 even `INSERT OR REPLACE`. Internal row IDs stay private. See the
 [data model](docs/data-model.md#tables).

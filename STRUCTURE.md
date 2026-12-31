@@ -39,7 +39,7 @@ Internal records live in the ignored `.cortexkit/` folder, which tracks only
 - `statement.rs`, `statement_import.rs`, `reconcile.rs`: vendor statements, CSV
   import and statement-to-ledger reconciliation.
 - `report.rs`: the read model behind the spend reports, coverage and explain.
-  `report/hourly.rs` builds, reads and audits the hourly summaries;
+  `report/hourly.rs` maintains the hourly summaries and finished-day spans;
   `report/hourly/valuation/` holds list value, fees and deduced cost.
 - `execution.rs` owns the Runs projection and reads; `runs.rs` holds their shared types
   and detail items.
