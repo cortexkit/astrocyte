@@ -193,6 +193,10 @@ pub struct CardFilingRequest {
     /// A separate field lets older readers still load the question and its terms.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub round_money: bool,
+    /// Versions 0.1.6 and 0.1.7 rounded a run's card, but not the total it starts
+    /// from. Their questions keep that total exact, for the same reason.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub round_run_total: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wording: Option<CardWaitWording>,
     /// Absent on Fonso media cards and on cards saved before this field existed.

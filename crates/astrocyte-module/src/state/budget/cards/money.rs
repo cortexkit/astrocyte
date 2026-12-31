@@ -14,12 +14,25 @@ pub(super) enum Direction {
 #[derive(Clone, Copy)]
 pub(super) struct CardMoney {
     rounds: bool,
+    rounds_run_total: bool,
 }
 
 impl CardMoney {
     pub(super) fn for_card(card: &BudgetCard) -> Self {
+        let request = card.filing_request.as_ref();
         Self {
-            rounds: card.filing_request.as_ref().is_some_and(|r| r.round_money),
+            rounds: request.is_some_and(|r| r.round_money),
+            rounds_run_total: request.is_some_and(|r| r.round_run_total),
+        }
+    }
+
+    /// For the total that a run may go up from, its extra and the sum of both. Rounded
+    /// up, because the run may then spend a little less than the card says, never more.
+    pub(super) fn run_total(self) -> Direction {
+        if self.rounds_run_total {
+            Direction::Up
+        } else {
+            Direction::Exact
         }
     }
 

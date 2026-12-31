@@ -191,6 +191,7 @@ pub(super) fn filing_request(request: &Ask, spender: &str) -> CardFilingRequest 
         spender_module: spender.into(),
         format: CardFormat::English,
         round_money: true,
+        round_run_total: true,
         // Only searches wait on their card and resume today. A connector
         // spender doesn't, so its card must not promise that it runs later.
         wording: match request.kind {

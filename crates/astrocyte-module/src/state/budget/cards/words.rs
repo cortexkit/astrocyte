@@ -428,9 +428,9 @@ fn ordinary_words(
         facts.push(further.further_fact());
     }
     let (title, allow) = if let Some(run) = run {
-        let extra = money(display, run.extra_nanos, Direction::Exact)?;
+        let extra = money(display, run.extra_nanos, display.run_total())?;
         let total = if card.counted_nanos > key.limit_nanos {
-            Some(money(display, card.counted_nanos, Direction::Exact)?)
+            Some(money(display, card.counted_nanos, display.run_total())?)
         } else {
             None
         };
@@ -463,7 +463,7 @@ fn ordinary_words(
             label: phrase("approval_ceiling", [("period", limit.period)]),
             value: amount(
                 "amount",
-                money(display, text::ceiling(card, run)?, Direction::Exact)?,
+                money(display, text::ceiling(card, run)?, display.run_total())?,
             ),
         });
         (title, allow)

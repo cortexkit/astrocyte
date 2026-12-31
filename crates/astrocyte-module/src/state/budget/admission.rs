@@ -831,6 +831,7 @@ impl Published {
                     balance,
                     format: capabilities.format(),
                     round_money: true,
+                    round_run_total: true,
                     run: Default::default(),
                     ..filing_request
                 });

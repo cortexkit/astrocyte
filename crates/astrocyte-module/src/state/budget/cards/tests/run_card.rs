@@ -121,7 +121,7 @@ fn run_card_shows_the_frozen_limit_and_distinguishes_one_step() {
 }
 
 #[test]
-fn run_card_rounds_the_step_but_not_what_it_asks_to_approve() {
+fn run_card_rounds_up_all_that_it_asks_to_approve_and_keeps_the_limit_exact() {
     let mut card = example(7 * ONE_DOLLAR + 1, CENT + 1, ONE_DOLLAR, true);
     card.limit.limit_nanos = 50_000_001;
     let filing_request = card.filing_request.as_mut().unwrap();
@@ -133,14 +133,14 @@ fn run_card_rounds_the_step_but_not_what_it_asks_to_approve() {
     let body = filing(&card).unwrap();
     assert_eq!(
         body["prompt"],
-        "Your daily limit is $0.050000001. Today's total is already $7.01, including reservations. The next step could cost $0.02. Allow this run up to $0.050000001 above $7.000000001?"
+        "Your daily limit is $0.050000001. Today's total is already $7.01, including reservations. The next step could cost $0.02. Allow this run up to $0.06 above $7.01?"
     );
     let words = &body["words"];
     for (index, display, nanos) in [
         (0, "$0.050000001", 50_000_001),
         (4, "$0.02", 20_000_000),
-        (5, "$0.050000001", 50_000_001),
-        (6, "$7.050000002", 7_050_000_002_i64),
+        (5, "$0.06", 60_000_000),
+        (6, "$7.06", 7_060_000_000_i64),
     ] {
         assert_eq!(body["facts"][index]["value"], display);
         assert_eq!(
@@ -154,11 +154,11 @@ fn run_card_rounds_the_step_but_not_what_it_asks_to_approve() {
     );
     assert_eq!(
         words["title"]["values"]["total"]["nanos"],
-        7_000_000_001_i64
+        7_010_000_000_i64
     );
     assert_eq!(
         words["options"][ALLOW_RUN]["label"]["values"]["extra"]["nanos"],
-        50_000_001
+        60_000_000
     );
 }
 

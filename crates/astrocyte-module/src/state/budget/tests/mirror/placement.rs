@@ -268,6 +268,7 @@ fn budget_placement_damaged_card_proof_is_abandoned_without_losing_withdrawal_ev
             spender_module: "broca".into(),
             format: Default::default(),
             round_money: false,
+            round_run_total: false,
             wording: None,
             balance: None,
             run: SavedField::Absent,

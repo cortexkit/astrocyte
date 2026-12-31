@@ -3125,9 +3125,11 @@ Only a definite rejection before filing or a draft never sent can switch to
 English alone. The Tracker omits `no_answer` for services that do not support it.
 New cards round costs, counted amounts and increases up and round the room left
 down, to two decimal places or two significant digits below one cent; older
-cards keep their original amounts when refiled. Limits and run or step approval
-terms stay exact, as does any amount that would round up beyond what the
-translation facts can represent.
+cards keep their original amounts when refiled. A run or step approval shows its
+extra, the total that it starts from and its ceiling rounded up, too, so it never
+allows more than the card says; the saved terms are exact. Limits stay exact, as
+does any amount that would round up beyond what the translation facts can
+represent.
 
 - An ordinary card has `scope.spend_kind: "limit"`, `limit` (the scope of
   the crossed limit), `agent_id` when known, and `project_id` or `credential_id`

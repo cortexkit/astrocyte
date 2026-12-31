@@ -88,7 +88,7 @@ pub(super) fn describe_run(
     let money = CardMoney::for_card(card);
     let extra = money.usd(
         i64::try_from(q.extra_nanos).map_err(|_| "Invalid approval amount.")?,
-        Direction::Exact,
+        money.run_total(),
     );
     let limit = &card.limit;
     let mut prompt = limit_sentence(
@@ -120,7 +120,7 @@ pub(super) fn describe_run(
     *cost = fact("Estimated step cost", step);
     if !original(card) {
         let above = if card.counted_nanos > limit.limit_nanos {
-            format!("above {}", money.usd(card.counted_nanos, Direction::Exact))
+            format!("above {}", money.usd(card.counted_nanos, money.run_total()))
         } else {
             "over the limit".to_owned()
         };
@@ -134,7 +134,7 @@ pub(super) fn describe_run(
             format!("Approval ceiling {period}"),
             money.usd(
                 ceiling(card, q).ok_or("Invalid approval ceiling.")?,
-                Direction::Exact,
+                money.run_total(),
             ),
         ));
         if q.reusable {
@@ -148,7 +148,7 @@ pub(super) fn describe_run(
     let above = if card.counted_nanos > limit.limit_nanos {
         format!(
             "above the current total of {}",
-            money.usd(card.counted_nanos, Direction::Exact)
+            money.usd(card.counted_nanos, money.run_total())
         )
     } else {
         "over the limit".to_owned()

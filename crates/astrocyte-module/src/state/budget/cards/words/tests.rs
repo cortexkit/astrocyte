@@ -43,6 +43,7 @@ fn saved_card() -> BudgetCard {
             spender_module: "example-spender".into(),
             format: CardFormat::English,
             round_money: false,
+            round_run_total: false,
             wording: None,
             balance: Some(CardBalance {
                 paid_nanos: DOLLAR,
@@ -759,4 +760,81 @@ fn words_omit_excessive_joins() {
     );
     card.further_limits.push(row);
     assert!(project(&card).is_none());
+}
+
+/// A yes to a run or a step names the total that it starts from. The card shows it in
+/// cents like every other amount, and never less than what the yes allows.
+#[test]
+fn a_run_card_rounds_its_starting_total_unless_it_was_saved_before() {
+    let counted = 933 * DOLLAR + 885_075_250;
+    for (reusable, extra, ask, exact_extra, ceiling, exact_ceiling) in [
+        (true, DOLLAR, "run", "$1.00", "$934.89", "$934.88507525"),
+        (
+            false,
+            37_644_100,
+            "step",
+            "$0.0376441",
+            "$933.93",
+            "$933.92271935",
+        ),
+    ] {
+        for rounds in [false, true] {
+            let mut card = saved_card();
+            card.counted_nanos = counted;
+            card.estimated_nanos = 37_644_100;
+            // Ten steps of a run may cost more than the whole limit; then only one is offered.
+            card.limit.limit_nanos = if reusable { DOLLAR } else { 1 };
+            let saved = card.filing_request.as_mut().unwrap();
+            saved.spender_module = "broca".into();
+            saved.format = CardFormat::Translatable;
+            saved.round_money = true;
+            saved.round_run_total = rounds;
+            let balance = saved.balance.as_mut().unwrap();
+            (
+                balance.paid_nanos,
+                balance.held_nanos,
+                balance.estimated_nanos,
+            ) = (counted, 0, 0);
+            saved.run = SavedField::Valid(RunQuestion {
+                run_id: "example-run".into(),
+                computer: "00000000000000000000000000000001".into(),
+                resets_at_ms: 86_400_000,
+                run_counted_nanos: 0,
+                projected_nanos: u64::try_from(counted + card.estimated_nanos).unwrap(),
+                extra_nanos: u64::try_from(extra).unwrap(),
+                reusable,
+            });
+            let params = filing(&card).unwrap();
+            let (total, shown_extra, shown_ceiling) = if rounds {
+                let extra = if reusable { "$1.00" } else { "$0.04" };
+                ("$933.89", extra, ceiling)
+            } else {
+                ("$933.88507525", exact_extra, exact_ceiling)
+            };
+            let title = format!("Allow this {ask} up to {shown_extra} above {total}?");
+            assert_eq!(params["title"], title);
+            assert!(params["prompt"].as_str().unwrap().ends_with(&title));
+            if reusable {
+                let label = format!("Allow up to {shown_extra} above {total}");
+                assert_eq!(params["options"][0]["label"], label);
+            }
+            let last = params["facts"].as_array().unwrap().last().unwrap();
+            assert_eq!(last["label"], "Approval ceiling today");
+            assert_eq!(last["value"], shown_ceiling);
+
+            // The translated card shows the same amounts, and its ceiling covers the real one.
+            let words = &params["words"];
+            let amounts = &words["title"]["values"];
+            let cents = |value: i64| (value + 9_999_999) / 10_000_000 * 10_000_000;
+            let shown = |value: i64| if rounds { cents(value) } else { value };
+            assert_eq!(amounts["total"], usd(shown(counted)), "{words}");
+            assert_eq!(amounts["extra"], usd(shown(extra)), "{words}");
+            let facts = words["facts"].as_array().unwrap();
+            let value = &facts.last().unwrap()["value"]["values"]["amount"];
+            assert_eq!(value, &usd(shown(counted + extra)), "{words}");
+            // What the yes allows is saved exactly, whatever the card shows.
+            let saved = card.filing_request.as_ref().unwrap().run.as_ref().unwrap();
+            assert_eq!(saved.extra_nanos, u64::try_from(extra).unwrap());
+        }
+    }
 }
