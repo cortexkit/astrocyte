@@ -4,7 +4,7 @@ use rusqlite::StatementStatus::VmStep;
 
 fn step(conn: &Connection, upkeep: &mut QuotaHourMaintenance, now_ms: i64) -> bool {
     upkeep
-        .step(now_ms, |upkeep, hour| {
+        .step(now_ms + hours::SETTLE_MS, |upkeep, hour| {
             let tx = conn.unchecked_transaction()?;
             let batch = upkeep.batch(&tx, hour)?;
             tx.commit()?;

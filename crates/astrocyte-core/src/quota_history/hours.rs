@@ -7,6 +7,9 @@ use super::{
 use rusqlite::{params, Connection, Result, Row, Transaction};
 
 pub(crate) const HOUR_NS: i64 = HOUR_MS * NANOS_PER_MS;
+/// Readings carry the time at which the provider answered, so the last ones of an
+/// hour can arrive after it. An hour stored before them would have to be read raw.
+pub(super) const SETTLE_MS: i64 = 10 * 60_000;
 const MAX_HOURS: i64 = 32;
 const MAX_ROWS: i64 = 4096;
 const PREDECESSOR_LIMIT: i64 = 128;
@@ -144,7 +147,7 @@ impl Maintenance {
         now_ms: i64,
         run: impl FnOnce(&Self, i64) -> std::result::Result<Batch, E>,
     ) -> std::result::Result<bool, E> {
-        let hour = now_ms.div_euclid(HOUR_MS);
+        let hour = now_ms.saturating_sub(SETTLE_MS).div_euclid(HOUR_MS);
         if self.wake_hour.is_some_and(|wake| hour < wake) {
             return Ok(false);
         }
