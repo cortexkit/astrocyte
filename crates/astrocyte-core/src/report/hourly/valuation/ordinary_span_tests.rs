@@ -324,6 +324,7 @@ fn fast_runs_fee_days_use_complete_spans_and_match_hourly_replies() {
         100,
         None,
     );
+    rate(&conn, "a", 1_000_000_000);
     summary_fixture(&mut conn);
     for zone in [Tz::UTC, KOLKATA] {
         finish_spans(&mut conn, zone, now, 30);

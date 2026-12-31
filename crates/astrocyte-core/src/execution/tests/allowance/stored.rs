@@ -6,6 +6,7 @@ fn fast_runs_paid_list_and_rows_match_raw_across_filters_and_day_cuts() {
     two_days(&conn);
     paid(&conn, "a-full", Some("a"), "free", FROM + HOUR, 2_000_001);
     paid(&conn, "b-full", Some("b"), "paid", FROM + HOUR, 12_000_001);
+    paid(&conn, "a-zero", Some("a"), "zero", FROM + HOUR, 0);
     rebuild_hours(&conn);
     // The hour was built before this key became eligible for free usage.
     allow(&conn, "paid", "2025-01");
