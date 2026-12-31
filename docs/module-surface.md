@@ -123,7 +123,7 @@ Test: `every_operation_name_reaches_its_own_handler`.
 | Operation | Kind | Request fields (required unless marked `?`) |
 |---|---|---|
 | `budget.verdict` | admission | `request_id`, `kind`, `est_cost_nanos?`, `max_cost_nanos?`, `agent_id?`, `project_id?`, `credential_id?`, `decision_id?`, `hold_id?`, `media?`, `card?`, `est_covers?`, `strict_placement?`, `run_id?`, `run?` |
-| `budget.release` | admission | `hold_id`, `ended_run_id?` |
+| `budget.release` | admission | `hold_id`, `ended_run_id?`, `nothing_sent?` |
 | `budget.withdraw` | admission | `request_id` |
  | `spend.limits.status` | read | `view?` |
  | `allowance.left` | read | 1–64 `credentials` |
@@ -2655,8 +2655,8 @@ exceed the frame limit refuses `reply_too_large`.
 
 Astrocyte advertises `budget/v1`, `budget-media/v1`, `media-output-facts/v1`,
 `budget-card-wait/v1`, `budget-unpriced/v1`, `budget-unpriced-extend/v1`, `budget-run-estimate/v1`,
-`budget-strict-placement/v1`, `budget-run-approval/v1`, `budget-run-approval-placement/v1`
-and `budget-limits-known/v1`.
+`budget-strict-placement/v1`, `budget-run-approval/v1`, `budget-run-approval-placement/v1`,
+`budget-release-unused/v1` and `budget-limits-known/v1`.
 
 On routes that name `limits-known/v1`, every `allow` includes `limits`.
 `none` means the Tracker has a complete settings view and no limit or rule
@@ -3054,8 +3054,14 @@ again every two seconds, also after a restart, until the card has expired there.
 Test: `budget_card_that_no_longer_matters_is_taken_back`.
 
 A hold normally expires 30 minutes after its last grant; release shortens the
-remaining reservation to at most two minutes. A new granted extension can reopen a
-closed hold.
+remaining reservation to at most two minutes, because the bill of its last call can
+still be on its way. A new granted extension can reopen a closed hold.
+`"nothing_sent":true` on a release says that no request under the hold has gone to a
+provider, under `budget-release-unused/v1`. The reservation then ends at once, also
+if the hold was released without it before. If a call was already matched to the
+hold, the release counts as an ordinary one, and a call that is recorded later is
+counted as spend like any other. `false` is refused as `malformed`; leave the member out
+instead. Test: `budget_release_of_an_unused_hold_frees_its_room_at_once`.
 
 A grant's estimate stays reserved until a matched call that happened at or
 after the grant has its price; a call whose price is still missing keeps its

@@ -789,6 +789,17 @@ impl HoldIndex {
         Some(hold)
     }
 
+    /// Release a hold under which nothing was sent. No bill is on its way, so the time
+    /// that a released hold keeps counting for one is over already. It is saved like
+    /// that, because earlier versions must stop counting the hold, too.
+    pub fn release_unused(&mut self, hold_id: &str, now: i64) -> Option<&Hold> {
+        let hold = self.holds.get_mut(self.by_hold_id.get(hold_id)?)?;
+        if hold.is_open(now) {
+            hold.released_at_ms = Some(now.saturating_sub(RELEASE_GRACE_MS));
+        }
+        Some(hold)
+    }
+
     pub fn set_terms(&mut self, request_id: &str, terms: RequestTerms) {
         let placement = &self.by_increment[request_id];
         self.holds

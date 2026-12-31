@@ -300,7 +300,7 @@ fn operation_params_schema(name: &str) -> Value {
         ),
         OP_BUDGET_RELEASE => closed_object(
             &["hold_id"],
-            json!({"hold_id": string, "ended_run_id": run_id}),
+            json!({"hold_id": string, "ended_run_id": run_id, "nothing_sent": {"enum": [true]}}),
         ),
         OP_BUDGET_WITHDRAW => closed_object(&["request_id"], json!({"request_id": request_id})),
         OP_REPORT => credit_history::schema(closed_object(
@@ -2347,8 +2347,9 @@ mod tests {
                 vec![
                     json!({"hold_id":"hold"}),
                     json!({"hold_id":"hold", "ended_run_id":"opaque run id"}),
+                    json!({"hold_id":"hold", "nothing_sent":true}),
                 ],
-                json!({"hold_id": null}),
+                json!({"hold_id":"hold", "nothing_sent":false}),
             ),
             sample(
                 OP_BUDGET_WITHDRAW,

@@ -363,8 +363,12 @@ impl SharedState {
             let request_id = hold.request_id().to_owned();
             // An expired hold counts here, too: giving it back says that nothing used
             // it. Expiry alone doesn't, because its first call can still be running.
-            let used = hold.was_extended() || matched.known_link(&request_id);
-            if hold.is_open(now) && !hold.is_released() {
+            let called = matched.known_link(&request_id);
+            let used = hold.was_extended() || called;
+            if request.nothing_sent && !called && hold.is_open(now) {
+                ledger.holds.release_unused(hold_id, now);
+                ledger.stage_hold(&request_id, now);
+            } else if hold.is_open(now) && !hold.is_released() {
                 ledger.holds.release(hold_id, now);
                 ledger.stage_hold(&request_id, now);
             }

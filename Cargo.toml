@@ -60,7 +60,7 @@ cortexkit-claustrum-client = { version = "=0.27.1", default-features = false }
 # `step.finished.v1` live step event (`step_events`, added in 0.7.5).
 cortexkit-role-llm-runner = "=0.10.114"
 cortexkit-role-media = "=0.3.11"
-cortexkit-role-budget = "=0.1.33"
+cortexkit-role-budget = "=0.1.35"
 cortexkit-usage-steps = "=0.2.13"
 
 serde = { version = "1", features = ["derive"] }

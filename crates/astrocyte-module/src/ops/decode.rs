@@ -63,7 +63,8 @@ pub(super) fn verdict(params: &Value) -> Result<VerdictAsk, Refusal> {
 }
 
 pub(super) fn budget_release(params: Value) -> Result<ReleaseRequest, Refusal> {
-    let request: ReleaseRequest = budget_handle(params, "hold_id", Some("ended_run_id"))?;
+    let request: ReleaseRequest =
+        budget_handle(params, "hold_id", &["ended_run_id", "nothing_sent"])?;
     request
         .validate()
         .map_err(|error| (error.code.to_owned(), error.field))?;
@@ -71,7 +72,7 @@ pub(super) fn budget_release(params: Value) -> Result<ReleaseRequest, Refusal> {
 }
 
 pub(super) fn budget_withdraw(params: Value) -> Result<WithdrawRequest, Refusal> {
-    let request: WithdrawRequest = budget_handle(params, "request_id", None)?;
+    let request: WithdrawRequest = budget_handle(params, "request_id", &[])?;
     request
         .validate()
         .map_err(|error| (error.code.to_owned(), error.field))?;
@@ -83,18 +84,23 @@ pub(super) fn budget_withdraw(params: Value) -> Result<WithdrawRequest, Refusal>
 fn budget_handle<T: DeserializeOwned>(
     params: Value,
     member: &str,
-    optional: Option<&str>,
+    optional: &[&str],
 ) -> Result<T, Refusal> {
     let malformed = |field: &str| (MALFORMED.into(), field.to_owned());
     let members = params.as_object().ok_or_else(|| malformed("params"))?;
     if let Some(field) = members
         .keys()
-        .find(|field| *field != member && Some(field.as_str()) != optional)
+        .find(|field| *field != member && !optional.contains(&field.as_str()))
     {
         return Err(malformed(field));
     }
-    if let Some(field) = optional {
-        if members.get(field).is_some_and(|value| !value.is_string()) {
+    for field in optional {
+        // The one flag here is left out when it doesn't hold, never sent as false.
+        let well_formed = |value: &Value| match *field {
+            "nothing_sent" => *value == Value::Bool(true),
+            _ => value.is_string(),
+        };
+        if members.get(*field).is_some_and(|value| !well_formed(value)) {
             return Err(malformed(field));
         }
     }
