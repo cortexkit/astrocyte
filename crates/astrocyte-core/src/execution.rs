@@ -13,6 +13,7 @@ mod queue;
 pub mod read;
 mod row;
 mod status;
+mod turn_calls;
 use evidence::Atom;
 
 pub use key_state::{replaces, retired_since, RetiredKey};
@@ -264,7 +265,6 @@ fn drain(tx: &Transaction<'_>) -> Result<bool, String> {
 /// Recompute the projection without deleting the local key registry or
 /// changing the fixed sort pairs. The caller owns the transaction.
 pub fn rebuild(tx: &Transaction<'_>) -> Result<(), String> {
-    drain(tx)?;
     let atoms = locals(
         tx,
         "SELECT 'broca',run_id FROM run_event WHERE runner='broca'
@@ -272,9 +272,15 @@ pub fn rebuild(tx: &Transaction<'_>) -> Result<(), String> {
         UNION SELECT 'broca',run_id FROM run_end_learned
         UNION SELECT 'broca',run_ref FROM usage_event WHERE run_ref IS NOT NULL AND run_ref<>''
             AND (runner='broca' OR (runner IS NULL AND producer='broca'))
-        UNION SELECT 'thalamus',turn_id FROM thalamus_payer_call_run",
+         UNION SELECT 'thalamus',turn_id FROM thalamus_payer_call_run
+         UNION SELECT 'thalamus',turn_id FROM execution_turn_calls
+         UNION SELECT 'thalamus',turn_id FROM execution_new_call",
         [],
     )?;
+    // Discard cached calls before draining: the drain can register a fixed sort
+    // pair, which must also be based on the ledger rather than a stale summary.
+    sql(tx.execute_batch("DELETE FROM execution_turn_calls;"))?;
+    drain(tx)?;
     let keys = locals(
         tx,
         "SELECT k.kind,k.name FROM execution_key e JOIN execution_local_id k ON k.local_id=e.execution_id
@@ -329,6 +335,7 @@ fn refresh_group(
     revision: &mut Revision,
 ) -> Result<(), String> {
     let mut moved = BTreeMap::new();
+    let mut turn_evidence = BTreeMap::new();
     for atom in atoms {
         let atom_id = sql(local_id(tx, atom.kind, &atom.id))?;
         let old_owner = sql(query_row_cached(
@@ -354,10 +361,13 @@ fn refresh_group(
                  VALUES (?1,?2,?3,?4,?5,?6)
                  ON CONFLICT(atom_id) DO UPDATE SET execution_id=?2,session_ref=?3,session=?4,run_id=?5,payer_harness=?6
                  WHERE (execution_id,session_ref,session,run_id,payer_harness) IS NOT (?2,?3,?4,?5,?6)",
-                params![atom_id,execution_id,evidence.session_ref.or(facts.payer_ref),evidence.session,evidence.run_id,evidence.payer_harness],
+                params![atom_id,execution_id,evidence.session_ref.as_ref().or(facts.payer_ref.as_ref()),evidence.session,evidence.run_id,evidence.payer_harness],
             ))? != 0;
             if changed && !rebuilding {
                 revision.changed(tx)?;
+            }
+            if atom.kind == "thalamus" {
+                turn_evidence.insert(atom.clone(), evidence);
             }
             Some(owner)
         } else {
@@ -385,7 +395,7 @@ fn refresh_group(
             .get(&key)
             .and_then(Option::as_ref)
             .filter(|owner| *owner != &key);
-        row::refresh(tx, &key, owner, revision)?;
+        row::refresh(tx, &key, owner, revision, &mut turn_evidence)?;
         if key.as_job().is_some() {
             sql(execute_cached(
                 tx,

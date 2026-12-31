@@ -5,7 +5,7 @@ use crate::{
     report::hourly::intern_summary_value,
 };
 use rusqlite::{params, Connection};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 const WRITE_ROW: &str = "INSERT INTO execution VALUES (
     ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19
@@ -24,12 +24,19 @@ pub(super) fn refresh(
     key: &Local,
     replacement: Option<&Local>,
     revision: &mut Revision,
+    turn_evidence: &mut BTreeMap<Local, Atom>,
 ) -> Result<(), String> {
     let job = key.as_job();
     let id = sql(local_id(conn, key.kind, &key.id))?;
     let mut atoms = Vec::new();
     for member in members(conn, id)? {
-        if let Some(atom) = Atom::read(conn, &member)? {
+        // A member has only one owner. Reuse the evidence that selected it when
+        // this group renewed the member as well as the owner's row.
+        let evidence = match turn_evidence.remove(&member) {
+            Some(atom) => Some(atom),
+            None => Atom::read(conn, &member)?,
+        };
+        if let Some(atom) = evidence {
             atoms.push(atom);
         }
     }

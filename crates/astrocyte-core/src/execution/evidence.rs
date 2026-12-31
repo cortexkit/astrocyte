@@ -1,31 +1,18 @@
-use super::{sql, Local};
+use super::{sql, turn_calls::TurnCalls, Local};
 use crate::attribution::{JobKey, MemberAttribution, MemberSubject, Resolver};
 use rusqlite::{params, Connection, OptionalExtension, Params};
 use std::collections::BTreeSet;
 
 const BROCA_EVENTS: &str = "SELECT kind,at_ms,terminal,error_class,session_ref,session
     FROM run_event WHERE runner='broca' AND run_id=?1 ORDER BY at_ms,event_key";
-const THALAMUS_EVENTS: &str = "SELECT kind,at_ms,terminal,error_class,session_ref,session
+pub(super) const THALAMUS_EVENTS: &str =
+    "SELECT kind,at_ms,terminal,error_class,session_ref,session
     FROM run_event WHERE runner='thalamus' AND turn_id=?1 ORDER BY at_ms,event_key";
 
-const BROCA_CALLS: &str =
-    "SELECT coalesce(occurred_at_ms,recorded_at_ms),producer,session,NULL,NULL
+const BROCA_CALLS: &str = "SELECT coalesce(occurred_at_ms,recorded_at_ms),producer,session
     FROM usage_event INDEXED BY usage_event_run_time WHERE run_ref=?1
     AND (runner='broca' OR (runner IS NULL AND producer='broca'))
     ORDER BY coalesce(occurred_at_ms,recorded_at_ms),event_key";
-
-// Drive from the turn index, not from the grouped all-calls view. The exclusion
-// is the same as the view: two claims that disagree on turn assign neither.
-const THALAMUS_CALLS: &str = "SELECT coalesce(e.occurred_at_ms,e.recorded_at_ms),e.producer,
-    p.session,p.harness,l.run_id FROM thalamus_payer_run_link l
-    CROSS JOIN thalamus_payer_record p ON p.attempt_id=l.attempt_id
-    CROSS JOIN thalamus_payer_call_identity i ON i.attempt_id=l.attempt_id
-    CROSS JOIN usage_event e ON e.event_id=i.event_id AND e.runner='thalamus'
-    WHERE l.turn_id=?1 AND NOT EXISTS (
-        SELECT 1 FROM thalamus_payer_call_identity oi
-        CROSS JOIN thalamus_payer_run_link ol ON ol.attempt_id=oi.attempt_id
-        WHERE oi.event_id=e.event_id AND ol.turn_id<>?1
-    ) ORDER BY coalesce(e.occurred_at_ms,e.recorded_at_ms),e.event_key,l.attempt_id";
 
 // When Model Runner's own end event didn't reach us, the last segment of the run says
 // how it ended.
@@ -121,25 +108,21 @@ impl Atom {
             atom.end = atom.end_without_event(conn)?;
         }
 
-        let mut calls = sql(conn.prepare_cached(if broca { BROCA_CALLS } else { THALAMUS_CALLS }))?;
-        let mut calls = sql(calls.query([&key.id]))?;
-        let mut run_ids = BTreeSet::new();
-        while let Some(call) = sql(calls.next())? {
-            let at = sql(call.get(0))?;
-            atom.observe(at);
-            atom.first_call.get_or_insert(at);
-            atom.last_call = Some(at);
-            atom.harnesses.insert(sql(call.get(1))?);
-            if atom.session.is_none() {
-                atom.session = sql(call.get(2))?;
-                atom.payer_harness = sql(call.get(3))?;
+        if broca {
+            let mut calls = sql(conn.prepare_cached(BROCA_CALLS))?;
+            let mut calls = sql(calls.query([&key.id]))?;
+            while let Some(call) = sql(calls.next())? {
+                let at = sql(call.get(0))?;
+                atom.observe(at);
+                atom.first_call.get_or_insert(at);
+                atom.last_call = Some(at);
+                atom.harnesses.insert(sql(call.get(1))?);
+                if atom.session.is_none() {
+                    atom.session = sql(call.get(2))?;
+                }
             }
-            if let Some(run_id) = sql(call.get::<_, Option<String>>(4))? {
-                run_ids.insert(run_id);
-            }
-        }
-        if !broca && run_ids.len() == 1 {
-            atom.run_id = run_ids.pop_first();
+        } else {
+            TurnCalls::renew(conn, &key.id)?.apply(&mut atom);
         }
         Ok(
             (atom.start.is_some() || atom.end.is_some() || atom.first_call.is_some())
@@ -169,7 +152,7 @@ impl Atom {
         Ok(over.then(|| end(None, None)))
     }
 
-    fn observe(&mut self, at: i64) {
+    pub(super) fn observe(&mut self, at: i64) {
         self.first = self.first.min(at);
         self.last = self.last.max(at);
     }

@@ -14,6 +14,7 @@ mod regrouping;
 mod run_figures;
 mod runs_summary;
 mod status;
+mod turn_calls;
 
 fn write<T>(conn: &Connection, apply: impl FnOnce(&Transaction<'_>) -> T) -> T {
     let tx = conn.unchecked_transaction().unwrap();

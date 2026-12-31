@@ -158,6 +158,54 @@ WHEN NEW.kind=0 BEGIN
 END;
 "#;
 
+pub(in crate::store) const V127: &str = r#"
+-- Leave both tables empty. Each turn counts its calls the first time it is renewed.
+CREATE TABLE execution_turn_calls (
+    turn_id TEXT PRIMARY KEY,
+    summary TEXT NOT NULL
+) STRICT, WITHOUT ROWID;
+CREATE TABLE execution_new_call (
+    turn_id TEXT NOT NULL,
+    event_id TEXT NOT NULL,
+    PRIMARY KEY(turn_id,event_id)
+) STRICT, WITHOUT ROWID;
+
+-- Keep the old queue as well as the list of calls. An older reader can drain
+-- the queue without reading or removing the list, so always queue the turn
+-- even if this turn and event are already on the list.
+DROP TRIGGER execution_thalamus_call;
+CREATE TRIGGER execution_thalamus_call AFTER INSERT ON usage_event WHEN NEW.runner='thalamus'
+BEGIN
+    INSERT INTO execution_dirty_atom
+        SELECT 'thalamus',l.turn_id FROM thalamus_payer_call_identity i
+        CROSS JOIN thalamus_payer_run_link l ON l.attempt_id=i.attempt_id WHERE i.event_id=NEW.event_id
+        ON CONFLICT DO NOTHING;
+    INSERT INTO execution_new_call
+        SELECT l.turn_id,NEW.event_id FROM thalamus_payer_call_identity i
+        CROSS JOIN thalamus_payer_run_link l ON l.attempt_id=i.attempt_id WHERE i.event_id=NEW.event_id
+        ON CONFLICT DO NOTHING;
+END;
+
+-- A new claim can remove a call from every turn that claimed it before.
+DROP TRIGGER execution_payer_link;
+CREATE TRIGGER execution_payer_link AFTER INSERT ON thalamus_payer_run_link BEGIN
+    INSERT INTO execution_dirty_atom
+        SELECT 'thalamus',l.turn_id FROM thalamus_payer_call_identity i
+        CROSS JOIN usage_event e ON e.event_id=i.event_id AND e.runner='thalamus'
+        CROSS JOIN thalamus_payer_call_identity other ON other.event_id=i.event_id
+        CROSS JOIN thalamus_payer_run_link l ON l.attempt_id=other.attempt_id
+        WHERE i.attempt_id=NEW.attempt_id
+        ON CONFLICT DO NOTHING;
+    INSERT INTO execution_new_call
+        SELECT l.turn_id,i.event_id FROM thalamus_payer_call_identity i
+        CROSS JOIN usage_event e ON e.event_id=i.event_id AND e.runner='thalamus'
+        CROSS JOIN thalamus_payer_call_identity other ON other.event_id=i.event_id
+        CROSS JOIN thalamus_payer_run_link l ON l.attempt_id=other.attempt_id
+        WHERE i.attempt_id=NEW.attempt_id
+        ON CONFLICT DO NOTHING;
+END;
+"#;
+
 pub(in crate::store) const V126: &str = r#"
 DROP TRIGGER attribution_span_hour_changed;
 DROP TRIGGER attribution_span_hour_inserted;
