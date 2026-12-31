@@ -778,8 +778,9 @@ impl Range {
                 Vec::new(),
             )
         } else {
-            // Stored days are only read when no ownership change is pending, so
-            // the activity bounds of an execution cover all of its calls.
+            // Stored days are only read when no run waits in the queue of
+            // `execution::has_pending`, so the activity bounds of an execution
+            // cover all of its calls.
             let mut params = query.params.clone();
             params.extend([
                 first.saturating_mul(DAY_MS).into(),

@@ -141,7 +141,7 @@ of one.
 | `execution_dependency` | Each row pairs an execution and input by their integer IDs. The reverse index finds executions affected when an input changes. | rebuildable projection |
 | `execution_dirty_atom` | Each row queues a run or turn for projection maintenance. | queue |
 | `execution_dirty_job` | Each row queues a job for projection maintenance. | queue |
-| `execution_turn_calls` | Each row summarizes the calls of a renewed Thalamus turn (migration 127). The summary starts empty on upgrade and is computed when the turn next needs renewal. A conflicting claim on a listed call requires a recount. | rebuildable projection |
+| `execution_turn_calls` | Each row summarizes the calls of a renewed Thalamus turn (migration 127). The summary starts empty on upgrade and is computed when the turn next needs renewal. If another turn also claims one of the calls, the whole turn is counted again. | rebuildable projection |
 | `execution_new_call` | Each row names a call whose evidence can change a Thalamus turn's call summary. Both a new call and a late payer link can add an entry. | inserted by ledger triggers; removed when the summary is renewed |
 | `summary_value` | Each row assigns an exact stored string an integer identifier, with identifier zero reserved for null. | Builders insert new values. |
 | `summary_hour` | Each row records an hour's persistent revision, published revision, format, event count and time extrema. | Triggers advance revisions, and publication records a completed build. |
@@ -852,8 +852,9 @@ reuse within the SQLite file, but do not shrink it. Shrinking the file would
 require an offline `VACUUM`, which retention does not run.
 
 Quota history can use a finished UTC hour without folding its readings again.
-It uses the stored fold only if the range includes the whole hour and its
-incoming reset horizon and previous percentage match exactly. Other stretches
+It uses the stored fold only if the range includes the whole hour, and only if
+the hour begins as it did when it was folded: the newest reset time seen before
+it and the percentage of the reading before it are the same. Other stretches
 are read from the readings in order. The first reading of the chart still uses
 the existing predecessor lookup. Account series with readings by person and
 the person series themselves use the raw path. An hour with more than 4,096
