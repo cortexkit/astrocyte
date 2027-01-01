@@ -9,7 +9,7 @@
 
 //! SQLite driver for OpenCode's current `message` schema.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, LazyLock};
@@ -467,35 +467,101 @@ fn session_created_ms(
     Ok(earliest)
 }
 
-/// When the sessions of the completed calls in `messages` were created, one
-/// lookup by primary key for each session and table.
-pub(super) fn sessions_created<'a>(
-    connection: &Connection,
-    messages: impl IntoIterator<Item = &'a OpenCodeMessage>,
+/// Enrich a page's calls from the same snapshot, with at most one lookup by
+/// primary key per session in each table. V1 calls keep their own roots.
+pub(super) fn read_session_details<'a>(
+    context: &RowContext<'_>,
+    messages: impl IntoIterator<Item = &'a mut OpenCodeMessage>,
+    read_directory: bool,
     cost: &mut OpenCodeScanCost,
-    stop: &AtomicBool,
 ) -> Result<OpenCodeSessionsCreated, OpenCodeReadError> {
-    let sessions: BTreeSet<&str> = messages
-        .into_iter()
-        .filter(|message| message.completed_at_ms.is_some())
-        .map(|message| message.session_id.as_str())
-        .collect();
+    let mut sessions = BTreeMap::<_, (bool, Vec<_>)>::new();
+    for message in messages {
+        let read_created = message.completed_at_ms.is_some()
+            && (context.sessions)(&message.session_id).read_created;
+        if read_directory || read_created {
+            let (wants_created, calls) = sessions.entry(message.session_id.clone()).or_default();
+            *wants_created |= read_created;
+            if read_directory {
+                calls.push(message);
+            }
+        }
+    }
     let mut created = OpenCodeSessionsCreated::new();
     if sessions.is_empty() {
         return Ok(created);
     }
-    let tables = session_time_tables(connection)
-        .map_err(|error| sqlite_error(stop, "find OpenCode session tables", error))?;
-    for session in sessions {
+    let connection = context.connection;
+    let stop = context.stop;
+    let has_directory = read_directory
+        && connection
+            .column_exists(None, "session_v2", "directory")
+            .map_err(|error| sqlite_error(stop, "find OpenCode 2 session directory", error))?;
+    let mut time_tables = if sessions.values().any(|(read_created, _)| *read_created) {
+        session_time_tables(connection)
+    } else {
+        Ok(Vec::new())
+    }
+    .map_err(|error| sqlite_error(stop, "find OpenCode session tables", error))?;
+    let read_v2_time_with_directory = has_directory && time_tables.contains(&"session_v2");
+    if read_v2_time_with_directory {
+        time_tables.retain(|table| *table != "session_v2");
+    }
+    for (session, (read_created, calls)) in sessions {
         if stop.load(Ordering::Relaxed) {
             return Err(OpenCodeReadError::Stopped);
         }
-        let time = session_created_ms(connection, &tables, cost, session).map_err(|error| {
-            sqlite_error(stop, "read an OpenCode session's created time", error)
-        })?;
-        created.insert(session.to_owned(), time);
+        let mut v2_time = None;
+        if has_directory {
+            let (directory, time) = read_v2_session(
+                connection,
+                cost,
+                &session,
+                read_created && read_v2_time_with_directory,
+            )
+            .map_err(|error| sqlite_error(stop, "read OpenCode 2 session details", error))?;
+            v2_time = time;
+            if let Some(directory) = directory {
+                for call in calls {
+                    call.project_root = Some(directory.clone());
+                }
+            }
+        }
+        if !read_created {
+            continue;
+        }
+        let time =
+            session_created_ms(connection, &time_tables, cost, &session).map_err(|error| {
+                sqlite_error(stop, "read an OpenCode session's created time", error)
+            })?;
+        created.insert(session, time.into_iter().chain(v2_time).min());
     }
     Ok(created)
+}
+
+fn read_v2_session(
+    connection: &Connection,
+    cost: &mut OpenCodeScanCost,
+    session: &str,
+    read_created: bool,
+) -> rusqlite::Result<(Option<String>, Option<i64>)> {
+    let sql = if read_created {
+        "SELECT directory, CASE WHEN typeof(time_created)='integer' THEN time_created END
+         FROM session_v2 WHERE id=?1"
+    } else {
+        "SELECT directory, NULL FROM session_v2 WHERE id=?1"
+    };
+    counted_query_row(connection, cost, sql, [session], |row| {
+        let directory = row
+            .get_ref(0)?
+            .as_str()
+            .ok()
+            .filter(|directory| super::opencode_v2::absolute_directory(directory))
+            .map(str::to_owned);
+        Ok((directory, row.get(1)?))
+    })
+    .optional()
+    .map(Option::unwrap_or_default)
 }
 
 /// A connection for the created times of sessions that were not on a page. It

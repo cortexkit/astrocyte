@@ -234,6 +234,9 @@ mod compactions {
         unnamed.as_object_mut().unwrap().remove("model");
         write(&conn, "chat", "msg_5", "compaction", START + 103, &unnamed);
         assert_eq!(fast(&source, &state, START + 104).recorded, 2);
+        for id in ["compaction:msg_2", "compaction:msg_3", "compaction:msg_5"] {
+            assert_eq!(recorded_root(&state, id).as_deref(), Some("/work/example"));
+        }
         let expected = [
             recorded("msg_2", START + 10, LUNA),
             recorded("msg_3", START + 91, None),

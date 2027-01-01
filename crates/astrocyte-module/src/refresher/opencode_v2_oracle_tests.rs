@@ -282,7 +282,7 @@ mod oracle {
             writer
                 .execute_batch(
                     "CREATE TABLE session_v2(id TEXT PRIMARY KEY,directory TEXT,path TEXT);
-                     INSERT INTO session_v2 VALUES ('session','/work','/work');
+                      INSERT INTO session_v2 VALUES ('session','/work','/unused');
                      CREATE TABLE session_message(id TEXT PRIMARY KEY,session_id TEXT NOT NULL,
                          type TEXT NOT NULL,seq INTEGER NOT NULL,time_created INTEGER NOT NULL,
                          time_updated INTEGER NOT NULL,data TEXT NOT NULL);",
@@ -480,12 +480,18 @@ mod oracle {
                 .with_conn(|conn| {
                     let mut statement = conn
                         .prepare_cached(
-                            "SELECT producer_ref,COUNT(*) FROM usage_event GROUP BY producer_ref",
+                            "SELECT producer_ref,COUNT(*),session,project_root
+                             FROM usage_event GROUP BY producer_ref",
                         )
                         .unwrap();
                     let rows = statement
                         .query_map([], |row| {
-                            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+                            Ok((
+                                row.get::<_, String>(0)?,
+                                row.get::<_, i64>(1)?,
+                                row.get::<_, String>(2)?,
+                                row.get::<_, Option<String>>(3)?,
+                            ))
                         })
                         .unwrap()
                         .collect::<rusqlite::Result<Vec<_>>>()
@@ -493,11 +499,11 @@ mod oracle {
                     Ok(rows)
                 })
                 .unwrap();
-            if let Some((id, _)) = refs.iter().find(|(_, count)| *count > 1) {
+            if let Some((id, ..)) = refs.iter().find(|(_, count, ..)| *count > 1) {
                 self.fail(&format!("(a) {id} is recorded twice"));
             }
             refs.into_iter()
-                .map(|(reference, _)| {
+                .map(|(reference, _, session, root)| {
                     let id = reference.strip_prefix("compaction:").unwrap_or(&reference);
                     if self.unrecorded.contains(id) {
                         self.fail(&format!("the compaction {id} must not be recorded"));
@@ -507,6 +513,14 @@ mod oracle {
                     }
                     if (id != reference) != id.starts_with("c-") {
                         self.fail(&format!("{id} is recorded as {reference}"));
+                    }
+                    let expected = if session == "session" || session.starts_with("reused-top-") {
+                        "/work"
+                    } else {
+                        "/top"
+                    };
+                    if root.as_deref() != Some(expected) {
+                        self.fail(&format!("{id} in {session} has folder {root:?}, not {expected}"));
                     }
                     id.to_owned()
                 })
@@ -1127,7 +1141,7 @@ mod oracle {
             let new_session = format!("reused-top-{}", self.next_id + 1);
             self.writer
                 .execute(
-                    "INSERT INTO session_v2 VALUES (?1,'/work','/work')",
+                    "INSERT INTO session_v2 VALUES (?1,'/work','/unused')",
                     [&new_session],
                 )
                 .unwrap();
@@ -1309,7 +1323,7 @@ mod oracle {
             self.writer.execute_batch("BEGIN").unwrap();
             self.writer
                 .execute(
-                    "INSERT INTO session_v2 VALUES (?1,'/top','/top')",
+                    "INSERT INTO session_v2 VALUES (?1,'/top','/unused')",
                     [session],
                 )
                 .unwrap();

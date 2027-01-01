@@ -492,6 +492,19 @@ pub(crate) mod tests {
             .unwrap()
     }
 
+    fn recorded_root(state: &SharedState, reference: &str) -> Option<String> {
+        state
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT project_root FROM usage_event WHERE producer_ref=?1",
+                    [reference],
+                    |row| row.get(0),
+                )
+                .map_err(|error| error.to_string())
+            })
+            .unwrap()
+    }
+
     fn quantity(state: &SharedState, role: &str) -> i64 {
         state
             .with_conn(|conn| {
@@ -551,7 +564,7 @@ pub(crate) mod tests {
             .unwrap();
         for (id, created) in ["original", "forked"].into_iter().zip(created) {
             conn.execute(
-                "INSERT INTO session_v2 VALUES (?1,'/work','/work',?2)",
+                "INSERT INTO session_v2 VALUES (?1,'/work/'||?1,'/unused',?2)",
                 params![id, created],
             )
             .unwrap();
@@ -591,6 +604,14 @@ pub(crate) mod tests {
                 ["usage_event", "step_detail", "step_message"].map(|table| count(&state, table));
             assert_eq!(rows, [2, 2, 2], "{order:?}");
             assert_eq!(quantity(&state, "output"), 26, "{order:?}");
+            let folder = format!("/work/{}", order[0]);
+            for created in [1_000, 2_000] {
+                let reference = format!("{}_{created}", order[0]);
+                assert_eq!(
+                    recorded_root(&state, &reference).as_deref(),
+                    Some(folder.as_str())
+                );
+            }
 
             state
                 .with_conn(|conn| {
@@ -770,6 +791,75 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn v2_folder_move_changes_only_calls_first_read_after_the_move() {
+        let (_temp, path, conn) = database();
+        let state = test_state();
+        let source = OpenCodeV2Source::at(&path);
+
+        insert_in_session(&conn, "unrooted", "not-yet-present", 1_000);
+        insert(&conn, "before-move", 2_000, &payload(2_000, true));
+        assert_eq!(source.drain(&state, 10_000, &STOP).unwrap().recorded, 2);
+        assert_eq!(recorded_root(&state, "unrooted"), None);
+        assert_eq!(
+            recorded_root(&state, "before-move").as_deref(),
+            Some("/work/subdir")
+        );
+
+        conn.execute_batch(
+            "UPDATE session_v2 SET directory='c:/work/moved' WHERE id='session';
+             INSERT INTO session_v2 VALUES ('not-yet-present','/found','/unused');",
+        )
+        .unwrap();
+        insert(&conn, "after-move", 3_000, &payload(3_000, true));
+        assert_eq!(source.drain(&state, 10_001, &STOP).unwrap().recorded, 1);
+        assert_eq!(
+            recorded_root(&state, "after-move").as_deref(),
+            Some("C:/work/moved")
+        );
+
+        let before = snapshot(&state);
+        forget_position(&state);
+        let replay = OpenCodeV2Source::at(&path)
+            .drain(&state, 10_002, &STOP)
+            .unwrap();
+        assert_eq!((replay.recorded, replay.skipped_recorded), (0, 3));
+        assert_eq!(snapshot(&state), before);
+        assert_eq!(recorded_root(&state, "unrooted"), None);
+        assert_eq!(
+            recorded_root(&state, "before-move").as_deref(),
+            Some("/work/subdir")
+        );
+        assert_eq!(count(&state, "quarantine_evidence"), 0);
+        assert_eq!(count(&state, "set_aside_record"), 0);
+    }
+
+    #[test]
+    fn v2_records_usage_without_a_usable_session_directory() {
+        for directory in [
+            "NULL",
+            "''",
+            "'relative/path'",
+            "'c:drive-relative'",
+            r"'\current-drive'",
+            r"'\\server'",
+            "x'ff'",
+        ] {
+            let (_temp, path, conn) = database();
+            conn.execute_batch(&format!("UPDATE session_v2 SET directory={directory}"))
+                .unwrap();
+            insert(&conn, "no-folder", 1_000, &payload(1_000, true));
+            let state = test_state();
+            let result = OpenCodeV2Source::at(path)
+                .drain(&state, 10_000, &STOP)
+                .unwrap();
+            assert_eq!(result.recorded, 1, "{directory}");
+            assert_eq!(recorded_root(&state, "no-folder"), None, "{directory}");
+            assert_eq!(count(&state, "set_aside_record"), 0, "{directory}");
+            assert_eq!(count(&state, "quarantine_evidence"), 0, "{directory}");
+        }
+    }
+
+    #[test]
     fn completed_failed_and_missing_tokens_preserve_v2_buckets() {
         let (_temp, path, conn) = database();
         insert(&conn, "completed", 10, &payload(10, true));
@@ -797,19 +887,9 @@ pub(crate) mod tests {
         assert_eq!(quantity(&state, "reasoning"), 51);
         assert_eq!(quantity(&state, "cache_read"), 15);
         assert_eq!(quantity(&state, "cache_write"), 21);
-        state
-            .with_conn(|conn| {
-                let rooted: i64 = conn
-                    .query_row(
-                        "SELECT COUNT(*) FROM usage_event WHERE project_root IS NOT NULL",
-                        [],
-                        |row| row.get(0),
-                    )
-                    .unwrap();
-                assert_eq!(rooted, 0);
-                Ok(())
-            })
-            .unwrap();
+        for id in ["completed", "failed", "null-finish"] {
+            assert_eq!(recorded_root(&state, id).as_deref(), Some("/work/subdir"));
+        }
         assert_eq!(
             super::super::harness_drain::step_details(&state),
             vec![

@@ -13,7 +13,7 @@ use super::opencode::{
 };
 use super::opencode_rows::{data_bytes, Budget, OpenCall, PageLimits, RowContext, Rows};
 use super::opencode_schema::{
-    counted_query_row, sessions_created, sqlite_error, table_exists, with_read_snapshot,
+    counted_query_row, read_session_details, sqlite_error, table_exists, with_read_snapshot,
     OpenCodeSetAside,
 };
 use crate::TokenBreakdown;
@@ -280,12 +280,8 @@ pub fn read_ended_sessions(
                 break;
             }
         }
-        let asked = page
-            .rows
-            .messages
-            .iter()
-            .filter(|message| sessions(&message.session_id).read_created);
-        page.sessions_created = sessions_created(connection, asked, &mut page.cost, stop)?;
+        page.sessions_created =
+            read_session_details(&context, &mut page.rows.messages, true, &mut page.cost)?;
         Ok(page)
     })
 }
@@ -472,8 +468,7 @@ pub(super) fn take_row(
             updated_at_ms,
             occurred_at_ms,
             completed_at_ms,
-            // V2 assistant data has no root. session_v2.directory/path may
-            // move and may name a nested location, not the original worktree.
+            // The page fills this from the session, not from the message data.
             project_root: None,
             compaction,
             provider_id,
@@ -498,6 +493,33 @@ pub(super) fn take_row(
         Err(reason) => out.set_aside.push(OpenCodeSetAside { id, reason }),
     }
     Ok(())
+}
+
+/// A store can contain paths written on another OS. Validate their form without
+/// resolving them on this machine or changing the producer's spelling.
+pub(super) fn absolute_directory(directory: &str) -> bool {
+    fn drive_rooted(path: &str) -> bool {
+        matches!(path.as_bytes(), [letter, b':', b'/' | b'\\', ..] if letter.is_ascii_alphabetic())
+    }
+
+    fn has_server_and_share(path: &str) -> bool {
+        let mut parts = path.split(['\\', '/']);
+        parts.next().is_some_and(|server| !server.is_empty())
+            && parts.next().is_some_and(|share| !share.is_empty())
+    }
+
+    if directory.starts_with('/') || drive_rooted(directory) {
+        return true;
+    }
+    if let Some(verbatim) = directory.strip_prefix(r"\\?\") {
+        return drive_rooted(verbatim)
+            || verbatim
+                .strip_prefix(r"UNC\")
+                .is_some_and(has_server_and_share);
+    }
+    directory
+        .strip_prefix(r"\\")
+        .is_some_and(has_server_and_share)
 }
 
 fn usage_time_ms(created: Option<&serde_json::Value>) -> Result<i64, &'static str> {

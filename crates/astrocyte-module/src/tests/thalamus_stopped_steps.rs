@@ -336,15 +336,24 @@ fn immutable_snapshot(replay: &Replay) -> String {
 
 #[test]
 fn thalamus_stopped_completed_opencode_and_pi_write_hold_links() {
-    // Both digests were taken before the OpenCode 2 writer linked any holds.
-    for (name, snapshot) in [
+    // Keep the original digests to check that linking a completed call to a
+    // budget hold leaves the recorded calls and charges unchanged. OpenCode 2
+    // also has a case with its session directory recorded on the call.
+    for (name, expected_root, snapshot) in [
         (
             "pi.json",
+            Some("/repo"),
             "3880562496734254c7f90e3b729381d23ba4029c175d98d49f71c8ef4841b574",
         ),
         (
             "opencode2.json",
+            None,
             "40d641f23d845189b2628e074044a2cb9101113fc51e38ad5d93af50f2035a5b",
+        ),
+        (
+            "opencode2.json",
+            Some("/repo"),
+            "468756e3e8e28692df6da8db2cf5766a931f97338f2d9d14464fae8c852b4aea",
         ),
     ] {
         let replay = Replay::new();
@@ -355,6 +364,17 @@ fn thalamus_stopped_completed_opencode_and_pi_write_hold_links() {
         row["outcome"] = json!("success");
         replay.declare_payer(text(&row, "harness"), text(&row, "session"));
         let host = replay.host(&row, json!({"input":3}), Some("stop"));
+        if expected_root.is_none() {
+            let db = replay
+                .home
+                .join("cortexkit/thalamus-harness/opencode-sessions")
+                .join(text(&row, "session"))
+                .join("opencode.db");
+            Connection::open(db)
+                .unwrap()
+                .execute("UPDATE session_v2 SET directory=NULL", [])
+                .unwrap();
+        }
         place_hold(&replay.state);
         replay.payer(&row);
         replay.drain(&replay.payer, AT);
@@ -362,6 +382,10 @@ fn thalamus_stopped_completed_opencode_and_pi_write_hold_links() {
         assert_eq!(replay.price(AT), 1);
         assert_usage(&replay, &["input/token=3"]);
         assert_charge(&replay, Some(3_000), 1);
+        assert_eq!(
+            replay.column("SELECT project_root FROM usage_event WHERE project_root IS NOT NULL"),
+            expected_root.into_iter().collect::<Vec<_>>(),
+        );
         assert_eq!(
             immutable_snapshot(&replay),
             snapshot,

@@ -22,7 +22,7 @@ use super::opencode::{
     OpenCodeMessage, OpenCodeReadError, OpenCodeScanCost, OpenCodeSessionsCreated,
 };
 use super::opencode_schema::{
-    counted_query_row, in_read_snapshot, readonly_uri, sessions_created, sqlite_error,
+    counted_query_row, in_read_snapshot, read_session_details, readonly_uri, sqlite_error,
     table_exists, OpenCodeSetAside, V1_CALL, V1_NEW_ROWS,
 };
 use super::opencode_v2::{SessionPolicy, V2_CALL, V2_NEW_ROWS};
@@ -333,7 +333,7 @@ impl Snapshot<'_> {
             &mut cost,
             Some(&mut last_rows),
         )?;
-        let (reopened, gone) = self.read_open(request.open, (start, read_rowid), &mut cost)?;
+        let (mut reopened, gone) = self.read_open(request.open, (start, read_rowid), &mut cost)?;
         let mut look = Rows::default();
         let looked_through = match request.look {
             Some(range)
@@ -345,12 +345,14 @@ impl Snapshot<'_> {
             }
             _ => None,
         };
-        let asked = [&new, &reopened, &look]
-            .into_iter()
-            .flat_map(|rows| &rows.messages)
-            .filter(|message| (self.row.sessions)(&message.session_id).read_created);
-        let sessions_created =
-            sessions_created(self.row.connection, asked, &mut cost, self.row.stop)?;
+        let sessions_created = read_session_details(
+            &self.row,
+            [&mut new, &mut reopened, &mut look]
+                .into_iter()
+                .flat_map(|rows| &mut rows.messages),
+            self.layout == Layout::V2,
+            &mut cost,
+        )?;
         Ok(StoreRead {
             continuity,
             start,
@@ -1026,6 +1028,78 @@ mod tests {
         .map(|(session, created)| (session.to_owned(), created))
         .collect();
         assert_eq!(read.sessions_created, expected);
+    }
+
+    #[test]
+    fn a_v2_page_shares_one_indexed_session_read_for_folder_and_created_time() {
+        let (_temp, path, conn) = store();
+        conn.execute_batch(
+            "ALTER TABLE session_v2 ADD COLUMN time_created INTEGER;
+             INSERT INTO session_v2 VALUES ('s',1);
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<500)
+             INSERT INTO session_v2 SELECT 'unrelated-'||i,1 FROM n;",
+        )
+        .unwrap();
+        for i in 0..64 {
+            insert(&conn, Layout::V2, &format!("call-{i}"), true);
+        }
+        let clock = || Duration::ZERO;
+        let read = |read_rowid, anchors| {
+            StoreReader::open(&path, Layout::V2)
+                .unwrap()
+                .read(
+                    &path,
+                    &ReadRequest {
+                        read_rowid,
+                        anchors,
+                        rewind_sleeping_since_ms: None,
+                        open: &[],
+                        look: None,
+                        limits: limits(100, usize::MAX, &clock),
+                        check_store: false,
+                    },
+                    10,
+                    &STOP,
+                    &|_| SessionPolicy {
+                        read_created: true,
+                        ..SessionPolicy::default()
+                    },
+                )
+                .unwrap()
+                .unwrap()
+        };
+        let without_directory = read(0, &[]);
+        let idle = read(without_directory.read_rowid, &without_directory.last_rows);
+        assert_eq!(without_directory.new.messages.len(), 64);
+        assert!(without_directory
+            .new
+            .messages
+            .iter()
+            .all(|message| message.project_root.is_none()));
+
+        conn.execute_batch(
+            "ALTER TABLE session_v2 ADD COLUMN directory TEXT;
+             UPDATE session_v2 SET directory='/work' WHERE id='s';",
+        )
+        .unwrap();
+        let with_directory = read(0, &[]);
+        assert_eq!(with_directory.new.messages.len(), 64);
+        assert!(with_directory
+            .new
+            .messages
+            .iter()
+            .all(|message| message.project_root.as_deref() == Some("/work")));
+        assert_eq!(with_directory.sessions_created["s"], Some(1));
+        assert_eq!(
+            with_directory.cost.fullscan_steps,
+            without_directory.cost.fullscan_steps
+        );
+        // Returning another column takes a few instructions, not another seek.
+        assert!(with_directory.cost.vm_steps <= without_directory.cost.vm_steps + 8);
+        assert_eq!(
+            read(with_directory.read_rowid, &with_directory.last_rows).cost,
+            idle.cost
+        );
     }
 
     /// The four queries of a read each go straight to their rows.

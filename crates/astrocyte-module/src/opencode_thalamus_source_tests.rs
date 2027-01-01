@@ -136,7 +136,8 @@ fn declared_opencode_keeps_distinct_calls_even_with_local_fork_times() {
         .unwrap();
         let sql = match layout {
             Layout::V1 => "INSERT INTO session VALUES (?1,?2)",
-            Layout::V2 => "INSERT INTO session_v2(id,time_created) VALUES (?1,?2)",
+            Layout::V2 => "INSERT INTO session_v2(id,time_created,directory,path)
+                           VALUES (?1,?2,'/work/'||?1,'/unused')",
         };
         for (session, created) in [("session", CREATED - 1), ("forked", CREATED + 1)] {
             conn.execute(sql, params![session, created]).unwrap();
@@ -148,11 +149,16 @@ fn declared_opencode_keeps_distinct_calls_even_with_local_fork_times() {
             for (reference, expected_session) in [("first", "session"), ("later-copy", "forked")] {
                 let id = astrocyte_core::fact::event_id("opencode", None, reference).unwrap();
                 let stored = conn.query_row(
-                    "SELECT session,quantity_units FROM usage_event JOIN measurement USING(event_key)
+                    "SELECT session,quantity_units,project_root
+                     FROM usage_event JOIN measurement USING(event_key)
                      WHERE event_id=?1 AND role='output'",
-                    [id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+                    [id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?)),
                 ).unwrap();
-                assert_eq!(stored, (expected_session.into(), 5));
+                let expected_root = match layout {
+                    Layout::V1 => "/work".into(),
+                    Layout::V2 => format!("/work/{expected_session}"),
+                };
+                assert_eq!(stored, (expected_session.into(), 5, expected_root));
             }
             Ok(())
         }).unwrap();
@@ -1791,6 +1797,12 @@ fn a_row_that_became_a_call_later_is_recorded_when_its_session_ends() {
     let f = Fixture::new();
     f.fill_session("ending", 2);
     f.shared_call("ending", "in-flight", false, T0);
+    store(&f.shared_database(), Layout::V2)
+        .execute(
+            "INSERT INTO session_v2 VALUES ('ending','/work/ending','/unused')",
+            [],
+        )
+        .unwrap();
     fill(&f.shared_database(), Layout::V2, 1_500, T0 + 1);
     f.declare_shared(&[("ending", false), ("session", false)]);
     set_page_limits(Some((100, 0)));
@@ -1805,6 +1817,19 @@ fn a_row_that_became_a_call_later_is_recorded_when_its_session_ends() {
     f.tick(at + 2 * TICK);
     set_page_limits(None);
     assert_eq!(f.refs(), ["ending-1", "in-flight"]);
+    f.state
+        .with_conn(|conn| {
+            let rooted: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM usage_event WHERE project_root='/work/ending'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(rooted, 2);
+            Ok(())
+        })
+        .unwrap();
     assert_eq!(f.watermark(), covered(at + 2 * TICK));
     assert_eq!(f.probe().open, 0);
     assert_eq!(f.probe().read_rowid, before.read_rowid);

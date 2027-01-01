@@ -632,13 +632,23 @@ Rules that affect what is recorded:
   virtual-machine work is
   independent of message history; schema probes contribute a fixed cost for a
   given schema. Neither reader adds indexes or writes to OpenCode's database.
-- V2-only `project_root` is null. At OpenCode commit `68bc26b7`, the assistant
-  schema has no root (`packages/schema/src/session-message.ts:213-239`). Session
-  `directory` and `path` can be nested locations and change when a session moves
-  (`packages/core/src/session/move.ts:74-101`,
-  `packages/core/src/session/projector.ts:453-553`). They cannot safely identify
-  the immutable worktree where the call happened. The v1 reader continues to use
-  its own per-message root without substituting session coordinates.
+- For an OpenCode 2 call, `project_root` is the chat's `session_v2.directory`
+  when the call is read. That is usually the folder where the call happened, but
+  a chat can move in the seconds before the reader sees the call, or long before
+  the reader first reads its history. The reader uses the call's own session,
+  including for forks, local compactions and calls in THALAMUS-declared stores.
+  It does not use `path`. An absent, empty or non-absolute directory leaves the
+  folder unset without rejecting the call. Recording capitalizes Windows drive
+  letters as for other project roots. A move does not change previously recorded
+  calls, including ones recorded without a folder. The OpenCode 1 reader still
+  uses its per-message root. Tests:
+  `v2_folder_move_changes_only_calls_first_read_after_the_move`,
+  `v2_records_usage_without_a_usable_session_directory`,
+  `a_v2_page_shares_one_indexed_session_read_for_folder_and_created_time`,
+  `a_forked_opencode_2_session_counts_each_call_once`,
+  `finished_compactions_are_recorded_once_under_their_own_model`,
+  `declared_opencode_keeps_distinct_calls_even_with_local_fork_times`,
+  `a_row_that_became_a_call_later_is_recorded_when_its_session_ends`.
 - A Claude Code response is written as one record per content block, each
   carrying the whole response's usage. A later copy with a lower counter
   refuses the call instead of lowering it. A call without `stop_reason` normally
