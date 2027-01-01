@@ -140,7 +140,10 @@ CREATE TABLE payer_record (
   They describe the credential named by `auth_selection` when the request was
   sent. A column can be absent, NULL or empty without making the row unreadable.
   The reader detects each column independently without a schema version change.
-- `outcome`, `provider_request_id`, `provider_response_id`: informational.
+- `outcome`: `completed`, `cut` or `failed`. On a transcript-backed `main` row with
+  reported counters, `cut` and `failed` say that the row's counters are better than
+  the transcript's (see the [amendment](#amendment-2026-11-15-cache-write-lifetimes-on-main-rows)).
+- `provider_request_id`, `provider_response_id`: informational.
 - `usage_json`: required on every row-less call, including Antigravity `main`
   calls. Transcript-backed `main` rows can use the
   [cache-write lifetime amendment](#amendment-2026-11-15-cache-write-lifetimes-on-main-rows).
@@ -208,8 +211,9 @@ is undone.
   the payer store that began after that finds none, a call with transcript
   counts is recorded with basis unknown and no account. Coverage counts those
   calls, and health does not change. A declared OpenCode 2 error reply without
-  a `tokens` member waits for its payer in the same queue but cannot be
-  recorded without payer counts. While the store can't be read,
+  a `tokens` member cannot be recorded without payer counts. It waits in the same
+  queue, but for an hour, because the row of a cut request can be written well
+  after ten minutes, for example after a restart. While the store can't be read,
   for example after a new `schema_version`, or is gone after it was read before,
   the calls keep waiting and hold back the session watermark, so THALAMUS deletes
   none of their sessions. If the file is absent and the service confirms that
@@ -325,11 +329,14 @@ including calls recorded before a split was available; a payer row arriving
 after its call was recorded is counted as late and ignored as before.
 
 When a transcript-backed `main` row supplies single-model `usage`, Astrocyte
-reads the reported counters regardless of `outcome`. If `estimated` is present,
+reads the reported counters whatever its `outcome` is. If `estimated` is present,
 it must be a nonempty list and every name must identify a supplied counter.
 A matched row with estimates replaces the transcript measurements and marks
-only the measurements that depend on the estimates. A matched row without
-estimates still names the payer, but does not replace counts already in the
+only the measurements that depend on the estimates. A row with reported counters
+and no estimates does the same if its `outcome` is `cut` or `failed`: for a
+request that did not finish, the app can have stored zeros, or the output count
+that the reply began with. For any other `outcome`, a matched row without
+estimates names the payer, but does not replace counts already in the
 transcript; the split rule above can still refine its cache-write total. An
 unknown counter, `usage_by_model` on a `main` row alongside `usage`, or
 `reasoning_tokens` without `reasoning_included_in_output` sets the payer row

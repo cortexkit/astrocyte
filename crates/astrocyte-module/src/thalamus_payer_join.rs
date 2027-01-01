@@ -17,6 +17,9 @@ use super::thalamus_payer_source::{
 /// What the source of a measurement taken from a payer record starts with.
 pub(crate) const PAYER_SOURCE_PREFIX: &str = "thalamus-payer.";
 pub(crate) const PAYER_WAIT_MS: i64 = 600_000;
+/// A call without counts of its own is lost if its row comes too late, and Thalamus
+/// can write the row of a cut request well after ten minutes, such as after a restart.
+pub(crate) const COUNTS_WAIT_MS: i64 = 3_600_000;
 pub(crate) const MAX_WAITING_CALLS: usize = 10_000;
 
 /// A completed transcript call. Completion is separate from the
@@ -41,6 +44,14 @@ pub(crate) struct PiTranscriptLocation {
 }
 
 impl WaitingCall {
+    fn payer_wait_ms(&self) -> i64 {
+        if self.requires_payer_usage {
+            COUNTS_WAIT_MS
+        } else {
+            PAYER_WAIT_MS
+        }
+    }
+
     fn native_session(&self) -> Option<&str> {
         self.native_session
             .as_deref()
@@ -95,8 +106,9 @@ impl Resolution {
         now: i64,
         looked_at: Option<i64>,
     ) -> Result<bool, String> {
+        let wait = call.payer_wait_ms();
         let started = match call.completed_at_ms {
-            Some(completed) if now.saturating_sub(completed) >= PAYER_WAIT_MS => completed,
+            Some(completed) if now.saturating_sub(completed) >= wait => completed,
             // Once a future timestamp becomes past, keep any earlier observation
             // so crossing the producer's clock cannot extend the wait.
             Some(completed) if completed <= now => {
@@ -105,7 +117,7 @@ impl Resolution {
             _ => first_seen(tx, &id, now)?,
         };
         // No row says something about the call only if somebody could look for it.
-        if looked_at.is_none_or(|at| at.saturating_sub(started) < PAYER_WAIT_MS) {
+        if looked_at.is_none_or(|at| at.saturating_sub(started) < wait) {
             if self.next.len() < MAX_WAITING_CALLS {
                 self.next
                     .waiting
@@ -462,11 +474,7 @@ impl WaitQueue {
                         credit.attach_to(&mut ready, true);
                     }
                     let usage = if call.requires_payer_usage {
-                        if cache_split == CacheSplitMatch::Disagreement {
-                            None
-                        } else {
-                            stopped_usage.or(reported_usage)
-                        }
+                        stopped_usage.or(reported_usage)
                     } else {
                         stopped_usage
                     };

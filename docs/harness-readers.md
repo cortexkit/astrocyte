@@ -1465,8 +1465,8 @@ OpenCode's message id or Pi's shared `pi_step_ref`. Only `subscription_included`
 are known bases; other values and NULL stay unknown. A matching row supplies
 `auth_selection` and `account_ref` without guessing from the login's type.
 On first recording, a matched `main` row with estimated counters replaces the
-transcript counts. Reported counters without estimate marks supply measurements
-only for a declared OpenCode 2 error reply whose transcript omitted `tokens`.
+transcript counts. Reported counters without estimate marks do so only if the
+request was cut or failed, or if a declared OpenCode 2 error reply has no `tokens`.
 For a call with transcript counts, an exact two-part `main` cache-write split
 replaces the transcript's total with 5-minute and 1-hour measurements only when
 their sum matches that total; otherwise the original measurements remain, with

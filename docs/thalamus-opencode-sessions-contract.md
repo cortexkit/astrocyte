@@ -221,8 +221,8 @@ watermark below also covers that store's rows.
 
 A completed OpenCode 2 assistant reply with an `error` and no `tokens` member
 can still have cost the user money. Astrocyte uses the reply's message ID and
-waits for the payer row in the same queue as other calls, holding the session's
-acknowledgement while it waits. It records the call only if a matching payer
+waits for the payer row in the same queue as other calls, but for up to an hour,
+holding the session's acknowledgement while it waits. It records the call only if a matching payer
 row supplies usable counts. If the payer row has no counts, the rows conflict,
 the wait expires after a successful payer read finds nothing, or the payer
 source is excluded, Astrocyte releases the acknowledgement without recording

@@ -1213,7 +1213,8 @@ fn payer_rows(
 ) -> Result<Vec<MirroredPayer>, String> {
     let mut statement = tx.prepare(
         "SELECT attempt_id,charge_basis,auth_selection,account_ref,usage_json,provider,model,
-                admission_id,paid_credits,provider_paid_credits,sign_in_provider,sign_in_method
+                admission_id,paid_credits,provider_paid_credits,sign_in_provider,sign_in_method,
+                outcome IS NOT NULL AND outcome IN ('cut','failed')
          FROM thalamus_payer_record
          WHERE harness=?1 AND step_ref=?2 AND session=?3 AND request_kind='main' ORDER BY attempt_id",
     ).map_err(sql)?;
@@ -1224,9 +1225,19 @@ fn payer_rows(
     while let Some(row) = query.next().map_err(sql)? {
         let usage: Option<String> = row.get(4).map_err(sql)?;
         // Invalid main usage remains mirrored as evidence, never as payer facts.
-        let Ok(usage) = main_usage(usage.as_deref()) else {
+        let Ok(mut usage) = main_usage(usage.as_deref()) else {
             continue;
         };
+        // The app can have stored zeros or a start value for a request that didn't
+        // finish, so what the provider had reported by then decides.
+        if row.get(12).map_err(sql)? {
+            usage.counters = match usage.counters {
+                MainCounters::Reported { usage, .. } if !usage.measurements.is_empty() => {
+                    MainCounters::Stopped(usage)
+                }
+                other => other,
+            };
+        }
         rows.push(MirroredPayer {
             attempt: row.get(0).map_err(sql)?,
             charge: row.get(1).map_err(sql)?,

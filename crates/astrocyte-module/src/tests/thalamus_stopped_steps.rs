@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{atomic::AtomicBool, Arc};
 
 use astrocyte_core::catalog_client::{CatalogCallError, CatalogClient, CatalogConnection};
+use astrocyte_core::report::{ledger_coverage, LedgerCoverageRequest};
 use cortexkit_bus_naming::AccountNames;
 use fusiform_protocol::{CatalogGetRequest, CatalogGetResponse, StatusRequest, StatusResponse};
 use rusqlite::Connection;
@@ -10,9 +11,12 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use super::super::{
-    claude_thalamus_source::ClaudeThalamusSource, harness_drain::HarnessSource,
-    opencode_thalamus_source::OpenCodeThalamusSource, pi_thalamus_source::PiThalamusSource,
-    price_unpriced_events, thalamus_payer_join::PAYER_WAIT_MS,
+    claude_thalamus_source::ClaudeThalamusSource,
+    harness_drain::HarnessSource,
+    opencode_thalamus_source::OpenCodeThalamusSource,
+    pi_thalamus_source::PiThalamusSource,
+    price_unpriced_events,
+    thalamus_payer_join::{COUNTS_WAIT_MS, PAYER_WAIT_MS},
 };
 use super::payer_refusal_fallback_218::{write_opencode, write_pi};
 use super::schema_tests::{assert_status, insert_schema_two_row, place_hold, upgrade};
@@ -463,6 +467,7 @@ fn thalamus_opencode_completed_reply_keeps_transcript_counts_with_reported_payer
     let replay = Replay::new();
     let mut row = cut_opencode_payer();
     row["usage_json"] = json!(REPORTED_CUT_USAGE);
+    row["outcome"] = json!("completed");
     replay.declare_payer("opencode", text(&row, "session"));
     let host = replay.host(
         &row,
@@ -485,6 +490,41 @@ fn thalamus_opencode_completed_reply_keeps_transcript_counts_with_reported_payer
         replay.column("SELECT auth_selection FROM usage_event"),
         ["hold-credential"]
     );
+}
+
+/// The app stored the count that the reply began with, or zeros.
+#[test]
+fn thalamus_unfinished_request_takes_the_reported_counts_over_the_apps() {
+    for outcome in ["cut", "failed"] {
+        for counts in [
+            json!({"input":2,"output":1,"cache":{"read":557_973,"write":5971}}),
+            json!({"input":0,"output":0,"cache":{"read":0,"write":0}}),
+        ] {
+            let replay = Replay::new();
+            let mut row = cut_opencode_payer();
+            row["usage_json"] = json!(
+                r#"{"cache_write_1h_tokens":5971,
+                "cache_write_5m_tokens":0,"usage":{"cache_write_tokens":5971,
+                "cached_input_tokens":557973,"input_tokens":2,"output_tokens":40}}"#
+            );
+            row["outcome"] = json!(outcome);
+            replay.declare_payer("opencode", text(&row, "session"));
+            let host = replay.host(&row, counts, Some("error"));
+            replay.payer(&row);
+            replay.drain(&replay.payer, AT);
+            replay.drain(host.as_ref(), AT);
+            assert_usage(
+                &replay,
+                &[
+                    "cache_read/token=557973",
+                    "cache_write/token_cache_1h=5971",
+                    "cache_write/token_cache_5m=0",
+                    "input/token=2",
+                    "output/token=40",
+                ],
+            );
+        }
+    }
 }
 
 #[test]
@@ -529,6 +569,49 @@ fn thalamus_cut_opencode_without_tokens_is_order_independent_and_survives_restar
         snapshots.push(snapshot);
     }
     assert_eq!(snapshots[0], snapshots[1]);
+}
+
+#[test]
+fn thalamus_cut_opencode_without_tokens_is_counted_from_a_row_half_an_hour_late() {
+    let replay = Replay::new();
+    let row = cut_opencode_payer();
+    replay.declare_payer("opencode", text(&row, "session"));
+    let host = replay.cut_opencode(&row);
+    let late = AT + COUNTS_WAIT_MS / 2;
+    for at in [AT, late] {
+        replay.drain(&replay.payer, at);
+        replay.drain(&host, at);
+        assert_usage(&replay, &[]);
+    }
+    replay.payer(&row);
+    replay.drain(&replay.payer, late + 1);
+    replay.drain(&host, late + 1);
+    assert_usage(&replay, OPENCODE_COUNTS);
+}
+
+/// The store is declared, but the payer store has never heard of the session.
+#[test]
+fn thalamus_cut_opencode_in_a_session_without_payer_is_dismissed_unseen() {
+    let replay = Replay::new();
+    let host = replay.cut_opencode(&cut_opencode_payer());
+    replay.finish_opencode();
+    let end = 1050 + COUNTS_WAIT_MS;
+    for (at, waits) in [(end - 1, true), (end, false)] {
+        replay.drain(&replay.payer, at);
+        replay.drain(&host, at);
+        assert_eq!(replay.opencode_ack().is_empty(), waits, "{at}");
+        assert!(replay
+            .column("SELECT producer_ref FROM usage_event")
+            .is_empty());
+    }
+    // The ledger holds no payer records, and the dismissed call must not make it
+    // report a payer coverage.
+    let request = LedgerCoverageRequest {};
+    let coverage = replay
+        .state
+        .with_conn(|conn| Ok(ledger_coverage(conn, &request, end).unwrap()))
+        .unwrap();
+    assert!(coverage.thalamus_payer.is_none(), "{coverage:?}");
 }
 
 #[test]
@@ -596,7 +679,7 @@ fn thalamus_cut_opencode_dismissal_releases_ack_without_a_call_and_counts_late_p
                 }
             }
             End::Timeout => {
-                at = 1050 + PAYER_WAIT_MS;
+                at = 1050 + COUNTS_WAIT_MS;
                 replay.drain(&replay.payer, at - 1);
                 replay.drain(&host, at - 1);
                 assert!(replay.opencode_ack().is_empty());
@@ -681,7 +764,7 @@ fn thalamus_cut_opencode_dismissal_releases_ack_without_a_call_and_counts_late_p
 
 #[test]
 fn thalamus_cut_opencode_old_reply_is_decided_at_the_first_qualifying_read() {
-    let at = AT + PAYER_WAIT_MS;
+    let at = AT + COUNTS_WAIT_MS;
     for (with_counts, payer_first) in [(false, false), (false, true), (true, true)] {
         let replay = Replay::new();
         let row = cut_opencode_payer();
@@ -727,7 +810,7 @@ fn thalamus_cut_opencode_second_look_keeps_dismissed_messages_dismissed() {
          FROM n CROSS JOIN session_message WHERE seq=1;",
         )
         .unwrap();
-    let at = AT + PAYER_WAIT_MS;
+    let at = AT + COUNTS_WAIT_MS;
     replay.drain(&replay.payer, at);
     replay.drain(&host, at);
     let facts = || {

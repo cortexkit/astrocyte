@@ -10,8 +10,8 @@ const KIND: SignInKind = SignInKind {
     method: "chatgpt",
     model: "gpt-fixture",
 };
-/// The samples call the sign-in `example-subscription`. Its price is found by provider
-/// and sign-in method, which a real name contains.
+/// Replaces the samples' `example-subscription`. The price of bought credit is found by
+/// the provider and the sign-in method, and both are read from names of this form.
 const SUBSCRIPTION: &str = "chatgpt:openai:example";
 const TOKEN_NANOS: i64 = 3_000;
 const CENT: i64 = 10_000_000;
