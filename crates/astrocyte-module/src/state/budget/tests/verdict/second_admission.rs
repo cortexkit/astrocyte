@@ -199,12 +199,12 @@ fn budget_second_admission_without_a_hold_leaves_the_first_hold_alone() {
 #[test]
 fn budget_second_admission_recorded_runs_keep_one_hold_each() {
     const AT: i64 = 1_800_000_000_000;
-    const SAMPLES: &str = "broca-second-admission-v1";
+    const SAMPLES: &str = "broca-second-admission-v3";
     const FIRST: &str = "example-run";
     const SECOND: &str = "example-run:00000000000000a1";
     assert_checksums(
         SAMPLES,
-        "70db0dedbc2766fb632ab01e4d54f13258bbe28283d561eed9292d480ce75395",
+        "731560dc8a2d21475b91de33ff263c6444d0d95b2dc773a8f1710f6dd5098560",
     );
     let lines = |name: String| -> Vec<Value> {
         std::fs::read_to_string(sample_dir(SAMPLES).join(name))

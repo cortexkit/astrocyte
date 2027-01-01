@@ -26,7 +26,7 @@ no conflict, and routing gives the first grant again, with its hold. Routing ref
 | --- | --- |
 | `asked-again` | The list of models changes while the run is being admitted on a paid key. The first admission is given back, and routing is asked under a new id. The run answers one step. Model Runner restarts in the second one, looks the hold up again, and finishes. |
 | `moved` | The run is admitted twice on a paid key A (`apikey:example-paid-a`) where no spending limit applies, so it starts without a hold. The first key's limit is reached and routing moves the run to another paid key B (`apikey:example-paid-b`, `mode: "continue"`), where it places the first hold, under the admission id the run started with. Broca asks nothing more for the moved step; after a tool call, step 2 on B finds routing's hold by that admission id and extends it. |
-| `conflict` | Routing admits the run, but its answer gets lost, so the send is refused for the moment (`routing_unavailable`). Before the same send comes again its service tier changes: omitted in the first ask (the caller named no tier), `standard` in the second. `service_tier` is one of the members routing compares, so routing knows the admission id with a different request and refuses it (`admission_conflict`). The first admission is given back, and the send goes out once more under a new id. |
+| `conflict` | Routing admits the run, but its answer gets lost, so the send is refused for the moment (`routing_unavailable`) and the unanswered question is released twice. Model Runner restarts and forgets the fresh id it would have used for the retry. Its service tier changes: omitted in the first ask (the caller named no tier), `standard` in the second. Routing still knows the initial admission id with a different request and refuses it (`admission_conflict`). Model Runner releases it again and retries with a fresh id. |
 
 Each scenario has three files of JSON lines:
 
@@ -38,13 +38,13 @@ Each scenario has three files of JSON lines:
 
 What to look for:
 
-- An admission that no run used ends with a `run_finished` that names no account and no
-  `terminal_reason`: nothing was sent under it. In `asked-again` and `moved` that is the first ask's
-  admission id, `example-run`, released because the model list changed before the run started. In
-  `conflict` it is the id of routing's lost first answer, `example-run`, given back after
-  `admission_conflict`. No run reported `admission_started` for it. The new ask doesn't wait for
-  that report. The stand-in for routing makes it wait, so that the lines always have the same
-  order.
+- Model Runner gives back an unused admission with `route.account_release`. Only the admission
+  that started has `admission_started` and `run_finished` observations. In `asked-again` and
+  `moved`, the first admission (`example-run`) is released because the model list changed before
+  the run started. In `conflict`, the runner releases the unanswered question when it gives up
+  and again after the original timeout, since a release may arrive before the account question.
+  The conflict after restart causes one more idempotent release. The new ask doesn't wait for that
+  release. The stand-in for routing waits so that the exchanges always appear in the same order.
 - `budget.verdict` with a `hold_id` adds a step to the hold. Its `request_id` is
   `<run id>:step-<n>`, with the run id, as for any other run.
 - `budget.verdict` without a `hold_id` (`est_cost_nanos: 0`) looks the run's hold up by `request_id`,
@@ -59,11 +59,17 @@ What to look for:
   admission id in `admission_id`.
 - In `asked-again`, Model Runner gives back the hold of the first admission itself, because routing's
   answer had named it (`example-hold-1`). In `conflict` it never learned of that hold, so only
-  `run_finished` frees it.
+  `route.account_release` frees it.
 - The `moved` and `conflict` files end with the last spending question of the run's work. How a run
   looks its hold up and gives it back when it ends is in `asked-again` (`asked-again` includes its
   `budget.release` lines; for the second admission id in `moved` or `conflict` the same release
   follows).
+
+Routing declares `account_first_step` here, so every `route.account_for` says with
+`request_input_tokens` how large the run's first model request is (an estimate, 2 in this small
+chat). The stand-in answers without `first_step_nanos`, as routing does when the spending service
+can't take a price with the placement, so Model Runner still asks about the first step itself. To a
+routing that doesn't declare the capability the member isn't sent; version 2 of this set shows that.
 
 The questions that routing itself asks the spending service aren't here, because Model Runner doesn't
 see them. The stand-in for routing places each hold as routing would: under the admission id, and on
