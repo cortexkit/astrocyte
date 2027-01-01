@@ -280,3 +280,84 @@ fn budget_unpriced_expiry_counts_as_unknown_spend_until_its_report_is_priced() {
     assert!(settled.get("unknown_cost_requests").is_none());
     assert_counts(&settled, 4 * DOLLAR);
 }
+
+/// Third-Party Harnesses asks without an amount before each step of a run that has
+/// no hold, so that a limit set while the run is at work holds from its next step.
+#[test]
+fn budget_unpriced_thalamus_finds_a_limit_that_was_set_during_the_run() {
+    const SAMPLES: &str = "thalamus-budget-bodies-v4-pretag";
+    assert_checksums(
+        SAMPLES,
+        "26aa6185376ffc29b94e66b3db2d7301806219539738166fadda4c9ba715cc9f",
+    );
+    let bodies = read_sample(SAMPLES, "requests.json");
+    let ask = |state: &SharedState, params: &Value, now: i64| {
+        crate::ops::budget_verdict_for_module_with_clock(state, params, "thalamus-harness", || now)
+            .unwrap()
+    };
+    for (at_limit, run) in [("refuse", false), ("card", false), ("card", true)] {
+        let body = |name: &str, hold: Option<&str>| {
+            let mut params = bodies[name].clone();
+            if let Some(hold) = hold {
+                assert_eq!(params["hold_id"], "hold-late");
+                params["hold_id"] = json!(hold);
+            }
+            if run {
+                params["run_id"] = json!("example-run");
+            }
+            params
+        };
+        let first = body("without-a-hold", None);
+        let state = five_dollar_limit(at_limit, 2 * DOLLAR);
+        // A card for a run names the computer, which the service tells in its hello.
+        state.identify_budget_computer_from_hello_at(Some(&"1a".repeat(16)), NOW - 1);
+        let set = |key: Value| {
+            limits(
+                &state,
+                json!({"at_limit":at_limit, "sign_in":{"key-a":key}}),
+            );
+        };
+        set(json!({}));
+        assert_eq!(ask(&state, &first, NOW), json!({"decision":"allow"}));
+
+        // Below the limit that is set now, the same question places the hold.
+        let event = ingest(&state, "on-the-key", NOW, "metered_api");
+        price_amount(&state, &event, 0);
+        set(json!({"day_usd":1}));
+        let granted = ask(&state, &first, NOW + 1);
+        let placed = hold(&granted).to_owned();
+        assert_eq!(ask(&state, &first, NOW + 2), granted);
+        let unknown = body("on-the-new-hold", Some(&placed));
+        assert_eq!(hold(&ask(&state, &unknown, NOW + 3)), placed);
+        let priced = body("next-step", Some(&placed));
+        assert_eq!(hold(&ask(&state, &priced, NOW + 4)), placed);
+        assert_eq!(
+            status(&state, NOW + 4)["sign_in"]["key-a"]["day"]["held_nanos"],
+            86_000
+        );
+
+        // At a limit that is reached already, the step doesn't go out.
+        let mut later = first.clone();
+        later["request_id"] = json!("another-admission");
+        assert!(state.budget_release(&placed, NOW + 5));
+        set(json!({"day_usd":0}));
+        let answer = ask(&state, &later, NOW + 6);
+        assert_eq!(answer["limit"]["scope"], "sign_in");
+        assert_eq!(answer["limit"]["id"], "key-a");
+        if at_limit == "refuse" {
+            assert_eq!(answer["decision"], "refuse");
+            continue;
+        }
+        assert_eq!(answer["decision"], "pending");
+        let card = answer["card_id"].as_str().unwrap();
+        let stored = state.with_budget_ledger(|ledger, _, _| ledger.cards()[card].clone());
+        // Without a price the card can't name an amount for the whole run.
+        let choices: Vec<_> = cards::filing(&stored).unwrap()["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|option| option["id"].clone())
+            .collect();
+        assert_eq!(choices, ["allow_once", "deny"]);
+    }
+}

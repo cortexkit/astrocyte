@@ -1,0 +1,20 @@
+{
+  "next-step": {
+    "credential_id": "key-a",
+    "est_cost_nanos": 86000,
+    "hold_id": "hold-late",
+    "kind": "model",
+    "request_id": "00000000-0000-4000-8000-000000000003"
+  },
+  "on-the-new-hold": {
+    "credential_id": "key-a",
+    "hold_id": "hold-late",
+    "kind": "model",
+    "request_id": "00000000-0000-4000-8000-000000000002"
+  },
+  "without-a-hold": {
+    "credential_id": "key-a",
+    "kind": "model",
+    "request_id": "00000000-0000-4000-8000-000000000001"
+  }
+}
