@@ -144,6 +144,13 @@ impl MatchIndex {
                 .is_some_and(|entry| entry.counts.links != 0 || entry.unproved_link)
     }
 
+    /// Whether a call that costs money may belong to this request. A run can have
+    /// calls that its subscription covers; they name the same request, but nothing
+    /// was reserved for them.
+    pub(super) fn may_have_spent(&self, id: &str) -> bool {
+        self.known_link(id) && self.state(id) != MatchState::Unrecorded
+    }
+
     pub(super) fn repair_needed(&self) -> bool {
         self.repair || self.unread
     }

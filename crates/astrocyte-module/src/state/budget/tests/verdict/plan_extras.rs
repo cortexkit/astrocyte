@@ -15,6 +15,8 @@ use crate::refresher::{
 };
 use crate::test_support::catalog::CatalogPeer;
 
+mod questions;
+
 const RUN: &str = "fixture-extras-run";
 // The catalog quotes $3 per million input tokens, and each attempt uses one million.
 const CHARGE: i64 = 3_000_000_000;

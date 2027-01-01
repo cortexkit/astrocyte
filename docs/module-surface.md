@@ -3026,10 +3026,13 @@ remaining reservation to at most two minutes, because the bill of its last call 
 still be on its way. A new granted extension can reopen a closed hold.
 `"nothing_sent":true` on a release says that no request under the hold has gone to a
 provider, under `budget-release-unused/v1`. The reservation then ends at once, also
-if the hold was released without it before. If a call was already matched to the
-hold, the release counts as an ordinary one, and a call that is recorded later is
-counted as spend like any other. `false` is refused as `malformed`; leave the member out
-instead. Test: `budget_release_of_an_unused_hold_frees_its_room_at_once`.
+if the hold was released without it before. If a call that costs money was already
+matched to the hold, the release counts as an ordinary one, and a call that is
+recorded later is counted as spend like any other. Calls of the same run that a
+subscription covers don't matter here, because nothing was reserved for them.
+`false` is refused as `malformed`; leave the member out instead. Tests:
+`budget_release_of_an_unused_hold_frees_its_room_at_once`,
+`an_unused_hold_ends_at_once_although_the_run_had_covered_steps`.
 
 A grant's estimate stays reserved until a matched call that happened at or
 after the grant has its price; a call whose price is still missing keeps its
