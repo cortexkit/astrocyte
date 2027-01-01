@@ -461,9 +461,9 @@ checksum = "773648b94d0e5d620f64f280777445740e61fe701025087ec8b57f45c791888b"
 
 [[package]]
 name = "cortexkit-bus-client"
-version = "0.7.5"
+version = "0.7.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "15b9212c76366fc1bd2ac7d46cfa418dbf151321cf485c501320793b1fd20652"
+checksum = "4725ad86a0bd031e84806578316733d353a1a6434bc13bb3ce9c9a249dbdbee5"
 dependencies = [
  "async-nats",
  "async-trait",
@@ -484,9 +484,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-bus-naming"
-version = "0.5.38"
+version = "0.5.41"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "933a31bfb7686ad8f446258519a7a4ddff50795862e4ec9e00e3f23a79b2f983"
+checksum = "510c32804c379c95826fcbc001562c24a229130580f365853ef8485582709182"
 
 [[package]]
 name = "cortexkit-bus-nats"
@@ -546,9 +546,9 @@ checksum = "93564d3d05e1bb17282f80074a618270515c946b121d2163bb99a99b9548eab7"
 
 [[package]]
 name = "cortexkit-doctor"
-version = "0.7.8"
+version = "0.7.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "335f81e320547185cfd3c0a5d35c6ebbf37b3f5f3c122977594b5eb27b53af18"
+checksum = "99bccda6d3a384d46117218675564aed62c16d440ec9ac6ffb483bb4e6259441"
 dependencies = [
  "chrono",
  "cortexkit-causes",
@@ -569,9 +569,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-doctor-conformance"
-version = "0.7.8"
+version = "0.7.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c710841d3247715be4329dfbce9263bfd5bc4869114cb42d95e38bfae9f59845"
+checksum = "450e92f8d3767b0473e1479523ec2751f4de0bcd5087a709ee5b9ca439c9145d"
 dependencies = [
  "cortexkit-doctor",
  "rustix",
@@ -624,9 +624,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-restore"
-version = "0.1.16"
+version = "0.1.22"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "51c11ec5146a9e1b9b88f63f3363f5794c8b3b2a3d6ee41c830fa76877c9c206"
+checksum = "e8f335b54cdedd266dbe5901c623801162cadd4f1cc343b549e9ad30962793d1"
 dependencies = [
  "cortexkit-causes",
  "serde",
@@ -658,9 +658,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-role-llm-runner"
-version = "0.10.114"
+version = "0.10.127"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0b702868be83ff4afa997de5630d2eded2e150b5cd805b4cf6e5e0d2baf2e34e"
+checksum = "6d3157ef0361e7b19a81f233eca12e4f720c4898158eb7e749d5bbb83561912f"
 dependencies = [
  "base64 0.22.1",
  "cortexkit-causes",
@@ -675,9 +675,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-role-media"
-version = "0.3.11"
+version = "0.3.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "12229b9f803fe35d274d636c75bbeedbae37234f1ca7ce64cbe03efb53c318a8"
+checksum = "bae477e3b903fd4b79ff7b01d6c52b6c6e6c103bd448fb04f5344cb0a10c613c"
 dependencies = [
  "base64 0.22.1",
  "cortexkit-role-budget",
@@ -717,15 +717,17 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-store"
-version = "0.5.15"
+version = "0.5.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dc41fac81f850ad79840676332f69b7c9b7219730d74b1c8db25e5c774e3e569"
+checksum = "a86d83ef5e73cbe64d9065a012322317cfb4a369f1aa805c425a7fea3c022da0"
 dependencies = [
  "cortexkit-causes",
  "cortexkit-lease",
  "cortexkit-store-types",
+ "libc",
  "rusqlite",
  "serde_json",
+ "sha2",
 ]
 
 [[package]]
@@ -2247,9 +2249,9 @@ checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 
 [[package]]
 name = "subc-client-rs"
-version = "0.52.45"
+version = "0.52.52"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c254aec45f30eb6855f374dfe8f626a8daeddac87b839155489a3eb091a24fe2"
+checksum = "f16ec74c6edab2f2fcf9692bd6bbbf7fc46648f3d6753e81230d30c6d03affd5"
 dependencies = [
  "async-trait",
  "futures-util",
@@ -2268,9 +2270,9 @@ dependencies = [
 
 [[package]]
 name = "subc-config"
-version = "0.2.19"
+version = "0.2.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "765e228fe798f31fe558ce4b6dd78f688b4f338ab3cdc5d067e8d101b78388ed"
+checksum = "1cbaa2861d3a2dd501509a2722111c949c1fdc73801a0524bf1aac572490171c"
 dependencies = [
  "regex",
  "ryu",
@@ -2282,9 +2284,9 @@ dependencies = [
 
 [[package]]
 name = "subc-control"
-version = "0.52.34"
+version = "0.52.42"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ab400d21be682f52acbde2ca1fc6efd952b6c90773859187f26b533348c8e952"
+checksum = "c8d89998375064a3c5b23ae23f3eb84ccb66883acda5598c32645ae77206c432"
 dependencies = [
  "serde",
  "serde_json",
@@ -2294,18 +2296,18 @@ dependencies = [
 
 [[package]]
 name = "subc-jsonc"
-version = "0.1.8"
+version = "0.1.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b09d0a8c83c0629e04556f76a4efae14878650a37d111f0ddc96b364e0a28f49"
+checksum = "7818b601c448421d2b2f6cee9aed360cafe08640a9ec0da79504225250810efb"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "subc-os"
-version = "0.1.101"
+version = "0.1.105"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2539cbd7c413e16fca6f306787e85d687be82ec245eb47f932b083a7a1647e0f"
+checksum = "b1a619204e7794815e7aa8db015f82cf8880d5695129e41759c70a4a7ba4015f"
 dependencies = [
  "libc",
  "plist",
@@ -2336,9 +2338,9 @@ dependencies = [
 
 [[package]]
 name = "subc-protocol"
-version = "0.40.27"
+version = "0.40.32"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "496f9ec7eb1aa9b354b7e55fd18b3e22f482535520883e1f7230817d3c30a4af"
+checksum = "1285950af99eee4f7dfbf7d6cd6b2ee0ce113c4a31f5a343f880b3063385591c"
 dependencies = [
  "base64 0.22.1",
  "cortexkit-causes",
@@ -2351,9 +2353,9 @@ dependencies = [
 
 [[package]]
 name = "subc-transport"
-version = "0.20.5"
+version = "0.20.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cdb7e3bc860f7bd6c0f6bcbf582e4d0de9da5ee4e531887c8181f6cac131486b"
+checksum = "321b92859f955455deb941458c3fdd84b609865612319f526d0d6ca979118289"
 dependencies = [
  "getrandom 0.2.17",
  "hmac",
