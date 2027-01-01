@@ -162,35 +162,22 @@ pub(super) fn no_destination() -> Answer {
 }
 
 pub(super) fn destination_refusal(reason: Refusal) -> Answer {
-    match reason {
-        Refusal::SpendingHistoryHere | Refusal::UndoSpendingPending => Answer::refused(
-            reason.code(),
-            if reason == Refusal::UndoSpendingPending {
-                "Spending from before an undo is still waiting to be counted."
-            } else {
-                "A restore cannot replace the spending records on this computer."
-            },
-        )
-        .with_causes(
-            &crate::causes::Problem::SpendingHistoryHere
-                .cause()
-                .with_module(DEFAULT_MODULE_ID)
-                .into(),
-        ),
-        Refusal::InUse => Answer::refused(
-            reason.code(),
-            "The spending records on this computer are in use. Nothing was changed.",
-        ),
-        Refusal::HereUnreadable | Refusal::StoreDamaged(_) => {
-            let answer = Answer::refused(
-                reason.code(),
-                "The spending records on this computer could not be checked.",
-            );
-            match reason.damage_cause() {
-                Some(cause) => answer.with_causes(&cause.into()),
-                None => answer,
-            }
+    let sentence = match &reason {
+        Refusal::SpendingHistoryHere => {
+            "A restore cannot replace the spending records on this computer."
         }
+        Refusal::UndoSpendingPending => {
+            "Spending from before an undo is still waiting to be counted."
+        }
+        Refusal::InUse => "The spending records on this computer are in use. Nothing was changed.",
+        Refusal::HereUnreadable | Refusal::StoreDamaged(_) => {
+            "The spending records on this computer could not be checked."
+        }
+    };
+    let answer = Answer::refused(reason.code(), sentence);
+    match reason.cause() {
+        Some(cause) => answer.with_causes(&cause.into()),
+        None => answer,
     }
 }
 

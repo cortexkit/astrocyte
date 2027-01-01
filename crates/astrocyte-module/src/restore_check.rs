@@ -58,16 +58,17 @@ impl Refusal {
         folder.map_or(Self::HereUnreadable, Self::StoreDamaged)
     }
 
-    fn damage_cause(&self) -> Option<Cause> {
-        let Self::StoreDamaged(folder) = self else {
-            return None;
-        };
-        Some(
-            Problem::StoreDamaged
+    fn cause(&self) -> Option<Cause> {
+        let cause = match self {
+            Self::SpendingHistoryHere | Self::UndoSpendingPending => {
+                Problem::SpendingHistoryHere.cause()
+            }
+            Self::StoreDamaged(folder) => Problem::StoreDamaged
                 .cause()
-                .with_module(DEFAULT_MODULE_ID)
                 .with_value("folder", CauseValue::name(folder)),
-        )
+            Self::HereUnreadable | Self::InUse => return None,
+        };
+        Some(cause.with_module(DEFAULT_MODULE_ID))
     }
 }
 
@@ -157,7 +158,7 @@ pub fn unreadable_here(store: &Path) -> Value {
 
 fn refused(reason: Refusal) -> Value {
     let mut reply = json!({"here_now": [], "refused": {"code":reason.code(), "values":{}}});
-    if let Some(cause) = reason.damage_cause() {
+    if let Some(cause) = reason.cause() {
         reply["causes"] = json!([cause]);
     }
     reply
@@ -280,7 +281,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(reply["disposition"], "recorded");
-        let blocked = json!({"here_now":[],"refused":{"code":"spending_history_here","values":{}}});
+        let blocked = json!({
+            "here_now":[], "refused":{"code":"spending_history_here","values":{}},
+            "causes":[{"code":"spending_history_here", "group":"input", "module":"astrocyte"}]
+        });
         assert_eq!(check(&state), blocked);
         drop(state);
         let state = leased_test_state(&directory);
