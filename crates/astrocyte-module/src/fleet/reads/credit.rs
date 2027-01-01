@@ -12,6 +12,7 @@ use super::{
 };
 use crate::{
     ops::OP_SHARE_READ,
+    packed_share,
     route_reply::{encoded_len, BODY_LIMIT},
 };
 
@@ -207,11 +208,17 @@ impl Session {
         let mut replies = BTreeMap::new();
         if !ids.is_empty() {
             let body = credit.figure_body(share)?;
+            let packed = packed_share::requested(share);
             let deadline = self
                 .runtime
                 .block_on(async { Instant::now() + client::COMPUTER_TIMEOUT });
             replies = self
                 .credit_round(ids, &[body], deadline, 1, |_, reply| {
+                    let reply = if packed {
+                        client::unpack_reply(reply)?
+                    } else {
+                        reply
+                    };
                     share_read::decode_figure_reply(reply, credit.conflicts.as_ref(), None)
                         .map_err(|error| Failure::Invalid(format!("share reply: {error}")))
                 })?

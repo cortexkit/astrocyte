@@ -69,9 +69,11 @@ impl From<ops::OpResult> for Reply {
     }
 }
 
+type RequestBytes = Vec<(String, Vec<u8>)>;
+
 pub struct Daemon {
     path: std::path::PathBuf,
-    requests: Arc<Mutex<Vec<(String, Value)>>>,
+    requests: Arc<Mutex<RequestBytes>>,
     task: Option<Background<()>>,
 }
 
@@ -126,7 +128,7 @@ impl Daemon {
                                             _ => (FrameType::Response, json!({"op":"route.open","route_channel":7,"route_epoch":1})),
                                         }
                                     } else {
-                                        received.lock().unwrap().push((target.clone(), body.clone()));
+                                        received.lock().unwrap().push((target.clone(), frame.body.to_vec()));
                                         match respond(target.clone(), body).await {
                                             // Connected Devices answers with the body itself; a
                                             // Tracker share answers inside a `result` envelope.
@@ -164,6 +166,16 @@ impl Daemon {
     }
 
     pub fn requests(&self) -> Vec<(String, Value)> {
+        self.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(target, body)| (target.clone(), serde_json::from_slice(body).unwrap()))
+            .collect()
+    }
+
+    #[cfg(test)]
+    fn request_bytes(&self) -> RequestBytes {
         self.requests.lock().unwrap().clone()
     }
 }

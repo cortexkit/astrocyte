@@ -98,6 +98,7 @@ dependencies = [
  "libc",
  "rusqlite",
  "rustix",
+ "ruzstd",
  "serde",
  "serde_json",
  "sha2",

@@ -24,6 +24,7 @@ pub mod managed_settings;
 #[cfg(test)]
 mod multiplier_report_vectors_tests;
 pub mod ops;
+mod packed_share;
 #[doc(hidden)]
 pub mod peer_exchange;
 mod qta_client;

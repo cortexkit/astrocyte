@@ -2526,7 +2526,7 @@ show the current requirements for `report` and `allowance_usage`.
 
 | Part | Request fields besides `v` and `part` | Local reply |
 |---|---|---|
-| `report` | Public `spend.report` fields except `computers`, plus `now_ms`. `where.origin` is required. Only CortexKit shares accept optional `allowance`. | Report figures before plan fees, exact list-value numerators, the fee span and plan records. Manually entered plans include matching account aliases. Vault plans can include the `person` for the sign-in. The reply gives whole-day and row weights, the days when each plan's valuation is not current, fetch status, and `data_through_ms` and `first_recorded_ms` when known. |
+| `report` | Public `spend.report` fields except `computers`, plus `now_ms`. `where.origin` is required. Only CortexKit shares accept optional `allowance`. `pack: "zstd"` requires `worker_folders`. | Report figures before plan fees, exact list-value numerators, the fee span and plan records. Manually entered plans include matching account aliases. Vault plans can include the `person` for the sign-in. The reply gives whole-day and row weights, the days when each plan's valuation is not current, fetch status, and `data_through_ms` and `first_recorded_ms` when known. |
 | `first_recorded` | Required `origin` (`cortexkit` or `unmanaged`). | Both `origin` (echoed) and `first_recorded_ms` (signed integer or null if no dated call) are required. No peer fan-out. The caller excludes a reply with a missing field, invalid type or wrong origin as `error`. |
 | `quota` | Public `spend.quota.history` fields except `computers`. | Quota windows, with the optional `person` of [4.5](#45-quota-history-spendquotahistory), their last accepted sample times, optional `same_key` for proved key-only windows, and `earliest_sample_ms` and `data_through_ms` when known. |
 | `runs_list` | V2 list fields except `v`, `computers` and `after`, plus `now_ms`, optional `position`, `first_revision`, `figures_only` and `allowance`. | Page after the optional fleet order tuple `{sort_start_ms, kind, id, computer}`, with revision, retirements and exact totals. `figures_only: true` requests figures but no rows; omission means false. `first_revision` is the baseline from the first reply. |
@@ -2553,6 +2553,21 @@ A report share with `worker_folders` folds its own project rows before sending
 them. A `range` share still carries day rows for valuation, but carries the
 whole-range checkout count only once per group. It doesn't send the original
 checkout paths in the folded rows.
+
+The asker includes `pack: "zstd"` in every peer report share with
+`worker_folders`. Other values, or `pack` without `worker_folders`, are
+`malformed`. The packed share's only result member is
+`{"packed":{"zstd":"<base64>","bytes":<n>}}`. It holds one Zstandard frame,
+encoded with the standard padded base64 alphabet, of the exact JSON result
+without `pack` (including `figures` and `credit_hits` if requested). `bytes` is
+the uncompressed result length. Neither the asker's local part nor refusals
+are packed. The frame limit applies to the packed reply on the route; a larger
+reply is refused with `reply_too_large` and its packed size. The asker excludes
+the computer as `error` if packing is missing from a requested packed reply,
+the encoding or decoded part is invalid, there is trailing data, the length
+does not match, or unpacking would exceed 64 MiB. A share without `worker_folders`
+keeps its existing request and reply formats. See the
+[packed share sample](../crates/astrocyte-module/test-vectors/report-worker-folders-v1/README.md).
 
 For `allowance_calendar` and `allowance_evidence`, months are `YYYY-MM` with
 years from `0001` through `9999`. Evidence entries have `credential` and `state`.

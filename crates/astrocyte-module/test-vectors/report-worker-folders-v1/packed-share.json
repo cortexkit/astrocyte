@@ -1,0 +1,28 @@
+{
+  "method": "spend.share.read",
+  "params": {
+    "from_ms": 1735689600000,
+    "grain": "range",
+    "grouping": [
+      "project"
+    ],
+    "now_ms": 1737028800000,
+    "pack": "zstd",
+    "part": "report",
+    "timezone": "UTC",
+    "to_ms": 1738368000000,
+    "v": 1,
+    "where": {
+      "origin": [
+        "cortexkit"
+      ]
+    },
+    "worker_folders": "in_repository"
+  },
+  "result": {
+    "packed": {
+      "bytes": 3591,
+      "zstd": "KLUv/QQ49SEAHCsAeyJmZWVfc3BhbiI6eyJlbmRfbXMiOjE3MzgzNjgwMDAwMDAsInN0YXJ0NTY4OTZ9LCJmaXJzdF9yZWNvcmRlNjk0MjQsImhpZXJhcmNoeV9yZXNvbHV0aW9uIjoidW5hdmFpbGFibGUiLCJpbmdlc3RfZnJlc2huZXNzIjp7InByb2R1Y2VycyI6W3siY29uc3VtZWRfb3JkaW5hbCI6bnVsbCwiaGlnaF93YXRlcmxhZ2xhc3Rfc3VjY2Vzc2xpbmVhZ2VwZW5kaW5nX2tub3duIjowLCJ1bnRydWUsInNvdXJjZV9rZXkiOiJicm9jYSJtb2R1bGV9XSwicmVhc19yZWxhdGlvbnNoaXBfc3RhdGVfc3RhdHVzfSwibm90X2N1cnJlbnQiOltdLCJyYXRlX3N0YWxlYWdlMCwiYXNfb2Y3MDI4LCJtZWFzdXJlbWVudHNfdG90YWwiOjYsIm9sZGVzb2x2ZWRfYXByaWNlZF8iOjZ9LCJzb3didWNrZXRfNjk4NSwiNjg5OTIsImNvc3Rfc2FtcGxlX24iOjEsImN5IjoiVVNEIiwiZXYxdW5mZXRjaGVkIjpmYWxzZSwibGlzdF92YWx1ZSI6e25vdF95ZWRfaG91cnNudW1lcmF0b3IiOiIwIiwidW5kIjp7ImJ5X3t9dG9rZW5zIjowfTEsIm1ldGVyZWRfbmFub3MiOjUwMTcsInByb2plY3R7ImlucHV0IjoxfSwidW5pdF9fd2VpZ2h0ZGF5X3sicGxhbiI6ImFwaSIsX2FjY291bn0sIn1dLCJ6ZXJvIjowfSx7IjIyMjIxNzAzIi9leC8yd29ya2VyX2NoZWNrb3V0cyI6MjQwMToxNzA3MDUwMThdczY2dDE1NzUxNmRhdHJlcG9ydHVuMHMiOnt9XX2AiqgSFAmhIZogQVKQFLQwBhIYwWBQCKHbAxNQYCSyLQZyTjFGJkYikdiJkwmlHUkrNfLd1QZvrAgdPVUDK4/+06Tp0R3bkOa4zBmjwW00jQTgXhubTrbrLBZyzGNH/H6MjJW81ONU2JE5dsyfJ64k3INBj5V11jAjV6D3EcnjnbQ8Jb/9/6TpJc8gu3km+U6M+7z9pBaZSPRJFHeIpUpE+a4IdWeVdopk558fumAVadTH59PIVz53PnSUrQPlGEOlm0G76Wc3/CfK3s1cTPDRdEAjuzmn6ibIIFjs05R4Jd7VloB8l8VQcMuiyZtYBYFHL/XprLrgUsSucyHzoSxG07u2YjsdCxcjvDCf0BY2pt/rkQGgaofkeyJfXyYYUdrf/MxPDpoJuMVRgMY0zX9UUkICOX74ZLSAgcxEgtVlgniTx/kzgXeog8mBLH9Pu+idUr9y+rbxldQZPConKhP/VCXoLsdkAZ0QAiA8wDIKkO0w8M/8ceEXTb9kbWALMCXmT6ENsFecDNAGQbcHrA=="
+    }
+  }
+}

@@ -5,7 +5,7 @@ use super::{
     OpResult,
 };
 use crate::{
-    route_reply,
+    packed_share, route_reply,
     state::{now_ms, SharedState},
 };
 use astrocyte_core::{
@@ -79,7 +79,7 @@ impl SharePart {
 }
 
 enum Request {
-    Report(ReportRequest, i64, FigureCredit),
+    Report(ReportRequest, i64, FigureCredit, bool),
     Quota(QuotaHistoryRequest),
     RunsList {
         request: ListRequest,
@@ -227,6 +227,11 @@ fn decode(params: Value) -> Result<Request, Refusal> {
             let allowance = members.remove("allowance");
             let conflicts = members.remove("credit_conflicts");
             let has_worker_folders = members.contains_key("worker_folders");
+            let packed = match members.remove("pack") {
+                None => false,
+                Some(pack) if has_worker_folders && pack == packed_share::ZSTD => true,
+                Some(_) => return Err(malformed("pack must be zstd and requires worker_folders")),
+            };
             let request: ReportRequest = decode_members(members)
                 .map_err(|error| super::decode::legacy_report_refusal(error, has_worker_folders))?;
             let origin = request.origin().map_err(map_report_error)?;
@@ -240,6 +245,7 @@ fn decode(params: Value) -> Result<Request, Refusal> {
                 request,
                 now,
                 FigureCredit::decode(allowance, conflicts)?,
+                packed,
             ))
         }
         SharePart::Quota => Ok(Request::Quota(decode_members(members)?)),
@@ -360,8 +366,8 @@ pub fn dispatch_routed(state: &SharedState, params: Value) -> HandlerOutcome {
 
 fn read_share(state: &SharedState, params: Value, routed: bool) -> ShareResult {
     match decode(params)? {
-        Request::Report(request, now, credit) => {
-            if let Some(conflicts) = credit.conflicts {
+        Request::Report(request, now, credit, packed) => {
+            let part = if let Some(conflicts) = credit.conflicts {
                 let (figures, credit_hits) = state.with_read_op(|conn| {
                     fleet::read_billed_part_with_hits(
                         conn,
@@ -372,20 +378,32 @@ fn read_share(state: &SharedState, params: Value, routed: bool) -> ShareResult {
                     )
                     .map_err(map_report_error)
                 })?;
-                return wire_value(
+                wire_value(
                     FigureReply {
                         figures,
                         credit_hits,
                         row_hits: None,
                     },
-                    routed,
-                );
+                    routed && !packed,
+                )?
+            } else {
+                value(state.with_read_op(|conn| {
+                    fleet::read_billed_part(conn, &request, now, &credit.billing)
+                        .map_err(map_report_error)
+                })?)?
+            };
+            if packed {
+                let part = packed_share::pack(&part).map_err(encoding_refusal)?;
+                if routed {
+                    if let Some(oversize) =
+                        route_reply::preflight_read_reply(&part).map_err(encoding_refusal)?
+                    {
+                        return Err(ShareError::Oversize(oversize));
+                    }
+                }
+                return Ok(part);
             }
-            let part = state.with_read_op(|conn| {
-                fleet::read_billed_part(conn, &request, now, &credit.billing)
-                    .map_err(map_report_error)
-            })?;
-            Ok(value(part)?)
+            Ok(part)
         }
         Request::FirstRecorded(request) => Ok(value(FirstRecordedPart {
             origin: request.origin,
@@ -579,6 +597,12 @@ pub(super) fn params_schema() -> Value {
         }),
     );
     let report = origin_and_allowance_schema(operation_params_schema(super::OP_REPORT), &allowance);
+    let mut report = part_schema(&report, SharePart::Report, &integer);
+    report["properties"]["pack"] = json!({"enum":[packed_share::ZSTD]});
+    report["allOf"]
+        .as_array_mut()
+        .expect("report has conditional fields")
+        .push(json!({"not":{"required":["pack"],"not":{"required":["worker_folders"]}}}));
     let quota = operation_params_schema(super::OP_QUOTA_HISTORY);
     let mut runs = operation_params_schema(super::OP_RUNS_LIST);
     runs.as_object_mut().unwrap().remove("allOf");
@@ -597,7 +621,7 @@ pub(super) fn params_schema() -> Value {
     list["properties"]["figures_only"] = json!({"enum":[true]});
 
     json!({"type":"object", "oneOf":[
-        part_schema(&report, SharePart::Report, &integer),
+        report,
         part_schema(&quota, SharePart::Quota, &integer),
         list,
         part_schema(&detail["oneOf"][0], SharePart::RunsDetail, &integer),
@@ -682,6 +706,7 @@ mod tests {
     use sha2::{Digest, Sha256};
 
     mod origin;
+    mod packing;
     mod shared_credit;
 
     const COMPUTER: &str = "00000000000000000000000000000001";
@@ -745,7 +770,7 @@ mod tests {
 
     fn original_share_schema() -> Value {
         // Compare the published vectors to the original five-part schema.
-        // Separate tests cover origin, allowances, worker folders, new parts
+        // Separate tests cover origin, allowances, worker folders, packing, new parts
         // and the summary view of usage.runs.detail.
         // The pattern on run keys only states what their decoder always refused.
         let mut schema = published_schema();
@@ -764,6 +789,7 @@ mod tests {
             properties.remove("allowance");
             properties.remove("credit_conflicts");
             properties.remove("worker_folders");
+            properties.remove("pack");
             if part["properties"]["part"]["enum"][0] == "report" {
                 part.as_object_mut().unwrap().remove("not");
                 part.as_object_mut().unwrap().remove("allOf");

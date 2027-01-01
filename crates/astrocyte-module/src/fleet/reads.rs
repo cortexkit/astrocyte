@@ -32,6 +32,7 @@ use crate::{
         share_read::{self, FirstRecordedPart, SharePart},
         OpResult,
     },
+    packed_share,
     peer_exchange::PeerAccess,
     state::{now_ms, SharedState},
 };
@@ -55,7 +56,9 @@ pub(crate) fn read_report(
 ) -> OpResult {
     let origin = read.request.origin().map_err(map_report_error)?;
     let mut params = members(read.params, Some(now))?;
-    if !read.request.folds_worker_folders() {
+    if read.request.folds_worker_folders() {
+        params.insert("pack".into(), json!(packed_share::ZSTD));
+    } else {
         params.remove("worker_folders");
     }
     let mut params = Value::Object(params);

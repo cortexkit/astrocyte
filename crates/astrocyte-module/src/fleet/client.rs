@@ -11,6 +11,7 @@ use tokio::{sync::Mutex, time::Instant};
 use super::roster::{Remote, Roster};
 use crate::{
     ops::OP_SHARE_READ,
+    packed_share,
     peer_exchange::{self, PeerAccess},
 };
 
@@ -413,25 +414,50 @@ async fn exchange<T: DeserializeOwned>(
     shape: Reply,
     deadline: Instant,
 ) -> Result<Vec<T>, Failure> {
+    let packed: Vec<_> = parts
+        .iter()
+        .map(|params| method == OP_SHARE_READ && packed_share::requested(params))
+        .collect();
     let bodies = parts.into_iter().map(|params| {
         json!({"method": method, "params": params})
             .to_string()
             .into_bytes()
     });
-    exchange_parts(access, module_id, session, bodies, deadline, |_, bytes| {
-        match shape {
-            Reply::Bare => serde_json::from_slice(bytes),
-            Reply::Enveloped => {
-                serde_json::from_slice::<Envelope<T>>(bytes).map(|reply| reply.result)
+    exchange_parts(
+        access,
+        module_id,
+        session,
+        bodies,
+        deadline,
+        |index, bytes| {
+            if packed[index] {
+                if bytes.len() > crate::route_reply::BODY_LIMIT {
+                    return Err(Failure::Invalid(
+                        "share reply exceeds the frame limit".into(),
+                    ));
+                }
+                let reply: Envelope<Value> =
+                    serde_json::from_slice(bytes).map_err(invalid_reply)?;
+                return unpack_reply(reply.result);
             }
-        }
-        .map_err(invalid_reply)
-    })
+            match shape {
+                Reply::Bare => serde_json::from_slice(bytes),
+                Reply::Enveloped => {
+                    serde_json::from_slice::<Envelope<T>>(bytes).map(|reply| reply.result)
+                }
+            }
+            .map_err(invalid_reply)
+        },
+    )
     .await
 }
 
 fn invalid_reply(error: serde_json::Error) -> Failure {
     Failure::Invalid(format!("reply did not decode: {error}"))
+}
+
+pub(super) fn unpack_reply<T: DeserializeOwned>(reply: Value) -> Result<T, Failure> {
+    packed_share::unpack(reply).map_err(invalid_reply)
 }
 
 async fn exchange_parts<T>(

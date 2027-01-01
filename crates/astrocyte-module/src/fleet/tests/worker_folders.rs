@@ -5,6 +5,8 @@ use sha2::{Digest, Sha256};
 use super::allowance_vectors::{AT, NOW};
 use super::*;
 
+mod packing;
+
 const DAY: i64 = 86_400_000;
 const REPO: &str = "/example/project";
 const UNKNOWN: &str = "worker_checkouts:unknown";
@@ -34,7 +36,7 @@ fn seed(state: &SharedState, id: &str, time: i64, root: Option<&str>, nanos: i64
     }).unwrap();
 }
 
-fn samples() -> [(&'static str, String); 6] {
+fn samples() -> Vec<(&'static str, String)> {
     let local = fixture();
     let daemon = peers(true);
     daemon.install(&local);
@@ -49,7 +51,7 @@ fn samples() -> [(&'static str, String); 6] {
     fleet["computers"] = json!("fleet");
     let mut legacy = month.clone();
     legacy.as_object_mut().unwrap().remove("worker_folders");
-    [
+    let mut samples: Vec<_> = [
         ("month-range.json", month),
         ("month-by-day.json", day),
         ("pressed-repository.json", pressed),
@@ -57,11 +59,22 @@ fn samples() -> [(&'static str, String); 6] {
         ("fleet-older-peer.json", fleet),
         ("legacy-range.json", legacy),
     ]
+    .into_iter()
     .map(|(name, params)| {
         let result = report(&local, params.clone());
         let sample = json!({"method":ops::OP_REPORT, "params":params, "result":result});
         (name, serde_json::to_string_pretty(&sample).unwrap() + "\n")
     })
+    .collect();
+    let mut share = share_params(params());
+    share["pack"] = json!("zstd");
+    let sample = json!({"method":ops::OP_SHARE_READ, "params":share,
+        "result":routed_result(&local, share)});
+    samples.push((
+        "packed-share.json",
+        serde_json::to_string_pretty(&sample).unwrap() + "\n",
+    ));
+    samples
 }
 
 fn checksums(samples: &[(&str, String)]) -> String {
@@ -123,6 +136,22 @@ fn params() -> Value {
         "worker_folders":"in_repository"})
 }
 
+fn share_params(mut params: Value) -> Value {
+    params["where"]["origin"] = json!(["cortexkit"]);
+    params["now_ms"] = json!(NOW);
+    ops::share_read::encode(ops::share_read::SharePart::Report, params).unwrap()
+}
+
+fn routed_result(state: &SharedState, params: Value) -> Value {
+    let outcome = ops::share_read::dispatch_routed(state, params);
+    let subc_client_rs::HandlerOutcome::Response(body) =
+        crate::route_reply::finish(ops::OP_SHARE_READ, outcome)
+    else {
+        panic!("expected a routed share response");
+    };
+    serde_json::from_slice::<Value>(&body).unwrap()["result"].take()
+}
+
 fn report(state: &SharedState, params: Value) -> Value {
     ops::dispatch_with_clock(state, ops::OP_REPORT, params, || NOW).unwrap()
 }
@@ -170,6 +199,11 @@ fn peers(know_repo: bool) -> Daemon {
             }
             let params = request["params"].clone();
             assert_eq!(params["part"], "report");
+            if params.get("worker_folders").is_some() {
+                assert_eq!(params["pack"], "zstd");
+            } else {
+                assert!(params.get("pack").is_none());
+            }
             let remote = if target == "fed:older:astrocyte" {
                 if params.get("worker_folders").is_some() {
                     return Reply::Refusal(

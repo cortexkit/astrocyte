@@ -169,6 +169,51 @@ fn shared_credit_report_witnesses_priced_usage_with_disputed_units() {
 }
 
 #[test]
+fn packed_worker_folders_report_merges_shared_credit_figures_and_hits() {
+    let local = state(LOCAL);
+    seed(&local, true);
+    local.reconcile_budget_in_utc_for_test(NOW);
+    let peer = state(OWNER);
+    seed(&peer, false);
+    setting(&peer, "2025-01", Some("10"), Some("request"));
+    let daemon = serve_peer(OWNER, &peer);
+    daemon.install(&local);
+
+    let mut query = report_params();
+    query["grouping"] = json!(["project"]);
+    let plain = report(&local, query.clone()).unwrap();
+    query["worker_folders"] = json!("in_repository");
+    let packed = report(&local, query).unwrap();
+    assert_eq!(entry(&packed, OWNER)["included"], true);
+    assert_eq!(packed["totals"], plain["totals"]);
+    assert_eq!(
+        packed["credit_warnings"],
+        json!([{"month":"2025-01","keys":1}])
+    );
+    assert!(packed.get("packed").is_none());
+
+    let requests = daemon.requests();
+    let share = &requests.last().unwrap().1["params"];
+    assert_eq!(share["pack"], "zstd");
+    assert_eq!(
+        share["credit_conflicts"]["pairs"],
+        json!([[KEY, "2025-01"]])
+    );
+    for (_, request) in requests
+        .iter()
+        .filter(|(_, req)| req["params"]["part"] != "report")
+    {
+        assert!(request["params"].get("pack").is_none());
+    }
+    let envelope = dispatch_share_read(&peer, share.clone()).unwrap();
+    let unpacked = crate::packed_share::unpack::<Value>(envelope).unwrap();
+    let mut share = share.clone();
+    share.as_object_mut().unwrap().remove("pack");
+    assert_eq!(unpacked, dispatch_share_read(&peer, share).unwrap());
+    assert_eq!(unpacked["credit_hits"], json!([0]));
+}
+
+#[test]
 fn shared_credit_discards_incomplete_evidence_but_keeps_it_when_figures_fail() {
     for (complete, retained) in [(false, false), (false, true), (true, false), (true, true)] {
         let local = state(LOCAL);
