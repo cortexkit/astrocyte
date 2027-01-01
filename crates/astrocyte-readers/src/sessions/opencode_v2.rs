@@ -46,6 +46,8 @@ pub struct SessionPolicy {
     pub skip_compactions: bool,
     /// Report when this session was created, with its calls.
     pub read_created: bool,
+    /// Return completed error replies with no tokens for the payer join.
+    pub read_without_tokens: bool,
 }
 
 #[derive(Deserialize)]
@@ -55,10 +57,19 @@ struct Message {
     status: Option<String>,
     model: Option<Model>,
     agent: Option<String>,
-    tokens: Option<Tokens>,
+    #[serde(default, deserialize_with = "present_tokens")]
+    tokens: Option<Option<Tokens>>,
+    error: Option<serde::de::IgnoredAny>,
     time: Option<Time>,
     #[serde(default, deserialize_with = "super::lenient::string")]
     finish: Option<String>,
+}
+
+// Only an omitted member identifies a reply whose counts the payer can supply.
+fn present_tokens<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Option<Tokens>>, D::Error> {
+    Option::deserialize(deserializer).map(Some)
 }
 
 #[derive(Deserialize)]
@@ -402,14 +413,23 @@ pub(super) fn take_row(
         // A quiet reply keeps the tokens it has: its process died. A compaction
         // gets its tokens only with the write that ends it, and if a running one
         // ever had some, they would be part of a sum that still grows.
-        let Some(tokens) = message.tokens.filter(|_| completed || !compaction) else {
+        let waits_for_counts = policy.read_without_tokens
+            && completed
+            && !compaction
+            && message.error.is_some()
+            && message.tokens.is_none();
+        let tokens = message
+            .tokens
+            .flatten()
+            .filter(|_| completed || !compaction);
+        if tokens.is_none() && !waits_for_counts {
             // OpenCode writes the tokens of a step only when it ends, and a tool of
             // it can run for hours.
             if !completed && !policy.settled {
                 out.open.push(open(false));
             }
             return Ok(None);
-        };
+        }
         // A retained v1 row owns this call, even if the migrated projection
         // has lost coordinates or normalized its finish spelling.
         if context.legacy
@@ -463,13 +483,13 @@ pub(super) fn take_row(
             // Only settlement has a producer finish. An aged interrupted call
             // carries no invented finish, even if an intermediate row had one.
             finish: if completed { message.finish } else { None },
-            tokens: TokenBreakdown {
+            tokens: tokens.map(|tokens| TokenBreakdown {
                 input: tokens.input,
                 output: tokens.output,
                 reasoning: tokens.reasoning,
                 cache_read: tokens.cache.as_ref().and_then(|cache| cache.read),
                 cache_write: tokens.cache.as_ref().and_then(|cache| cache.write),
-            },
+            }),
         }))
     })();
     match decoded {
@@ -640,6 +660,80 @@ mod tests {
             .iter()
             .all(|row| row.claude_agent_sessions.is_empty()));
         assert!(page.rows.set_aside.is_empty());
+    }
+
+    #[test]
+    fn only_a_declared_cut_reply_can_wait_for_counts_not_a_compaction() {
+        use serde_json::{json, Value};
+
+        let (_temp, path, conn) = store(INDEX);
+        let cut = json!({
+            "time":{"created":1,"firstToken":2,"streamed":3,"completed":4},"agent":"build",
+            "model":{"id":"claude-opus-5-5","providerID":"anthropic","variant":"xhigh"},
+            "content":[{"type":"text","text":"partial reply"}],"finish":"error",
+            "error":{"type":"provider.transport","message":"Connection lost while reading the response","status":200}
+        });
+        let mut no_error = cut.clone();
+        no_error.as_object_mut().unwrap().remove("error");
+        let mut unfinished = cut.clone();
+        unfinished["time"]
+            .as_object_mut()
+            .unwrap()
+            .remove("completed");
+        let mut null = cut.clone();
+        null["tokens"] = Value::Null;
+        let mut compaction = cut.clone();
+        compaction["status"] = json!("failed");
+        for (seq, (kind, data)) in [
+            ("assistant", cut),
+            ("assistant", no_error),
+            ("assistant", unfinished),
+            ("assistant", null),
+            ("compaction", compaction),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            conn.execute(
+                "INSERT INTO session_message VALUES ('m'||?1,'s',?2,?1,1,4,?3)",
+                params![i64::try_from(seq).unwrap(), kind, data.to_string()],
+            )
+            .unwrap();
+        }
+        for declared in [false, true] {
+            let page = read_ended_sessions(
+                &path,
+                &EndedSessionsRequest {
+                    sessions: &["s".into()],
+                    position: None,
+                    limits: PageLimits {
+                        rows: 10,
+                        bytes: usize::MAX,
+                        time: TimeLimit {
+                            after: Duration::MAX,
+                            clock: &|| Duration::ZERO,
+                        },
+                    },
+                },
+                5,
+                &STOP,
+                &|_| SessionPolicy {
+                    settled: true,
+                    read_without_tokens: declared,
+                    ..SessionPolicy::default()
+                },
+            )
+            .unwrap();
+            assert!(page.rows.open.is_empty());
+            assert!(page.rows.set_aside.is_empty());
+            assert_eq!(page.rows.messages.len(), usize::from(declared));
+            if declared {
+                let message = &page.rows.messages[0];
+                assert_eq!(message.id, "m0");
+                assert_eq!(message.completed_at_ms, Some(4));
+                assert_eq!(message.tokens, None);
+            }
+        }
     }
 
     #[test]

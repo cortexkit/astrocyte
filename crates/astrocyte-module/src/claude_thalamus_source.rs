@@ -412,6 +412,7 @@ impl ClaudeThalamusSource {
                     request,
                     native_session,
                     pi_location: None,
+                    requires_payer_usage: false,
                 }
             }));
             set_aside.extend(read.set_aside);

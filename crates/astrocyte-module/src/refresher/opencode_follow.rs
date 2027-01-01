@@ -772,6 +772,7 @@ impl Follower {
             // `thalamus-payer` counts them from there.
             skip_compactions: self.home.joins_payer(),
             read_created: self.home.finds_copies(),
+            read_without_tokens: self.home.joins_payer(),
         }
     }
 
@@ -1111,6 +1112,7 @@ impl Follower {
                         request: options.stamp(request),
                         completed_at_ms: message.completed_at_ms,
                         native_session: None,
+                        requires_payer_usage: message.tokens.is_none(),
                     }),
                     Err(reason) => {
                         let reason = match self.layout {

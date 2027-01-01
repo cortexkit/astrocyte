@@ -219,6 +219,21 @@ Who paid for each call comes from the harness module's payer store, under the
 [payer records contract](thalamus-payer-records-contract.md). The read
 watermark below also covers that store's rows.
 
+A completed OpenCode 2 assistant reply with an `error` and no `tokens` member
+can still have cost the user money. Astrocyte uses the reply's message ID and
+waits for the payer row in the same queue as other calls, holding the session's
+acknowledgement while it waits. It records the call only if a matching payer
+row supplies usable counts. If the payer row has no counts, the rows conflict,
+the wait expires after a successful payer read finds nothing, or the payer
+source is excluded, Astrocyte releases the acknowledgement without recording
+or setting aside the transcript call. A restart preserves this decision, so
+a late payer row cannot create the call. The user's own store and compactions
+do not use this exception. Astrocyte does not rewind or scan for replies
+missed by earlier versions. An older reply is eligible only if an ordinary
+look sees it, for example when a session ends or the reader recovers its
+position after restart. If its completion is already beyond the wait, a
+qualifying payer read settles it immediately rather than starting a new wait.
+
 ## 4. Read watermark (served by astrocyte)
 
 Astrocyte provides `log-read-watermark/v1` from the llm-runner contract
@@ -231,7 +246,9 @@ a request with any member is refused `invalid_params`:
   advances only after the pass commits. There is one watermark for this
   source, not one per store or session. Every complete pass includes unlisted
   sessions in each shared store. Every call in a folder or shared session
-  whose `done_at_ms` is at or before this watermark has been recorded.
+  whose `done_at_ms` is at or before this watermark has been processed: calls
+  eligible for recording are recorded, and no call is still waiting for its
+  payer row.
 - The `thalamus-payer` watermark is the start of its most recent complete
   payer pass, minus 60 seconds. It advances only after all pages commit.
   The two source watermarks are stored separately. When astrocyte starts, both

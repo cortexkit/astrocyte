@@ -789,7 +789,6 @@ fn opencode_payer_cache_split_empty_preserves_total_and_malformed_stays_refused(
         Some(""),
         Some("{}"),
         Some("[0,11]"),
-        Some(r#"{"usage":{"cache_write_tokens":11}}"#),
     ] {
         let f = Fixture::new();
         f.payer_call(Layout::V2, "plain", true, CREATED);

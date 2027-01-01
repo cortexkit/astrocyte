@@ -1528,6 +1528,7 @@ fn record_requests(
             request,
             native_session: None,
             pi_location: None,
+            requires_payer_usage: false,
         })
         .collect::<Vec<_>>();
     record_calls_of_pass(

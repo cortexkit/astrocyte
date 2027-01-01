@@ -19,24 +19,28 @@ pub struct AttemptUsage {
     pub models: Vec<AttemptModelUsage>,
 }
 
-/// A stopped request's measurements and the keys of its estimated readings.
+/// A single model's measurements and the keys of its estimated readings.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StoppedAttemptUsage {
+pub struct SingleModelAttemptUsage {
     pub measurements: Vec<MeasurementInput>,
     pub estimated_measurements: Vec<(String, String)>,
 }
 
-/// Decode the stopped, single-model form of the attempt envelope.
-pub fn decode_stopped_attempt_usage(envelope: &Value) -> Result<StoppedAttemptUsage, String> {
-    let envelope = object(envelope, "stopped attempt usage")?;
+/// Decode the single-model form of the attempt envelope, with optional estimates.
+pub fn decode_single_model_attempt_usage(
+    envelope: &Value,
+) -> Result<SingleModelAttemptUsage, String> {
+    let envelope = object(envelope, "single-model attempt usage")?;
     if envelope.contains_key("usage_by_model") {
-        return Err("stopped attempt must carry single-model usage".into());
+        return Err("attempt must carry single-model usage".into());
     }
-    let estimated = envelope
-        .get("estimated")
-        .and_then(Value::as_array)
-        .filter(|estimated| !estimated.is_empty())
-        .ok_or_else(|| "estimated must be a nonempty array".to_string())?;
+    let estimated: &[Value] = match envelope.get("estimated") {
+        Some(estimated) => estimated
+            .as_array()
+            .filter(|estimated| !estimated.is_empty())
+            .ok_or_else(|| "estimated must be a nonempty array".to_string())?,
+        None => &[],
+    };
     let reasoning_included = reasoning_included(envelope)?;
     let AttemptModelUsage { measurements, .. } = decode_model(envelope, "", reasoning_included)?;
     let usage = object(&envelope["usage"], "usage")?;
@@ -67,7 +71,7 @@ pub fn decode_stopped_attempt_usage(envelope: &Value) -> Result<StoppedAttemptUs
             }
         }
     }
-    Ok(StoppedAttemptUsage {
+    Ok(SingleModelAttemptUsage {
         measurements,
         estimated_measurements: keys.into_iter().collect(),
     })
@@ -77,7 +81,7 @@ pub fn decode_stopped_attempt_usage(envelope: &Value) -> Result<StoppedAttemptUs
 pub fn decode_attempt_usage(json: &str, model: &str) -> Result<AttemptUsage, String> {
     let envelope: Value = serde_json::from_str(json).map_err(|error| error.to_string())?;
     if envelope.get("estimated").is_some() {
-        let stopped = decode_stopped_attempt_usage(&envelope)?;
+        let stopped = decode_single_model_attempt_usage(&envelope)?;
         return Ok(AttemptUsage {
             by_model: false,
             models: vec![AttemptModelUsage {

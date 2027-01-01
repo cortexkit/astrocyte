@@ -11,6 +11,7 @@ use rusqlite::{params, OptionalExtension, Transaction};
 
 use super::thalamus_payer_source::{
     count_coverage, mark_conflicts, payer_match, CacheSplitMatch, PayerMatch,
+    DISMISSED_WITHOUT_COUNTS,
 };
 
 /// What the source of a measurement taken from a payer record starts with.
@@ -29,6 +30,8 @@ pub(crate) struct WaitingCall {
     /// and deletion acknowledgements still use this native id.
     pub(crate) native_session: Option<String>,
     pub(crate) pi_location: Option<PiTranscriptLocation>,
+    /// There is no transcript usage to record if the payer join fails.
+    pub(crate) requires_payer_usage: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -111,7 +114,9 @@ impl Resolution {
             }
             self.overflowed += 1;
         }
-        count_coverage(tx, "without_payer", &id)?;
+        if !call.requires_payer_usage {
+            count_coverage(tx, "without_payer", &id)?;
+        }
         Ok(false)
     }
 }
@@ -327,6 +332,15 @@ impl WaitQueue {
             if !was_waiting && self.waiting.contains_key(&key) {
                 continue;
             }
+            if call.requires_payer_usage {
+                if dismissed_without_counts(tx, &id)? {
+                    continue;
+                }
+                if matches!(payer_reads, PayerReads::Excluded) {
+                    count_coverage(tx, DISMISSED_WITHOUT_COUNTS, &id)?;
+                    continue;
+                }
+            }
             // A Pi folder still needs its own token comparison when the response
             // is already recorded. It needs neither another payer lookup nor
             // another event. A location also keeps different copies from
@@ -344,7 +358,10 @@ impl WaitQueue {
                 )
                 .optional()
                 .map_err(|e| e.to_string())?;
-            let (Some(native_session), Some(owner)) = (native_session, owner) else {
+            let (Some(native_session), Some(owner)) = (
+                native_session,
+                owner.or_else(|| call.requires_payer_usage.then_some(None)),
+            ) else {
                 if await_session_snapshot && call.native_session().is_some() {
                     let start = match request.occurred_at_ms.or(call.completed_at_ms) {
                         Some(start) => start,
@@ -418,6 +435,7 @@ impl WaitQueue {
                     plan_credit,
                     cache_split,
                     stopped_usage,
+                    reported_usage,
                     provider_model,
                     requested_mode,
                 } => {
@@ -443,10 +461,21 @@ impl WaitQueue {
                     if let Some(credit) = plan_credit {
                         credit.attach_to(&mut ready, true);
                     }
-                    if let Some(usage) = stopped_usage {
+                    let usage = if call.requires_payer_usage {
+                        if cache_split == CacheSplitMatch::Disagreement {
+                            None
+                        } else {
+                            stopped_usage.or(reported_usage)
+                        }
+                    } else {
+                        stopped_usage
+                    };
+                    if let Some(usage) = usage {
                         ready.measurements = usage.measurements;
                         ready.step_detail.estimated_measurements = usage.estimated_measurements;
-                    } else if !apply_cache_split(&mut ready, cache_split)? {
+                    } else if !call.requires_payer_usage
+                        && !apply_cache_split(&mut ready, cache_split)?
+                    {
                         count_coverage(tx, "cache_split_mismatch", &id)?;
                     }
                 }
@@ -458,16 +487,29 @@ impl WaitQueue {
                     if result.next.waiting.contains_key(&key) {
                         continue;
                     }
-                    if result.wait_for_payer(tx, id, call, now_ms, looked_at)? {
+                    if result.wait_for_payer(tx, id.clone(), call, now_ms, looked_at)? {
                         continue;
                     }
                     unknown(&mut ready);
                 }
             }
-            result.push_ready(call, ready);
+            if call.requires_payer_usage && ready.measurements.is_empty() {
+                count_coverage(tx, DISMISSED_WITHOUT_COUNTS, &id)?;
+            } else {
+                result.push_ready(call, ready);
+            }
         }
         Ok(result)
     }
+}
+
+fn dismissed_without_counts(tx: &Transaction<'_>, id: &str) -> Result<bool, String> {
+    tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM thalamus_payer_coverage WHERE kind=?1 AND identity=?2)",
+        [DISMISSED_WITHOUT_COUNTS, id],
+        |row| row.get(0),
+    )
+    .map_err(|error| error.to_string())
 }
 
 fn event_recorded(tx: &Transaction<'_>, id: &str) -> Result<bool, String> {
@@ -587,7 +629,7 @@ mod tests {
     use serde_json::json;
 
     fn call(reference: &str, completed: Option<i64>) -> WaitingCall {
-        WaitingCall { request: serde_json::from_value(json!({"producer":"pi","producer_ref":reference,"session":"session-a","provider":"anthropic","model":"model-a","occurred_at_ms":100,"charge_basis":"unknown","measurements":[]})).unwrap(),completed_at_ms:completed, native_session:None, pi_location:None }
+        WaitingCall { request: serde_json::from_value(json!({"producer":"pi","producer_ref":reference,"session":"session-a","provider":"anthropic","model":"model-a","occurred_at_ms":100,"charge_basis":"unknown","measurements":[]})).unwrap(),completed_at_ms:completed, native_session:None, pi_location:None, requires_payer_usage: false }
     }
     fn manage(state: &SharedState) {
         state

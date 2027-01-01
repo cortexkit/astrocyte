@@ -549,7 +549,7 @@ Each source resolves its store path by these rules, implemented in
 | `codex` | One advancing `token_count` record (`last_token_usage`) | `<turn id>:<n>` for the n-th response of the turn, `<turn id>:after-reset:<n>` for one recovered after a context-window reset, else `<thread id>:ordinal:<n>` | `session_meta.session_id` |
 | `codex` | One otherwise unconfirmed `token_usage_record` | `<thread id>:request:response:<response id>`, else `<thread id>:request:ordinal:<n>` | `session_meta.session_id` |
 | `opencode`, `opencode-thalamus` | One assistant `message` row whose tokens are final (`time.completed` or `finish` set) | `message.id` | none |
-| `opencode`, `opencode-thalamus` | One v2-only assistant `session_message` row with tokens, completed or quiet for one hour | `session_message.id` | none |
+| `opencode`, `opencode-thalamus` | One v2-only assistant `session_message` row with tokens, completed or quiet for one hour; a declared completed error reply without `tokens` needs payer counts | `session_message.id` | none |
 | `opencode` | One `compaction` row of `session_message` with tokens that has ended: the summary OpenCode 2 asked a model for | `compaction:<session_message.id>` | none |
 | `pi` | One assistant message with usage | `<namespace>:response:<responseId>`, else a composite of entry id, timestamp, provider, model and counts | none |
 | `pi` | One compaction or branch summary with usage, or `usage` entry of kind `cache_warm` | `pi:operation:<entry id>` | none |
@@ -576,8 +576,12 @@ Rules that affect what is recorded:
   row waits until `time_updated` is at least one hour old (`QUIET_WINDOW`), then
   records its reported tokens with a null finish. The hour avoids freezing an
   active stream while still recovering billed calls interrupted by process death.
-  Completed or interrupted rows without tokens record no usage. `time.streamed`
-  and `finish` alone do not settle a recent row. Output excludes reasoning, which
+  Rows without tokens record no usage in a person's own store. In a store
+  declared by THALAMUS, a completed assistant reply with an `error` and no
+  `tokens` member waits for the payer row: a broken stream can incur charges
+  even though OpenCode did not store counts. The same message ID is recorded
+  only if the payer row supplies usable counts. `time.streamed` and `finish`
+  alone do not settle a recent row. Output excludes reasoning, which
   is retained as a separate measurement. Agent, provider and model keep their
   producer spelling, except for the names of paid accounts below, and completed `finish` is stored in `step_detail`.
 - When a chat gets long, OpenCode 2 asks a model for a summary. That call is a row
@@ -1460,7 +1464,13 @@ when the entry has no `requestId`, which THALAMUS then stores as `step_ref`),
 OpenCode's message id or Pi's shared `pi_step_ref`. Only `subscription_included` and `metered_api`
 are known bases; other values and NULL stay unknown. A matching row supplies
 `auth_selection` and `account_ref` without guessing from the login's type.
-On first recording, an exact two-part `main` cache-write split replaces the transcript's total with 5-minute and 1-hour measurements only when their sum matches that total; otherwise the original measurements remain, with mismatches counted in payer coverage (see the [contract amendment](thalamus-payer-records-contract.md#amendment-2026-11-15-cache-write-lifetimes-on-main-rows)).
+On first recording, a matched `main` row with estimated counters replaces the
+transcript counts. Reported counters without estimate marks supply measurements
+only for a declared OpenCode 2 error reply whose transcript omitted `tokens`.
+For a call with transcript counts, an exact two-part `main` cache-write split
+replaces the transcript's total with 5-minute and 1-hour measurements only when
+their sum matches that total; otherwise the original measurements remain, with
+mismatches counted in payer coverage (see the [contract amendment](thalamus-payer-records-contract.md#amendment-2026-11-15-cache-write-lifetimes-on-main-rows)).
 
 A call inside a Claude Code response has no payer record of its own. It is paid by
 whoever paid for the response, so it waits for the response's row and takes

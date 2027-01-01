@@ -441,6 +441,7 @@ impl PiThalamusSource {
                                     completed_at_ms,
                                     native_session: Some(native_session),
                                     pi_location: Some(location),
+                                    requires_payer_usage: false,
                                 });
                             }
                             Err(reason) => {

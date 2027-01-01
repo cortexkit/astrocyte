@@ -424,7 +424,7 @@ fn map_stored(
             .map(str::to_owned),
         // OpenCode reports output and reasoning as separate buckets. Subtracting
         // reasoning would corrupt turns where reasoning exceeds output.
-        tokens,
+        tokens: Some(tokens),
     })
 }
 
