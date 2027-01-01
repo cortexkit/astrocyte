@@ -926,5 +926,6 @@ fn project(
             fees: book,
             range: request.parsed.range,
         },
+        folders: None,
     })
 }

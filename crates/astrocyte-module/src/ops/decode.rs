@@ -120,11 +120,25 @@ pub(super) fn media_check(params: Value) -> Result<MediaCheckRequest, Refusal> {
 
 pub(super) fn report(mut params: Value) -> Result<(ComputersRead<ReportRequest>, bool), Refusal> {
     let shared = super::credit_history::take(&mut params, "malformed")?;
-    let read = computers_member::decode::<ReportRequest>(params, "malformed", "report params")?;
+    let has_worker_folders = params.get("worker_folders").is_some();
+    let read = computers_member::decode::<ReportRequest>(params, "malformed", "report params")
+        .map_err(|error| legacy_report_refusal(error, has_worker_folders))?;
     if shared {
         super::credit_history::validate(read.computers, "malformed")?;
     }
     Ok((read, shared))
+}
+
+pub(super) fn legacy_report_refusal(mut refusal: Refusal, has_worker_folders: bool) -> Refusal {
+    // Serde adds new fields to its expected-field list. Keep the published
+    // refusal bytes for old requests as well as their successful replies.
+    if !has_worker_folders && refusal.1.contains(": unknown field `") {
+        const NEW_FIELD: &str = ", `worker_folders`";
+        if refusal.1.ends_with(NEW_FIELD) {
+            refusal.1.truncate(refusal.1.len() - NEW_FIELD.len());
+        }
+    }
+    refusal
 }
 
 #[derive(Deserialize)]

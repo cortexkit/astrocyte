@@ -54,7 +54,11 @@ pub(crate) fn read_report(
     shared: bool,
 ) -> OpResult {
     let origin = read.request.origin().map_err(map_report_error)?;
-    let mut params = Value::Object(members(read.params, Some(now))?);
+    let mut params = members(read.params, Some(now))?;
+    if !read.request.folds_worker_folders() {
+        params.remove("worker_folders");
+    }
+    let mut params = Value::Object(params);
     params["where"]["origin"] = json!([origin]);
     let share = share_read::encode(SharePart::Report, params)?;
     Session::discover(state)?.report(state, &read.request, share, now, shared)

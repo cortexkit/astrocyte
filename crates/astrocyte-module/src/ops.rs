@@ -306,6 +306,7 @@ fn operation_params_schema(name: &str) -> Value {
                 "grain": string,
                 "timezone": string,
                 "computers": computers_member::schema(),
+                "worker_folders": {"enum": ["in_repository"]},
                 "from_ms": optional_i64,
                 "to_ms": optional_i64,
                 "where": {
@@ -2414,7 +2415,7 @@ mod tests {
                     json!({"grouping": ["provider", "model"], "grain": "day", "timezone": "UTC", "computers": "this"}),
                     json!({"grouping": ["producer", "model"], "grain": "hour", "timezone": "UTC", "from_ms": 0, "to_ms": 1, "where": {"work_class": [null, "review"]}}),
                     json!({"grouping": [], "grain": "day", "timezone": "UTC", "from_ms": null, "to_ms": null}),
-                    json!({"grouping": [], "grain": "day", "timezone": "UTC", "computers": "fleet", "credit_history": "shared"}),
+                    json!({"grouping": [], "grain": "day", "timezone": "UTC", "computers": "fleet", "credit_history": "shared", "worker_folders": "in_repository"}),
                 ],
                 json!({"grouping": "provider", "grain": "day", "timezone": "UTC"}),
             ),

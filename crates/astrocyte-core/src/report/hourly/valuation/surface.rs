@@ -199,10 +199,10 @@ fn selects(parsed: &ParsedReport, key: &Key, member: &PlanMember) -> bool {
     parsed.matches_origin(
         key.0[Grouping::Producer as usize].as_deref(),
         key.0[Grouping::Runner as usize].as_deref(),
-    ) && parsed
-        .filters
-        .iter()
-        .all(|(d, values)| values.contains(&dimension(key, member, *d)))
+    ) && parsed.filters.iter().all(|(d, values)| match d {
+        Grouping::Plan | Grouping::PlanAccount => values.contains(&dimension(key, member, *d)),
+        _ => parsed.matches(*d, values, key.0[*d as usize].as_deref()),
+    })
 }
 fn bucket(
     grouping: &[Grouping],
@@ -373,6 +373,7 @@ fn render_row(key: BucketKey, accumulator: &Accumulator) -> Result<SpendRow, Rep
         bucket_start_ms: key.start_ms,
         bucket_end_ms: key.end_ms,
         grouping: key.grouping.into_iter().collect(),
+        worker_checkouts: 0,
         currency: key.currency,
         total_nanos: i64::try_from(accumulator.spend.total).map_err(|_| ReportError::Arithmetic)?,
         metered_nanos: i64::try_from(accumulator.spend.metered)
@@ -495,6 +496,7 @@ pub(in crate::report) struct ReportRead {
     output: ReportOutput,
     totals: BTreeMap<Option<String>, Accumulator>,
     inputs: ReportInputs,
+    folders: Option<std::sync::Arc<crate::worker_folders::WorkerFolders>>,
 }
 
 struct ReportOutput {
@@ -547,7 +549,11 @@ impl ReportRead {
         request: &ReportRequest,
     ) -> Result<ReportPart, ReportError> {
         let fees = self.inputs.part_fees(conn)?;
-        Ok(self.output.into_part(request, &self.totals, fees))
+        let mut part = self.output.into_part(request, &self.totals, fees);
+        if let Some(folders) = self.folders.as_deref() {
+            part.fold_worker_folders(request, folders)?;
+        }
+        Ok(part)
     }
 }
 
@@ -649,18 +655,14 @@ impl ReportInputs {
 
 fn recorded_without_plans(
     conn: &Connection,
-    request: &ReportRequest,
+    parsed: &ParsedReport,
     now_ms: i64,
     paid_extras: bool,
 ) -> Result<SpendReport, ReportError> {
-    let mut recorded = request.clone();
-    recorded
-        .grouping
-        .retain(|name| name != "plan" && name != "plan_account");
-    recorded
-        .filters
-        .retain(|name, _| name != "plan" && name != "plan_account");
-    recorded_spend_report(conn, &recorded, now_ms, paid_extras)
+    let mut recorded = parsed.clone();
+    recorded.grouping.retain(|d| !is_plan(d));
+    recorded.filters.retain(|(d, _)| !is_plan(d));
+    recorded_spend_report_parsed(conn, &recorded, now_ms, paid_extras)
 }
 
 fn dated_disclosures(
@@ -687,7 +689,7 @@ pub(in crate::report) fn read(
     now_ms: i64,
     billing: ReportBilling<'_>,
 ) -> Result<ReportRead, ReportError> {
-    let parsed = ParsedReport::new(request)?;
+    let parsed = ParsedReport::read(conn, request)?;
     let projection = OrdinaryProjection::new(request, parsed.grouping.clone());
     project_ordinary(conn, &parsed, projection, now_ms, billing)
 }
@@ -753,12 +755,7 @@ fn project_ordinary(
     let plan_filter = parsed.filters.iter().any(|(d, _)| is_plan(d));
     let paid_extras = parsed.range.is_some() || plan_filter || parsed.grouping.iter().any(is_plan);
     let recorded = if parsed.range.is_none() {
-        Some(recorded_without_plans(
-            conn,
-            projection.request,
-            now_ms,
-            !paid_extras,
-        )?)
+        Some(recorded_without_plans(conn, parsed, now_ms, !paid_extras)?)
     } else {
         None
     };
@@ -1070,6 +1067,7 @@ fn project_ordinary(
             fees: book,
             range: parsed.range,
         },
+        folders: parsed.folders.clone(),
     })
 }
 
@@ -1083,8 +1081,14 @@ impl ReportRead {
         let fees = self
             .inputs
             .fee_view(request, now_ms, &self.totals, self.output.has_usd())?;
-        self.output
-            .finish(request, fold_range, &self.totals, self.inputs.range, &fees)
+        self.output.finish(
+            request,
+            fold_range,
+            &self.totals,
+            self.inputs.range,
+            &fees,
+            self.folders.as_deref(),
+        )
     }
 }
 
@@ -1103,6 +1107,7 @@ impl ReportOutput {
         totals: &BTreeMap<Option<String>, Accumulator>,
         range: Option<(i64, i64)>,
         fees: &FeeView,
+        folders: Option<&crate::worker_folders::WorkerFolders>,
     ) -> Result<SpendReport, ReportError> {
         let has_usd = self.has_usd();
         let Self {
@@ -1139,7 +1144,13 @@ impl ReportOutput {
                 total.valuation.deduced_conflict_plans = Some(fees.totals.deduced_conflict_plans);
             }
         }
-        if fold_range {
+        // Keep credit, list value and fee rounding on the recorded row. Only
+        // the resulting figures and displayed project key are folded here.
+        if let Some(folders) =
+            folders.filter(|_| request.grouping.iter().any(|name| name == "project"))
+        {
+            report.rows = range::fold_workers(report.rows, fold_range, range, folders)?;
+        } else if fold_range {
             report.rows = range::fold(report.rows, range)?;
         }
         Ok(report)

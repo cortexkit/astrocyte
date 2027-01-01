@@ -62,6 +62,7 @@ pub mod usage_origin;
 pub mod valuation;
 pub mod vault_plan;
 pub mod verdict;
+mod worker_folders;
 
 #[cfg(test)]
 mod test_support;

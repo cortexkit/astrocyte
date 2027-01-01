@@ -18,6 +18,7 @@ mod analytics;
 mod credit;
 pub mod fleet;
 pub(crate) mod hourly;
+mod worker_folders;
 use analytics::{ParsedReport, Quantities};
 pub use analytics::{ReportTokens, UnitQuantity, UsageQuantities};
 pub use hourly::{valuation, SummaryMaintenance, SummaryOutcome};
@@ -88,9 +89,23 @@ pub struct ReportRequest {
     pub to_ms: Option<i64>,
     #[serde(default, rename = "where")]
     pub filters: BTreeMap<String, Vec<Option<String>>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "worker_folders::decode"
+    )]
+    pub worker_folders: Option<WorkerFoldersMode>,
 }
 
+pub use worker_folders::WorkerFoldersMode;
+
 impl ReportRequest {
+    pub fn folds_worker_folders(&self) -> bool {
+        self.worker_folders.is_some()
+            && (self.grouping.iter().any(|name| name == "project")
+                || self.filters.contains_key("project"))
+    }
+
     /// The selected population, including the default for a public request.
     pub fn origin(&self) -> Result<Origin, ReportError> {
         analytics::origin_filter(&self.filters)
@@ -295,6 +310,8 @@ pub struct SpendRow {
     pub bucket_end_ms: i64,
     #[serde(flatten)]
     pub grouping: BTreeMap<String, Option<String>>,
+    #[serde(skip_serializing_if = "is_zero_calls")]
+    pub worker_checkouts: u64,
     pub currency: Option<String>,
     /// Recorded charges after signed adjustments and monthly allowance credit.
     /// Subscription-covered usage contributes its recorded zero.
@@ -1544,19 +1561,35 @@ fn local_billing(
     plan.billing(plan.local_usage(conn)?, [])
 }
 
+#[cfg(test)]
 fn recorded_spend_report(
     conn: &Connection,
     request: &ReportRequest,
     now_ms: i64,
     paid_extras: bool,
 ) -> Result<SpendReport, ReportError> {
-    match hourly::spend(conn, request, now_ms, paid_extras) {
+    recorded_spend_report_parsed(
+        conn,
+        &ParsedReport::read(conn, request)?,
+        now_ms,
+        paid_extras,
+    )
+}
+
+fn recorded_spend_report_parsed(
+    conn: &Connection,
+    parsed: &ParsedReport,
+    now_ms: i64,
+    paid_extras: bool,
+) -> Result<SpendReport, ReportError> {
+    match hourly::spend_parsed(conn, parsed, now_ms, paid_extras) {
         Ok(Some(report)) => Ok(report),
         Err(error) if PaidExtraError::is_integrity(&error) => Err(error),
-        _ => spend_report_base(conn, request, now_ms, None, paid_extras),
+        _ => spend_report_base_parsed(conn, parsed, now_ms, None, paid_extras),
     }
 }
 
+#[cfg(test)]
 fn spend_report_base(
     conn: &Connection,
     request: &ReportRequest,
@@ -1564,7 +1597,22 @@ fn spend_report_base(
     filter: Option<&str>,
     paid_extras: bool,
 ) -> Result<SpendReport, ReportError> {
-    let parsed = ParsedReport::new(request)?;
+    spend_report_base_parsed(
+        conn,
+        &ParsedReport::read(conn, request)?,
+        now_ms,
+        filter,
+        paid_extras,
+    )
+}
+
+fn spend_report_base_parsed(
+    conn: &Connection,
+    parsed: &ParsedReport,
+    now_ms: i64,
+    filter: Option<&str>,
+    paid_extras: bool,
+) -> Result<SpendReport, ReportError> {
     let (filter, parameters) = parsed.sql(filter);
     let mut credits = credit::LedgerCredits::default();
     let ledger = load_scoped_ledger_bound(
@@ -1575,7 +1623,7 @@ fn spend_report_base(
         true,
         paid_extras.then_some(&mut credits),
     )?;
-    spend_report_from_ledger(conn, &ledger, &credits, &parsed, now_ms)
+    spend_report_from_ledger(conn, &ledger, &credits, parsed, now_ms)
 }
 
 fn spend_report_from_ledger(
@@ -1679,6 +1727,7 @@ fn spend_report_from_ledger(
                 bucket_start_ms: key.start_ms,
                 bucket_end_ms: key.end_ms,
                 grouping: key.grouping.into_iter().collect(),
+                worker_checkouts: 0,
                 currency: key.currency,
                 total_nanos: i64::try_from(accumulator.total_nanos)
                     .map_err(|_| ReportError::Arithmetic)?,

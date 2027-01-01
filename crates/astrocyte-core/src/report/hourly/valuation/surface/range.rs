@@ -4,30 +4,76 @@ use std::collections::btree_map::Entry;
 
 type Group = (BTreeMap<String, Option<String>>, Option<String>);
 
+#[derive(Clone, Copy)]
+enum Period {
+    KeepBuckets,
+    Range(Option<(i64, i64)>),
+}
+
 pub(in crate::report) fn fold(
     daily: Vec<SpendRow>,
     bounds: Option<(i64, i64)>,
 ) -> Result<Vec<SpendRow>, ReportError> {
-    let (mut start, mut end) = bounds.unwrap_or((i64::MAX, i64::MIN));
-    let mut groups: BTreeMap<Group, RowSum> = BTreeMap::new();
-    for mut row in daily {
+    fold_rows(daily, Period::Range(bounds), None)
+}
+
+pub(super) fn fold_workers(
+    rows: Vec<SpendRow>,
+    fold_range: bool,
+    bounds: Option<(i64, i64)>,
+    folders: &crate::worker_folders::WorkerFolders,
+) -> Result<Vec<SpendRow>, ReportError> {
+    let period = if fold_range {
+        Period::Range(bounds)
+    } else {
+        Period::KeepBuckets
+    };
+    fold_rows(rows, period, Some(folders))
+}
+
+fn fold_rows(
+    rows: Vec<SpendRow>,
+    period: Period,
+    folders: Option<&crate::worker_folders::WorkerFolders>,
+) -> Result<Vec<SpendRow>, ReportError> {
+    let (mut start, mut end) = match period {
+        Period::Range(Some(bounds)) => bounds,
+        _ => (i64::MAX, i64::MIN),
+    };
+    let mut groups = BTreeMap::new();
+    for mut row in rows {
         // Without request edges, all groups use the same envelope of
         // selected day buckets, including any future-dated buckets.
-        if bounds.is_none() {
+        if matches!(period, Period::Range(None)) {
             start = start.min(row.bucket_start_ms);
             end = end.max(row.bucket_end_ms);
         }
-        let key = (std::mem::take(&mut row.grouping), row.currency.take());
-        match groups.entry(key) {
-            Entry::Vacant(slot) => {
-                slot.insert(RowSum::new(row)?);
+        let checkout =
+            folders.and_then(|folders| worker_folders::fold_project(&mut row.grouping, folders));
+        let bucket = matches!(period, Period::KeepBuckets)
+            .then_some((row.bucket_start_ms, row.bucket_end_ms));
+        let key = (
+            bucket,
+            (std::mem::take(&mut row.grouping), row.currency.take()),
+        );
+        let acc: &mut RowSum = match groups.entry(key) {
+            Entry::Vacant(slot) => slot.insert(RowSum::new(row)?),
+            Entry::Occupied(slot) => {
+                let acc = slot.into_mut();
+                acc.merge(row)?;
+                acc
             }
-            Entry::Occupied(mut slot) => slot.get_mut().merge(row)?,
+        };
+        if let Some(checkout) = checkout {
+            acc.checkouts.insert(checkout);
         }
     }
     groups
         .into_iter()
-        .map(|(group, row)| row.finish(group, start, end))
+        .map(|((period, group), row)| {
+            let (start, end) = period.unwrap_or((start, end));
+            row.finish(group, start, end)
+        })
         .collect()
 }
 
@@ -104,6 +150,7 @@ struct RowSum {
     metered: i128,
     deduced: i128,
     paid_extras: PaidExtrasSum,
+    checkouts: BTreeSet<String>,
 }
 
 impl RowSum {
@@ -123,6 +170,7 @@ impl RowSum {
                 .as_ref()
                 .map_or(0, |d| i128::from(d.nanos)),
             paid_extras,
+            checkouts: BTreeSet::new(),
             row,
         })
     }
@@ -133,6 +181,7 @@ impl RowSum {
         sum(&mut self.metered, i128::from(day.metered_nanos))?;
         self.paid_extras.add_reported(day.paid_extras)?;
         add_count(&mut row.events_total, day.events_total)?;
+        add_count(&mut row.worker_checkouts, day.worker_checkouts)?;
         add_count(&mut row.events_priced, day.events_priced)?;
         add_count(&mut row.events_unpriced, day.events_unpriced)?;
         add_count(&mut row.cost_sample_n, day.cost_sample_n)?;
@@ -196,6 +245,7 @@ impl RowSum {
     ) -> Result<SpendRow, ReportError> {
         let row = &mut self.row;
         row.grouping = grouping;
+        add_count(&mut row.worker_checkouts, to_u64(self.checkouts.len())?)?;
         row.currency = currency;
         row.bucket_start_ms = start;
         row.bucket_end_ms = end;

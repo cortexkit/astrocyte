@@ -10,7 +10,7 @@
 
 /// Whether `path` begins with a drive: one letter, a colon and a slash or
 /// backslash.
-fn has_drive(path: &str) -> bool {
+pub(crate) fn has_drive(path: &str) -> bool {
     matches!(path.as_bytes(), [letter, b':', b'/' | b'\\', ..] if letter.is_ascii_alphabetic())
 }
 
@@ -202,5 +202,43 @@ mod tests {
         }
         assert_eq!(projects("C:/Work/Other"), ["C:/Work/Other"]);
         assert!(projects("C:/work/repo").is_empty());
+    }
+
+    #[test]
+    fn worker_folders_merge_old_drive_case_but_keep_the_recorded_separators() {
+        use crate::report::{spend_report, ReportRequest, WorkerFoldersMode};
+        use sha2::{Digest, Sha256};
+
+        let mut conn = conn();
+        record_as_before(&conn, &call("a", r"c:\Work\Repo"));
+        record(&mut conn, &call("b", r"C:\Work\Repo"));
+        record(&mut conn, &call("slash", "C:/Work/Repo"));
+        let hash = format!("{:x}", Sha256::digest(br"c:\Work\Repo"));
+        let checkout = format!(r"D:\workers\{}\bg_x", &hash[..16]);
+        record(&mut conn, &call("checkout", &checkout));
+        let mut request: ReportRequest = serde_json::from_value(serde_json::json!({
+            "grain":"day","timezone":"UTC","grouping":["project"],
+            "from_ms":0,"to_ms":86_400_000,"where":{"origin":["unmanaged"]}
+        }))
+        .unwrap();
+        let legacy = spend_report(&conn, &request, 10_000).unwrap();
+        assert_eq!(legacy.rows.len(), 4);
+        request.worker_folders = Some(WorkerFoldersMode::InRepository);
+        let folded = spend_report(&conn, &request, 10_000).unwrap();
+        assert_eq!(folded.rows.len(), 2);
+        let merged = folded
+            .rows
+            .iter()
+            .find(|r| r.grouping["project"].as_deref() == Some(r"C:\Work\Repo"))
+            .unwrap();
+        assert_eq!(merged.events_total, 3);
+        assert_eq!(merged.worker_checkouts, 1);
+        for path in [r"c:\Work\Repo", r"C:\Work\Repo"] {
+            request
+                .filters
+                .insert("project".into(), vec![Some(path.into())]);
+            let filtered = spend_report(&conn, &request, 10_000).unwrap();
+            assert_eq!(filtered.rows, std::slice::from_ref(merged));
+        }
     }
 }

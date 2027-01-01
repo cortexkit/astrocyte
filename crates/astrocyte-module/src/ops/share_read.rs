@@ -226,7 +226,9 @@ fn decode(params: Value) -> Result<Request, Refusal> {
             let now = valuation_clock(&mut members)?;
             let allowance = members.remove("allowance");
             let conflicts = members.remove("credit_conflicts");
-            let request: ReportRequest = decode_members(members)?;
+            let has_worker_folders = members.contains_key("worker_folders");
+            let request: ReportRequest = decode_members(members)
+                .map_err(|error| super::decode::legacy_report_refusal(error, has_worker_folders))?;
             let origin = request.origin().map_err(map_report_error)?;
             if origin == Origin::Unmanaged {
                 refuse_unmanaged_credit(&allowance, &conflicts)?;
@@ -743,8 +745,8 @@ mod tests {
 
     fn original_share_schema() -> Value {
         // Compare the published vectors to the original five-part schema.
-        // Separate tests cover origin, allowances, new parts and the summary
-        // view of usage.runs.detail, which returns no individual calls.
+        // Separate tests cover origin, allowances, worker folders, new parts
+        // and the summary view of usage.runs.detail.
         // The pattern on run keys only states what their decoder always refused.
         let mut schema = published_schema();
         without_patterns(&mut schema);
@@ -761,6 +763,7 @@ mod tests {
             let properties = part["properties"].as_object_mut().unwrap();
             properties.remove("allowance");
             properties.remove("credit_conflicts");
+            properties.remove("worker_folders");
             if part["properties"]["part"]["enum"][0] == "report" {
                 part.as_object_mut().unwrap().remove("not");
                 part.as_object_mut().unwrap().remove("allOf");

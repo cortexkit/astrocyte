@@ -12,6 +12,8 @@ use crate::report::valuation::surface::{self, ListValue, RowValuation};
 use crate::report::valuation::{PlanMember, PlanRecord, PlanRecordId};
 use crate::runs::Quantity;
 
+mod worker_rows;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FeeSpan {
     pub start_ms: i64,
@@ -299,6 +301,8 @@ pub(in crate::report) struct ShareRow {
     unpriced_measurements_by_reason: BTreeMap<String, u64>,
     fetched: bool,
     weights: Vec<Weight>,
+    #[serde(default, skip_serializing_if = "is_zero_calls")]
+    worker_checkouts: u64,
     #[serde(flatten)]
     grouping: BTreeMap<String, Option<String>>,
 }
@@ -331,6 +335,7 @@ impl ShareRow {
             unpriced_measurements_by_reason: row.unpriced_measurements_by_reason.clone(),
             fetched,
             weights: Weight::wire(weights),
+            worker_checkouts: 0,
             grouping: row.grouping.clone(),
         }
     }
@@ -616,19 +621,19 @@ pub fn read_billed_part_with_hits(
 
 fn read_projected_part(
     conn: &Connection,
-    request: &ReportRequest,
+    raw: &ReportRequest,
     now_ms: i64,
     billing: allowances::ReportBilling<'_>,
 ) -> Result<ReportPart, ReportError> {
     let daily;
-    let request = if request.grain == "range" {
+    let request = if raw.grain == "range" {
         daily = ReportRequest {
             grain: "day".into(),
-            ..request.clone()
+            ..raw.clone()
         };
         &daily
     } else {
-        request
+        raw
     };
     let read = if analytics::attribution_request(request)?
         || surface::attribution_report::answers_ordinary(conn, request)?
@@ -637,7 +642,7 @@ fn read_projected_part(
     } else {
         surface::read(conn, request, now_ms, billing)?
     };
-    read.into_part(conn, request)
+    read.into_part(conn, raw)
 }
 
 #[derive(Debug, Serialize)]
@@ -841,6 +846,7 @@ struct RowSum<'a> {
     unpriced_measurements_by_reason: BTreeMap<String, u64>,
     unfetched: bool,
     weights: Vec<(&'a str, Weights)>,
+    worker_checkouts: u64,
 }
 
 impl<'a> RowSum<'a> {
@@ -850,9 +856,21 @@ impl<'a> RowSum<'a> {
         row: &ShareRow,
         paid_extras: Option<PaidExtras>,
     ) -> Result<(), ReportError> {
+        self.add_figures(row, paid_extras)?;
+        self.weights
+            .push((computer, Weight::checked_weights(&row.weights)?));
+        Ok(())
+    }
+
+    fn add_figures(
+        &mut self,
+        row: &ShareRow,
+        paid_extras: Option<PaidExtras>,
+    ) -> Result<(), ReportError> {
         self.figures.add(&row.figures)?;
         self.figures.paid_extras.add_reported(paid_extras)?;
         add_count(&mut self.measurements_total, row.measurements_total)?;
+        add_count(&mut self.worker_checkouts, row.worker_checkouts)?;
         sum_counts(
             &mut self.unpriced_events_by_reason,
             &row.unpriced_events_by_reason,
@@ -862,8 +880,6 @@ impl<'a> RowSum<'a> {
             &row.unpriced_measurements_by_reason,
         )?;
         self.unfetched |= !row.fetched;
-        self.weights
-            .push((computer, Weight::checked_weights(&row.weights)?));
         Ok(())
     }
 
@@ -892,6 +908,7 @@ impl<'a> RowSum<'a> {
                 bucket_start_ms: key.start_ms,
                 bucket_end_ms: key.end_ms,
                 grouping: key.grouping.into_iter().collect(),
+                worker_checkouts: self.worker_checkouts,
                 currency: key.currency,
                 total_nanos: f.total_nanos,
                 metered_nanos: f.metered_nanos,

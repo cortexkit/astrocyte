@@ -33,6 +33,8 @@ mod shared_credit;
 mod shared_runs;
 #[cfg(test)]
 mod synced_allowance;
+#[cfg(test)]
+mod worker_folders;
 
 #[cfg(test)]
 use super::client::{self, Discovery, Failure};

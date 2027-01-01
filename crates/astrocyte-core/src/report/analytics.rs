@@ -83,6 +83,7 @@ use rusqlite::types::Value as SqlValue;
 const HOUR: i64 = 3_600_000;
 const DAY: i64 = 24 * HOUR;
 
+#[derive(Clone)]
 pub(super) struct ParsedReport {
     pub grain: Grain,
     pub timezone: Tz,
@@ -90,6 +91,7 @@ pub(super) struct ParsedReport {
     pub range: Option<(i64, i64)>,
     pub filters: Vec<(Grouping, Vec<Option<String>>)>,
     pub origin: crate::usage_origin::Origin,
+    pub folders: Option<std::sync::Arc<crate::worker_folders::WorkerFolders>>,
 }
 
 /// Apply the ordinary report checks to a request before reading the store.
@@ -145,6 +147,14 @@ pub(super) fn dimension(name: &str) -> Result<Grouping, ReportError> {
 }
 
 impl ParsedReport {
+    pub fn read(conn: &Connection, request: &ReportRequest) -> Result<Self, ReportError> {
+        let mut parsed = Self::new(request)?;
+        if request.folds_worker_folders() {
+            parsed.folders = Some(worker_folders::load(conn)?.into());
+        }
+        Ok(parsed)
+    }
+
     pub fn new(request: &ReportRequest) -> Result<Self, ReportError> {
         let grain = Grain::parse(&request.grain).ok_or_else(|| {
             ReportError::Refused(ReportRefusal::UnknownGrain(request.grain.clone()))
@@ -233,6 +243,7 @@ impl ParsedReport {
             range,
             filters,
             origin,
+            folders: None,
         })
     }
 
@@ -270,10 +281,32 @@ impl ParsedReport {
         self.matches_origin(
             dimensions[Grouping::Producer as usize].as_deref(),
             dimensions[Grouping::Runner as usize].as_deref(),
-        ) && self
-            .filters
-            .iter()
-            .all(|(dimension, allowed)| allowed.contains(&dimensions[*dimension as usize]))
+        ) && self.filters.iter().all(|(dimension, allowed)| {
+            self.matches(
+                *dimension,
+                allowed,
+                dimensions[*dimension as usize].as_deref(),
+            )
+        })
+    }
+
+    pub fn matches(
+        &self,
+        dimension: Grouping,
+        allowed: &[Option<String>],
+        value: Option<&str>,
+    ) -> bool {
+        if let Some(folders) = self
+            .folders
+            .as_ref()
+            .filter(|_| dimension == Grouping::Project)
+        {
+            folders.matching(allowed, value)
+        } else {
+            allowed
+                .iter()
+                .any(|candidate| candidate.as_deref() == value)
+        }
     }
 
     pub fn sql(&self, internal: Option<&str>) -> (String, Vec<SqlValue>) {
@@ -288,6 +321,24 @@ impl ParsedReport {
             parameters.extend([SqlValue::Integer(from), SqlValue::Integer(to)]);
         }
         for (dimension, values) in &self.filters {
+            if let Some(folders) = self
+                .folders
+                .as_ref()
+                .filter(|_| *dimension == Grouping::Project)
+            {
+                // A repository can have more checkouts than SQLite permits bind parameters.
+                let values_json = serde_json::json!(folders.matching_values(values)).to_string();
+                let include_null = if values.iter().any(Option::is_none) {
+                    " OR project_root IS NULL"
+                } else {
+                    ""
+                };
+                parts.push(format!(
+                    "(project_root IN (SELECT value FROM json_each(?)){include_null})"
+                ));
+                parameters.push(SqlValue::Text(values_json));
+                continue;
+            }
             let column = match dimension {
                 Grouping::Account => "account_ref",
                 Grouping::Project => "project_root",

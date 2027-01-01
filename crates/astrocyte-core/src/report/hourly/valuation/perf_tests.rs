@@ -269,6 +269,7 @@ fn valuation_perf_stale_seven_day_statements_do_not_grow_per_cell() {
             from_ms: Some(0),
             to_ms: Some(7 * fees::DAY_MS),
             filters: BTreeMap::new(),
+            worker_folders: None,
         };
         let (report, statements, steps) = captured(&conn, || {
             spend_report(&conn, &request, 8 * fees::DAY_MS).unwrap()
@@ -371,6 +372,7 @@ fn valuation_perf_built_seven_day_report_stays_within_vm_budget() {
                 from_ms: ranged.then_some(0),
                 to_ms: ranged.then_some(7 * fees::DAY_MS),
                 filters: BTreeMap::new(),
+                worker_folders: None,
             };
             let (report, statements, steps) = captured(&conn, || {
                 spend_report(&conn, &request, 8 * fees::DAY_MS).unwrap()

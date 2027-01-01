@@ -130,7 +130,7 @@ Test: `every_operation_name_reaches_its_own_handler`.
  | `spend.limits.media_check` | read | `agent_id`, `project_id?` |
 | `spend.limits.events` | read | `after?` or `newest: true`, `limit?` |
 | `spend.limits.subscribe` | read, watch | none |
-| `spend.report` | read | `grouping` (string array), `grain`, `timezone`; optional paired `from_ms`/`to_ms`, `where`, `computers`, `credit_history` |
+| `spend.report` | read | `grouping` (string array), `grain`, `timezone`; optional paired `from_ms`/`to_ms`, `where`, `computers`, `credit_history`, `worker_folders` |
 | `spend.first_recorded` | read | `computers?` (`this` or `fleet`), `origin?` (`cortexkit` or `unmanaged`) |
 | `spend.share.read` | peer read | `v: 1`, `part` and fields per part (see §4.6) |
 | `spend.subscription.report` | read | none |
@@ -722,6 +722,27 @@ or `spend.limits.media_check`.
   the project the publisher named for the session, run or flow. It has no
   `hierarchy_resolution` member. Combining legacy `project` with an attribution
   dimension is unavailable, not a request to translate folders into projects.
+
+  `worker_folders: "in_repository"` folds worker checkouts of a folder into
+  that folder's `project` row. Any other value is `malformed`. The member has
+  no effect without a `project` grouping or filter, and omitting it keeps the
+  original rows. `worker_checkouts` counts distinct checkout folders in a row
+  over its whole bucket, including `range`, and is omitted at zero. An unknown
+  repository is grouped under `"worker_checkouts:unknown"`, not `null`, which
+  still means no recorded folder. A `where.project` repository path selects
+  both the folder itself and its resolved checkouts; an explicit checkout path
+  selects that checkout alone. `"worker_checkouts:unknown"` also works as a filter.
+  In this mode Windows folders differing only in drive-letter case share one
+  row with a capital drive letter, but an ordinary folder keeps its separators.
+
+  Support is advertised as `report-worker-folders/v1` in `capabilities.provides`,
+  under the same access rules as `spend.report`. With `computers: "fleet"`, each
+  computer resolves its own checkouts and equal paths add their computers'
+  counts. Computers that refuse the member are excluded as `older_build`,
+  without an unfolded retry. Local money is unchanged; in a fleet report the
+  exact list value and plan fee weights round once per folded row at the asker,
+  so a folded sum may differ by a nano per original row.
+  See the [synthetic worker-folders samples](../crates/astrocyte-module/test-vectors/report-worker-folders-v1/README.md).
 
   A call joins its run fact first, then its session fact, then its flow fact.
   Session names meet through the runner's canonical reference and recorded
@@ -2527,6 +2548,11 @@ report share with `invalid_grouping` is unavailable with reason `older_build`.
 There is no unfiltered retry. An unmanaged report does not
 ask for allowance usage, and an unmanaged share with `allowance` is `malformed`
 with the message `share read params: allowance is not allowed with unmanaged origin`.
+
+A report share with `worker_folders` folds its own project rows before sending
+them. A `range` share still carries day rows for valuation, but carries the
+whole-range checkout count only once per group. It doesn't send the original
+checkout paths in the folded rows.
 
 For `allowance_calendar` and `allowance_evidence`, months are `YYYY-MM` with
 years from `0001` through `9999`. Evidence entries have `credential` and `state`.

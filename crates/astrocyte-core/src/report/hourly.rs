@@ -1923,14 +1923,28 @@ struct SpendBucket {
     total: i128,
     metered: i128,
 }
+#[cfg(test)]
 pub(super) fn spend(
     conn: &Connection,
     request: &ReportRequest,
     now_ms: i64,
     paid_extras: bool,
 ) -> Result<Option<SpendReport>, ReportError> {
+    spend_parsed(
+        conn,
+        &ParsedReport::read(conn, request)?,
+        now_ms,
+        paid_extras,
+    )
+}
+
+pub(super) fn spend_parsed(
+    conn: &Connection,
+    parsed: &ParsedReport,
+    now_ms: i64,
+    paid_extras: bool,
+) -> Result<Option<SpendReport>, ReportError> {
     use chrono::Offset;
-    let parsed = ParsedReport::new(request)?;
     let grain = parsed.grain;
     let timezone = parsed.timezone;
     let grouping = &parsed.grouping;
@@ -1964,9 +1978,9 @@ pub(super) fn spend(
     else {
         return Ok(None);
     };
-    let base = spend_report_base(
+    let base = spend_report_base_parsed(
         conn,
-        request,
+        parsed,
         now_ms,
         Some(&frame.dirty),
         paid_extras && frame.dirty != "0",
@@ -2125,6 +2139,7 @@ pub(super) fn spend(
             bucket_start_ms: key.start_ms,
             bucket_end_ms: key.end_ms,
             grouping: key.grouping.into_iter().collect(),
+            worker_checkouts: 0,
             currency: key.currency,
             total_nanos: i64::try_from(bucket.total).map_err(|_| ReportError::Arithmetic)?,
             metered_nanos: i64::try_from(bucket.metered).map_err(|_| ReportError::Arithmetic)?,

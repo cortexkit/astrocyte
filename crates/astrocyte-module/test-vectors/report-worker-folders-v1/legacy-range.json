@@ -1,0 +1,256 @@
+{
+  "method": "spend.report",
+  "params": {
+    "from_ms": 1735689600000,
+    "grain": "range",
+    "grouping": [
+      "project"
+    ],
+    "timezone": "UTC",
+    "to_ms": 1738368000000
+  },
+  "result": {
+    "first_recorded_ms": 1736942400000,
+    "hierarchy_resolution": "unavailable",
+    "ingest_freshness": {
+      "producers": [
+        {
+          "consumed_ordinal": null,
+          "high_water_ordinal": null,
+          "lag": null,
+          "last_success_ms": null,
+          "lineage": null,
+          "pending_known": 0,
+          "pending_unknown": true,
+          "source_key": "broca",
+          "source_module": "broca"
+        }
+      ],
+      "reason": "producer_relationship_state_unavailable",
+      "status": "unavailable"
+    },
+    "rate_staleness": {
+      "age_ms": 0,
+      "as_of_ms": 1737028800000,
+      "measurements_total": 6,
+      "oldest_resolved_at_ms": 1737028800000,
+      "priced_measurements": 6
+    },
+    "rows": [
+      {
+        "bucket_end_ms": 1738368000000,
+        "bucket_start_ms": 1735689600000,
+        "cost_sample_n": 1,
+        "currency": "USD",
+        "deduced": {
+          "currency": "USD",
+          "nanos": 5017,
+          "pending_days": 0
+        },
+        "events_priced": 1,
+        "events_total": 1,
+        "events_unpriced": 0,
+        "list_value": {
+          "currency": "USD",
+          "nanos": 0,
+          "not_yet_valued_hours": 1,
+          "unvalued": {
+            "by_reason": {},
+            "measurements": 0,
+            "tokens": 0
+          }
+        },
+        "measurements_total": 1,
+        "metered_nanos": 5017,
+        "project": null,
+        "tokens": {
+          "input": 1
+        },
+        "total_nanos": 5017,
+        "units": [],
+        "unpriced_events_by_reason": {},
+        "unpriced_measurements_by_reason": {},
+        "zero_measurement_events": 0
+      },
+      {
+        "bucket_end_ms": 1738368000000,
+        "bucket_start_ms": 1735689600000,
+        "cost_sample_n": 1,
+        "currency": "USD",
+        "deduced": {
+          "currency": "USD",
+          "nanos": 700,
+          "pending_days": 0
+        },
+        "events_priced": 1,
+        "events_total": 1,
+        "events_unpriced": 0,
+        "list_value": {
+          "currency": "USD",
+          "nanos": 0,
+          "not_yet_valued_hours": 1,
+          "unvalued": {
+            "by_reason": {},
+            "measurements": 0,
+            "tokens": 0
+          }
+        },
+        "measurements_total": 1,
+        "metered_nanos": 700,
+        "project": "/example/project",
+        "tokens": {
+          "input": 1
+        },
+        "total_nanos": 700,
+        "units": [],
+        "unpriced_events_by_reason": {},
+        "unpriced_measurements_by_reason": {},
+        "zero_measurement_events": 0
+      },
+      {
+        "bucket_end_ms": 1738368000000,
+        "bucket_start_ms": 1735689600000,
+        "cost_sample_n": 1,
+        "currency": "USD",
+        "deduced": {
+          "currency": "USD",
+          "nanos": 4013,
+          "pending_days": 0
+        },
+        "events_priced": 1,
+        "events_total": 1,
+        "events_unpriced": 0,
+        "list_value": {
+          "currency": "USD",
+          "nanos": 0,
+          "not_yet_valued_hours": 1,
+          "unvalued": {
+            "by_reason": {},
+            "measurements": 0,
+            "tokens": 0
+          }
+        },
+        "measurements_total": 1,
+        "metered_nanos": 4013,
+        "project": "/example/worktrees/53c3dd65319e9709/bg_three",
+        "tokens": {
+          "input": 1
+        },
+        "total_nanos": 4013,
+        "units": [],
+        "unpriced_events_by_reason": {},
+        "unpriced_measurements_by_reason": {},
+        "zero_measurement_events": 0
+      },
+      {
+        "bucket_end_ms": 1738368000000,
+        "bucket_start_ms": 1735689600000,
+        "cost_sample_n": 2,
+        "currency": "USD",
+        "deduced": {
+          "currency": "USD",
+          "nanos": 3010,
+          "pending_days": 0
+        },
+        "events_priced": 2,
+        "events_total": 2,
+        "events_unpriced": 0,
+        "list_value": {
+          "currency": "USD",
+          "nanos": 0,
+          "not_yet_valued_hours": 2,
+          "unvalued": {
+            "by_reason": {},
+            "measurements": 0,
+            "tokens": 0
+          }
+        },
+        "measurements_total": 2,
+        "metered_nanos": 3010,
+        "project": "/example/worktrees/b8c7d3b82ccbc8da/bg_one",
+        "tokens": {
+          "input": 2
+        },
+        "total_nanos": 3010,
+        "units": [],
+        "unpriced_events_by_reason": {},
+        "unpriced_measurements_by_reason": {},
+        "zero_measurement_events": 0
+      },
+      {
+        "bucket_end_ms": 1738368000000,
+        "bucket_start_ms": 1735689600000,
+        "cost_sample_n": 1,
+        "currency": "USD",
+        "deduced": {
+          "currency": "USD",
+          "nanos": 3011,
+          "pending_days": 0
+        },
+        "events_priced": 1,
+        "events_total": 1,
+        "events_unpriced": 0,
+        "list_value": {
+          "currency": "USD",
+          "nanos": 0,
+          "not_yet_valued_hours": 1,
+          "unvalued": {
+            "by_reason": {},
+            "measurements": 0,
+            "tokens": 0
+          }
+        },
+        "measurements_total": 1,
+        "metered_nanos": 3011,
+        "project": "/example/worktrees/b8c7d3b82ccbc8da/bg_two",
+        "tokens": {
+          "input": 1
+        },
+        "total_nanos": 3011,
+        "units": [],
+        "unpriced_events_by_reason": {},
+        "unpriced_measurements_by_reason": {},
+        "zero_measurement_events": 0
+      }
+    ],
+    "totals": [
+      {
+        "cost_sample_n": 6,
+        "currency": "USD",
+        "deduced": {
+          "currency": "USD",
+          "nanos": 15751,
+          "pending_days": 0
+        },
+        "deduced_conflict_plans": 0,
+        "deduced_non_usd_plans": 0,
+        "deduced_unspread_nanos": 0,
+        "events_priced": 6,
+        "events_total": 6,
+        "events_unpriced": 0,
+        "list_value": {
+          "currency": "USD",
+          "nanos": 0,
+          "not_yet_valued_hours": 2,
+          "unvalued": {
+            "by_reason": {},
+            "measurements": 0,
+            "tokens": 0
+          }
+        },
+        "metered_nanos": 15751,
+        "tokens": {
+          "input": 6
+        },
+        "total_nanos": 15751,
+        "units": [],
+        "zero_measurement_events": 0
+      }
+    ],
+    "undated": {
+      "events_report_total": 6,
+      "events_undated": 0,
+      "reasons": {}
+    }
+  }
+}
