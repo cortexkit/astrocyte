@@ -100,7 +100,9 @@ struct Cache {
 }
 
 struct CachedRead {
-    /// Deferred folders keep their file offsets but cannot settle responses.
+    /// `None` while it isn't known which part of a changed file was copied from
+    /// another computer. The fast pass leaves the folder alone until then, and the
+    /// offsets let the next full pass notice the change again.
     root: Option<Root>,
     files: ClaudeCodeCache,
 }
