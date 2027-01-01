@@ -19,12 +19,23 @@ fast_only=0
 
 step() { printf '\n== %s\n' "$1"; }
 
+# Prints the path of a tool below target/. A new worktree has an empty target/, so
+# the copy of the repository's main checkout serves when this one has none.
+main_checkout=$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")
+gate_tool() {
+  local root
+  for root in "$PWD" "$main_checkout"; do
+    if [ -x "$root/target/$1" ]; then
+      printf '%s\n' "$root/target/$1"
+      return
+    fi
+  done
+  return 1
+}
+
 # Match CI's Linux checks before running the local release fixtures.
 step "train preconditions"
-gate_python=python3
-if [ -x target/astrocyte-gate-python/bin/python ]; then
-  gate_python=target/astrocyte-gate-python/bin/python
-fi
+gate_python=$(gate_tool astrocyte-gate-python/bin/python) || gate_python=python3
 "$gate_python" scripts/check_train_preconditions.py
 step "overview doc references"
 "$gate_python" scripts/check_doc_references.py
@@ -38,8 +49,9 @@ python3 scripts/check-file-sizes.py
 step "format"
 scripts/fmt-check.sh
 step "doctor log manifest"
-doctor_manifest_tool=target/astrocyte-tools/bin/cortexkit-log-manifest
-if [ ! -x "$doctor_manifest_tool" ]; then
+# An older generator writes another manifest, which would look like a stale file.
+if ! doctor_manifest_tool=$(gate_tool astrocyte-tools/bin/cortexkit-log-manifest) ||
+  [ "$("$doctor_manifest_tool" --version)" != "cortexkit-log-manifest 0.3.5" ]; then
   echo 'Install the generator: CARGO_HOME="$PWD/target/scratch/doctor-cargo" cargo install --locked --version "=0.3.5" --root target/astrocyte-tools cortexkit-log-manifest' >&2
   exit 1
 fi
