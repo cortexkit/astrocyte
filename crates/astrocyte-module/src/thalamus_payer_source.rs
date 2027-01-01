@@ -10,7 +10,9 @@ use std::time::{Duration, SystemTime};
 
 use astrocyte_core::{
     app_rules::{App, PayerMain},
-    attempt_usage::{decode_attempt_usage, decode_stopped_attempt_usage, StoppedAttemptUsage},
+    attempt_usage::{
+        decode_attempt_usage, decode_single_model_attempt_usage, SingleModelAttemptUsage,
+    },
     budget_holds::{RunIdentity, RunSpender},
     claude_part,
     fact::{event_id, ChargeBasis},
@@ -41,7 +43,9 @@ const PAGE_LIMIT: i64 = 512;
 thread_local! {
     static SESSION_ROWS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
-const LATE_MAIN_LOOKUP_SQL: &str = "SELECT EXISTS(SELECT 1 FROM usage_event WHERE event_id=?1)";
+pub(super) const DISMISSED_WITHOUT_COUNTS: &str = "dismissed_without_counts";
+const LATE_MAIN_LOOKUP_SQL: &str = "SELECT EXISTS(SELECT 1 FROM usage_event WHERE event_id=?1)
+    OR EXISTS(SELECT 1 FROM thalamus_payer_coverage WHERE kind=?2 AND identity=?1)";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Stamp(Option<(u64, SystemTime)>, Option<(u64, SystemTime)>);
@@ -924,12 +928,14 @@ fn record_row(
             let id = event_id(producer, None, step)
                 .map_err(|error| format!("derive transcript call identity: {error:?}"))?;
             let mut lookup = tx.prepare(LATE_MAIN_LOOKUP_SQL).map_err(sql)?;
-            let recorded: bool = lookup.query_row([&id], |row| row.get(0)).map_err(sql)?;
+            let settled: bool = lookup
+                .query_row([id.as_str(), DISMISSED_WITHOUT_COUNTS], |row| row.get(0))
+                .map_err(sql)?;
             #[cfg(test)]
             lookup_tests::LOOKUP_VM_STEPS.with(|steps| {
                 steps.set(lookup.get_status(rusqlite::StatementStatus::VmStep));
             });
-            if recorded {
+            if settled {
                 count_coverage(tx, "late", &record.attempt_id)?;
             }
         } else {
@@ -1024,7 +1030,8 @@ pub(crate) enum PayerMatch {
         plan_credit: Option<Box<PayerCredit>>,
         admission_id: Option<String>,
         cache_split: CacheSplitMatch,
-        stopped_usage: Option<Box<StoppedAttemptUsage>>,
+        stopped_usage: Option<Box<SingleModelAttemptUsage>>,
+        reported_usage: Option<Box<SingleModelAttemptUsage>>,
         provider_model: Option<(String, String)>,
         requested_mode: Option<String>,
     },
@@ -1086,7 +1093,11 @@ enum MainCounters {
     #[default]
     None,
     CacheSplit(CacheWriteSplit),
-    Stopped(Box<StoppedAttemptUsage>),
+    Stopped(Box<SingleModelAttemptUsage>),
+    Reported {
+        usage: Box<SingleModelAttemptUsage>,
+        split: Option<CacheWriteSplit>,
+    },
 }
 
 #[derive(Default)]
@@ -1122,7 +1133,39 @@ fn main_usage(json: Option<&str>) -> Result<MainUsage, String> {
     {
         MainCounters::None
     } else if fields.contains_key("estimated") {
-        MainCounters::Stopped(Box::new(decode_stopped_attempt_usage(&value)?))
+        MainCounters::Stopped(Box::new(decode_single_model_attempt_usage(&value)?))
+    } else if fields.contains_key("usage") {
+        let usage = decode_single_model_attempt_usage(&value)?;
+        if fields.keys().any(|key| {
+            !matches!(
+                key.as_str(),
+                "usage"
+                    | "reasoning_included_in_output"
+                    | "cache_write_5m_tokens"
+                    | "cache_write_1h_tokens"
+                    | "service_tier_applied"
+            )
+        }) {
+            return Err(invalid());
+        }
+        let split = fields
+            .get("cache_write_5m_tokens")
+            .and_then(serde_json::Value::as_u64)
+            .zip(
+                fields
+                    .get("cache_write_1h_tokens")
+                    .and_then(serde_json::Value::as_u64),
+            )
+            .map(
+                |(cache_write_5m_tokens, cache_write_1h_tokens)| CacheWriteSplit {
+                    cache_write_5m_tokens,
+                    cache_write_1h_tokens,
+                },
+            );
+        MainCounters::Reported {
+            usage: Box::new(usage),
+            split,
+        }
     } else {
         let split: ReportedCacheWriteSplit = serde_json::from_str(json).map_err(|_| invalid())?;
         MainCounters::CacheSplit(CacheWriteSplit {
@@ -1218,7 +1261,7 @@ pub(crate) fn stopped_usage_for_recorded_pi_copy(
     session: &str,
     step: &str,
     same_session: bool,
-) -> Result<Option<Box<StoppedAttemptUsage>>, String> {
+) -> Result<Option<Box<SingleModelAttemptUsage>>, String> {
     Ok(
         match match_payer_rows(tx, "pi", session, step, !same_session)? {
             PayerMatch::Found { stopped_usage, .. } => stopped_usage,
@@ -1251,18 +1294,27 @@ fn match_payer_rows(
     }) {
         return Ok(PayerMatch::Conflict);
     }
-    let mut stopped = rows.iter().filter_map(|row| match &row.usage.counters {
-        MainCounters::Stopped(usage) => Some(usage),
+    let mut usages = rows.iter().filter_map(|row| match &row.usage.counters {
+        MainCounters::Stopped(usage) => Some((usage, true)),
+        MainCounters::Reported { usage, .. } if !usage.measurements.is_empty() => {
+            Some((usage, false))
+        }
         _ => None,
     });
-    let stopped_usage = stopped.next();
-    if stopped.any(|usage| Some(usage) != stopped_usage) {
+    let usage = usages.next();
+    if usages.any(|other| Some(other) != usage) {
         return Ok(PayerMatch::Conflict);
     }
+    let (stopped_usage, reported_usage) = match usage {
+        Some((usage, true)) => (Some(usage.clone()), None),
+        Some((usage, false)) => (None, Some(usage.clone())),
+        None => (None, None),
+    };
     // A request with no reported parts cannot contradict a sibling's split,
     // but differing reported parts cannot safely identify one physical request.
     let mut splits = rows.iter().filter_map(|row| match row.usage.counters {
         MainCounters::CacheSplit(split) => Some(split),
+        MainCounters::Reported { split, .. } => split,
         _ => None,
     });
     let cache_split = match splits.next() {
@@ -1300,7 +1352,8 @@ fn match_payer_rows(
         }),
         admission_id,
         cache_split,
-        stopped_usage: stopped_usage.cloned(),
+        stopped_usage,
+        reported_usage,
         provider_model,
         requested_mode: requested_mode.clone(),
     })
@@ -2234,7 +2287,7 @@ mod tests {
                 "failed-fast",
                 json!({"usage":{}, "service_tier_applied":"fast"}),
             ),
-            ("wrong", json!({"usage":{"input_tokens":1}})),
+            ("wrong", json!({"usage":{"unknown_tokens":1}})),
             ("empty", json!({})),
         ] {
             let row = json!({

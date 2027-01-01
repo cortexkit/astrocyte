@@ -2948,7 +2948,13 @@ pub struct ThalamusPayerCoverage {
 fn load_thalamus_payer_coverage(
     conn: &Connection,
 ) -> Result<Option<ThalamusPayerCoverage>, ReportError> {
-    let observed: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM thalamus_payer_session) OR EXISTS(SELECT 1 FROM thalamus_payer_record) OR EXISTS(SELECT 1 FROM thalamus_payer_coverage)",[],|row|row.get(0))?;
+    let observed: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM thalamus_payer_session)
+            OR EXISTS(SELECT 1 FROM thalamus_payer_record)
+            OR EXISTS(SELECT 1 FROM thalamus_payer_coverage WHERE kind <> 'dismissed_without_counts')",
+        [],
+        |row| row.get(0),
+    )?;
     if !observed {
         return Ok(None);
     }

@@ -22,19 +22,16 @@ pub(super) fn producer_ref(message: &OpenCodeMessage) -> Cow<'_, str> {
 
 pub(super) fn map_message(message: OpenCodeMessage) -> Result<EventRecordRequest, String> {
     let producer_ref = producer_ref(&message).into_owned();
+    let tokens = message.tokens.unwrap_or_default();
     let measurements = [
-        ("input", "usage.input", message.tokens.input),
-        ("output", "usage.output", message.tokens.output),
-        ("cache_read", "usage.cacheRead", message.tokens.cache_read),
-        (
-            "cache_write",
-            "usage.cacheWrite",
-            message.tokens.cache_write,
-        ),
+        ("input", "usage.input", tokens.input),
+        ("output", "usage.output", tokens.output),
+        ("cache_read", "usage.cacheRead", tokens.cache_read),
+        ("cache_write", "usage.cacheWrite", tokens.cache_write),
         // OpenCode's output excludes reasoning. Pi's reader subtracts its nested
         // reasoning; that would corrupt OpenCode's turns where reasoning is greater
         // than output.
-        ("reasoning", "usage.reasoning", message.tokens.reasoning),
+        ("reasoning", "usage.reasoning", tokens.reasoning),
     ]
     .into_iter()
     .filter_map(|(role, source, quantity)| quantity.map(|q| (role, source, q)))

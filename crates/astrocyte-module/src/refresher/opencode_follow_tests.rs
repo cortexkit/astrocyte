@@ -59,13 +59,13 @@ fn opencode_mapper_keeps_the_compaction_identity_without_step_detail() {
             claude_agent_sessions: Vec::new(),
             agent: Some("build".into()),
             finish: Some("stop".into()),
-            tokens: TokenBreakdown {
+            tokens: Some(TokenBreakdown {
                 input: Some(7),
                 output: Some(3),
                 cache_read: Some(0),
                 cache_write: None,
                 reasoning: Some(11),
-            },
+            }),
         })
         .unwrap();
         assert_eq!(request.producer, "opencode");

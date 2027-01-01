@@ -775,6 +775,8 @@ pub(crate) mod tests {
         insert(&conn, "completed", 10, &payload(10, true));
         let mut failed = payload(20, true);
         failed["finish"] = json!("error");
+        failed["error"] = json!({"type":"provider.transport",
+            "message":"Connection lost while reading the response","status":200});
         insert(&conn, "failed", 20, &failed);
         failed.as_object_mut().unwrap().remove("tokens");
         insert(&conn, "failed-no-tokens", 30, &failed);

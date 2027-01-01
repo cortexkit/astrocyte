@@ -114,6 +114,7 @@ fn record_new_call_from_payer(state: &SharedState, stop: &AtomicBool) -> String 
         completed_at_ms: Some(SWITCH + 1),
         native_session: Some("session-a".into()),
         pi_location: None,
+        requires_payer_usage: false,
     };
     state
         .ordered_write(|tx| {

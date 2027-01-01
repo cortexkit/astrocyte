@@ -98,6 +98,37 @@ impl Replay {
         insert_schema_two_row(&self.db, row);
     }
 
+    fn cut_opencode(&self, row: &Value) -> OpenCodeThalamusSource {
+        let session = text(row, "session");
+        write_opencode(
+            &self.home,
+            &json!({"session_part":[], "session_message":[{
+                "id":row["step_ref"],"session_id":session,"type":"assistant","seq":1,
+                "time_created":1000,"time_updated":1050,
+                "data":{"time":{"created":1000,"firstToken":1010,"streamed":1040,"completed":1050},
+                    "agent":"build","model":{"id":row["model"],"providerID":row["provider"],"variant":"xhigh"},
+                    "content":[{"type":"text","text":"partial reply"}],"finish":"error",
+                    "error":{"type":"provider.transport","message":"Connection lost while reading the response","status":200}}
+            }]}),
+            session,
+        );
+        OpenCodeThalamusSource::from_data_home(self.home.clone())
+    }
+
+    fn finish_opencode(&self) {
+        let roots = self
+            .home
+            .join("cortexkit/thalamus-harness/opencode-sessions/roots.json");
+        let mut declaration: Value = serde_json::from_slice(&fs::read(&roots).unwrap()).unwrap();
+        declaration["roots"][0]["state"] = json!("done");
+        declaration["roots"][0]["done_at_ms"] = json!(AT);
+        fs::write(roots, declaration.to_string()).unwrap();
+    }
+
+    fn opencode_ack(&self) -> Vec<String> {
+        self.column("SELECT CAST(watermark_ms AS TEXT) FROM read_watermark WHERE source_key='opencode-thalamus'")
+    }
+
     fn host(&self, row: &Value, counts: Value, finish: Option<&str>) -> Box<dyn HarnessSource> {
         let session = text(row, "session");
         let step = text(row, "step_ref");
@@ -210,7 +241,8 @@ impl CatalogConnection for Rates {
         Ok(
             serde_json::from_value(json!({"source":"fixture","resolved_at_ms":request.at_ms,
             "catalog_version":1,"models":{"anthropic/claude-haiku-5-5":rates,
-                "openai/example-model":rates,"probe/probe":rates},"withheld":[],"uncertain":[],"overridden":[]}))
+                "anthropic/claude-opus-5-5":rates,"openai/example-model":rates,"probe/probe":rates},
+                "withheld":[],"uncertain":[],"overridden":[]}))
             .unwrap(),
         )
     }
@@ -329,6 +361,452 @@ const CLAUDE_COUNTS: &[&str] = &[
     "reasoning/token=4*",
 ];
 const OPENCODE_COUNTS: &[&str] = &["input/token=7*", "output/token=3*"];
+
+fn cut_opencode_payer() -> Value {
+    let mut row = sample("opencode2.json")["payer_row"].clone();
+    row["provider"] = json!("anthropic");
+    row["model"] = json!("claude-opus-5-5");
+    row["charge_basis"] = json!("metered_api");
+    row["auth_selection"] = json!("hold-credential");
+    row["account_ref"] = json!("payer-account");
+    row["admission_id"] = json!(ADMISSION);
+    row
+}
+
+#[test]
+fn thalamus_cut_opencode_without_tokens_charges_the_key_and_links_the_hold() {
+    use crate::ops::{budget_verdict_for_module_with_clock, dispatch_with_clock, OP_LIMITS_STATUS};
+
+    let replay = Replay::new();
+    let row = cut_opencode_payer();
+    replay.declare_payer("opencode", text(&row, "session"));
+    let host = replay.cut_opencode(&row);
+    place_hold(&replay.state);
+    let mut config = replay.state.desired_config();
+    config.spend_limits =
+        serde_json::from_value(json!({"sign_in":{"hold-credential":{"day_usd":1}}})).unwrap();
+    replay.state.publish_desired(config, 2);
+    replay.payer(&row);
+    replay.drain(&replay.payer, AT);
+    replay.drain(&host, AT);
+    assert_eq!(
+        replay.column("SELECT producer || ':' || producer_ref FROM usage_event"),
+        [format!("opencode:{}", text(&row, "step_ref"))]
+    );
+    assert_usage(&replay, OPENCODE_COUNTS);
+    assert_eq!(
+        replay.column(
+            "SELECT charge_basis || ':' || auth_selection || ':' || account_ref FROM usage_event"
+        ),
+        ["metered_api:hold-credential:payer-account"]
+    );
+    assert_eq!(
+        replay.column("SELECT request_id FROM budget_event_link"),
+        [ADMISSION]
+    );
+    assert_eq!(replay.price(AT), 1);
+    assert_charge(&replay, Some(13_000), 2);
+    replay.state.reconcile_budget_in_utc_for_test(AT + 1);
+    let status =
+        dispatch_with_clock(&replay.state, OP_LIMITS_STATUS, json!({}), || AT + 1).unwrap();
+    assert_eq!(
+        status["sign_in"]["hold-credential"]["day"]["priced_nanos"],
+        13_000
+    );
+    let next = budget_verdict_for_module_with_clock(
+        &replay.state,
+        &json!({"request_id":"next", "kind":"model", "est_cost_nanos":999_987_001,
+            "credential_id":"hold-credential", "card":"never"}),
+        "thalamus-harness",
+        || AT + 2,
+    )
+    .unwrap();
+    assert_eq!(next["decision"], "refuse");
+    assert_eq!(next["limit"]["scope"], "sign_in");
+    assert_eq!(next["limit"]["spent_nanos"], 13_000);
+}
+
+const REPORTED_CUT_USAGE: &str = r#"{"cache_write_1h_tokens":5971,"cache_write_5m_tokens":0,
+    "usage":{"cache_write_tokens":5971,"cached_input_tokens":557973,"input_tokens":2}}"#;
+
+#[test]
+fn thalamus_cut_opencode_without_estimates_uses_reported_counts_and_cache_lifetime() {
+    let replay = Replay::new();
+    let mut row = cut_opencode_payer();
+    row["usage_json"] = json!(REPORTED_CUT_USAGE);
+    // The presence of counts, not a particular payer outcome, decides the join.
+    row["outcome"] = json!("success");
+    replay.declare_payer("opencode", text(&row, "session"));
+    let host = replay.cut_opencode(&row);
+    replay.payer(&row);
+    replay.drain(&replay.payer, AT);
+    replay.drain(&host, AT);
+    assert_eq!(
+        replay.column("SELECT producer_ref FROM usage_event"),
+        [text(&row, "step_ref")]
+    );
+    assert_usage(
+        &replay,
+        &[
+            "cache_read/token=557973",
+            "cache_write/token_cache_1h=5971",
+            "cache_write/token_cache_5m=0",
+            "input/token=2",
+        ],
+    );
+    assert_eq!(replay.price(AT), 1);
+    assert_charge(&replay, Some(557_973 * 3_000 + 5_971 * 6_000 + 2_000), 4);
+}
+
+#[test]
+fn thalamus_opencode_completed_reply_keeps_transcript_counts_with_reported_payer_usage() {
+    let replay = Replay::new();
+    let mut row = cut_opencode_payer();
+    row["usage_json"] = json!(REPORTED_CUT_USAGE);
+    replay.declare_payer("opencode", text(&row, "session"));
+    let host = replay.host(
+        &row,
+        json!({"input":17,"output":3,"cache":{"write":5971}}),
+        Some("stop"),
+    );
+    replay.payer(&row);
+    replay.drain(&replay.payer, AT);
+    replay.drain(host.as_ref(), AT);
+    assert_usage(
+        &replay,
+        &[
+            "cache_write/token_cache_1h=5971",
+            "cache_write/token_cache_5m=0",
+            "input/token=17",
+            "output/token=3",
+        ],
+    );
+    assert_eq!(
+        replay.column("SELECT auth_selection FROM usage_event"),
+        ["hold-credential"]
+    );
+}
+
+#[test]
+fn thalamus_cut_opencode_without_tokens_is_order_independent_and_survives_restart() {
+    let mut snapshots = Vec::new();
+    for payer_first in [true, false] {
+        let replay = Replay::new();
+        let row = cut_opencode_payer();
+        replay.declare_payer("opencode", text(&row, "session"));
+        let mut host = replay.cut_opencode(&row);
+        if payer_first {
+            replay.payer(&row);
+            replay.drain(&replay.payer, AT);
+        } else {
+            replay.drain(&replay.payer, AT);
+            replay.drain(&host, AT);
+            assert!(replay
+                .column("SELECT producer_ref FROM usage_event")
+                .is_empty());
+            drop(host);
+            host = OpenCodeThalamusSource::from_data_home(replay.home.clone());
+            replay.drain(&host, AT + 1);
+            assert!(replay
+                .column("SELECT producer_ref FROM usage_event")
+                .is_empty());
+            replay.payer(&row);
+        }
+        replay.drain(&replay.payer, AT + 2);
+        replay.drain(&host, AT + 2);
+        assert_eq!(
+            replay.column("SELECT producer_ref FROM usage_event"),
+            [text(&row, "step_ref")]
+        );
+        assert_usage(&replay, OPENCODE_COUNTS);
+        assert_eq!(replay.price(AT + 2), 1);
+        let snapshot = immutable_snapshot(&replay);
+        drop(host);
+        let host = OpenCodeThalamusSource::from_data_home(replay.home.clone());
+        replay.drain(&host, AT + 3);
+        assert_eq!(replay.price(AT + 3), 0);
+        assert_eq!(immutable_snapshot(&replay), snapshot);
+        snapshots.push(snapshot);
+    }
+    assert_eq!(snapshots[0], snapshots[1]);
+}
+
+#[test]
+fn thalamus_cut_opencode_dismissal_releases_ack_without_a_call_and_counts_late_payers() {
+    use crate::ops::{dispatch_with_clock, OP_LEDGER_COVERAGE};
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum End {
+        Empty,
+        Null,
+        Conflict,
+        Timeout,
+        Excluded,
+    }
+    let start = 110_000;
+    for end in [
+        End::Empty,
+        End::Null,
+        End::Conflict,
+        End::Timeout,
+        End::Excluded,
+    ] {
+        let replay = Replay::new();
+        let row = cut_opencode_payer();
+        replay.declare_payer("opencode", text(&row, "session"));
+        let host = replay.cut_opencode(&row);
+        replay.finish_opencode();
+        let dismissed = || {
+            replay.column(
+            "SELECT identity FROM thalamus_payer_coverage WHERE kind='dismissed_without_counts'",
+        )
+        };
+        replay.drain(&replay.payer, start);
+        replay.drain(&host, start);
+        assert!(
+            replay.opencode_ack().is_empty(),
+            "{end:?} was acknowledged while still waiting"
+        );
+        assert!(dismissed().is_empty(), "{end:?} was dismissed prematurely");
+        assert_eq!(
+            replay.state.payer_waiting().get("opencode-thalamus"),
+            Some(&1)
+        );
+
+        let mut at = start + 1;
+        match end {
+            End::Empty | End::Null => {
+                let mut no_counts = row.clone();
+                no_counts["usage_json"] = if end == End::Empty {
+                    json!(r#"{"usage":{}}"#)
+                } else {
+                    Value::Null
+                };
+                replay.payer(&no_counts);
+            }
+            End::Conflict => {
+                for (id, usage) in [
+                    ("conflict-a", r#"{"usage":{"input_tokens":1}}"#),
+                    ("conflict-b", r#"{"usage":{"input_tokens":2}}"#),
+                ] {
+                    let mut conflicting = row.clone();
+                    conflicting["attempt_id"] = json!(id);
+                    conflicting["usage_json"] = json!(usage);
+                    replay.payer(&conflicting);
+                }
+            }
+            End::Timeout => {
+                at = 1050 + PAYER_WAIT_MS;
+                replay.drain(&replay.payer, at - 1);
+                replay.drain(&host, at - 1);
+                assert!(replay.opencode_ack().is_empty());
+                assert!(dismissed().is_empty());
+            }
+            End::Excluded => {
+                // An already mirrored row still cannot authorize a tokenless call
+                // when the payer source is excluded before the join.
+                replay.payer(&row);
+                replay.drain(&replay.payer, at);
+                let mut config = replay.state.desired_config();
+                config.harness_ingest.exclude.push("thalamus-payer".into());
+                replay.state.publish_desired(config, 1);
+            }
+        }
+        if end != End::Excluded {
+            replay.drain(&replay.payer, at);
+        }
+        replay.drain(&host, at);
+        assert_eq!(
+            replay.opencode_ack(),
+            [(at - 60_000).to_string()],
+            "{end:?}"
+        );
+        assert_eq!(dismissed().len(), 1, "{end:?}");
+        assert!(
+            replay
+                .column("SELECT producer_ref FROM usage_event")
+                .is_empty(),
+            "{end:?}"
+        );
+        assert_usage(&replay, &[]);
+        assert_eq!(replay.price(at), 0);
+        assert_eq!(
+            replay.column("SELECT locator FROM set_aside_record ORDER BY locator"),
+            if end == End::Conflict {
+                vec!["payer.db:attempt:conflict-a", "payer.db:attempt:conflict-b"]
+            } else {
+                vec![]
+            }
+        );
+        let coverage =
+            dispatch_with_clock(&replay.state, OP_LEDGER_COVERAGE, json!({}), || at).unwrap();
+        assert_eq!(
+            coverage["thalamus_payer"],
+            json!({
+                "transcript_calls_without_payer":0,"late_payer_rows":0,"unmatched_main_rows":0,
+                "set_aside_payer_rows":if end == End::Conflict { 2 } else { 0 },"owner_disagreements":0,
+                "cache_split_mismatches":0,"waiting_calls_by_reader":{"opencode-thalamus":0}
+            }),
+            "{end:?}"
+        );
+
+        if end == End::Timeout {
+            replay.payer(&row);
+            replay.drain(&replay.payer, at + 1);
+            assert_eq!(
+                replay.column("SELECT identity FROM thalamus_payer_coverage WHERE kind='late'"),
+                [text(&row, "attempt_id")]
+            );
+            drop(host);
+            // Forget the read position to force the restart to see the dismissed row again.
+            replay
+                .state
+                .ordered_write(|tx| {
+                    tx.execute("DELETE FROM opencode_position", [])
+                        .map_err(|error| error.to_string())?;
+                    Ok(((), true))
+                })
+                .unwrap();
+            replay.drain(
+                &OpenCodeThalamusSource::from_data_home(replay.home.clone()),
+                at + 2,
+            );
+            assert!(replay
+                .column("SELECT producer_ref FROM usage_event")
+                .is_empty());
+            assert_eq!(dismissed().len(), 1);
+        }
+    }
+}
+
+#[test]
+fn thalamus_cut_opencode_old_reply_is_decided_at_the_first_qualifying_read() {
+    let at = AT + PAYER_WAIT_MS;
+    for (with_counts, payer_first) in [(false, false), (false, true), (true, true)] {
+        let replay = Replay::new();
+        let row = cut_opencode_payer();
+        replay.declare_payer("opencode", text(&row, "session"));
+        let host = replay.cut_opencode(&row);
+        replay.finish_opencode();
+        if with_counts {
+            replay.payer(&row);
+        }
+        if !payer_first {
+            replay.drain(&host, at);
+            assert!(replay.opencode_ack().is_empty(), "no payer read yet");
+        }
+        replay.drain(&replay.payer, at);
+        replay.drain(&host, at);
+        assert_eq!(replay.opencode_ack(), [(at - 60_000).to_string()]);
+        assert_eq!(
+            replay.state.payer_waiting().get("opencode-thalamus"),
+            Some(&0)
+        );
+        assert_usage(&replay, if with_counts { OPENCODE_COUNTS } else { &[] });
+    }
+}
+
+#[test]
+fn thalamus_cut_opencode_second_look_keeps_dismissed_messages_dismissed() {
+    let replay = Replay::new();
+    let row = cut_opencode_payer();
+    let session = text(&row, "session");
+    replay.declare_payer("opencode", session);
+    let host = replay.cut_opencode(&row);
+    let database = replay
+        .home
+        .join("cortexkit/thalamus-harness/opencode-sessions")
+        .join(session)
+        .join("opencode.db");
+    Connection::open(database)
+        .unwrap()
+        .execute_batch(
+            "WITH RECURSIVE n(i) AS (SELECT 2 UNION ALL SELECT i+1 FROM n WHERE i<64)
+         INSERT INTO session_message
+         SELECT 'old-cut-'||i,session_id,type,i,time_created,time_updated,data
+         FROM n CROSS JOIN session_message WHERE seq=1;",
+        )
+        .unwrap();
+    let at = AT + PAYER_WAIT_MS;
+    replay.drain(&replay.payer, at);
+    replay.drain(&host, at);
+    let facts = || {
+        replay.column(
+            "SELECT kind || ':' || identity FROM thalamus_payer_coverage ORDER BY kind,identity",
+        )
+    };
+    assert_eq!(facts().len(), 64);
+    assert!(replay
+        .column("SELECT producer_ref FROM usage_event")
+        .is_empty());
+
+    // Ending the folder forces a whole-store look, not just another tail read.
+    // Even the message whose payer is now known must stay dismissed.
+    replay.payer(&row);
+    replay.drain(&replay.payer, at + 1);
+    let before = facts();
+    replay.finish_opencode();
+    replay.drain(&host, at + 2);
+    assert_eq!(replay.opencode_ack(), [(at + 2 - 60_000).to_string()]);
+    assert_eq!(facts(), before);
+    assert!(replay
+        .column("SELECT producer_ref FROM usage_event")
+        .is_empty());
+    assert!(replay
+        .column("SELECT locator FROM set_aside_record")
+        .is_empty());
+    assert!(replay
+        .column("SELECT event_id FROM thalamus_payer_first_seen")
+        .is_empty());
+}
+
+#[test]
+fn thalamus_cut_opencode_malformed_main_counts_are_set_aside() {
+    let replay = Replay::new();
+    let row = cut_opencode_payer();
+    replay.declare_payer("opencode", text(&row, "session"));
+    let host = replay.cut_opencode(&row);
+    let malformed = [
+        (
+            "empty-estimates",
+            r#"{"usage":{"input_tokens":1},"estimated":[]}"#,
+        ),
+        (
+            "missing-estimated-counter",
+            r#"{"usage":{"input_tokens":1},"estimated":["output_tokens"]}"#,
+        ),
+        (
+            "mixed-models",
+            r#"{"usage":{"input_tokens":1},"usage_by_model":[]}"#,
+        ),
+        (
+            "reasoning-without-inclusion",
+            r#"{"usage":{"reasoning_tokens":1}}"#,
+        ),
+        ("unknown-counter", r#"{"usage":{"future_tokens":1}}"#),
+    ];
+    for (attempt, usage) in malformed {
+        let mut bad = row.clone();
+        bad["attempt_id"] = json!(attempt);
+        bad["usage_json"] = json!(usage);
+        bad["auth_selection"] = json!("not-the-payer");
+        replay.payer(&bad);
+    }
+    replay.payer(&row);
+    replay.drain(&replay.payer, AT);
+    replay.drain(&host, AT);
+    assert_eq!(
+        replay.column(
+            "SELECT identity FROM thalamus_payer_coverage WHERE kind='set_aside' ORDER BY identity"
+        ),
+        malformed.map(|(attempt, _)| attempt)
+    );
+    assert_usage(&replay, OPENCODE_COUNTS);
+    assert_eq!(
+        replay.column("SELECT auth_selection FROM usage_event"),
+        ["hold-credential"]
+    );
+}
 const PI_COUNTS: &[&str] = &["input/token=11", "output/token=3*"];
 
 fn assert_sample(name: &str, host_counts: Value, expected: &[&str], nanos: i64) {

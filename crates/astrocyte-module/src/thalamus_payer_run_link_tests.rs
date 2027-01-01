@@ -108,6 +108,7 @@ fn transcript_call(state: &SharedState, row: &Value, owner_session: &str, at: i6
         completed_at_ms: Some(at),
         native_session: row["session"].as_str().map(str::to_owned),
         pi_location: None,
+        requires_payer_usage: false,
     };
     state
         .ordered_write(|tx| {

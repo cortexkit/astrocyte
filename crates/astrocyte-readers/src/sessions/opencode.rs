@@ -15,8 +15,7 @@ pub use super::opencode_schema::{
     OpenCodeReadError, OpenCodeScanCost, OpenCodeSessionTimes, OpenCodeSessionsCreated,
 };
 
-/// A usage-bearing message read from OpenCode's `message` or `session_message`
-/// table.
+/// A model call read from OpenCode's `message` or `session_message` table.
 #[derive(Debug, Clone, PartialEq)]
 pub struct OpenCodeMessage {
     /// Where the message was when it was read.
@@ -42,7 +41,8 @@ pub struct OpenCodeMessage {
     /// `data.finish` verbatim, when it is a string. Kept for cache
     /// diagnostics only; it is not part of the ledger event.
     pub finish: Option<String>,
-    pub tokens: TokenBreakdown,
+    /// Absent for a cut reply that can only be counted from payer records.
+    pub tokens: Option<TokenBreakdown>,
 }
 
 #[cfg(test)]
@@ -150,8 +150,9 @@ mod tests {
 
         let page = read_all(&path);
         assert_eq!(page.messages.len(), 1);
-        assert_eq!(page.messages[0].tokens.output, Some(4));
-        assert_eq!(page.messages[0].tokens.reasoning, Some(9));
+        let tokens = page.messages[0].tokens.as_ref().unwrap();
+        assert_eq!(tokens.output, Some(4));
+        assert_eq!(tokens.reasoning, Some(9));
     }
 
     #[test]
@@ -203,7 +204,7 @@ mod tests {
         drop(connection);
 
         let page = read_all(&path);
-        assert_eq!(page.messages[0].tokens.output, Some(7));
+        assert_eq!(page.messages[0].tokens.as_ref().unwrap().output, Some(7));
     }
 
     #[test]

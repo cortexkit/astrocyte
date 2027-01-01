@@ -205,9 +205,11 @@ is undone.
 - **Waiting.** The payer row and the transcript row are written separately. A
   completed transcript call in a session listed in `payer_session` waits
   10 minutes, the readers' existing quiet window, for its payer row. If a read of
-  the payer store that began after that finds none, it is recorded with basis
-  unknown and no account. Coverage
-  counts those calls, and health does not change. While the store can't be read,
+  the payer store that began after that finds none, a call with transcript
+  counts is recorded with basis unknown and no account. Coverage counts those
+  calls, and health does not change. A declared OpenCode 2 error reply without
+  a `tokens` member waits for its payer in the same queue but cannot be
+  recorded without payer counts. While the store can't be read,
   for example after a new `schema_version`, or is gone after it was read before,
   the calls keep waiting and hold back the session watermark, so THALAMUS deletes
   none of their sessions. If the file is absent and the service confirms that
@@ -224,13 +226,15 @@ is undone.
   turn in Runs. A cut Antigravity attempt keeps the counts it reported. A failed
   attempt with an empty `usage` object is recorded without measurements, not as
   zero usage. A NULL charge basis is unknown and the call stays unpriced.
-- **An unmatched transcript-backed `main` row** records nothing and is counted. Its call is
-  recorded from the transcript with basis unknown, so no call is counted twice,
-  whatever the match rate is.
+- **An unmatched transcript-backed `main` row** records nothing and is counted.
+  Only the transcript can create its call; when the transcript supplies counts
+  but has no match, it is recorded with basis unknown.
 - **A recorded call is never rewritten.** A payer row that arrives after its
   call was recorded is ignored and counted. Two payer rows for one call with
-  different payer facts are set aside, and the call is recorded with basis
-  unknown. Calls recorded before this contract shipped keep basis unknown.
+  different payer facts are set aside by attempt ID. The transcript call is
+  recorded with basis unknown if it has its own counts, or not recorded if it
+  needs payer counts. Calls recorded before this contract shipped keep basis
+  unknown.
 
 Credit evidence is eligible only when the sign-in provider matches the
 normalized billed provider and the method is `chatgpt` for `openai` or `oauth`
@@ -271,7 +275,7 @@ row. The harness module never deletes an unread row on a timer.
 ## Amendment 2026-11-15: cache-write lifetimes on main rows
 
 This additive amendment keeps schema version 1 and the existing row-less usage
-envelope unchanged. Apart from the stopped-step envelope below, a
+envelope unchanged. Apart from the single-model usage envelope below, a
 transcript-backed `main` row's `usage_json` is either SQL NULL, as before, or
 exactly this JSON object:
 
@@ -307,7 +311,7 @@ A `main` row of a request that failed before its provider answered can hold
 versions set it aside). Test:
 `a_failed_main_row_without_counts_names_the_payer_of_its_step`.
 
-Except for this form and the stopped-step envelope below, any other non-NULL `usage_json` on a
+Except for this form and the single-model usage envelope below, any other non-NULL `usage_json` on a
 transcript-backed `main` row is a contract violation:
 astrocyte sets the row aside as evidence and excludes it from matching, exactly
 as before. This includes missing parts, extra members and malformed values;
@@ -320,5 +324,25 @@ Only first recording may apply a split. Already recorded calls are immutable,
 including calls recorded before a split was available; a payer row arriving
 after its call was recorded is counted as late and ignored as before.
 
-For a stopped step whose provider began its reply, a matched `main` row with the single-model `usage_json` envelope and a nonempty `estimated` list replaces the transcript counts, recording only present counters and their estimate marks; an estimate name that is unknown or has no counter sets the row aside.
+When a transcript-backed `main` row supplies single-model `usage`, Astrocyte
+reads the reported counters regardless of `outcome`. If `estimated` is present,
+it must be a nonempty list and every name must identify a supplied counter.
+A matched row with estimates replaces the transcript measurements and marks
+only the measurements that depend on the estimates. A matched row without
+estimates still names the payer, but does not replace counts already in the
+transcript; the split rule above can still refine its cache-write total. An
+unknown counter, `usage_by_model` on a `main` row alongside `usage`, or
+`reasoning_tokens` without `reasoning_included_in_output` sets the payer row
+aside, as do missing counters named in `estimated` and an empty `estimated`
+list.
+
+A completed OpenCode 2 assistant message with an error but no `tokens` in a
+THALAMUS-declared store needs the matched row's counts, estimated or reported.
+It keeps the transcript's identity and uses that row's measurements, payer,
+admission ID, mode and credit. SQL NULL, an empty `usage` object, contradictory
+payer rows, an expired wait with no matching row, and an excluded payer source
+all end the wait without recording a call, even as unpriced. They do not set
+aside the transcript message. Contradictory payer rows still produce their own
+set-aside evidence. Once dismissed, the call stays dismissed across rereads and
+restarts, and a payer row that arrives afterwards is counted as late.
 A stopped payer row arriving after the wait has expired and the transcript call has been recorded cannot change that call, so its cost is understated and `late_payer_rows` shows the late arrival.
