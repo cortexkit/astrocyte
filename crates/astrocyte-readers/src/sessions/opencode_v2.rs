@@ -561,6 +561,36 @@ mod tests {
         (temp, path, conn)
     }
 
+    #[test]
+    fn a_folder_is_absolute_in_the_form_of_any_system() {
+        for path in [
+            "/",
+            "/home/person/project",
+            "c:/project",
+            r"C:\project",
+            r"\\server\share",
+            "\\\\server/share/project",
+            r"\\?\C:\project",
+            r"\\?\UNC\server\share\project",
+        ] {
+            assert!(absolute_directory(path), "{path}");
+        }
+        for path in [
+            "",
+            "project",
+            "./project",
+            "c:project",
+            "1:/project",
+            r"\project",
+            r"\\server",
+            r"\\server\",
+            r"\\?\project",
+            r"\\?\UNC\server",
+        ] {
+            assert!(!absolute_directory(path), "{path}");
+        }
+    }
+
     const INDEX: &str = "CREATE UNIQUE INDEX by_seq ON session_message(session_id,seq);";
 
     #[test]

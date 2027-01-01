@@ -1048,14 +1048,59 @@ fn thalamus_stopped_claude_counts_on_the_next_growing_pass_and_blocks_its_key() 
     let snapshot = immutable_snapshot(&replay);
     let mut late = first;
     late["message"]["stop_reason"] = json!("end_turn");
-    late["message"]["usage"]["output_tokens"] = json!(1);
-    append_claude(&path, &late);
-    replay.drain(host.as_ref(), AT + 2);
-    replay.drain(host.as_ref(), AT + 3);
-    assert_eq!(immutable_snapshot(&replay), snapshot);
-    assert!(replay
-        .column("SELECT reason FROM set_aside_record")
-        .is_empty());
+    // Less than the earlier line said, then more than the payer's count.
+    for (at, output) in [(AT + 2, 1), (AT + 4, 1_000)] {
+        late["message"]["usage"]["output_tokens"] = json!(output);
+        append_claude(&path, &late);
+        replay.drain(host.as_ref(), at);
+        replay.drain(host.as_ref(), at + 1);
+        assert_eq!(immutable_snapshot(&replay), snapshot, "{output}");
+        for evidence in [
+            "SELECT reason FROM set_aside_record",
+            "SELECT event_id FROM quarantine_evidence",
+        ] {
+            assert!(replay.column(evidence).is_empty(), "{output} {evidence}");
+        }
+    }
+}
+
+#[test]
+fn thalamus_stopped_claude_reply_written_after_its_payer_row_counts_at_once() {
+    let replay = Replay::new();
+    let mut row = sample("claude-code.json")["payer_row"].clone();
+    let session = text(&row, "session").to_owned();
+    replay.declare_payer("claude-code", &session);
+    let host = replay.host(
+        &row,
+        json!({"input_tokens":3,"output_tokens":4}),
+        Some("end_turn"),
+    );
+    replay.drain(&replay.payer, AT);
+    replay.drain(host.as_ref(), AT + PAYER_WAIT_MS);
+
+    for (key, value) in [
+        ("attempt_id", "stopped-attempt"),
+        ("step_ref", "req_stopped"),
+        ("provider_request_id", "req_stopped"),
+        ("provider_response_id", "msg_stopped"),
+    ] {
+        row[key] = json!(value);
+    }
+    replay.payer(&row);
+    let at = AT + PAYER_WAIT_MS;
+    replay.drain(&replay.payer, at + 1);
+    replay.drain(host.as_ref(), at + 1);
+    let path = replay.claude_transcript(&session);
+    let mut stopped = first_claude_line(&path);
+    stopped["requestId"] = json!("req_stopped");
+    stopped["message"]["id"] = json!("msg_stopped");
+    stopped["message"]["stop_reason"] = Value::Null;
+    append_claude(&path, &stopped);
+    replay.drain(host.as_ref(), at + 2);
+    assert_eq!(
+        replay.column("SELECT producer_ref FROM usage_event WHERE producer_ref='req_stopped'"),
+        ["req_stopped"]
+    );
 }
 
 #[test]
@@ -1066,10 +1111,14 @@ fn thalamus_claude_incomplete_replies_without_an_agreed_counted_stop_wait_for_qu
         "completed",
         "completed with estimates",
         "conflict",
+        "chat unknown to the payer store",
     ] {
         let replay = Replay::new();
         let mut row = sample("claude-code.json")["payer_row"].clone();
-        replay.declare_payer("claude-code", text(&row, "session"));
+        let unknown_chat = case == "chat unknown to the payer store";
+        if !unknown_chat {
+            replay.declare_payer("claude-code", text(&row, "session"));
+        }
         let host = replay.host(&row, json!({"input_tokens":3,"output_tokens":1}), None);
         match case {
             "missing" => {}
@@ -1092,6 +1141,7 @@ fn thalamus_claude_incomplete_replies_without_an_agreed_counted_stop_wait_for_qu
                 row["auth_selection"] = json!("different-key");
                 replay.payer(&row);
             }
+            _ if unknown_chat => replay.payer(&row),
             _ => unreachable!(),
         }
         replay.drain(&replay.payer, AT);
@@ -1140,6 +1190,12 @@ fn thalamus_failed_claude_payer_only_fast_pass_settles_without_opening_the_file(
     replay.declare_payer("claude-code", session);
     let host = replay.host(&row, json!({"input_tokens":8,"output_tokens":7}), None);
     replay.claude_done();
+    // A session that belongs to another chat: the payer row names the session of
+    // the file, the ledger the chat.
+    let roots = replay.claude_roots_dir().join("roots.json");
+    let mut declaration: Value = serde_json::from_slice(&fs::read(&roots).unwrap()).unwrap();
+    declaration["roots"][0]["owner_session"] = json!("owning-chat");
+    fs::write(roots, declaration.to_string()).unwrap();
     replay.drain(&replay.payer, AT);
     replay.drain(host.as_ref(), AT);
     let ack = crate::harness_paths::claude_sessions(replay.home.clone())
@@ -1161,10 +1217,28 @@ fn thalamus_failed_claude_payer_only_fast_pass_settles_without_opening_the_file(
         .payer
         .drain_fast(&replay.state, AT + 1, &STOP)
         .unwrap();
+    let ledger = |sql: &str| {
+        let run = |tx: &rusqlite::Transaction<'_>| {
+            tx.execute_batch(sql).unwrap();
+            Ok(((), true))
+        };
+        replay.state.ordered_write(run).unwrap();
+    };
+    // A write that fails leaves the reply to the next pass.
+    ledger(
+        "CREATE TRIGGER refuse BEFORE INSERT ON usage_event
+            BEGIN SELECT RAISE(ABORT,'refused by the test'); END;",
+    );
+    assert!(host.drain_fast(&replay.state, AT + 1, &STOP).is_err());
+    ledger("DROP TRIGGER refuse;");
     host.drain_fast(&replay.state, AT + 1, &STOP).unwrap();
     assert_eq!(
-        replay.column("SELECT producer_ref FROM usage_event"),
-        [text(&row, "step_ref")]
+        replay
+            .column("SELECT producer_ref || ' ' || session || ' ' || work_class FROM usage_event"),
+        [format!(
+            "{} owning-chat payer-refusal-replay",
+            text(&row, "step_ref")
+        )]
     );
     assert_usage(&replay, CLAUDE_COUNTS);
     assert_eq!(

@@ -427,6 +427,13 @@ mod tests {
                 [session_output],
             )
             .unwrap();
+        // A store that OpenCode 2 has opened also keeps the chat's folder there.
+        connection
+            .execute_batch(
+                "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, directory TEXT);
+                 INSERT INTO session_v2 VALUES ('session-1','/wrong/v2/directory');",
+            )
+            .unwrap();
         connection
             .execute(
                 "INSERT INTO message (id,session_id,time_created,time_updated,data)
