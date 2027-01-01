@@ -120,12 +120,6 @@ async fn budget_clean_close_interrupted_terminal_release_retires_authority_and_o
         }
         let reply = approve_again(&state, &ask, now + 4);
         let id = pending_id(&reply).to_owned();
-        if request == "old" {
-            let mut card = saved(&state, &id);
-            card.created_at_ms = now - CARD_LIFETIME_MS;
-            card.card_expires_at_ms = Some(u64::try_from(now + 60_000).unwrap());
-            state.with_budget_ledger(|ledger, _, _| ledger.stage_card(card, now + 4));
-        }
         pending.push((request, id));
     }
     let id_of = |name| {
@@ -139,6 +133,9 @@ async fn budget_clean_close_interrupted_terminal_release_retires_authority_and_o
     assert!(saved(&state, id_of("run-marked")).names_run());
     assert!(run_question(&saved(&state, id_of("run-marked"))).is_none());
     flush_and_file(&state, &peer, now + 5).await;
+    let mut old = saved(&state, id_of("old"));
+    old.card_expires_at_ms = Some(u64::try_from(now + 60_000).unwrap());
+    state.with_budget_ledger(|ledger, _, _| ledger.stage_card(old, now + 5));
     let stale = saved(&state, id_of("recent"));
     for request in ["answer", "run-marked"] {
         let id = id_of(request);
@@ -167,6 +164,22 @@ async fn budget_clean_close_interrupted_terminal_release_retires_authority_and_o
         .budget_release_for_module(end, "broca", now + 7)
         .unwrap());
     assert_eq!(saved(&state, &grant).state, "abandoned");
+    // Aged in the store and only after it was filed: on the first day of a month, a
+    // card from the day before belongs to an earlier limit and isn't filed at all.
+    let aged = now - CARD_LIFETIME_MS;
+    saved_cards.get_mut(id_of("old")).unwrap().created_at_ms = aged;
+    state
+        .with_conn(|conn| {
+            let changed = conn
+                .execute(
+                    "UPDATE budget_card SET created_at_ms=?1 WHERE card_id=?2",
+                    rusqlite::params![aged, id_of("old")],
+                )
+                .unwrap();
+            assert_eq!(changed, 1);
+            Ok(())
+        })
+        .unwrap();
     drop(state); // The process lost the batch recording the release and abandonment.
 
     let state = start(&directory);
