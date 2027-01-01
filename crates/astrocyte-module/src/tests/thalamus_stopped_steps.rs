@@ -1057,7 +1057,7 @@ fn thalamus_stopped_claude_counts_on_the_next_growing_pass_and_blocks_its_key() 
         assert_eq!(immutable_snapshot(&replay), snapshot, "{output}");
         for evidence in [
             "SELECT reason FROM set_aside_record",
-            "SELECT event_id FROM quarantine_evidence",
+            "SELECT role FROM quarantine_evidence",
         ] {
             assert!(replay.column(evidence).is_empty(), "{output} {evidence}");
         }

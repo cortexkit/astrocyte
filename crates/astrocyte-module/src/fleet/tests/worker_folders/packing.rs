@@ -68,6 +68,13 @@ fn packed_worker_folders_delivers_a_share_larger_than_one_frame_and_preserves_th
     )
     .unwrap();
 
+    // With credit that is in dispute, the share has one more layer and is as large.
+    let mut disputed = packed_params();
+    disputed["credit_conflicts"] = json!({"time_zone":"UTC","pairs":[["sample-key","2025-01"]]});
+    let disputed = routed_result(&peer, disputed);
+    assert!(
+        disputed["packed"]["bytes"].as_u64().unwrap() > u64::try_from(plain_bytes.len()).unwrap()
+    );
     let packed = routed_result(&peer, packed_params());
     assert_eq!(packed["packed"]["bytes"], plain_bytes.len());
     let daemon = serve_one(move |request| {
@@ -190,6 +197,19 @@ fn packed_worker_folders_rejects_a_truncated_zstd_frame() {
 }
 
 #[test]
+fn packed_worker_folders_rejects_a_wrong_checksum() {
+    let mut reply = packed_share::pack(&plain_result()).unwrap();
+    let mut zstd = STANDARD
+        .decode(reply["packed"]["zstd"].as_str().unwrap())
+        .unwrap();
+    *zstd.last_mut().unwrap() ^= 1;
+    reply["packed"]["zstd"] = json!(STANDARD.encode(zstd));
+    let error = packed_share::unpack::<Value>(reply.clone()).unwrap_err();
+    assert_eq!(error.to_string(), "packed report checksum mismatch");
+    assert_peer_error(reply);
+}
+
+#[test]
 fn packed_worker_folders_rejects_trailing_compressed_data() {
     let mut reply = packed_share::pack(&plain_result()).unwrap();
     let mut zstd = STANDARD
@@ -240,10 +260,15 @@ fn packed_worker_folders_stops_a_small_expansion_over_64_mib_at_the_limit() {
     frame.push(b' ');
     assert!(frame.len() < 3_000);
 
-    let reply = json!({"packed":{"zstd":STANDARD.encode(frame),"bytes":64 * 1024 * 1024}});
-    let error = packed_share::unpack::<Value>(reply.clone()).unwrap_err();
-    assert_eq!(error.to_string(), "packed report length mismatch");
-    assert_peer_error(reply);
+    for (bytes, reason) in [
+        (64 * 1024 * 1024, "packed report length mismatch"),
+        (64 * 1024 * 1024 + 1, "packed report exceeds 64 MiB"),
+    ] {
+        let reply = json!({"packed":{"zstd":STANDARD.encode(&frame),"bytes":bytes}});
+        let error = packed_share::unpack::<Value>(reply.clone()).unwrap_err();
+        assert_eq!(error.to_string(), reason);
+        assert_peer_error(reply);
+    }
 }
 
 #[test]
