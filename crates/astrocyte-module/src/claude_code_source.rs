@@ -3,7 +3,7 @@
 //! Reads `~/.claude/projects/**/*.jsonl`, recursively: subagent transcripts
 //! live one level deeper than their session, under `<session>/subagents/`.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 #[cfg(any(test, feature = "test-support"))]
 use std::ffi::OsString;
 #[cfg(test)]
@@ -16,11 +16,13 @@ use astrocyte_core::app_rules::{CopyPolicy, Source, TranscriptApp};
 #[cfg(test)]
 use astrocyte_core::fact::ChargeBasis;
 use astrocyte_core::ingest::{EventRecordRequest, IngestError};
+use astrocyte_core::report::CLAUDE_RESPONSE_SETTLED_EARLY;
 use astrocyte_core::transcript_call::TranscriptCall;
 use astrocyte_readers::provider_identity::inferred_provider_from_model;
 use astrocyte_readers::sessions::claudecode::{
-    parse_claude_file_part, ClaudeCodeCall, ClaudeFileOptions, ClaudeParseCounts,
-    ClaudePrefixCheck, ClaudeResumePoint, ReadTransaction, CLAUDE_CODE_QUIET_WINDOW_MS,
+    parse_claude_file_part_with_payer, ClaudeCodeCall, ClaudeFileOptions, ClaudeParseCounts,
+    ClaudePayer, ClaudePrefixCheck, ClaudeResumePoint, ReadTransaction,
+    CLAUDE_CODE_QUIET_WINDOW_MS,
 };
 use astrocyte_readers::sessions::jsonl_resume::PartLimit;
 use rusqlite::params;
@@ -284,6 +286,7 @@ impl ClaudeCodeSource {
                     options: ClaudeFileOptions::default(),
                     unreadable: UnreadableFile::ReadOthers,
                     before_restart: None,
+                    payer: None,
                     track_checkpoints: true,
                 },
             };
@@ -300,7 +303,7 @@ struct ClaudeCodeFiles<'a> {
     state: &'a SharedState,
     root: &'a Path,
     cache: &'a mut ClaudeCodeCache,
-    files: ProjectFiles<'a, 'static>,
+    files: ProjectFiles<'a, 'static, 'static>,
 }
 
 impl BatchReader for ClaudeCodeFiles<'_> {
@@ -387,6 +390,7 @@ pub(crate) struct ClaudeCodeRead {
     pub(crate) outcome: ClaudeCodeDrainOutcome,
     pub(crate) requests: Vec<EventRecordRequest>,
     pub(crate) completed_at_ms: HashMap<String, Option<i64>>,
+    pub(crate) early_stops: HashSet<usize>,
     pub(crate) set_aside: Vec<crate::refresher::SetAsideRecord>,
     pub(crate) cache: ClaudeCodeCache,
     pub(crate) transactions: Vec<ReadTransaction>,
@@ -398,6 +402,7 @@ struct ClaudeCodeBatch {
     files: StagedFiles<Arc<ClaudeResumePoint>>,
     requests: Vec<EventRecordRequest>,
     completed_at_ms: HashMap<String, Option<i64>>,
+    early_stops: HashSet<usize>,
     set_aside: Vec<crate::refresher::SetAsideRecord>,
     /// Call histories changed by these files, until their write commits.
     transactions: Vec<ReadTransaction>,
@@ -427,6 +432,7 @@ pub(crate) fn read_projects(
     options: ClaudeFileOptions,
     unreadable: UnreadableFile,
     before_restart: Option<&mut dyn FnMut(bool) -> std::io::Result<u64>>,
+    payer: Option<ClaudePayer<'_>>,
 ) -> Result<ClaudeCodeRead, SourceDrainError> {
     let files = jsonl_files(root).map_err(|error| projects_root_error(root, &error))?;
     let mut reader = ProjectFiles {
@@ -438,6 +444,7 @@ pub(crate) fn read_projects(
         options,
         unreadable,
         before_restart,
+        payer,
         track_checkpoints: false,
     };
     let mut batch = ClaudeCodeBatch::default();
@@ -477,6 +484,7 @@ pub(crate) fn read_projects(
         outcome,
         requests: batch.requests,
         completed_at_ms: batch.completed_at_ms,
+        early_stops: batch.early_stops,
         set_aside: batch.set_aside,
         cache: batch.files.next,
         transactions: batch.transactions,
@@ -492,7 +500,7 @@ enum FileRead {
 }
 
 /// How to read each file of one projects directory.
-struct ProjectFiles<'a, 'r> {
+struct ProjectFiles<'a, 'r, 'p> {
     recorded_at_ms: i64,
     quiet_window_ms: i64,
     work_class: Option<&'a str>,
@@ -501,10 +509,11 @@ struct ProjectFiles<'a, 'r> {
     options: ClaudeFileOptions,
     unreadable: UnreadableFile,
     before_restart: Option<&'r mut (dyn FnMut(bool) -> std::io::Result<u64> + 'r)>,
+    payer: Option<ClaudePayer<'p>>,
     track_checkpoints: bool,
 }
 
-impl ProjectFiles<'_, '_> {
+impl ProjectFiles<'_, '_, '_> {
     fn read(
         &mut self,
         path: &Path,
@@ -545,7 +554,7 @@ impl ProjectFiles<'_, '_> {
                 Ok(*cutoff)
             }
         });
-        let (parse, transaction) = parse_claude_file_part(
+        let (parse, transaction) = parse_claude_file_part_with_payer(
             path,
             point.map(|point| ClaudeResumePoint::clone(point)),
             ClaudePrefixCheck::Window,
@@ -555,6 +564,7 @@ impl ProjectFiles<'_, '_> {
             stop,
             refresh.as_mut().map(|refresh| refresh as &mut _),
             part,
+            self.payer.as_mut(),
         );
         if let Some(reason) = parse.io_error {
             // Undo this file's staged call history at once, so its old resume
@@ -637,9 +647,13 @@ impl ProjectFiles<'_, '_> {
         for call in parse.calls {
             let locator = format!("{path:?}:line:{}", call.source_line);
             let completed = call.completed_at_ms;
+            let settled = call.settled_by_payer;
             match map_call(call) {
                 Ok(mut request) => {
                     request.work_class = self.work_class.map(str::to_owned);
+                    if settled {
+                        batch.early_stops.insert(batch.requests.len());
+                    }
                     batch
                         .completed_at_ms
                         .insert(request.producer_ref.clone(), completed);
@@ -751,7 +765,7 @@ fn jsonl_files(root: &Path) -> std::io::Result<Vec<(PathBuf, usize)>> {
     })
 }
 
-fn map_call(call: ClaudeCodeCall) -> Result<EventRecordRequest, String> {
+pub(crate) fn map_call(call: ClaudeCodeCall) -> Result<EventRecordRequest, String> {
     // Role and unit follow the vocabulary `thalamus` events already use for
     // the same traffic, so one population is not described two ways. Kind
     // and source follow the other session readers: `billed` counters, with
@@ -800,6 +814,9 @@ fn map_call(call: ClaudeCodeCall) -> Result<EventRecordRequest, String> {
         // Claude Code reports no separate reasoning count; none is invented.
     ]
     .into_iter()
+    // The join supplies these measurements; a partial transcript value cannot
+    // refuse a call that already has readable authoritative counts.
+    .filter(|_| !call.settled_by_payer)
     .filter_map(|(role, unit, source, quantity)| {
         let field = if role == "cache_write" { writes } else { field };
         quantity.map(|quantity| (role, unit, format!("{field}.{source}"), quantity))
@@ -845,6 +862,12 @@ fn map_call(call: ClaudeCodeCall) -> Result<EventRecordRequest, String> {
     .into())
 }
 
+pub(crate) struct ClaudePayerWait<'a> {
+    pub(crate) queue: &'a mut WaitQueue,
+    pub(crate) calls: &'a [WaitingCall],
+    pub(crate) early_stops: &'a HashSet<usize>,
+}
+
 /// Record every request in one transaction, skipping calls the `thalamus`
 /// gateway already recorded.
 ///
@@ -867,7 +890,7 @@ pub(crate) fn record_requests_in_lane(
     outcome: &mut ClaudeCodeDrainOutcome,
     stop_requested: &dyn Fn() -> bool,
     mode: DrainMode,
-    payer_wait: Option<(&mut WaitQueue, &[WaitingCall])>,
+    payer_wait: Option<ClaudePayerWait<'_>>,
 ) -> Result<(), SourceDrainError> {
     let coverage = Coverage::of(false, !outcome.read_errors.is_empty());
     record_requests_with_coverage(
@@ -895,13 +918,13 @@ fn record_requests_with_coverage(
     outcome: &mut ClaudeCodeDrainOutcome,
     stop_requested: &dyn Fn() -> bool,
     mode: DrainMode,
-    payer_wait: Option<(&mut WaitQueue, &[WaitingCall])>,
+    payer_wait: Option<ClaudePayerWait<'_>>,
     coverage: Coverage,
     save_files: Option<super::harness_drain::file_history::SaveFiles<'_>>,
 ) -> Result<(), SourceDrainError> {
     let payer_has_work = payer_wait
         .as_ref()
-        .is_some_and(|(queue, calls)| !queue.is_empty() || !calls.is_empty());
+        .is_some_and(|wait| !wait.queue.is_empty() || !wait.calls.is_empty());
     if !save_files.as_ref().is_some_and(|files| files.has_work())
         && !payer_has_work
         && !mode.has_work(requests.len(), set_aside.len())
@@ -926,25 +949,26 @@ fn record_requests_with_coverage(
         )?;
         let resolution = payer_wait
             .as_ref()
-            .map(|(queue, calls)| {
-                queue.resolve_in_tx(
+            .map(|wait| {
+                wait.queue.resolve_with_early_stops(
                     tx,
                     "claude-code",
-                    calls,
+                    wait.calls,
                     recorded_at_ms,
                     super::thalamus_payer_join::snapshot_wait_enabled(state),
                     super::thalamus_payer_join::PayerReads::of(state),
+                    wait.early_stops,
                 )
             })
             .transpose()?;
         let requests = resolution
             .as_ref()
-            .map_or(requests, |resolved| resolved.ready.as_slice());
+            .map_or(requests, |(resolved, _)| resolved.ready.as_slice());
         let mut dispositions = Vec::with_capacity(requests.len());
         let mut thalamus_skips = 0usize;
         let mut copies_skipped = 0usize;
         let mut quarantined_refs = BTreeSet::new();
-        for request in requests {
+        for (index, request) in requests.iter().enumerate() {
             if stop_requested() {
                 stopped = true;
                 return Err("Claude Code ingest stopped".to_string());
@@ -1003,6 +1027,17 @@ fn record_requests_with_coverage(
             {
                 quarantined_refs.insert(request.producer_ref.clone());
             }
+            if result.disposition == astrocyte_core::ingest::RecordDisposition::Recorded
+                && resolution
+                    .as_ref()
+                    .is_some_and(|(_, early_ready)| early_ready.contains(&index))
+            {
+                super::thalamus_payer_source::count_coverage(
+                    tx,
+                    CLAUDE_RESPONSE_SETTLED_EARLY,
+                    &result.event_id,
+                )?;
+            }
             dispositions.push(result.disposition);
         }
         let mark = mode.is_full().then(|| {
@@ -1043,10 +1078,10 @@ fn record_requests_with_coverage(
     );
     outcome.rows_recorded += tally.recorded;
     outcome.exact_redeliveries += tally.exact_redeliveries;
-    if let (Some((queue, _)), Some(resolved)) = (payer_wait, resolution) {
+    if let (Some(wait), Some((resolved, _))) = (payer_wait, resolution) {
         outcome.exact_redeliveries += resolved.already_recorded;
-        *queue = resolved.next;
-        state.set_payer_waiting(source_key, queue.len());
+        *wait.queue = resolved.next;
+        state.set_payer_waiting(source_key, wait.queue.len());
         thalamus_payer_join::warn_overflow(source_key, resolved.overflowed);
     }
     outcome.quarantined_redeliveries += tally.quarantined_redeliveries;

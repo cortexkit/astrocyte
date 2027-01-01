@@ -43,7 +43,7 @@ pub(super) struct FinishedCall {
     stop_reason: u8,
     /// Index into `words`, or `NO_WORD`.
     speed: u8,
-    split_from_turns: bool,
+    flags: u8,
     turns: u16,
 }
 
@@ -51,6 +51,8 @@ const COUNTERS: usize = 6;
 const OCCURRED: u8 = 1 << 6;
 const COMPLETED: u8 = 1 << 7;
 const NO_WORD: u8 = u8::MAX;
+const SPLIT_FROM_TURNS: u8 = 1;
+const SETTLED_BY_PAYER: u8 = 2;
 
 /// What is known about the call a record names.
 pub(super) enum Recalled {
@@ -58,6 +60,8 @@ pub(super) enum Recalled {
     Unknown,
     /// The whole call, as it was before it was shortened.
     Call(Box<CallAggregate>),
+    /// The payer settled the response; a late transcript line cannot change it.
+    SettledByPayer,
     /// The record names another message, session, directory or model.
     Disagrees,
 }
@@ -126,6 +130,7 @@ impl FinishedCalls {
             occurred_at_ms,
             completed_at_ms,
             stop_reason,
+            settled_by_payer,
             usage,
             turns,
             speed,
@@ -170,7 +175,8 @@ impl FinishedCalls {
             present,
             stop_reason: self.word_index(stop_reason.as_deref())?,
             speed: self.word_index(speed.as_deref())?,
-            split_from_turns: usage.split_from_turns,
+            flags: (u8::from(usage.split_from_turns) * SPLIT_FROM_TURNS)
+                | (u8::from(*settled_by_payer) * SETTLED_BY_PAYER),
             turns: *turns,
         })
     }
@@ -196,11 +202,12 @@ impl FinishedCalls {
 
     /// The finished call that `record` is a late line of.
     pub(super) fn recall(&self, record: &UsageRecord) -> Recalled {
-        let key = short_digest(record.key.as_bytes());
-        let Ok(index) = self.rows.binary_search_by_key(&key, |row| row.key) else {
+        let Some(row) = self.get(&record.key) else {
             return Recalled::Unknown;
         };
-        let row = &self.rows[index];
+        if row.flags & SETTLED_BY_PAYER != 0 {
+            return Recalled::SettledByPayer;
+        }
         let identity = identity_digest([
             record.request_id.as_deref(),
             record.message_id.as_deref(),
@@ -228,6 +235,7 @@ impl FinishedCalls {
                     .has(COMPLETED)
                     .then(|| row.occurred_at_ms + i64::from(row.completed_after_ms)),
                 stop_reason: self.word(row.stop_reason),
+                settled_by_payer: false,
                 usage: ClaudeCallUsage {
                     input: counter(0),
                     output: counter(1),
@@ -235,7 +243,7 @@ impl FinishedCalls {
                     cache_write_5m: counter(3),
                     cache_write_1h: counter(4),
                     cache_write_unsplit: counter(5),
-                    split_from_turns: row.split_from_turns,
+                    split_from_turns: row.flags & SPLIT_FROM_TURNS != 0,
                 },
                 turns: row.turns,
                 speed: self.word(row.speed),
@@ -245,6 +253,17 @@ impl FinishedCalls {
             emitted: true,
             changed: false,
         }))
+    }
+
+    fn get(&self, key: &str) -> Option<&FinishedCall> {
+        let key = short_digest(key.as_bytes());
+        let index = self.rows.binary_search_by_key(&key, |row| row.key).ok()?;
+        Some(&self.rows[index])
+    }
+
+    pub(super) fn started(&self, key: &str) -> Option<i64> {
+        let row = self.get(key)?;
+        row.has(OCCURRED).then_some(row.occurred_at_ms)
     }
 
     /// Add calls, replacing the earlier form of those that are known.
@@ -295,6 +314,7 @@ mod tests {
                 occurred_at_ms: Some(1_000),
                 completed_at_ms: Some(4_000),
                 stop_reason: Some("end_turn".into()),
+                settled_by_payer: false,
                 usage: ClaudeCallUsage {
                     input: Some(0),
                     output: Some(u64::from(u32::MAX)),

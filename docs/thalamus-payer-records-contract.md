@@ -207,7 +207,8 @@ is undone.
   and model at that mode's rates, with no fallback to standard.
 - **Waiting.** The payer row and the transcript row are written separately. A
   completed transcript call in a session listed in `payer_session` waits
-  10 minutes, the readers' existing quiet window, for its payer row. If a read of
+  up to ten minutes for its payer row, separately from any wait for transcript
+  completion. If a read of
   the payer store that began after that finds none, a call with transcript
   counts is recorded with basis unknown and no account. Coverage counts those
   calls, and health does not change. A declared OpenCode 2 error reply without
@@ -342,6 +343,20 @@ unknown counter, `usage_by_model` on a `main` row alongside `usage`, or
 `reasoning_tokens` without `reasoning_included_in_output` sets the payer row
 aside, as do missing counters named in `estimated` and an empty `estimated`
 list.
+
+A response without `stop_reason` in a THALAMUS-declared Claude Code folder can
+be recorded before its file has been quiet for ten minutes. The mirrored `main`
+rows must agree under the payer join for the same native session and step
+reference (`requestId`, or `message.id` when there is no request ID), and a row
+with outcome `cut` or `failed` must supply readable counts. The join uses those
+counts, not the partial transcript counts. An absent, count-free, completed, or
+conflicting row does not by itself release an incomplete response. The full pass
+discovers new transcript lines; a payer-only fast pass can settle a response
+that was already read, without opening the transcript. A response recorded this
+way is not changed or set aside by later transcript lines or a restart. Calls
+inside that response still wait for the transcript's `stop_reason` or file quiet
+and use their own counts. The session is not acknowledged for deletion until
+they, too, are recorded. Personal Claude Code folders keep the transcript rule.
 
 A completed OpenCode 2 assistant message with an error but no `tokens` in a
 THALAMUS-declared store needs the matched row's counts, estimated or reported.

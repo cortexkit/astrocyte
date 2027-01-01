@@ -641,13 +641,20 @@ Rules that affect what is recorded:
   its own per-message root without substituting session coordinates.
 - A Claude Code response is written as one record per content block, each
   carrying the whole response's usage. A later copy with a lower counter
-  refuses the call instead of lowering it. A call without `stop_reason` is
-  recorded once its file has not grown for ten minutes
-  (`CLAUDE_CODE_QUIET_WINDOW_MS`), with a null `terminal_status`. A call
+  refuses the call instead of lowering it. A call without `stop_reason` normally
+  waits until its file has not grown for ten minutes
+  (`CLAUDE_CODE_QUIET_WINDOW_MS`) and is recorded with a null `terminal_status`.
+  In a THALAMUS-declared folder only, a matching `main` payer row with outcome
+  `cut` or `failed` and readable, nonconflicting counts can settle the response
+  earlier. The join records the payer's counts, and later lines cannot change
+  that response or set it aside, even after a restart. Missing, count-free,
+  completed, or conflicting rows do not shorten the transcript's wait. A call
   already recorded by the retired `thalamus` gateway producer, matched on
   `vendor_request_id`, is skipped. Tests:
   `per_block_copies_of_one_call_become_one_event_at_the_per_field_max`,
   `an_interrupted_call_is_ingested_once_after_the_quiet_window_with_null_status`,
+  `thalamus_stopped_claude_counts_on_the_next_growing_pass_and_blocks_its_key`,
+  `thalamus_claude_incomplete_replies_without_an_agreed_counted_stop_wait_for_quiet`,
   `a_call_already_recorded_by_thalamus_is_skipped`.
 - A Claude Code call is keyed by its `requestId`, the Anthropic `request-id`
   response header. A company's own Anthropic gateway may drop or replace that
@@ -671,9 +678,10 @@ Rules that affect what is recorded:
   Each becomes an event with its own counts and the response's time, session and
   project. The advisor's event has the advisor's model, and a summary has the
   response's. Neither has a `vendor_request_id` or a `terminal_status`: both
-  belong to the response. The rules for a call hold for it as well: it is recorded
-  when the response is complete, a later line may only grow it, and a copy written
-  by a compaction is no new call. A count that can't be read sets the call aside
+  belong to the response. It still waits for the response's `stop_reason` or
+  ten minutes of file quiet, even if a payer row already settled the response.
+  A later line may only grow its usage, and a copy written by a compaction is no
+  new call. A count that can't be read sets the call aside
   with its line and leaves the response alone. Entries of any other type are not
   recorded, because nothing says whether the response's counts include them. The
   drain log names each file that has some.
@@ -682,6 +690,7 @@ Rules that affect what is recorded:
   speed figures leave it out. Tests:
   `the_calls_inside_a_response_are_recorded_beside_it_and_are_no_steps`,
   `a_call_inside_a_response_follows_the_rules_of_a_call`,
+  `thalamus_stopped_claude_response_and_its_part_keep_their_own_completion_after_restart`,
   `a_copy_written_by_a_compaction_repeats_no_call_inside_a_response`,
   `an_unreadable_call_inside_a_response_is_set_aside_with_its_place`,
   `an_unknown_shape_costs_the_response_nothing`,
@@ -1491,7 +1500,14 @@ the call unlinked. When otherwise compatible payer rows join the same call,
 their non-null IDs must agree to name a hold. Disagreeing IDs leave the call
 unlinked without changing its other payer facts.
 
-Without a matching row, the parsed call waits in the reader's bounded queue until
+Claude Code's full pass discovers new transcript lines in declared folders. The
+fast pass can settle an already-read response when new Claude Code `main` payer
+rows were mirrored, without reopening the transcript or changing its quiet clock.
+There is no early-settlement lookup on an idle pass. Tests:
+`thalamus_failed_claude_payer_only_fast_pass_settles_without_opening_the_file`,
+`claude_payer_completion_queries_only_pending_responses_after_a_change`.
+
+Without a matching row, the call waits in the reader's bounded queue after transcript completion until
 a payer read succeeds that began at least ten minutes after the call completed.
 While the payer store can't be read, it goes on waiting, because nobody could
 look. After a restart nobody has looked yet either. A store that was never there
@@ -1510,7 +1526,7 @@ unknown immediately, and a warning says how many. Tests:
 `a_missing_payer_store_needs_a_complete_module_listing_to_end_a_wait`,
 `payer_wait_queue_bound_records_overflow_unknown_and_says_how_many`.
 
-While a call waits, the reader's deletion acknowledgements and the session source's
+While a call waits for completion or its payer, the reader's deletion acknowledgements and the session source's
 watermark don't move past it, and the source counts as having something left to
 read. So the multiplier's day waits too. A file reader's durable position waits as
 well. An OpenCode reader reads on and saves the waiting calls as open ones, so a

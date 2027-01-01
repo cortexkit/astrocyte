@@ -19,9 +19,10 @@ use astrocyte_core::{
     ingest::{EventRecordRequest, IngestError, StepDetail},
     opencode_provider,
     plan_credit::{self, PlanCredit, StatedSignIn},
+    report::DISMISSED_WITHOUT_COUNTS,
     run_event::budget_ends,
 };
-use rusqlite::{params, OptionalExtension, Transaction};
+use rusqlite::{params, Connection, OptionalExtension, Transaction};
 
 use super::{
     harness_drain::{self, DrainMode, HarnessSource},
@@ -43,7 +44,6 @@ const PAGE_LIMIT: i64 = 512;
 thread_local! {
     static SESSION_ROWS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
-pub(super) const DISMISSED_WITHOUT_COUNTS: &str = "dismissed_without_counts";
 const LATE_MAIN_LOOKUP_SQL: &str = "SELECT EXISTS(SELECT 1 FROM usage_event WHERE event_id=?1)
     OR EXISTS(SELECT 1 FROM thalamus_payer_coverage WHERE kind=?2 AND identity=?1)";
 
@@ -194,19 +194,21 @@ impl ThalamusPayerSource {
                     || cursor.through != page.through
                     || cursor.link_through != page.link_through
             });
-            let (newly_seen, newly_read, ended) = mode.write(state, SOURCE_KEY, |tx| {
+            let (newly_seen, newly_read, ended, claude_changed) = mode.write(state, SOURCE_KEY, |tx| {
                 harness_drain::ensure_runtime_row_in_tx(tx,SOURCE_KEY).map_err(sql)?;
                 for session in &page.sessions {
                     tx.execute("INSERT OR IGNORE INTO thalamus_payer_session(harness,session,owner_principal,declared_at_ms) VALUES (?1,?2,?3,?4)",params![session.harness,session.session,session.owner,session.declared_at]).map_err(sql)?;
                 }
                 let mut evidence = page.evidence.clone();
                 let mut newly_read = 0;
+                let mut claude_changed = false;
                 let mut ended = std::collections::BTreeSet::new();
                 for record in &page.evidence {
                     count_coverage(tx,"set_aside",&record.locator)?;
                 }
                 for record in &page.rows {
                     if !page.filling_links && mirror(tx, &page.incarnation, record)? {
+                        claude_changed |= record.harness == "claude-code" && record.request_kind == "main";
                         if let Some(reason) = record_row(state,tx,record,at)? {
                             evidence.push(SetAsideRecord {locator:format!("{}:seq:{}:attempt:{}",self.path.display(),record.seq,record.attempt_id),reason, spending_missing: true });
                             count_coverage(tx,"set_aside",&record.attempt_id)?;
@@ -226,8 +228,11 @@ impl ThalamusPayerSource {
                 if complete {
                     store_watermark_in_tx(tx,at)?;
                 }
-                Ok(((newly_seen,newly_read,ended),None))
+                Ok(((newly_seen,newly_read,ended,claude_changed),None))
             })?;
+            if claude_changed {
+                state.note_claude_payer_rows();
+            }
             state.retire_ended_runs(ended);
             // Most payer rows only say who paid for a call that a transcript
             // reader records. Compare unreadable rows with the rows that were
@@ -1031,6 +1036,7 @@ pub(crate) enum PayerMatch {
         admission_id: Option<String>,
         cache_split: CacheSplitMatch,
         stopped_usage: Option<Box<SingleModelAttemptUsage>>,
+        counted_stop: bool,
         reported_usage: Option<Box<SingleModelAttemptUsage>>,
         provider_model: Option<(String, String)>,
         requested_mode: Option<String>,
@@ -1190,6 +1196,7 @@ struct MirroredPayer {
     plan_credit: Option<PlanCredit>,
     sign_in: SignIn,
     usage: MainUsage,
+    counted_stop: bool,
 }
 
 impl MirroredPayer {
@@ -1206,7 +1213,7 @@ impl MirroredPayer {
 }
 
 fn payer_rows(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     harness: &str,
     session: &str,
     step: &str,
@@ -1230,7 +1237,8 @@ fn payer_rows(
         };
         // The app can have stored zeros or a start value for a request that didn't
         // finish, so what the provider had reported by then decides.
-        if row.get(12).map_err(sql)? {
+        let stopped = row.get(12).map_err(sql)?;
+        if stopped {
             usage.counters = match usage.counters {
                 MainCounters::Reported { usage, .. } if !usage.measurements.is_empty() => {
                     MainCounters::Stopped(usage)
@@ -1248,6 +1256,9 @@ fn payer_rows(
             admission_id: row.get(7).map_err(sql)?,
             plan_credit: read_plan_credit(row, 8).map_err(sql)?,
             sign_in: SignIn::read(row, 10).map_err(sql)?,
+            counted_stop: stopped
+                && matches!(&usage.counters,
+                MainCounters::Stopped(usage) if !usage.measurements.is_empty()),
             usage,
         });
     }
@@ -1255,7 +1266,7 @@ fn payer_rows(
 }
 
 pub(crate) fn payer_match(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     harness: &str,
     session: &str,
     step: &str,
@@ -1282,7 +1293,7 @@ pub(crate) fn stopped_usage_for_recorded_pi_copy(
 }
 
 fn match_payer_rows(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     harness: &str,
     session: &str,
     step: &str,
@@ -1364,6 +1375,7 @@ fn match_payer_rows(
         admission_id,
         cache_split,
         stopped_usage,
+        counted_stop: rows.iter().any(|row| row.counted_stop),
         reported_usage,
         provider_model,
         requested_mode: requested_mode.clone(),

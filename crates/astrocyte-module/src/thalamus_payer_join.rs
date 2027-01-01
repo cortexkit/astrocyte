@@ -6,12 +6,12 @@ use astrocyte_core::{
     claude_part,
     fact::{event_id, ChargeBasis},
     ingest::{EventRecordRequest, PI_CACHE_WRITE},
+    report::DISMISSED_WITHOUT_COUNTS,
 };
-use rusqlite::{params, OptionalExtension, Transaction};
+use rusqlite::{params, Connection, OptionalExtension, Transaction};
 
 use super::thalamus_payer_source::{
     count_coverage, mark_conflicts, payer_match, CacheSplitMatch, PayerMatch,
-    DISMISSED_WITHOUT_COUNTS,
 };
 
 /// What the source of a measurement taken from a payer record starts with.
@@ -302,7 +302,32 @@ impl WaitQueue {
         await_session_snapshot: bool,
         payer_reads: PayerReads,
     ) -> Result<Resolution, String> {
+        self.resolve_with_early_stops(
+            tx,
+            harness,
+            calls,
+            now_ms,
+            await_session_snapshot,
+            payer_reads,
+            &HashSet::new(),
+        )
+        .map(|(resolution, _)| resolution)
+    }
+
+    /// Also returns the positions of payer-settled responses in the ready list.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn resolve_with_early_stops(
+        &self,
+        tx: &Transaction<'_>,
+        harness: &str,
+        calls: &[WaitingCall],
+        now_ms: i64,
+        await_session_snapshot: bool,
+        payer_reads: PayerReads,
+        early_stops: &HashSet<usize>,
+    ) -> Result<(Resolution, HashSet<usize>), String> {
         let looked_at = payer_reads.looked_at(now_ms);
+        let mut early_ready = HashSet::new();
         let mut result = Resolution {
             ready: Vec::new(),
             declared_pi: Vec::new(),
@@ -321,12 +346,12 @@ impl WaitQueue {
                     .map(|(key, call)| (key.clone(), call.clone())),
             );
         }
-        for (was_waiting, call) in self
-            .waiting
-            .values()
-            .map(|call| (true, call))
-            .chain(calls.iter().map(|call| (false, call)))
-        {
+        for (incoming, call) in self.waiting.values().map(|call| (None, call)).chain(
+            calls
+                .iter()
+                .enumerate()
+                .map(|(index, call)| (Some(index), call)),
+        ) {
             if Self::deferred(&self.deferred_sessions, call) {
                 continue;
             }
@@ -341,7 +366,12 @@ impl WaitQueue {
             // durable cursor. Keep its completion and payload; the roots reader
             // refreshes only the queued session attribution from declarations.
             let key = (id.clone(), call.pi_location.clone());
-            if !was_waiting && self.waiting.contains_key(&key) {
+            if incoming.is_some() && self.waiting.contains_key(&key) {
+                continue;
+            }
+            let early = incoming.is_some_and(|index| early_stops.contains(&index));
+            if early && event_recorded(tx, &id)? {
+                result.already_recorded += 1;
                 continue;
             }
             if call.requires_payer_usage {
@@ -362,18 +392,14 @@ impl WaitQueue {
                 continue;
             }
             let native_session = call.native_session();
-            let owner: Option<Option<String>> = tx
-                .query_row(
-                    "SELECT owner_principal FROM thalamus_payer_session WHERE harness=?1 AND session=?2",
-                    params![harness, native_session],
-                    |row| row.get(0),
-                )
-                .optional()
-                .map_err(|e| e.to_string())?;
+            let owner = payer_session_owner(tx, harness, native_session)?;
             let (Some(native_session), Some(owner)) = (
                 native_session,
                 owner.or_else(|| call.requires_payer_usage.then_some(None)),
             ) else {
+                if early {
+                    return Err("Claude Code stopped response lost its payer session".into());
+                }
                 if await_session_snapshot && call.native_session().is_some() {
                     let start = match request.occurred_at_ms.or(call.completed_at_ms) {
                         Some(start) => start,
@@ -422,7 +448,23 @@ impl WaitQueue {
             // and both calls wait for it.
             let response = claude_part::response_of(&request.producer, &request.producer_ref);
             let step = response.unwrap_or(&request.producer_ref);
-            match payer_match(tx, harness, native_session, step)? {
+            let payer = payer_match(tx, harness, native_session, step)?;
+            // A response emitted early has no transcript counts to fall back
+            // to. Retry the staged read if the mirror changed before recording.
+            if early
+                && !matches!(
+                    &payer,
+                    PayerMatch::Found {
+                        counted_stop: true,
+                        ..
+                    }
+                )
+            {
+                return Err(
+                    "Claude Code stopped response lost its authoritative payer counts".into(),
+                );
+            }
+            match payer {
                 // The rest of the record describes the response, not this call:
                 // its counts, its model, its speed and its budget hold.
                 PayerMatch::Found {
@@ -450,6 +492,7 @@ impl WaitQueue {
                     reported_usage,
                     provider_model,
                     requested_mode,
+                    ..
                 } => {
                     ready.charge_basis = basis;
                     ready.auth_selection = Some(auth);
@@ -504,11 +547,28 @@ impl WaitQueue {
             if call.requires_payer_usage && ready.measurements.is_empty() {
                 count_coverage(tx, DISMISSED_WITHOUT_COUNTS, &id)?;
             } else {
+                if early {
+                    early_ready.insert(result.ready.len());
+                }
                 result.push_ready(call, ready);
             }
         }
-        Ok(result)
+        Ok((result, early_ready))
     }
+}
+
+pub(super) fn payer_session_owner(
+    conn: &Connection,
+    harness: &str,
+    session: Option<&str>,
+) -> Result<Option<Option<String>>, String> {
+    conn.query_row(
+        "SELECT owner_principal FROM thalamus_payer_session WHERE harness=?1 AND session=?2",
+        params![harness, session],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(|e| e.to_string())
 }
 
 fn dismissed_without_counts(tx: &Transaction<'_>, id: &str) -> Result<bool, String> {

@@ -4,18 +4,25 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
-use astrocyte_readers::sessions::claudecode::{ClaudeFileOptions, CLAUDE_CODE_QUIET_WINDOW_MS};
+use astrocyte_core::fact::event_id;
+use astrocyte_core::ingest::EventRecordRequest;
+use astrocyte_core::report::CLAUDE_RESPONSE_SETTLED_EARLY;
+use astrocyte_readers::sessions::claudecode::{
+    ClaudeFileOptions, ClaudePayer, ClaudeResumePoint, PayerCheck, ReadTransaction,
+    CLAUDE_CODE_QUIET_WINDOW_MS,
+};
 use serde::Deserialize;
 
-use super::claude_code_source::{self, ClaudeCodeCache, ClaudeCodeDrainOutcome};
+use super::claude_code_source::{self, ClaudeCodeCache, ClaudeCodeDrainOutcome, ClaudePayerWait};
 use super::declared_roots::{
     self, write_ack_and_publish as write_ack, Ack, Contained, CutoffDeferrals, CutoffRefreshIssue,
     ReadThrough, RootsFile,
 };
 use super::harness_drain::{self, DrainHealth, HarnessSource};
-use super::thalamus_payer_join::{WaitQueue, WaitingCall};
+use super::thalamus_payer_join::{payer_session_owner, WaitQueue, WaitingCall};
+use super::thalamus_payer_source::{payer_match, PayerMatch};
 use super::SourceDrainError;
 use crate::harness_paths::ClaudeSessionPaths;
 use crate::state::SharedState;
@@ -34,6 +41,27 @@ struct Root {
     done_at_ms: Option<i64>,
     #[serde(default, deserialize_with = "declared_roots::imported_through_bytes")]
     imported_through_bytes: Option<u64>,
+}
+
+impl Root {
+    fn waiting_call(
+        &self,
+        mut request: EventRecordRequest,
+        completed_at_ms: Option<i64>,
+    ) -> WaitingCall {
+        request.runner = Some("thalamus".into());
+        let native_session = self.owner_session.as_ref().map(|owner| {
+            request.session = Some(owner.clone());
+            self.session.clone()
+        });
+        WaitingCall {
+            request,
+            completed_at_ms,
+            native_session,
+            pi_location: None,
+            requires_payer_usage: false,
+        }
+    }
 }
 
 fn deserialize_owner_session<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
@@ -59,7 +87,7 @@ enum SessionState {
 #[derive(Default)]
 struct Cache {
     roots: Vec<Root>,
-    resumes: HashMap<PathBuf, ClaudeCodeCache>,
+    resumes: HashMap<PathBuf, CachedRead>,
     // Like the resume points, these boundaries are known only in this process.
     cutoffs: HashMap<PathBuf, Option<u64>>,
     cutoff_deferrals: CutoffDeferrals,
@@ -68,6 +96,70 @@ struct Cache {
     blocked: HashSet<String>,
     ack: Option<Ack>,
     payer_wait: WaitQueue,
+    payer_revision: u64,
+}
+
+struct CachedRead {
+    /// Deferred folders keep their file offsets but cannot settle responses.
+    root: Option<Root>,
+    files: ClaudeCodeCache,
+}
+
+#[cfg(test)]
+thread_local! {
+    static PAYER_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn check_payer(
+    state: &SharedState,
+    session: Option<&str>,
+    step: &str,
+    kind: PayerCheck,
+) -> Result<bool, String> {
+    #[cfg(test)]
+    PAYER_CHECKS.with(|count| count.set(count.get() + 1));
+    let id = event_id(claude_code_source::CLAUDE_CODE_SOURCE_KEY, None, step)
+        .map_err(|error| format!("derive Claude Code identity: {error:?}"))?;
+    state.with_conn(|conn| {
+        let recorded: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM thalamus_payer_coverage WHERE kind=?1 AND identity=?2)",
+            (CLAUDE_RESPONSE_SETTLED_EARLY, id),
+            |row| row.get(0),
+        ).map_err(|error| error.to_string())?;
+        if recorded || matches!(kind, PayerCheck::Recorded) {
+            return Ok(recorded);
+        }
+        let Some(session) = session else {
+            return Ok(false);
+        };
+        Ok(matches!(
+            payer_match(conn, "claude-code", session, step)?,
+            PayerMatch::Found {
+                counted_stop: true,
+                ..
+            }
+        ) && payer_session_owner(conn, "claude-code", Some(session))?.is_some())
+    })
+}
+
+fn payer_lookup<'a>(
+    state: &'a SharedState,
+    root: &'a Root,
+    error: &'a mut Option<String>,
+) -> impl FnMut(Option<&str>, &str, PayerCheck) -> bool + 'a {
+    move |session, step, kind| {
+        if error.is_some() {
+            return false;
+        }
+        let session = root
+            .owner_session
+            .as_ref()
+            .map_or(session, |_| Some(root.session.as_str()));
+        check_payer(state, session, step, kind).unwrap_or_else(|reason| {
+            *error = Some(reason);
+            false
+        })
+    }
 }
 
 pub(crate) struct ClaudeThalamusSource {
@@ -128,7 +220,11 @@ impl ClaudeThalamusSource {
                             &mut ClaudeCodeDrainOutcome::default(),
                             &|| stop.load(Ordering::Relaxed),
                             harness_drain::DrainMode::Full,
-                            Some((&mut cache.payer_wait, &[])),
+                            Some(ClaudePayerWait {
+                                queue: &mut cache.payer_wait,
+                                calls: &[],
+                                early_stops: &HashSet::new(),
+                            }),
                         )?;
                         if !cache.payer_wait.is_empty() {
                             return Ok(DrainHealth::default());
@@ -227,6 +323,8 @@ impl ClaudeThalamusSource {
         let mut refs_by_session = HashMap::new();
         let mut blocked = cache.blocked.clone();
         let mut requests = Vec::new();
+        let mut early_stops = HashSet::new();
+        let payer_revision = state.claude_payer_revision();
         let mut set_aside = Vec::new();
         let mut outcome = ClaudeCodeDrainOutcome::default();
         let mut accepted = HashSet::new();
@@ -280,7 +378,11 @@ impl ClaudeThalamusSource {
                     continue;
                 }
             };
-            let previous = cache.resumes.get(&canonical).cloned().unwrap_or_default();
+            let previous = cache
+                .resumes
+                .get(&canonical)
+                .map(|read| read.files.clone())
+                .unwrap_or_default();
             let mut refresh_issue = None;
             let options = ClaudeFileOptions {
                 final_tail: root.state == SessionState::Done,
@@ -330,6 +432,7 @@ impl ClaudeThalamusSource {
                     }
                 }
             };
+            let mut payer_error = None;
             let read = match projects {
                 Some(projects) => claude_code_source::read_projects(
                     &projects,
@@ -342,11 +445,16 @@ impl ClaudeThalamusSource {
                     options,
                     claude_code_source::UnreadableFile::FailRead,
                     Some(&mut refresh),
+                    Some(ClaudePayer {
+                        revision: payer_revision,
+                        check: &mut payer_lookup(state, root, &mut payer_error),
+                    }),
                 ),
                 None => Ok(claude_code_source::ClaudeCodeRead {
                     outcome: ClaudeCodeDrainOutcome::default(),
                     requests: vec![],
                     completed_at_ms: HashMap::new(),
+                    early_stops: HashSet::new(),
                     set_aside: vec![],
                     cache: ClaudeCodeCache::default(),
                     transactions: Vec::new(),
@@ -363,7 +471,13 @@ impl ClaudeThalamusSource {
                     CutoffRefreshIssue::Unconfirmed => {
                         // Keep the previous resume points so the next pass
                         // still detects the replacement.
-                        resumes.insert(canonical.clone(), previous);
+                        resumes.insert(
+                            canonical.clone(),
+                            CachedRead {
+                                root: None,
+                                files: previous,
+                            },
+                        );
                         deferred_folders.push(canonical);
                         deferred_sessions.insert(root.session.clone());
                     }
@@ -375,6 +489,9 @@ impl ClaudeThalamusSource {
                 new_cutoffs.push((canonical.clone(), cutoff));
             }
             transactions.extend(read.transactions);
+            if let Some(error) = payer_error {
+                return Err(error.into());
+            }
             if read.outcome.counts.calls_refused > 0 || !read.set_aside.is_empty() {
                 blocked.insert(root.session.clone());
             }
@@ -395,28 +512,25 @@ impl ClaudeThalamusSource {
                     .map(|r| r.producer_ref.clone())
                     .collect::<HashSet<_>>(),
             );
-            requests.extend(read.requests.into_iter().map(|mut request| {
-                request.runner = Some("thalamus".into());
-                let native_session = if let Some(owner_session) = &root.owner_session {
-                    request.session = Some(owner_session.clone());
-                    Some(root.session.clone())
-                } else {
-                    None
-                };
-                WaitingCall {
-                    completed_at_ms: read
-                        .completed_at_ms
-                        .get(&request.producer_ref)
-                        .copied()
-                        .flatten(),
-                    request,
-                    native_session,
-                    pi_location: None,
-                    requires_payer_usage: false,
+            for (index, request) in read.requests.into_iter().enumerate() {
+                let completed = read
+                    .completed_at_ms
+                    .get(&request.producer_ref)
+                    .copied()
+                    .flatten();
+                if read.early_stops.contains(&index) {
+                    early_stops.insert(requests.len());
                 }
-            }));
+                requests.push(root.waiting_call(request, completed));
+            }
             set_aside.extend(read.set_aside);
-            resumes.insert(canonical, read.cache);
+            resumes.insert(
+                canonical,
+                CachedRead {
+                    root: Some(root.clone()),
+                    files: read.cache,
+                },
+            );
         }
         if registry_valid {
             let aliases = roots
@@ -473,7 +587,11 @@ impl ClaudeThalamusSource {
             &mut outcome,
             &|| stop.load(Ordering::Relaxed),
             harness_drain::DrainMode::Full,
-            Some((queue, &requests)),
+            Some(ClaudePayerWait {
+                queue,
+                calls: &requests,
+                early_stops: &early_stops,
+            }),
         )?;
         if let Some(queue) = staged_queue {
             cache.payer_wait = queue;
@@ -482,6 +600,7 @@ impl ClaudeThalamusSource {
             transaction.commit();
         }
         cache.resumes = resumes;
+        cache.payer_revision = payer_revision;
         cache.cutoffs.extend(new_cutoffs);
         cache
             .cutoff_deferrals
@@ -560,6 +679,89 @@ impl ClaudeThalamusSource {
         }
         Ok(declared_roots::drain_health(problems, cutoff_problems))
     }
+
+    fn settle_read_responses(
+        state: &SharedState,
+        at: i64,
+        stop: &AtomicBool,
+        cache: &mut Cache,
+    ) -> Result<(), SourceDrainError> {
+        let revision = state.claude_payer_revision();
+        let mut transactions: Vec<ReadTransaction> = Vec::new();
+        let mut updates = Vec::new();
+        let result = (|| {
+            let mut requests = Vec::new();
+            let mut early_stops = HashSet::new();
+            if cache.payer_revision != revision {
+                for (folder, read) in &cache.resumes {
+                    let Some(root) = &read.root else { continue };
+                    let mut error = None;
+                    for (path, point) in &read.files.resume {
+                        if stop.load(Ordering::Relaxed) {
+                            return Err(SourceDrainError::Stopped);
+                        }
+                        if point.pending_calls() == 0 {
+                            continue;
+                        }
+                        let (point, calls, transaction) = ClaudeResumePoint::clone(point)
+                            .settle_pending(&mut ClaudePayer {
+                                revision,
+                                check: &mut payer_lookup(state, root, &mut error),
+                            });
+                        transactions.push(transaction);
+                        if let Some(error) = error {
+                            return Err(error.into());
+                        }
+                        updates.push((folder.clone(), path.clone(), point));
+                        for call in calls {
+                            let completed = call.completed_at_ms;
+                            let mut request = claude_code_source::map_call(call)?;
+                            request.work_class = Some(root.owner_principal.clone());
+                            early_stops.insert(requests.len());
+                            requests.push(root.waiting_call(request, completed));
+                        }
+                    }
+                }
+            }
+            // Existing join waits and payer-settled responses use the same
+            // recording transaction. The fast lane never opens transcripts.
+            claude_code_source::record_requests_in_lane(
+                state,
+                SOURCE_KEY,
+                &[],
+                &[],
+                at,
+                &mut ClaudeCodeDrainOutcome::default(),
+                &|| stop.load(Ordering::Relaxed),
+                harness_drain::DrainMode::Fast,
+                Some(ClaudePayerWait {
+                    queue: &mut cache.payer_wait,
+                    calls: &requests,
+                    early_stops: &early_stops,
+                }),
+            )
+        })();
+        if result.is_err() {
+            for transaction in transactions.into_iter().rev() {
+                transaction.rollback();
+            }
+            return result;
+        }
+        for transaction in transactions {
+            transaction.commit();
+        }
+        for (folder, path, point) in updates {
+            cache
+                .resumes
+                .get_mut(&folder)
+                .expect("staged folder")
+                .files
+                .resume
+                .insert(path, Arc::new(point));
+        }
+        cache.payer_revision = revision;
+        Ok(())
+    }
 }
 
 impl HarnessSource for ClaudeThalamusSource {
@@ -573,23 +775,7 @@ impl HarnessSource for ClaudeThalamusSource {
             .cache
             .lock()
             .map_err(|_| "Claude Code session cache lock poisoned".to_string())?;
-        if cache.payer_wait.is_empty() {
-            return Ok(());
-        }
-        // The parser doesn't revisit a call once it's complete, so queued calls
-        // are rechecked here for a newly arrived payer row (who paid, which
-        // login and account) without opening transcripts or the roots file.
-        claude_code_source::record_requests_in_lane(
-            state,
-            SOURCE_KEY,
-            &[],
-            &[],
-            at,
-            &mut ClaudeCodeDrainOutcome::default(),
-            &|| stop.load(Ordering::Relaxed),
-            harness_drain::DrainMode::Fast,
-            Some((&mut cache.payer_wait, &[])),
-        )
+        Self::settle_read_responses(state, at, stop, &mut cache)
     }
 
     fn source_key(&self) -> &'static str {
@@ -1151,7 +1337,7 @@ mod tests {
             cache
                 .resumes
                 .iter()
-                .map(|(root, cache)| (root.clone(), cache.state_snapshot()))
+                .map(|(root, cache)| (root.clone(), cache.files.state_snapshot()))
                 .collect::<BTreeMap<_, _>>()
         };
         let before = snapshot();

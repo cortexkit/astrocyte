@@ -618,7 +618,11 @@ fn claude_payer_idle_fast_pass_starts_no_store_transaction() {
         &mut ClaudeCodeDrainOutcome::default(),
         &|| false,
         harness_drain::DrainMode::Fast,
-        Some((&mut queue, &[])),
+        Some(ClaudePayerWait {
+            queue: &mut queue,
+            calls: &[],
+            early_stops: &HashSet::new(),
+        }),
     )
     .unwrap();
     let after_recorder = transaction_attempts_for_test();
@@ -626,6 +630,33 @@ fn claude_payer_idle_fast_pass_starts_no_store_transaction() {
         (after_source - before, after_recorder - after_source),
         (0, 0)
     );
+}
+
+#[test]
+fn claude_payer_completion_queries_only_pending_responses_after_a_change() {
+    let f = Fixture::new();
+    fs::create_dir_all(f.config(SESSION)).unwrap();
+    f.declare(vec![f.root(SESSION, false)]);
+    f.tick(100);
+    PAYER_CHECKS.with(|count| count.set(0));
+    f.state.note_claude_payer_rows();
+    f.fast(101);
+    f.tick(102);
+    PAYER_CHECKS.with(|count| assert_eq!(count.get(), 0, "no pending response"));
+
+    f.call(SESSION, "in-flight", false);
+    f.tick(103);
+    PAYER_CHECKS.with(|count| assert_eq!(count.get(), 1, "first observation"));
+    f.fast(104);
+    f.tick(105);
+    PAYER_CHECKS.with(|count| assert_eq!(count.get(), 1, "no new payer row"));
+    f.payer("another-step", "metered_api");
+    f.state.note_claude_payer_rows();
+    f.fast(106);
+    f.fast(107);
+    f.tick(108);
+    PAYER_CHECKS.with(|count| assert_eq!(count.get(), 2, "one recheck after a payer change"));
+    assert!(f.events().is_empty());
 }
 
 impl Fixture {
@@ -712,6 +743,7 @@ fn claude_payer_mirrored_facts_are_stated_and_other_call_facts_stay_unchanged() 
         harness_drain::DrainMode::Full,
         ClaudeFileOptions::default(),
         claude_code_source::UnreadableFile::FailRead,
+        None,
         None,
     )
     .unwrap();
@@ -1392,6 +1424,7 @@ fn a_call_inside_a_hosted_response_is_paid_by_whoever_paid_for_the_response() {
             .values()
             .next()
             .unwrap()
+            .files
             .state_snapshot()
     };
     let before = position();

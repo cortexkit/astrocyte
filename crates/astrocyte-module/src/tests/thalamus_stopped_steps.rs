@@ -1,9 +1,11 @@
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{atomic::AtomicBool, Arc};
 
 use astrocyte_core::catalog_client::{CatalogCallError, CatalogClient, CatalogConnection};
 use astrocyte_core::report::{ledger_coverage, LedgerCoverageRequest};
+use astrocyte_readers::sessions::claudecode::CLAUDE_CODE_QUIET_WINDOW_MS;
 use cortexkit_bus_naming::AccountNames;
 use fusiform_protocol::{CatalogGetRequest, CatalogGetResponse, StatusRequest, StatusResponse};
 use rusqlite::Connection;
@@ -102,6 +104,26 @@ impl Replay {
         insert_schema_two_row(&self.db, row);
     }
 
+    fn claude_roots_dir(&self) -> PathBuf {
+        self.home.join("cortexkit/thalamus-harness/claude-code")
+    }
+
+    fn claude_transcript(&self, session: &str) -> PathBuf {
+        self.claude_roots_dir()
+            .join("sessions")
+            .join(session)
+            .join("config/projects/encoded-cwd")
+            .join(format!("{session}.jsonl"))
+    }
+
+    fn claude_done(&self) {
+        let roots = self.claude_roots_dir().join("roots.json");
+        let mut declaration: Value = serde_json::from_slice(&fs::read(&roots).unwrap()).unwrap();
+        declaration["roots"][0]["state"] = json!("done");
+        declaration["roots"][0]["done_at_ms"] = json!(AT);
+        fs::write(roots, declaration.to_string()).unwrap();
+    }
+
     fn cut_opencode(&self, row: &Value) -> OpenCodeThalamusSource {
         let session = text(row, "session");
         write_opencode(
@@ -165,19 +187,16 @@ impl Replay {
                 Box::new(PiThalamusSource::from_data_home(self.home.clone()))
             }
             "claude-code" => {
-                let roots = self.home.join("cortexkit/thalamus-harness/claude-code");
-                let folder = roots.join("sessions").join(session).join("config");
-                let project = folder.join("projects/encoded-cwd");
-                fs::create_dir_all(&project).unwrap();
+                let roots = self.claude_roots_dir();
+                let transcript = self.claude_transcript(session);
+                let project = transcript.parent().unwrap();
+                let folder = project.parent().unwrap().parent().unwrap();
+                fs::create_dir_all(project).unwrap();
                 let record = json!({"type":"assistant","sessionId":session,"cwd":"/repo",
                     "requestId":row["provider_request_id"],"timestamp":"1970-01-01T00:00:01Z",
                     "message":{"id":row["provider_response_id"],"model":model,
                         "usage":counts,"stop_reason":finish}});
-                fs::write(
-                    project.join(format!("{session}.jsonl")),
-                    format!("{record}\n"),
-                )
-                .unwrap();
+                fs::write(&transcript, format!("{record}\n")).unwrap();
                 fs::write(roots.join("roots.json"), json!({"version":1,"roots":[{
                     "session":session,"session_ref":session,"path":folder,"owner_principal":"payer-refusal-replay","state":"active"
                 }]}).to_string()).unwrap();
@@ -906,12 +925,6 @@ fn assert_sample(name: &str, host_counts: Value, expected: &[&str], nanos: i64) 
         let host = replay.host(&row, host_counts.clone(), None);
         replay.drain(&replay.payer, AT);
         replay.drain(host.as_ref(), AT);
-        let at = if name == "claude-code.json" {
-            AT + PAYER_WAIT_MS
-        } else {
-            AT
-        };
-        replay.drain(host.as_ref(), at);
         assert_eq!(
             replay.column("SELECT producer_ref FROM usage_event"),
             [text(&row, "step_ref")],
@@ -922,7 +935,7 @@ fn assert_sample(name: &str, host_counts: Value, expected: &[&str], nanos: i64) 
             [text(&row, "usage_json")]
         );
         assert_usage(&replay, expected);
-        replay.price(at);
+        replay.price(AT);
         assert_charge(&replay, metered.then_some(nanos), expected.len());
         assert!(
             replay
@@ -941,6 +954,332 @@ fn thalamus_stopped_claude_code_sample_uses_payer_counts() {
         CLAUDE_COUNTS,
         156_000,
     );
+}
+
+fn append_claude(path: &Path, record: &Value) {
+    let mut file = fs::OpenOptions::new().append(true).open(path).unwrap();
+    writeln!(file, "{record}").unwrap();
+}
+
+fn first_claude_line(path: &Path) -> Value {
+    serde_json::from_str(fs::read_to_string(path).unwrap().lines().next().unwrap()).unwrap()
+}
+
+#[test]
+fn thalamus_stopped_claude_counts_on_the_next_growing_pass_and_blocks_its_key() {
+    use crate::ops::{budget_verdict_for_module_with_clock, dispatch_with_clock, OP_LIMITS_STATUS};
+
+    let replay = Replay::new();
+    let mut row = sample("claude-code.json")["payer_row"].clone();
+    row["charge_basis"] = json!("metered_api");
+    row["auth_selection"] = json!("paid-claude-key");
+    let session = text(&row, "session");
+    let reference = text(&row, "step_ref");
+    replay.declare_payer("claude-code", session);
+    let host = replay.host(&row, json!({"input_tokens":8,"output_tokens":7}), None);
+    let mut config = replay.state.desired_config();
+    config.spend_limits =
+        serde_json::from_value(json!({"sign_in":{"paid-claude-key":{"day_usd":1}}})).unwrap();
+    replay.state.publish_desired(config, 2);
+    replay.drain(&replay.payer, AT);
+    replay.drain(host.as_ref(), AT);
+    assert!(replay
+        .column("SELECT producer_ref FROM usage_event")
+        .is_empty());
+
+    let path = replay.claude_transcript(session);
+    let first = first_claude_line(&path);
+    let mut later = first.clone();
+    later["requestId"] = json!("req_later");
+    later["message"]["id"] = json!("msg_later");
+    append_claude(&path, &later);
+    replay.payer(&row);
+    replay.drain(&replay.payer, AT + 1);
+    replay.drain(host.as_ref(), AT + 1);
+    assert_eq!(
+        replay.column("SELECT producer_ref FROM usage_event"),
+        [reference]
+    );
+    assert_usage(&replay, CLAUDE_COUNTS);
+    assert_eq!(replay.price(AT + 1), 1);
+    assert_charge(&replay, Some(156_000), CLAUDE_COUNTS.len());
+    replay.state.reconcile_budget_in_utc_for_test(AT + 1);
+    let status =
+        dispatch_with_clock(&replay.state, OP_LIMITS_STATUS, json!({}), || AT + 1).unwrap();
+    assert_eq!(
+        status["sign_in"]["paid-claude-key"]["day"]["priced_nanos"],
+        156_000
+    );
+    let next = budget_verdict_for_module_with_clock(
+        &replay.state,
+        &json!({"request_id":"next", "kind":"model", "est_cost_nanos":999_844_001,
+            "credential_id":"paid-claude-key", "card":"never"}),
+        "thalamus-harness",
+        || AT + 2,
+    )
+    .unwrap();
+    assert_eq!(next["decision"], "refuse");
+    assert_eq!(next["limit"]["spent_nanos"], 156_000);
+
+    let snapshot = immutable_snapshot(&replay);
+    let mut late = first;
+    late["message"]["stop_reason"] = json!("end_turn");
+    late["message"]["usage"]["output_tokens"] = json!(1);
+    append_claude(&path, &late);
+    replay.drain(host.as_ref(), AT + 2);
+    replay.drain(host.as_ref(), AT + 3);
+    assert_eq!(immutable_snapshot(&replay), snapshot);
+    assert!(replay
+        .column("SELECT reason FROM set_aside_record")
+        .is_empty());
+}
+
+#[test]
+fn thalamus_claude_incomplete_replies_without_an_agreed_counted_stop_wait_for_quiet() {
+    for case in [
+        "missing",
+        "no counts",
+        "completed",
+        "completed with estimates",
+        "conflict",
+    ] {
+        let replay = Replay::new();
+        let mut row = sample("claude-code.json")["payer_row"].clone();
+        replay.declare_payer("claude-code", text(&row, "session"));
+        let host = replay.host(&row, json!({"input_tokens":3,"output_tokens":1}), None);
+        match case {
+            "missing" => {}
+            "no counts" => {
+                row["usage_json"] = json!(r#"{"usage":{}}"#);
+                replay.payer(&row);
+            }
+            "completed" => {
+                row["usage_json"] = json!(r#"{"usage":{"input_tokens":100,"output_tokens":100}}"#);
+                row["outcome"] = json!("success");
+                replay.payer(&row);
+            }
+            "completed with estimates" => {
+                row["outcome"] = json!("success");
+                replay.payer(&row);
+            }
+            "conflict" => {
+                replay.payer(&row);
+                row["attempt_id"] = json!("contradicting-attempt");
+                row["auth_selection"] = json!("different-key");
+                replay.payer(&row);
+            }
+            _ => unreachable!(),
+        }
+        replay.drain(&replay.payer, AT);
+        replay.drain(host.as_ref(), AT);
+        let path = replay.claude_transcript(text(&row, "session"));
+        let mut later = first_claude_line(&path);
+        later["message"]["usage"]["output_tokens"] = json!(4);
+        append_claude(&path, &later);
+        replay.drain(host.as_ref(), AT + 1);
+        let quiet_at = AT + 1 + CLAUDE_CODE_QUIET_WINDOW_MS;
+        replay.drain(host.as_ref(), quiet_at - 1);
+        assert!(
+            replay
+                .column("SELECT producer_ref FROM usage_event")
+                .is_empty(),
+            "{case}"
+        );
+        replay.drain(host.as_ref(), quiet_at);
+        if case == "missing" {
+            // Once the parser emits, the join still gives a missing payer row its own wait.
+            replay.drain(&replay.payer, quiet_at + PAYER_WAIT_MS);
+            replay.drain(host.as_ref(), quiet_at + PAYER_WAIT_MS);
+        }
+        assert_eq!(
+            replay.column("SELECT producer_ref FROM usage_event"),
+            [text(&row, "step_ref")],
+            "{case}"
+        );
+        if case == "completed with estimates" {
+            // The existing estimates rule still applies when the call settles
+            // normally; estimates alone do not prove that the reply was cut.
+            assert_usage(&replay, CLAUDE_COUNTS);
+        } else {
+            assert_usage(&replay, &["input/token=3", "output/token=4"]);
+        }
+        assert!(replay.column("SELECT identity FROM thalamus_payer_coverage WHERE kind='claude_response_settled_early'").is_empty());
+    }
+}
+
+#[test]
+fn thalamus_failed_claude_payer_only_fast_pass_settles_without_opening_the_file() {
+    let replay = Replay::new();
+    let mut row = sample("claude-code.json")["payer_row"].clone();
+    row["outcome"] = json!("failed");
+    let session = text(&row, "session");
+    replay.declare_payer("claude-code", session);
+    let host = replay.host(&row, json!({"input_tokens":8,"output_tokens":7}), None);
+    replay.claude_done();
+    replay.drain(&replay.payer, AT);
+    replay.drain(host.as_ref(), AT);
+    let ack = crate::harness_paths::claude_sessions(replay.home.clone())
+        .unwrap()
+        .ack;
+    let acknowledged = || {
+        serde_json::from_slice::<Value>(&fs::read(&ack).unwrap()).unwrap()["read_through"].clone()
+    };
+    assert_eq!(acknowledged(), json!([]));
+    assert!(replay
+        .column("SELECT producer_ref FROM usage_event")
+        .is_empty());
+
+    let path = replay.claude_transcript(session);
+    let detached = replay.home.join("detached.jsonl");
+    fs::rename(&path, &detached).unwrap();
+    replay.payer(&row);
+    replay
+        .payer
+        .drain_fast(&replay.state, AT + 1, &STOP)
+        .unwrap();
+    host.drain_fast(&replay.state, AT + 1, &STOP).unwrap();
+    assert_eq!(
+        replay.column("SELECT producer_ref FROM usage_event"),
+        [text(&row, "step_ref")]
+    );
+    assert_usage(&replay, CLAUDE_COUNTS);
+    assert_eq!(
+        acknowledged(),
+        json!([]),
+        "the fast pass does not publish deletion acknowledgements"
+    );
+    fs::rename(&detached, path).unwrap();
+    replay.drain(host.as_ref(), AT + 2);
+    assert_eq!(acknowledged()[0]["session"], session);
+}
+
+#[test]
+fn thalamus_stopped_claude_response_and_its_part_keep_their_own_completion_after_restart() {
+    let ledger = tempfile::tempdir().unwrap();
+    let mut replay = Replay::new();
+    replay.state = crate::state::leased_test_state(&ledger);
+    let row = sample("claude-code.json")["payer_row"].clone();
+    let session = text(&row, "session");
+    let reference = text(&row, "step_ref");
+    let part = format!("{reference}:advisor:1");
+    replay.declare_payer("claude-code", session);
+    let host = replay.host(&row, json!({"input_tokens":8,"output_tokens":7,
+        "iterations":[{"type":"advisor_message","model":"claude-haiku-5-5","input_tokens":8,"output_tokens":2}]}), None);
+    let path = replay.claude_transcript(session);
+    replay.drain(&replay.payer, AT);
+    replay.drain(host.as_ref(), AT);
+    assert!(replay
+        .column("SELECT producer_ref FROM usage_event")
+        .is_empty());
+
+    // Both the parser and the payer reader start from an empty process cache.
+    let restart = |replay: &mut Replay| {
+        drop(std::mem::replace(&mut replay.state, test_state()));
+        replay.state = crate::state::leased_test_state(&ledger);
+        replay.payer = ThalamusPayerSource::from_data_home(replay.home.clone());
+        ClaudeThalamusSource::from_data_home(replay.home.clone())
+    };
+    drop(host);
+    let host = restart(&mut replay);
+    replay.payer(&row);
+    replay.drain(&replay.payer, AT + 1);
+    replay.drain(&host, AT + 1);
+    assert_eq!(
+        replay.column("SELECT producer_ref FROM usage_event"),
+        [reference]
+    );
+    assert_usage(&replay, CLAUDE_COUNTS);
+
+    let mut later = first_claude_line(&path);
+    later["message"]["usage"]["output_tokens"] = json!(1);
+    later["message"]["usage"]["iterations"][0]["output_tokens"] = json!(6);
+    append_claude(&path, &later);
+    replay.claude_done();
+    drop(host);
+    let host = restart(&mut replay);
+    replay.drain(&replay.payer, AT + 2);
+    replay.drain(&host, AT + 2);
+    let ack = crate::harness_paths::claude_sessions(replay.home.clone())
+        .unwrap()
+        .ack;
+    let acknowledged = || {
+        serde_json::from_slice::<Value>(&fs::read(&ack).unwrap()).unwrap()["read_through"].clone()
+    };
+    assert_eq!(acknowledged(), json!([]));
+    assert_eq!(
+        replay.column("SELECT producer_ref FROM usage_event"),
+        [reference]
+    );
+    replay.drain(&host, AT + 2 + CLAUDE_CODE_QUIET_WINDOW_MS);
+    assert_eq!(
+        replay.column("SELECT producer_ref FROM usage_event ORDER BY producer_ref"),
+        [reference, part.as_str()]
+    );
+    assert_eq!(replay.column("SELECT CAST(m.quantity_units AS TEXT) FROM measurement m JOIN usage_event e USING(event_key) WHERE e.producer_ref LIKE '%:advisor:1' AND m.role='output'"), ["6"]);
+    assert_eq!(replay.column("SELECT identity FROM thalamus_payer_coverage WHERE kind='claude_response_settled_early'").len(), 1);
+    assert_eq!(acknowledged()[0]["session"], session);
+    assert!(replay
+        .column("SELECT reason FROM set_aside_record")
+        .is_empty());
+}
+
+#[test]
+fn thalamus_stopped_payer_does_not_settle_a_personal_claude_reply() {
+    use crate::refresher::claude_code_source::ClaudeCodeSource;
+
+    let replay = Replay::new();
+    let row = sample("claude-code.json")["payer_row"].clone();
+    let session = text(&row, "session");
+    let _host = replay.host(&row, json!({"input_tokens":8,"output_tokens":7}), None);
+    let project = replay.home.join(".claude/projects/personal");
+    fs::create_dir_all(&project).unwrap();
+    fs::copy(
+        replay.claude_transcript(session),
+        project.join("personal.jsonl"),
+    )
+    .unwrap();
+    let personal = ClaudeCodeSource::from_home(Some(replay.home.clone().into_os_string()));
+    replay.declare_payer("claude-code", session);
+    replay.payer(&row);
+    replay.drain(&replay.payer, AT);
+    replay.drain(&personal, AT);
+    assert!(replay
+        .column("SELECT producer_ref FROM usage_event")
+        .is_empty());
+    replay.drain(&personal, AT + CLAUDE_CODE_QUIET_WINDOW_MS);
+    assert_eq!(
+        replay.column("SELECT producer_ref FROM usage_event"),
+        [text(&row, "step_ref")]
+    );
+    assert_usage(&replay, &["input/token=8", "output/token=7"]);
+}
+
+#[test]
+fn thalamus_claude_early_settlement_marker_is_not_served_coverage() {
+    use astrocyte_core::report::{CLAUDE_RESPONSE_SETTLED_EARLY, DISMISSED_WITHOUT_COUNTS};
+
+    let replay = Replay::new();
+    replay
+        .state
+        .ordered_write(|tx| {
+            for kind in [CLAUDE_RESPONSE_SETTLED_EARLY, DISMISSED_WITHOUT_COUNTS] {
+                tx.execute(
+                    "INSERT INTO thalamus_payer_coverage VALUES (?1,'event')",
+                    [kind],
+                )
+                .unwrap();
+            }
+            Ok(((), true))
+        })
+        .unwrap();
+    replay
+        .state
+        .with_conn(|conn| {
+            let report = ledger_coverage(conn, &LedgerCoverageRequest {}, AT).unwrap();
+            assert!(report.thalamus_payer.is_none());
+            Ok(())
+        })
+        .unwrap();
 }
 
 #[test]
@@ -1544,7 +1883,6 @@ fn thalamus_stopped_claude_reconciliation_sample_matches_request_and_message() {
             replay.drain(&replay.payer, AT + 1);
             if let Some(host) = host {
                 replay.drain(host.as_ref(), AT + 1);
-                replay.drain(host.as_ref(), AT + 1 + PAYER_WAIT_MS);
             }
             let reference = row["step_ref"]
                 .as_str()

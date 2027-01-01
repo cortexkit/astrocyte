@@ -2994,23 +2994,28 @@ pub struct ThalamusPayerCoverage {
     pub waiting_calls_by_reader: BTreeMap<String, usize>,
 }
 
+pub const DISMISSED_WITHOUT_COUNTS: &str = "dismissed_without_counts";
+pub const CLAUDE_RESPONSE_SETTLED_EARLY: &str = "claude_response_settled_early";
+const PRIVATE_PAYER_KINDS: [&str; 2] = [DISMISSED_WITHOUT_COUNTS, CLAUDE_RESPONSE_SETTLED_EARLY];
+
 fn load_thalamus_payer_coverage(
     conn: &Connection,
 ) -> Result<Option<ThalamusPayerCoverage>, ReportError> {
     let observed: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM thalamus_payer_session)
             OR EXISTS(SELECT 1 FROM thalamus_payer_record)
-            OR EXISTS(SELECT 1 FROM thalamus_payer_coverage WHERE kind <> 'dismissed_without_counts')",
-        [],
+             OR EXISTS(SELECT 1 FROM thalamus_payer_coverage WHERE kind NOT IN (?1,?2))",
+        PRIVATE_PAYER_KINDS,
         |row| row.get(0),
     )?;
     if !observed {
         return Ok(None);
     }
     let mut coverage = ThalamusPayerCoverage::default();
-    let mut statement =
-        conn.prepare("SELECT kind,COUNT(*) FROM thalamus_payer_coverage GROUP BY kind")?;
-    for row in statement.query_map([], |row| {
+    let mut statement = conn.prepare(
+        "SELECT kind,COUNT(*) FROM thalamus_payer_coverage WHERE kind NOT IN (?1,?2) GROUP BY kind",
+    )?;
+    for row in statement.query_map(PRIVATE_PAYER_KINDS, |row| {
         Ok((row.get::<_, String>(0)?, read_sql_integer::<u64>(row, 1)?))
     })? {
         let (kind, count) = row?;

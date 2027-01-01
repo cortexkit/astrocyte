@@ -132,6 +132,7 @@ struct Inner {
     payer_waiting: Mutex<BTreeMap<String, usize>>,
     /// When the last successful read of the payer records began.
     payer_read_at: Mutex<Option<i64>>,
+    claude_payer_revision: std::sync::atomic::AtomicU64,
     quota_bus: Arc<crate::quota_events::Control>,
     fleet_client: crate::fleet::FleetClient,
     run_events: crate::run_events::Control,
@@ -637,6 +638,7 @@ impl SharedState {
             source_discovery: Mutex::new(HashMap::new()),
             payer_waiting: Mutex::new(BTreeMap::new()),
             payer_read_at: Mutex::new(None),
+            claude_payer_revision: std::sync::atomic::AtomicU64::new(0),
             quota_bus: Arc::default(),
             fleet_client: crate::fleet::FleetClient::default(),
             run_events: crate::run_events::Control::default(),
@@ -1371,6 +1373,18 @@ impl SharedState {
             .payer_read_at
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub(crate) fn note_claude_payer_rows(&self) {
+        self.0
+            .claude_payer_revision
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(crate) fn claude_payer_revision(&self) -> u64 {
+        self.0
+            .claude_payer_revision
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Returns true when this source's store is first seen or changes presence.

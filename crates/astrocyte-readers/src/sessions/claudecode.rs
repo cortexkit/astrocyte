@@ -309,9 +309,10 @@ pub struct ClaudeCodeCall {
     /// Timestamp of the terminal usage record, separate from the call's start.
     /// Absent for interrupted calls or an undated terminal record.
     pub completed_at_ms: Option<i64>,
-    /// Claude Code's `stop_reason` verbatim, or `None` for a call that never
-    /// got one and was ingested after its file went quiet.
+    /// Claude Code's `stop_reason` verbatim, or `None` for an interrupted call.
     pub stop_reason: Option<String>,
+    /// The payer settled the response before the transcript did.
+    pub settled_by_payer: bool,
     pub usage: ClaudeCallUsage,
     /// How many turns the response's model took: more than one if it went on
     /// after it had asked for advice. `usage` adds them up. 0 if not stated.
@@ -372,6 +373,8 @@ struct ClaudeParseState {
     dirty: HashMap<String, u64>,
     pending: usize,
     next_ordinal: u64,
+    /// Payer revision and next call ordinal at the last completion check.
+    payer_checked: Option<(u64, u64)>,
     /// Timestamp of the latest `compact_boundary` record read in this file.
     last_compact_boundary_ms: Option<i64>,
 }
@@ -507,12 +510,34 @@ impl ClaudeParseState {
         }
     }
 
-    fn observe(&mut self, record: UsageRecord, counts: &mut ClaudeParseCounts) {
+    fn observe(
+        &mut self,
+        record: UsageRecord,
+        counts: &mut ClaudeParseCounts,
+        payer: Option<&mut ClaudePayer<'_>>,
+    ) {
         let mut history = self
             .history
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if history.refused.contains(&record.key) {
+            return;
+        }
+        let recorded = || {
+            record.part_of.is_none()
+                && payer.is_some_and(|payer| {
+                    (payer.check)(
+                        record.session_id.as_deref(),
+                        &record.key,
+                        PayerCheck::Recorded,
+                    )
+                })
+        };
+        if history
+            .calls
+            .get(&record.key)
+            .is_some_and(|call| call.call.settled_by_payer)
+        {
             return;
         }
         history.save(&record.key);
@@ -522,8 +547,12 @@ impl ClaudeParseState {
                 Recalled::Call(aggregate) => {
                     history.calls.insert(record.key.clone(), *aggregate);
                 }
+                Recalled::SettledByPayer => return,
                 // What merging the record into the whole call would find.
                 Recalled::Disagrees => {
+                    if recorded() {
+                        return;
+                    }
                     counts.calls_refused += 1;
                     counts.calls_refused_after_emission += 1;
                     history.refused.insert(record.key);
@@ -579,6 +608,7 @@ impl ClaudeParseState {
                         occurred_at_ms: record.timestamp_ms,
                         completed_at_ms: record.stop_reason.as_ref().and(record.timestamp_ms),
                         stop_reason: record.stop_reason,
+                        settled_by_payer: false,
                         usage: record.usage,
                         turns: record.turns,
                         speed: record.speed,
@@ -596,6 +626,14 @@ impl ClaudeParseState {
                 aggregate.call.records += 1;
                 aggregate.changed |= changed;
                 if aggregate.changed {
+                    self.dirty.insert(record.key, self.lines);
+                }
+            }
+            Err(()) if recorded() => {
+                // On replay a conflicting late line can reach the parser before
+                // the ledger has a chance to recognize the already-recorded call.
+                aggregate.call.settled_by_payer = true;
+                if !aggregate.emitted {
                     self.dirty.insert(record.key, self.lines);
                 }
             }
@@ -619,16 +657,19 @@ impl ClaudeParseState {
         let (key, response) = (part.key.clone(), part.part_of.clone());
         // The line itself is already counted, as one of the response.
         let mut found = ClaudeParseCounts::default();
-        self.observe(part, &mut found);
+        self.observe(part, &mut found, None);
         counts.calls_refused += found.calls_refused;
         counts.calls_refused_after_emission += found.calls_refused_after_emission;
         let mut history = self
             .history
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let started = response
-            .and_then(|response| history.calls.get(&response))
-            .and_then(|response| response.call.occurred_at_ms);
+        let started = response.and_then(|response| {
+            history.calls.get(&response).map_or_else(
+                || history.finished.started(&response),
+                |aggregate| aggregate.call.occurred_at_ms,
+            )
+        });
         if let (Some(started), Some(part)) = (started, history.calls.get_mut(&key)) {
             if part.call.occurred_at_ms.is_none_or(|held| started < held) {
                 part.call.occurred_at_ms = Some(started);
@@ -639,29 +680,52 @@ impl ClaudeParseState {
     /// Calls to hand to ingest now, in file order; marks them emitted. With
     /// `more_to_read`, calls near the end of what was read wait: see
     /// `HELD_BACK_LINES`.
-    fn take_emissions(&mut self, file_quiet: bool, more_to_read: bool) -> Vec<ClaudeCodeCall> {
+    fn take_emissions(
+        &mut self,
+        file_quiet: bool,
+        more_to_read: bool,
+        mut payer: Option<&mut ClaudePayer<'_>>,
+    ) -> Vec<ClaudeCodeCall> {
         let mut history = self
             .history
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut ready: Vec<String> = self
-            .dirty
-            .iter()
-            .filter(|(_, newest)| !more_to_read || **newest + HELD_BACK_LINES <= self.lines)
-            .map(|(key, _)| key)
-            .filter(|key| {
-                let aggregate = &history.calls[*key];
-                // A complete call is ready immediately. An incomplete call
-                // waits for quiet unless it was emitted before: later changes
-                // must reach the ledger's contradiction check.
-                aggregate.call.stop_reason.is_some() || aggregate.emitted || file_quiet
-            })
-            .cloned()
-            .collect();
-        ready.sort_by_key(|key| history.calls[key].first_seen);
+        let mut ready = Vec::new();
+        for (key, newest) in &self.dirty {
+            if more_to_read && *newest + HELD_BACK_LINES > self.lines {
+                continue;
+            }
+            let aggregate = &history.calls[key];
+            // Later changes to ordinary emissions still reach the ledger's
+            // contradiction check. The payer can settle only the response;
+            // calls inside it still need their own final transcript counts.
+            if aggregate.call.stop_reason.is_some()
+                || aggregate.emitted
+                || file_quiet
+                || aggregate.call.settled_by_payer
+            {
+                ready.push((key.clone(), false));
+            } else if aggregate.call.part_of.is_none()
+                && payer.as_mut().is_some_and(|payer| {
+                    self.payer_checked.is_none_or(|(revision, ordinal)| {
+                        revision != payer.revision || aggregate.first_seen >= ordinal
+                    }) && (payer.check)(
+                        aggregate.call.session_id.as_deref(),
+                        key,
+                        PayerCheck::Stopped,
+                    )
+                })
+            {
+                ready.push((key.clone(), true));
+            }
+        }
+        if let Some(payer) = payer.filter(|_| !more_to_read) {
+            self.payer_checked = Some((payer.revision, self.next_ordinal));
+        }
+        ready.sort_by_key(|(key, _)| history.calls[key].first_seen);
         let emissions = ready
             .into_iter()
-            .map(|key| {
+            .map(|(key, settled_by_payer)| {
                 history.save(&key);
                 let aggregate = history.calls.get_mut(&key).expect("dirty call is retained");
                 if !aggregate.emitted {
@@ -669,6 +733,7 @@ impl ClaudeParseState {
                 }
                 aggregate.emitted = true;
                 aggregate.changed = false;
+                aggregate.call.settled_by_payer |= settled_by_payer;
                 self.dirty.remove(&key);
                 aggregate.call.clone()
             })
@@ -912,6 +977,18 @@ impl Clone for ClaudeResumePoint {
 }
 
 impl ClaudeResumePoint {
+    /// Check only calls already read, without inspecting the file or changing
+    /// its growth clock. The returned history is staged like a file read.
+    pub fn settle_pending(
+        mut self,
+        payer: &mut ClaudePayer<'_>,
+    ) -> (Self, Vec<ClaudeCodeCall>, ReadTransaction) {
+        let mut transaction = ReadTransaction::default();
+        begin_history(&self.0.state, &mut transaction);
+        let calls = self.0.state.parse.take_emissions(false, false, Some(payer));
+        (self, calls, transaction)
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub fn state_snapshot(&self) -> String {
         let state = &self.0.state.parse;
@@ -987,6 +1064,7 @@ fn parse_line(
     state: &mut ClaudeParseState,
     counts: &mut ClaudeParseCounts,
     copied: bool,
+    payer: Option<&mut ClaudePayer<'_>>,
 ) {
     state.lines += 1;
     let Ok(text) = std::str::from_utf8(payload) else {
@@ -1117,7 +1195,7 @@ fn parse_line(
             flat_counters_zero: record.flat_counters_zero,
         });
     }
-    state.observe(record, counts);
+    state.observe(record, counts, payer);
     for part in inside {
         state.observe_part(part, counts);
     }
@@ -1205,6 +1283,19 @@ pub struct ClaudeFileOptions {
     pub imported_through_bytes: u64,
 }
 
+/// A caller-supplied lookup for a declared session; personal reads omit it.
+pub struct ClaudePayer<'a> {
+    pub revision: u64,
+    pub check: &'a mut dyn FnMut(Option<&str>, &str, PayerCheck) -> bool,
+}
+
+pub enum PayerCheck {
+    /// Is the response already recorded with authoritative counts?
+    Recorded,
+    /// Can an incomplete response be settled by the payer (or was it already)?
+    Stopped,
+}
+
 pub fn parse_claude_file_with_stop(
     path: &Path,
     previous: Option<ClaudeResumePoint>,
@@ -1269,6 +1360,33 @@ pub fn parse_claude_file_part(
     before_restart: Option<&mut dyn FnMut(u64) -> std::io::Result<u64>>,
     part: PartLimit,
 ) -> (ClaudeResumableParse, ReadTransaction) {
+    parse_claude_file_part_with_payer(
+        path,
+        previous,
+        check,
+        now_ms,
+        quiet_window_ms,
+        options,
+        stop,
+        before_restart,
+        part,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn parse_claude_file_part_with_payer(
+    path: &Path,
+    previous: Option<ClaudeResumePoint>,
+    check: ClaudePrefixCheck,
+    now_ms: i64,
+    quiet_window_ms: i64,
+    options: ClaudeFileOptions,
+    stop: &std::sync::atomic::AtomicBool,
+    before_restart: Option<&mut dyn FnMut(u64) -> std::io::Result<u64>>,
+    part: PartLimit,
+    mut payer: Option<&mut ClaudePayer<'_>>,
+) -> (ClaudeResumableParse, ReadTransaction) {
     let mut transaction = ReadTransaction::default();
     if let Some(point) = &previous {
         begin_history(&point.0.state, &mut transaction);
@@ -1324,7 +1442,14 @@ pub fn parse_claude_file_part(
             let skipped = counts.skipped_lines;
             let unidentified = counts.records_with_unidentified_usage;
             let unreadable_parts = counts.unreadable_parts;
-            parse_line(payload, &mut buffer, &mut state.parse, &mut counts, copied);
+            parse_line(
+                payload,
+                &mut buffer,
+                &mut state.parse,
+                &mut counts,
+                copied,
+                payer.as_deref_mut(),
+            );
             if counts.records_with_unidentified_usage > unidentified {
                 set_aside.push((
                     state.parse.lines,
@@ -1367,7 +1492,7 @@ pub fn parse_claude_file_part(
         _ => now_ms,
     };
     let file_quiet = !read.more && now_ms.saturating_sub(state.last_growth_ms) >= quiet_window_ms;
-    let calls = state.parse.take_emissions(file_quiet, read.more);
+    let calls = state.parse.take_emissions(file_quiet, read.more, payer);
     let pending_calls = state.parse.pending_calls();
 
     (
@@ -1547,9 +1672,10 @@ mod tests {
                 &mut state,
                 &mut counts,
                 false,
+                None,
             );
         }
-        assert_eq!(state.take_emissions(false, false).len(), 32);
+        assert_eq!(state.take_emissions(false, false, None).len(), 32);
         assert_eq!(state.pending_calls(), 0);
         {
             let history = state.history.lock().unwrap();
@@ -1559,7 +1685,7 @@ mod tests {
             history.calls.visits.set(0);
         }
         for _ in 0..3 {
-            assert!(state.take_emissions(true, false).is_empty());
+            assert!(state.take_emissions(true, false, None).is_empty());
             assert_eq!(state.pending_calls(), 0);
         }
         assert_eq!(
@@ -1844,9 +1970,10 @@ mod tests {
                 &mut state,
                 &mut counts,
                 false,
+                None,
             );
         }
-        let first = state.take_emissions(false, false);
+        let first = state.take_emissions(false, false, None);
         assert_eq!(
             first
                 .iter()
@@ -1861,6 +1988,7 @@ mod tests {
             &mut state,
             &mut counts,
             false,
+            None,
         );
         assert_eq!(state.pending_calls(), 1);
         parse_line(
@@ -1869,8 +1997,9 @@ mod tests {
             &mut state,
             &mut counts,
             false,
+            None,
         );
-        let quiet = state.take_emissions(true, false);
+        let quiet = state.take_emissions(true, false, None);
         assert_eq!(
             quiet
                 .iter()
@@ -1889,8 +2018,9 @@ mod tests {
             &mut state,
             &mut counts,
             false,
+            None,
         );
-        assert!(state.take_emissions(true, false).is_empty());
+        assert!(state.take_emissions(true, false, None).is_empty());
     }
 
     fn record(request: &str, output: u64, stop: Option<&str>) -> String {
