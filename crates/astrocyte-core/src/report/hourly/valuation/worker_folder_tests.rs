@@ -326,6 +326,125 @@ fn worker_folders_find_an_unsummarized_repository_outside_the_selected_populatio
 }
 
 #[test]
+fn worker_folders_find_a_repository_that_only_an_undated_call_names() {
+    let mut conn = conn();
+    let a = checkout(REPO, "a");
+    paid_call_in_folder(&mut conn, "worker", Some(HOUR_MS), None, 1, Some(&a));
+    paid_call_in_folder(&mut conn, "undated", None, None, 1, Some(REPO));
+    let mut query = query("day", "UTC", true);
+    query.worker_folders = Some(WorkerFoldersMode::InRepository);
+    let found = report(&conn, &query);
+    assert_eq!(found.rows.len(), 1);
+    assert_eq!(found.rows[0].grouping["project"].as_deref(), Some(REPO));
+}
+
+/// A call that the sign-in paid from bought credit, which a share carries apart
+/// from its rows.
+fn paid_extra(conn: &mut Connection, id: &str, at: i64, nanos: i64, root: &str) {
+    let mut event: ingest::EventRecordRequest = serde_json::from_value(json!({
+        "producer":"broca", "producer_ref":id, "provider":"provider", "model":"a",
+        "project_root":root, "occurred_at_ms":at, "charge_basis":"metered_api",
+        "measurements":[{"role":"input", "unit":"token", "kind":"billed",
+            "source":"fixture", "quantity_units":1, "quantity_exponent":0}]
+    }))
+    .unwrap();
+    event.plan_credit = Some(crate::plan_credit::PlanCredit {
+        paid_credits: true,
+        provider_paid_credits: Some(true),
+    });
+    let saved = ingest::record_event(conn, &event, NOW).unwrap().event_id;
+    conn.execute(
+        "UPDATE usage_event SET currency='USD',pricing_generation=1 WHERE event_id=?1",
+        [&saved],
+    )
+    .unwrap();
+    conn.execute(
+        r#"INSERT INTO priced_charge(event_key,role,unit,pricing_generation,outcome,charge_basis,
+            basis_covered,currency,charge_nanos,rate_units,rate_exponent,floor_state,catalog_source,
+            resolved_at_ms,catalog_entry,origin,recorded_at_ms)
+         SELECT event_key,'input','token',1,'priced','metered_api',0,'USD',?2,1,9,'unknown','fixture',
+            occurred_at_ms,'{"credit_billing":{"price_is_estimated":false}}','pricing_pass',recorded_at_ms
+         FROM usage_event WHERE event_id=?1"#,
+        params![saved, nanos],
+    )
+    .unwrap();
+}
+
+/// What another computer needs besides the row's figures: the weights that the
+/// plan fees are divided by, and the credit that was bought.
+#[test]
+fn worker_folders_keep_the_fee_weights_and_paid_extras_of_a_share() {
+    type Row = (i128, BTreeMap<String, i128>, [i64; 2]);
+    let (mut conn, a, b, other) = fixture();
+    for (id, at, nanos, root) in [
+        ("extra-a", 2 * HOUR_MS, 11, &a),
+        ("extra-b", 2 * HOUR_MS + 1, 17, &b),
+        ("extra-other", 2 * HOUR_MS + 2, 29, &other),
+    ] {
+        paid_extra(&mut conn, id, at, nanos, root);
+    }
+    let billing = crate::report::allowances::Billing::in_zone(Tz::UTC);
+    let number = |value: &serde_json::Value| value.as_str().unwrap().parse::<i128>().unwrap();
+    for clean in [false, true] {
+        if clean {
+            summaries(&mut conn);
+            drain(&mut conn);
+        }
+        for grain in ["day", "range"] {
+            let mut query = query(grain, "UTC", true);
+            let mut sums = |mode, fold: bool| {
+                query.worker_folders = mode;
+                let part = crate::report::fleet::read_billed_part(&conn, &query, NOW, &billing);
+                let part = json!(part.unwrap());
+                let mut merged = 0;
+                let mut sums = BTreeMap::<(i64, Option<String>, Option<String>), Row>::new();
+                for (index, row) in part["rows"].as_array().unwrap().iter().enumerate() {
+                    let project = row["project"].as_str().map(|path| match path {
+                        path if fold && (path == a || path == b) => REPO,
+                        path if fold && path == other => UNKNOWN,
+                        path => path,
+                    });
+                    let key = (
+                        row["bucket_start_ms"].as_i64().unwrap(),
+                        row["currency"].as_str().map(str::to_owned),
+                        project.map(str::to_owned),
+                    );
+                    merged += usize::from(sums.contains_key(&key));
+                    let sum = sums.entry(key).or_default();
+                    sum.0 += number(&row["list_value"]["numerator"]);
+                    for weight in row["weights"].as_array().unwrap() {
+                        let member = format!("{} {}", weight["day_start_ms"], weight["key"]);
+                        *sum.1.entry(member).or_default() += number(&weight["numerator"]);
+                    }
+                    for extra in part["paid_extras"]["rows"].as_array().unwrap() {
+                        if extra[0] == index {
+                            sum.2[0] += extra[1]["nanos"].as_i64().unwrap();
+                            sum.2[1] += extra[1]["calls"].as_i64().unwrap();
+                        }
+                    }
+                }
+                (sums, merged)
+            };
+            let (want, merged) = sums(None, true);
+            assert!(merged > 0);
+            let (got, left) = sums(Some(WorkerFoldersMode::InRepository), false);
+            assert_eq!(left, 0, "a folder has two rows");
+            assert_eq!(got, want, "{grain} {clean}");
+            assert!(got.values().any(|row| row.1.values().any(|n| *n > 0)));
+            let extras = |project: &str| {
+                let rows = got
+                    .iter()
+                    .filter(|(key, _)| key.2.as_deref() == Some(project));
+                rows.fold([0; 2], |sum, (_, row)| {
+                    [sum[0] + row.2[0], sum[1] + row.2[1]]
+                })
+            };
+            assert_eq!([extras(REPO), extras(UNKNOWN)], [[28, 2], [29, 1]]);
+        }
+    }
+}
+
+#[test]
 #[ignore = "synthetic month size and elapsed-time measurement"]
 fn worker_folders_measure_synthetic_month() {
     use std::time::Instant;
