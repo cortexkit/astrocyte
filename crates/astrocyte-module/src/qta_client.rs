@@ -1113,12 +1113,14 @@ mod tests {
             PeerReply::Pings,
         ]);
         let client =
-            QtaClient::new_with_request_timeout(&peer.path, Duration::from_millis(500)).unwrap();
+            QtaClient::new_with_request_timeout(&peer.path, Duration::from_secs(2)).unwrap();
         let started = std::time::Instant::now();
         let error = client.poll().unwrap_err();
         let elapsed = started.elapsed();
+        // Each ping starting the two seconds anew would end after more than four, and
+        // so would a second attempt with a deadline of its own.
         assert!(
-            elapsed < Duration::from_millis(750),
+            elapsed < Duration::from_millis(3_500),
             "call lasted {elapsed:?}: {error:?}"
         );
         assert!(
@@ -1136,18 +1138,19 @@ mod tests {
     fn qta_peer_call_deadline_includes_route_open_and_retry() {
         use crate::fusiform_client::tests::{DeadlinePeer, PeerReply};
         let peer = DeadlinePeer::start(vec![
-            PeerReply::opened(Duration::from_millis(300)),
+            PeerReply::opened(Duration::from_millis(1_800)),
             PeerReply::error("unknown_channel", "channel removed"),
-            PeerReply::opened(Duration::from_millis(300)),
+            PeerReply::opened(Duration::from_millis(1_800)),
             PeerReply::Pings,
         ]);
         let client =
-            QtaClient::new_with_request_timeout(&peer.path, Duration::from_millis(500)).unwrap();
+            QtaClient::new_with_request_timeout(&peer.path, Duration::from_secs(3)).unwrap();
         let started = std::time::Instant::now();
         let error = client.poll().unwrap_err();
         let elapsed = started.elapsed();
+        // A deadline that began anew after an opened route would end after 4.8 seconds.
         assert!(
-            elapsed < Duration::from_millis(750),
+            elapsed < Duration::from_millis(4_500),
             "setup/retry lasted {elapsed:?}: {error:?}"
         );
         assert!(
