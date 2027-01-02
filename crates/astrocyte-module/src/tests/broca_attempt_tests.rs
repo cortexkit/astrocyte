@@ -4,6 +4,7 @@ use fusiform_protocol::{CatalogGetRequest, CatalogGetResponse, StatusRequest, St
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
+mod own_server;
 mod repaired;
 mod reread;
 mod service_levels;

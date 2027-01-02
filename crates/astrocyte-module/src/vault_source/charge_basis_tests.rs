@@ -120,6 +120,43 @@ fn assert_listing_decision(reply: Value, key: &str, basis: &str, source: &str) {
     assert_decision(&state, &id, "metered_api", basis, source);
 }
 
+/// A person's own model server is in the listing without an account or a plan, and
+/// the catalog has no charge basis for its provider. Its calls are pay-per-use, with
+/// and without a key, because the Vault says so.
+#[test]
+fn vault_charge_basis_of_an_own_model_server_makes_its_calls_metered() {
+    for has_key in [true, false] {
+        let id = "apikey:own-7k2m9x";
+        let mut reply = vault_listing(id, None, Some("metered_api"), Some("method"));
+        let row = reply["result"]["credentials"][0].as_object_mut().unwrap();
+        row.remove("account_id");
+        row["categories"] = json!(["own-endpoint"]);
+        row["provider_ids"] = json!(["own-7k2m9x"]);
+        row["auth_method"] = json!("endpoint");
+        row.insert(
+            "endpoint".into(),
+            json!({"name":"Box","base_url":"http://127.0.0.1:11434/v1","has_key":has_key}),
+        );
+        let state = test_state();
+        state.refresh_charge_basis(&Catalog, 1).unwrap();
+        apply(&mut stage(), &state, reply);
+        let call = ops::dispatch(
+            &state,
+            ops::OP_EVENT_INGEST,
+            json!({
+                "producer":"pushed-fixture", "producer_ref":"own",
+                "provider":"own-7k2m9x", "model":"small", "auth_selection":id,
+                "occurred_at_ms":OCCURRED_AT,
+                "measurements":[{"role":"input", "unit":"token", "kind":"raw",
+                    "source":"usage", "quantity_units":1, "quantity_exponent":0}]
+            }),
+        )
+        .unwrap();
+        let call = call["event_id"].as_str().unwrap();
+        assert_decision(&state, call, "unknown", "metered_api", "vault:method");
+    }
+}
+
 #[test]
 fn vault_charge_basis_plan_wins_over_metered_catalog_pair() {
     assert_listing_decision(

@@ -268,6 +268,52 @@ fn ledger_regression_media_list_value_uses_unit_pricing_and_dated_rates() {
     }
 }
 
+/// The list value of a model that costs nothing is known from the day on which its
+/// price of 0 begins, and not before.
+#[test]
+fn spend_report_list_value_of_a_model_that_costs_nothing_begins_with_its_price() {
+    let mut conn = conn();
+    let free = json!([{"from_ms":fees::DAY_MS,"until_ms":null,"state":"value","value":{
+        "state":"priced","units":0,"exponent":9,"currency":"USD","unit_provenance":{"kind":"stated"}}}]);
+    let history = serde_json::from_value(json!({"source":"test","provider_id":"provider",
+        "model_id":"own","fact_prefix":"rate.","eras":[],
+        "served_by_key":{"rate.input":free,"rate.output":free}}))
+    .unwrap();
+    publish(
+        &conn,
+        &fetched(history, "provider", "own", None).unwrap(),
+        1,
+    )
+    .unwrap();
+    for (id, at) in [("before", 1), ("after", fees::DAY_MS + 1)] {
+        event(&mut conn, id, at, "own", None, None, "metered_api", 5);
+    }
+    let request = ReportRequest {
+        from_ms: Some(0),
+        to_ms: Some(2 * fees::DAY_MS),
+        grain: "day".into(),
+        timezone: "UTC".into(),
+        ..ReportRequest::default()
+    };
+    for built in [false, true] {
+        if built {
+            summaries(&mut conn);
+            drain(&mut conn);
+        }
+        let rows = spend_report(&conn, &request, 3 * fees::DAY_MS)
+            .unwrap()
+            .rows;
+        let values: Vec<_> = rows
+            .iter()
+            .map(|row| {
+                let value = &row.valuation.list_value;
+                (value.nanos, value.unvalued.measurements > 0)
+            })
+            .collect();
+        assert_eq!(values, [(0, true), (0, false)], "{built}");
+    }
+}
+
 #[test]
 fn spend_report_values_media_tokens_with_exact_quality_selector() {
     let mut conn = Connection::open_in_memory().unwrap();

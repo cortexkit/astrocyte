@@ -37,10 +37,10 @@ ck upgrade                         # upgrades managed CortexKit components
 ```
 
 No settings file or OS permissions are required. Change usage sources in
-**Spending Tracker** in CortexKit Settings. Fusiform
-is the only peer needed for pricing. Insula, the vault, Colliculus and the
-attribution publishers are optional. The module declares `list` access to the
-vault's `llm-provider`, `web-search`, `media-provider` and `embedding-provider`
+**Spending Tracker** in CortexKit Settings. Fusiform is the only peer needed for
+pricing. Insula, the vault, Colliculus and the attribution publishers are
+optional. The module declares `list` access to the vault's `llm-provider`,
+`web-search`, `media-provider`, `embedding-provider` and `own-endpoint`
 categories in its manifest, and the vault grants it on registration. That access
 lets it import subscription plan tiers, cost settings and monthly allowances. It
 never reads secrets.

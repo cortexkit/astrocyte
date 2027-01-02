@@ -113,6 +113,25 @@ fn a_stated_zero_beside_an_own_rate_is_an_ordinary_charge_of_zero() {
     }
 }
 
+/// A model that costs nothing, such as one that runs on the person's own computer,
+/// has ordinary prices of 0. They need no other rate beside them.
+#[test]
+fn ordinary_prices_of_zero_are_charges_of_zero() {
+    let (_, rows) = price_million_of_each(
+        &mut conn(),
+        INPUT_AND_OUTPUT,
+        None,
+        FakeCatalog::new(facts([("rate.input", rate(0)), ("rate.output", rate(0))])),
+    );
+    assert_eq!(
+        rows,
+        [
+            priced_row("input", 0, "rate.input"),
+            priced_row("output", 0, "rate.output"),
+        ]
+    );
+}
+
 /// Without a rate above zero that the provider itself published and the
 /// catalog stands behind, a zero says nothing about the model.
 #[test]

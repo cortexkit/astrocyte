@@ -70,7 +70,8 @@ share counts the login once even when several streams contributed readings.
 
 The vault reader uses only `credential.list_scoped` and `auth.watch_scoped`
 under the reserved module's `list` grants on the `llm-provider`, `web-search`,
-`media-provider` and `embedding-provider` categories or on exact credential IDs.
+`media-provider`, `embedding-provider` and `own-endpoint` categories or on exact
+credential IDs.
 Plan tiers come only from `llm-provider` records, and it never fetches secrets. It
 lists at startup, after every notice and daily as a backstop.
 `unknown_method` on the watch switches to polling on full ticks only. Network

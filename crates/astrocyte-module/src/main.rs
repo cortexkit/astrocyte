@@ -1660,8 +1660,10 @@ fn manifest(module_id: &str) -> ModuleManifest {
         // Astrocyte reads the logs and databases of the tools it tracks without loading their code.
         .hosts_third_party_code(false)
         // The `claustrum` entry asks the vault for `list` grants on the model,
-        // search, media and embedding sign-in categories, which it applies when this first-party
-        // module registers, so no one has to grant them by hand. The Tracker
+        // search, media and embedding sign-in categories and on the person's own model servers
+        // (`own-endpoint`), which it applies when this first-party module registers, so no one has
+        // to grant them by hand. A vault that doesn't know a category takes its grant without
+        // effect. The Tracker
         // reads those sign-ins' metadata (plans, cost settings, allowances, never
         // key material) to price usage and apply monthly allowances. The vault
         // skips a grant with any field besides `category` and `operation`.
@@ -1673,7 +1675,8 @@ fn manifest(module_id: &str) -> ModuleManifest {
                     {"category": "llm-provider", "operation": "list"},
                     {"category": "web-search", "operation": "list"},
                     {"category": "media-provider", "operation": "list"},
-                    {"category": "embedding-provider", "operation": "list"}
+                    {"category": "embedding-provider", "operation": "list"},
+                    {"category": "own-endpoint", "operation": "list"}
                 ]
             },
             "callosum": {
@@ -4415,7 +4418,7 @@ mod tests {
     /// registers. It skips a grant carrying any field besides `category` and
     /// `operation`, and rejects the whole entry unless `v` is 1, so the entry
     /// must have exactly these members: list access to model, search,
-    /// media and embedding sign-ins.
+    /// media and embedding sign-ins and to the person's own model servers.
     #[test]
     fn manifest_declares_exactly_the_vault_list_grants() {
         let wire = serde_json::to_value(manifest("astrocyte")).unwrap();
@@ -4425,7 +4428,8 @@ mod tests {
                 {"category":"llm-provider","operation":"list"},
                 {"category":"web-search","operation":"list"},
                 {"category":"media-provider","operation":"list"},
-                {"category":"embedding-provider","operation":"list"}
+                {"category":"embedding-provider","operation":"list"},
+                {"category":"own-endpoint","operation":"list"}
             ]})
         );
     }

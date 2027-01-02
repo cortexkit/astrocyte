@@ -155,7 +155,8 @@ fn manifest_prints_the_hello_manifest_and_starts_nothing() {
                     {"category": "llm-provider", "operation": "list"},
                     {"category": "web-search", "operation": "list"},
                     {"category": "media-provider", "operation": "list"},
-                    {"category": "embedding-provider", "operation": "list"}
+                    {"category": "embedding-provider", "operation": "list"},
+                    {"category": "own-endpoint", "operation": "list"}
                 ]
             },
             "callosum": {
