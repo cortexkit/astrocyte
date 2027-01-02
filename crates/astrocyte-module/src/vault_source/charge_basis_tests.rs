@@ -128,15 +128,13 @@ fn vault_charge_basis_of_an_own_model_server_makes_its_calls_metered() {
     for has_key in [true, false] {
         let id = "apikey:own-7k2m9x";
         let mut reply = vault_listing(id, None, Some("metered_api"), Some("method"));
-        let row = reply["result"]["credentials"][0].as_object_mut().unwrap();
-        row.remove("account_id");
+        let row = &mut reply["result"]["credentials"][0];
+        row.as_object_mut().unwrap().remove("account_id");
         row["categories"] = json!(["own-endpoint"]);
         row["provider_ids"] = json!(["own-7k2m9x"]);
         row["auth_method"] = json!("endpoint");
-        row.insert(
-            "endpoint".into(),
-            json!({"name":"Box","base_url":"http://127.0.0.1:11434/v1","has_key":has_key}),
-        );
+        row["endpoint"] =
+            json!({"name":"Box","base_url":"http://127.0.0.1:11434/v1","has_key":has_key});
         let state = test_state();
         state.refresh_charge_basis(&Catalog, 1).unwrap();
         apply(&mut stage(), &state, reply);
